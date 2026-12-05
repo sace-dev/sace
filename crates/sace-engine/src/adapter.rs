@@ -3,8 +3,8 @@
 //! Mirrors the exact axiom boundary proven in `proofs/SACE/Adapter.lean`.
 
 use sace_model::{
-    Container, ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot,
-    SymbolId, SymbolVersion,
+    AdapterAdvisory, Container, ContainerId, Contract, DependencyEdge, Diagnostic,
+    ProjectedContainer, Snapshot, SymbolId, SymbolVersion,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -197,6 +197,18 @@ macro_rules! __language_adapter_methods {
                     _hints: ValidationHints,
                 ) -> Result<(), Vec<Diagnostic>> {
                     self.validate_scoped(overlay_snapshot, to_check)
+                }
+
+                /// Scoped spec/lint advisories over `to_check` symbols (#337), evaluated by
+                /// `[[policy.adapter_rule]]` (`off` / `warn` / `error`). Hard syntax, type, and
+                /// structural errors MUST stay in [`Self::validate_scoped`] so `enforcement = "off"`
+                /// can never silence them (`proofs/SACE/PolicyGate.lean`).
+                fn advisories_scoped(
+                    &self,
+                    _overlay_snapshot: &Snapshot,
+                    _to_check: &BTreeSet<SymbolId>,
+                ) -> Vec<AdapterAdvisory> {
+                    Vec::new()
                 }
 
                 /// How surgical export (`sace-git::export_surgical`) writes a changed `language` container
@@ -469,8 +481,8 @@ pub mod delegate_prelude {
         ParsedSymbol, SoundnessMode, SplicePolicy, SymbolAnalysis, ValidationHints,
     };
     pub use sace_model::{
-        Container, ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot,
-        SymbolId, SymbolVersion,
+        AdapterAdvisory, Container, ContainerId, Contract, DependencyEdge, Diagnostic,
+        ProjectedContainer, Snapshot, SymbolId, SymbolVersion,
     };
     pub use std::collections::{BTreeMap, BTreeSet};
 }
