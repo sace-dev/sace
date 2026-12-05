@@ -2,9 +2,9 @@
 
 use super::super::Result;
 use super::cache::Graph;
-use sace_mcp::repo_config::ResolvedSuite;
-use sace_mcp::runner_impact::{ImpactTestPlan, suite_covers};
-use sace_mcp::test_runner::{
+use sace_sgp::repo_config::ResolvedSuite;
+use sace_sgp::runner_impact::{ImpactTestPlan, suite_covers};
+use sace_sgp::test_runner::{
     TestRunSpec, apply_in_suite, cargo_package_of, scope_to_packages, test_runner_kind,
 };
 use serde_json::Value;
@@ -145,7 +145,7 @@ impl Context<'_> {
             patterns.insert(path.clone());
             let parts: Vec<&str> = path.split('/').collect();
             if suite_covers(suite, path, root) {
-                // `../sace-mcp/src/lib.rs` from a sibling crate.
+                // `../sace-sgp/src/lib.rs` from a sibling crate.
                 if parts.len() >= 4 {
                     patterns.insert(parts[1..].join("/"));
                 }

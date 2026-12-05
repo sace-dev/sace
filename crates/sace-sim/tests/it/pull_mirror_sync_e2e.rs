@@ -9,7 +9,7 @@
 //! Fixture: a real bare upstream + a managed checkout (`repo_root`) cloned from it, a persistent
 //! `SqliteStore` holding the `--import` of Commit A (`main` / `origin-main` + Git cursor), the
 //! production polyglot router (test-local Rust route + built-in text fallback, which does NOT
-//! own `.lean`), and the in-process `sace-mcp` `McpServer` driving `pull_from_git` / `run_tests`.
+//! own `.lean`), and the in-process `sace-sgp` `SgpServer` driving `pull_from_git` / `run_tests`.
 //!
 //! 1. Clean checkout: after the pull, `run_tests` (committed ref AND staged tx, delta projection)
 //!    sees v2 of BOTH `src/lib.rs` and `proofs/Spec.lean`.
@@ -20,7 +20,7 @@
 use crate::authoring_and_tests_e2e::{tree_digest, unique_tmp};
 use crate::text_containers_e2e::router;
 use sace_engine::{LanguageAdapter, ObjectStore, RouterAdapter};
-use sace_mcp::{McpServer, ToolRequest};
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::fs;
@@ -107,13 +107,13 @@ struct Fixture {
     commit_a: String,
     store: SqliteStore,
     adapter: RouterAdapter,
-    server: McpServer,
+    server: SgpServer,
 }
 
 impl Fixture {
     /// Upstream holds Commit A (`src/lib.rs` v1 + unadapted `proofs/Spec.lean` v1); the checkout is
     /// a clean clone at A; the store's `main` and `origin-main` hold the import of A with the Git
-    /// cursor `--import` records; the `McpServer`'s `repo_root` is the checkout.
+    /// cursor `--import` records; the `SgpServer`'s `repo_root` is the checkout.
     fn new(tag: &str) -> Self {
         let base = unique_tmp(&format!("pullmirror_{tag}"));
         fs::create_dir_all(&base).unwrap();
@@ -163,7 +163,7 @@ impl Fixture {
         store
             .record_git_ref_cursor("origin-main", &commit_a, &root)
             .unwrap();
-        let server = McpServer::new(2, 16).with_repo_root(&checkout);
+        let server = SgpServer::new(2, 16).with_repo_root(&checkout);
         Self {
             base,
             origin,

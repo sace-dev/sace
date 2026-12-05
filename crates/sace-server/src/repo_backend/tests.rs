@@ -258,10 +258,10 @@ mod read_pool_tests {
     use crate::registry::{RegistryConfig, RepoHandle, RepoRegistry};
     use crate::sgp_http::{SgpBackend, tool_response};
     use sace_engine::{Clock, ObjectStore, SimClock};
-    use sace_mcp::tool_registry::ToolDescriptor;
     use sace_model::{
         Commit, Container, Contract, DependencyEdge, EdgeKind, Snapshot, SymbolVersion,
     };
+    use sace_sgp::tool_registry::ToolDescriptor;
     use sace_store_sqlite::SqliteStore;
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
@@ -869,11 +869,11 @@ mod read_pool_tests {
         use crate::registry::{LiveRouters, RegistryConfig, RepoHandle, RepoRegistry};
         use crate::sgp_http::{rpc_code, tool_response};
         use sace_engine::{Clock, CompatClass, LanguageAdapter, SimClock, SoundnessMode};
-        use sace_mcp::tool_registry::ToolDescriptor;
         use sace_model::{
             ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot,
             SymbolId, SymbolVersion,
         };
+        use sace_sgp::tool_registry::ToolDescriptor;
         use serde_json::{Value, json};
         use std::collections::{BTreeMap, BTreeSet};
         use std::path::PathBuf;
@@ -2442,7 +2442,7 @@ mod test_slot_tests {
             .recv_timeout(PATIENCE)
             .expect("a non-Cargo run must not wait for a Cargo slot");
         assert_passed(&report);
-        let default_dir = sace_mcp::test_runner::isolated_cargo_target_dir(None);
+        let default_dir = sace_sgp::test_runner::isolated_cargo_target_dir(None);
         assert_target_dir(&report, &default_dir);
         let cargo_bin = cargo_probe(&dir);
         let cargo = spawn_run(&h, "c1", &cargo_bin, &["print"]);
@@ -2735,11 +2735,11 @@ mod slot_workspace_dir_tests {
         let a = slot_workspace_dir_in(base, "repo-a", 7, 0);
         assert_eq!(
             a,
-            base.join(sace_mcp::scratch_gc::slot_workspace_name("repo-a", 7, 0))
+            base.join(sace_sgp::scratch_gc::slot_workspace_name("repo-a", 7, 0))
         );
         let name = a.file_name().and_then(|n| n.to_str()).unwrap();
         assert_eq!(
-            sace_mcp::scratch_gc::parse_slot_workspace_pid(name),
+            sace_sgp::scratch_gc::parse_slot_workspace_pid(name),
             Some(7),
             "the GC can still tell the owner PID: {name}"
         );

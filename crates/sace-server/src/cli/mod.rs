@@ -214,7 +214,7 @@ fn stats(home: &Path, args: &[String]) -> Result<()> {
     let since_ms = if let Some(duration) = options.value("since") {
         let elapsed = telemetry::parse_duration_ms(duration)
             .ok_or("invalid --since duration, expected minutes, hours, or days (e.g. 24h)")?;
-        Some(sace_mcp::SystemClock.now_ms().saturating_sub(elapsed))
+        Some(sace_sgp::SystemClock.now_ms().saturating_sub(elapsed))
     } else {
         None
     };
@@ -298,7 +298,7 @@ async fn local_pr(
     tokio::task::spawn_blocking(move || {
         let registry = crate::registry::RepoRegistry::open(
             crate::registry::RegistryConfig::new(data),
-            std::sync::Arc::new(sace_mcp::SystemClock),
+            std::sync::Arc::new(sace_sgp::SystemClock),
         )?;
         let entry = registry
             .get_entry(&repo)

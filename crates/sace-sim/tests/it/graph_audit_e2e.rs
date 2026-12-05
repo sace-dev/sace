@@ -10,11 +10,11 @@ use sace_engine::graph_audit::counted_unresolved;
 use sace_engine::{
     CompatClass, LanguageAdapter, MemoryStore, ObjectStore, SoundnessMode, UnresolvedRatchet,
 };
-use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{
     Container, ContainerId, Contract, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer,
     RuntimeEdge, Snapshot, SymbolId, SymbolMapEntry, SymbolVersion,
 };
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -209,7 +209,7 @@ fn new_store(sqlite: bool, root: Snapshot) -> Box<dyn ObjectStore> {
 }
 
 fn tool(
-    mcp: &mut McpServer,
+    mcp: &mut SgpServer,
     store: &mut dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
     name: &str,
@@ -228,7 +228,7 @@ fn tool(
 }
 
 /// Stage `body` on symbol `a` and commit; returns the commit result.
-fn edit_and_commit(mcp: &mut McpServer, store: &mut dyn ObjectStore, body: &str) -> (bool, Value) {
+fn edit_and_commit(mcp: &mut SgpServer, store: &mut dyn ObjectStore, body: &str) -> (bool, Value) {
     let adapter = WordAdapter;
     let (ok, tx) = tool(mcp, store, &adapter, "begin_tx", json!({ "ref": "main" }));
     assert!(ok, "{tx}");
@@ -259,7 +259,7 @@ fn downward_ratchet_rejects_new_unresolved_edges_on_both_commit_paths() {
         )]);
         let mut store = new_store(sqlite, root);
         let store = store.as_mut();
-        let mut mcp = McpServer::new(3, 64).with_unresolved_ratchet(UnresolvedRatchet::Downward);
+        let mut mcp = SgpServer::new(3, 64).with_unresolved_ratchet(UnresolvedRatchet::Downward);
 
         // Growth: a brand-new unresolved edge is refused with a clear diagnostic.
         let (ok, res) = edit_and_commit(&mut mcp, store, "call(b) call(ghost_one) call(ghost_two)");
@@ -287,7 +287,7 @@ fn downward_ratchet_rejects_new_unresolved_edges_on_both_commit_paths() {
         assert!(ok, "sqlite={sqlite}: fixing must commit: {res}");
 
         // Off (the default) never rejects.
-        let mut off = McpServer::new(3, 64);
+        let mut off = SgpServer::new(3, 64);
         let (ok, res) = edit_and_commit(&mut off, store, "call(b) ext(anything)");
         assert!(ok, "sqlite={sqlite}: ratchet off must commit: {res}");
     }
@@ -328,7 +328,7 @@ proptest! {
         let root = word_snapshot(&[("m1", "src/m1.word", &[("a", "call(ghost_0)"), ("b", "noop")])]);
         let mut store = new_store(sqlite, root);
         let store = store.as_mut();
-        let mut mcp = McpServer::new(3, 64).with_unresolved_ratchet(UnresolvedRatchet::Downward);
+        let mut mcp = SgpServer::new(3, 64).with_unresolved_ratchet(UnresolvedRatchet::Downward);
         for (i, tokens) in edits.iter().enumerate() {
             let body = format!("{} # edit {i}", tokens.join(" "));
             let before = head_unresolved(store);
@@ -385,8 +385,8 @@ fn observed_and_declared_callers_reach_callers_impact_and_audit_tools() {
         let mut store = new_store(sqlite, audit_root());
         let store = store.as_mut();
         let adapter = WordAdapter;
-        let mut mcp = McpServer::new(3, 64);
-        let call = |mcp: &mut McpServer, store: &mut dyn ObjectStore, name: &str, p: Value| {
+        let mut mcp = SgpServer::new(3, 64);
+        let call = |mcp: &mut SgpServer, store: &mut dyn ObjectStore, name: &str, p: Value| {
             let (ok, res) = tool(mcp, store, &adapter, name, p);
             assert!(ok, "sqlite={sqlite} {name}: {res}");
             res
@@ -550,7 +550,7 @@ fn python_run_tests_records_a_getattr_runtime_edge() {
     };
     let (target, test_fn) = (id_of("target_fn"), id_of("test_dynamic_dispatch"));
     let mut store = MemoryStore::init_with_root(snap, "main").0;
-    let mut mcp = McpServer::new(3, 64).with_repo_root(&dir);
+    let mut mcp = SgpServer::new(3, 64).with_repo_root(&dir);
 
     let (ok, res) = tool(
         &mut mcp,

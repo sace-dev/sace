@@ -8,8 +8,8 @@ use super::*;
 use crate::promote::{self, AdapterSpec, PromotionError, PromotionJournal};
 use crate::repo_layout::RepoLayout;
 use sace_engine::ObjectStore;
-use sace_mcp::adapter_catalog;
 use sace_model::Snapshot;
+use sace_sgp::adapter_catalog;
 use sace_store_sqlite::SqliteStore;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -188,7 +188,7 @@ fn the_typescript_checker_of_sace_toml_selects_the_compiler() {
     }
     let adapters = vec![("typescript".to_owned(), vec!["builtin".to_owned()])];
     let verdict = |toml: Option<&str>| {
-        let config = toml.map(|text| sace_mcp::repo_config::RepoConfig::parse(text).unwrap());
+        let config = toml.map(|text| sace_sgp::repo_config::RepoConfig::parse(text).unwrap());
         let adapter =
             spawn_adapters_with_layout(&adapters, Some(&dir), &RepoLayout::new(config)).unwrap();
         let snapshot = adapter
@@ -213,7 +213,7 @@ fn the_typescript_checker_of_sace_toml_selects_the_compiler() {
     ));
     assert!(array.contains("TS9998: project tsgo"), "{array}");
     assert_eq!(
-        sace_mcp::repo_config::TYPESCRIPT_CHECKERS,
+        sace_sgp::repo_config::TYPESCRIPT_CHECKERS,
         sace_adapter_ts::Checker::NAMES,
         "sace.toml accepts exactly the adapter's checkers"
     );
@@ -1348,7 +1348,7 @@ mod python_route_tests {
 }
 
 /// #248 / #200: detection, `<lang>=builtin` validation (registration and live promotion) and
-/// registry wiring all read the ONE `sace_mcp::adapter_catalog`, so they cannot drift.
+/// registry wiring all read the ONE `sace_sgp::adapter_catalog`, so they cannot drift.
 #[cfg(test)]
 mod catalog_consistency_tests {
     use super::{

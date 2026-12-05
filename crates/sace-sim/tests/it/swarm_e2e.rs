@@ -1,7 +1,7 @@
 //! Live 5-agent concurrent swarm end-to-end tests (SACE v3 Workstream 4).
 //!
 //! Every scenario drives the real stack: persistent `SqliteStore` (WAL, on disk) + in-process
-//! `McpServer` (spoken to through the MCP JSON-RPC 2.0 `tools/call` envelope, one session id per
+//! `SgpServer` (spoken to through the MCP JSON-RPC 2.0 `tools/call` envelope, one session id per
 //! agent) + the real TypeScript 7 `tsgo` adapter sidecar (`StdioAdapter`).
 //!
 //! Scenarios:
@@ -17,8 +17,8 @@
 
 use sace_adapter_stdio::StdioAdapter;
 use sace_engine::{LanguageAdapter, SoundnessMode};
-use sace_mcp::McpServer;
 use sace_model::SymbolId;
+use sace_sgp::SgpServer;
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,7 +64,7 @@ fn spawn_tsgo_adapter() -> StdioAdapter {
 /// One persistent `SQLite` WAL store + one MCP server + one real `tsgo` adapter, shared by many
 /// agent sessions. Each agent is a distinct MCP `session_id` with its own warning cursor.
 struct Swarm {
-    server: McpServer,
+    server: SgpServer,
     store: SqliteStore,
     adapter: StdioAdapter,
     next_rpc_id: u64,
@@ -88,9 +88,9 @@ impl Swarm {
             SqliteStore::open(base.join("swarm.sace.db"), cache_cap).expect("open WAL db");
         store.ensure_root(snapshot, "main").expect("init main");
         Self {
-            // 2 Phase-1 re-check retries (same as the `sace-mcp` binary) so a stale commit is
+            // 2 Phase-1 re-check retries (same as the `sace-sgp` binary) so a stale commit is
             // re-validated against HEAD by `tsgo` instead of failing with RetriesExhausted.
-            server: McpServer::new(2, 10),
+            server: SgpServer::new(2, 10),
             store,
             adapter,
             next_rpc_id: 1,

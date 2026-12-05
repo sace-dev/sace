@@ -8,7 +8,7 @@ use crate::repo_backend::{ImportSummary, ImportTracker};
 use crate::tx_store::{DurableTxMeta, TxStoreError};
 use axum::http::StatusCode;
 use sace_engine::ObjectStore;
-use sace_mcp::{McpServer, ToolRequest};
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -26,8 +26,8 @@ use super::types::{
 /// Production binding over the shared [`AppState`].
 ///
 /// Bearer tokens: [`crate::auth::TokenStore::verify_bearer`]. Repos: [`crate::registry`].
-/// Read tools run a fresh [`McpServer`] on a dedicated read connection to the repo's `SQLite`
-/// WAL DB (the registry's shared store is `&`-only, `McpServer::handle` needs `&mut`).
+/// Read tools run a fresh [`SgpServer`] on a dedicated read connection to the repo's `SQLite`
+/// WAL DB (the registry's shared store is `&`-only, `SgpServer::handle` needs `&mut`).
 /// Transactions: the repo's [`crate::tx_store::DurableTxStore`]; the REST layer has already
 /// checked ownership, so the owner's `agent_id` is passed through.
 impl RestBackend for AppState {
@@ -169,13 +169,13 @@ impl RestBackend for AppState {
             // Writes: its commit runs on the runtime's ONE writer connection, not this read one.
             return deps::install_packages_on_runtime(self, &handle, claims, params);
         }
-        if sace_mcp::branches::BRANCH_TOOLS.contains(&tool) {
+        if sace_sgp::branches::BRANCH_TOOLS.contains(&tool) {
             return branch_tool_on_runtime(&handle, claims, tool, params);
         }
         let mut store = SqliteStore::open(&handle.entry().db_path, READ_STORE_CACHE_CAP)
             .map_err(|e| RestError::unavailable(format!("cannot open repo `{repo_id}`: {e}")))?;
         let mut server =
-            McpServer::new(1, MAX_TOOL_WARNINGS).with_agent_id(claims.agent_id.as_str());
+            SgpServer::new(1, MAX_TOOL_WARNINGS).with_agent_id(claims.agent_id.as_str());
         // `include_deps` / `read_dependency` read the repo's lockfiles (never written).
         if let Some(root) = &handle.entry().repo_root {
             server = server.with_repo_root(root.clone());
@@ -312,7 +312,7 @@ impl RestBackend for AppState {
             .map_err(|e| tx_store_error(&e))
     }
 
-    fn git_defaults(&self, repo_id: &str) -> Result<sace_mcp::repo_config::GitBridge, RestError> {
+    fn git_defaults(&self, repo_id: &str) -> Result<sace_sgp::repo_config::GitBridge, RestError> {
         let handle = repo_handle(self, repo_id)?;
         handle
             .mcp()

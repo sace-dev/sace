@@ -331,7 +331,7 @@ fn without_layout_keys_the_imported_graph_is_identical_to_auto_detection() {
 
 #[test]
 fn sidecars_get_absolute_root_and_project_only_for_their_language() {
-    let config = sace_mcp::repo_config::RepoConfig::parse(
+    let config = sace_sgp::repo_config::RepoConfig::parse(
         "[[adapters]]\nlang = \"typescript\"\nroot = \"frontend\"\nproject = \"frontend/tsconfig.base.json\"\n",
     )
     .unwrap();

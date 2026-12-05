@@ -23,7 +23,7 @@
 //! which the call is refused with [`rpc_code::OVERLOADED`] / HTTP `429`), so reads and other
 //! sessions' edits proceed while a slow validator runs; Phase 2 is serialized under the repo's
 //! commit lock and takes the runtime's (single, shared) writer connection only for the CAS.
-//! The engine tx is then closed (and unpinned) through the regular `abort` path so `McpServer`
+//! The engine tx is then closed (and unpinned) through the regular `abort` path so `SgpServer`
 //! state stays authoritative. On this `SqliteStore` every phase is `O(k)` (closure slices and
 //! a delta commit, never a full snapshot), so the two-phase path has no repo-size cap.
 
@@ -34,9 +34,9 @@ use crate::request_log::{self, log_wait};
 use crate::scheduler::CapacitySignal;
 use crate::sgp_http::rpc_code;
 use sace_engine::{Clock, ContainerOps, LanguageAdapter, TxHandle};
-use sace_mcp::test_runner::RunTestsCall;
-use sace_mcp::tool_registry::ToolDescriptor;
-use sace_mcp::{McpServer, SharedDepCache};
+use sace_sgp::test_runner::RunTestsCall;
+use sace_sgp::tool_registry::ToolDescriptor;
+use sace_sgp::{SgpServer, SharedDepCache};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,8 +60,9 @@ mod tests;
 use handle_ops::finish_warm_test;
 use rpc_helpers::{
     ToolCall, authenticated_tool_reply, call_arguments, commit_failure, detached_reply,
-    is_conflict, is_pooled_read, lease_expired_error, mcp_server, no_warnings, overloaded_error,
-    phase2_path_name, pool_error_reply, tool_ok, tool_reply, tx_busy_error, with_result_fields,
+    is_conflict, is_pooled_read, lease_expired_error, no_warnings, overloaded_error,
+    phase2_path_name, pool_error_reply, sgp_server, tool_ok, tool_reply, tx_busy_error,
+    with_result_fields,
 };
 use test_slots::{is_cargo_run, planned_run_is_cargo};
 
@@ -90,18 +91,18 @@ const INTERNAL_SESSION: &str = "sace-server-internal";
 pub const MCP_MAX_IDLE_READERS: usize = 16;
 
 /// Off-lock routing of MCP tools comes from the single tool registry
-/// ([`sace_mcp::tool_registry`], issue #215), never from per-host name tables:
+/// ([`sace_sgp::tool_registry`], issue #215), never from per-host name tables:
 ///
 /// - [`ToolDescriptor::pooled_read`]: read-only tools that run WITHOUT a `tx_id` on the
-///   lock-free pooled read path ([`RepoHandle::mcp_pooled_read`]): reader servers over the
+///   lock-free pooled read path ([`RepoHandle::sgp_pooled_read`]): reader servers over the
 ///   repo's pooled read-only WAL connections, never the runtime's server lock or writer
 ///   connection. A write attempted through the read path is refused (`PooledReads`), so a
 ///   writer registered as a pooled read fails closed, never racing the writer connection.
 /// - [`ToolDescriptor::tx_detached_read`]: read-only tools that, WITH a `tx_id`, run detached
-///   ([`RepoHandle::mcp_tx_read`]): the open tx is cloned under a microsecond server lock, then
+///   ([`RepoHandle::sgp_tx_read`]): the open tx is cloned under a microsecond server lock, then
 ///   the read runs on a pooled reader holding that copy (issue #64).
 /// - [`ToolDescriptor::tx_detached_stage`]: staging tools that, WITH a `tx_id`, run detached
-///   ([`RepoHandle::mcp_tx_stage`]): Phase 1 marks the tx busy and clones it under a microsecond
+///   ([`RepoHandle::sgp_tx_stage`]): Phase 1 marks the tx busy and clones it under a microsecond
 ///   server lock; Phase 2 stages on a pooled reader holding that copy, holding NO runtime lock
 ///   and NO writer connection (`run_codegen` runs its generator subprocess here); Phase 3
 ///   installs the staged copy over the still-open tx and clears the mark in ONE microsecond
@@ -114,7 +115,7 @@ fn descriptor(tool: &str) -> ToolDescriptor {
 /// Registered tools whose descriptor satisfies `pred`, in registry order.
 #[cfg(test)]
 fn registered_tools(pred: fn(ToolDescriptor) -> bool) -> Vec<&'static str> {
-    sace_mcp::tool_registry::McpTool::ALL
+    sace_sgp::tool_registry::McpTool::ALL
         .iter()
         .filter(|tool| pred(tool.descriptor()))
         .map(|tool| tool.name())
@@ -158,9 +159,9 @@ pub struct ReaperTick {
     pub live_leases: usize,
 }
 
-/// Per-repo MCP runtime: one stateful [`McpServer`] (open txs) plus a dedicated writer
+/// Per-repo MCP runtime: one stateful [`SgpServer`] (open txs) plus a dedicated writer
 /// connection to the repo DB, because the engine needs `&mut dyn ObjectStore`. Stateful calls
-/// serialize on one mutex, mirroring the single-threaded `sace-mcp` model, except a commit's
+/// serialize on one mutex, mirroring the single-threaded `sace-sgp` model, except a commit's
 /// Phase 1 / Phase 2 and a `run_tests` command (planned under the lock, run without it, in a
 /// [`TestSlotPool`] slot).
 /// Tx-free reads ([`ToolDescriptor::pooled_read`]) take neither: they run in parallel on idle reader
@@ -189,10 +190,10 @@ pub struct McpRuntime {
     /// a stateful call holds its session's slot for the whole call, a pooled read only for its
     /// warnings step. Lock order: `inner` -> `store` -> one slot; the map lock is never held
     /// while a slot is locked.
-    cursors: Mutex<BTreeMap<String, Arc<Mutex<sace_mcp::sgp_session::SessionCursor>>>>,
+    cursors: Mutex<BTreeMap<String, Arc<Mutex<sace_sgp::sgp_session::SessionCursor>>>>,
     /// Idle reader servers for pooled reads and detached tx calls (at most
     /// [`MCP_MAX_IDLE_READERS`]; none holds a tx while idle).
-    readers: Mutex<Vec<McpServer>>,
+    readers: Mutex<Vec<SgpServer>>,
     /// ONE read-only dependency-index cache shared by the stateful server and every reader.
     dep_cache: SharedDepCache,
     /// Held for a whole off-lock `export_git`, and ONLY by it: exports of this repo never
@@ -204,7 +205,7 @@ pub struct McpRuntime {
     /// Soft tx-size advisory threshold, also given to every reader server.
     tx_warn_threshold: usize,
     /// Opt-in `gc_sweep` scratch sweep, also given to every reader server.
-    scratch_gc: Option<sace_mcp::scratch_gc::ScratchGcConfig>,
+    scratch_gc: Option<sace_sgp::scratch_gc::ScratchGcConfig>,
     /// Shutdown admission gate of the test target dirs (shared with the server's
     /// `ScratchMaintenance`): every `run_tests` holds a reservation while it may write one.
     test_targets: Arc<crate::scratch_maintenance::TestTargetGate>,
@@ -228,12 +229,12 @@ pub struct McpRuntime {
 
 /// State guarded by [`McpRuntime`]'s mutex.
 struct McpInner {
-    server: McpServer,
+    server: SgpServer,
     presence: BTreeMap<u64, TxPresence>,
     /// Engine txs whose commit is in flight: every other call on them is refused until it ends,
     /// so a staged write can never race (and be lost by) a landing commit.
     committing: BTreeSet<u64>,
-    /// Engine txs with a detached staging call in flight ([`RepoHandle::mcp_tx_stage`]): a
+    /// Engine txs with a detached staging call in flight ([`RepoHandle::sgp_tx_stage`]): a
     /// commit, another staging call or any other mutating call on the SAME tx is refused
     /// ([`TxBusy`]) until it lands, so no staged write is ever lost. `abort` (and the reaper)
     /// still close the tx; the in-flight call then reports `tx not found` and stages nothing.
@@ -328,7 +329,7 @@ impl Drop for StageGuard<'_> {
 type Counted = (Option<Value>, usize, usize);
 
 impl McpRuntime {
-    /// Open the runtime for `entry`: its own `SqliteStore` connection and a fresh `McpServer`,
+    /// Open the runtime for `entry`: its own `SqliteStore` connection and a fresh `SgpServer`,
     /// plus a two-phase committer (own writer connection) over the repo's `compiler_pool`.
     /// `tx_warn_threshold` is the server's soft tx-size advisory threshold (`0` = off).
     pub fn open(
@@ -349,7 +350,7 @@ impl McpRuntime {
         let store = Arc::new(Mutex::new(open(MCP_STORE_CACHE_CAP)?));
         let commit_store: SharedStore = store.clone();
         let dep_cache = SharedDepCache::new();
-        let server = mcp_server(
+        let server = sgp_server(
             clock,
             entry.repo_root.as_ref(),
             tx_warn_threshold,
@@ -407,7 +408,7 @@ impl McpRuntime {
     #[must_use]
     pub fn with_scratch_gc(
         mut self,
-        config: Option<sace_mcp::scratch_gc::ScratchGcConfig>,
+        config: Option<sace_sgp::scratch_gc::ScratchGcConfig>,
     ) -> Self {
         self.inner
             .get_mut()
@@ -446,17 +447,17 @@ impl McpRuntime {
     }
 
     /// The repo's resolved `[bridges.git]` through the one strict resolver (#193,
-    /// [`sace_mcp::repo_config::resolve_git_bridge`]): `main`'s `sace.toml` of `store` overlaid by
+    /// [`sace_sgp::repo_config::resolve_git_bridge`]): `main`'s `sace.toml` of `store` overlaid by
     /// this repo's `local.toml`.
     pub fn git_bridge_strict(
         &self,
         store: &dyn sace_engine::ObjectStore,
-    ) -> Result<sace_mcp::repo_config::GitBridge, String> {
+    ) -> Result<sace_sgp::repo_config::GitBridge, String> {
         self.lock().server.git_bridge_strict(store)
     }
 
     /// The repo's `local.toml` (#142), read now.
-    pub fn local_config(&self) -> Result<Option<sace_mcp::repo_config::LocalConfig>, String> {
+    pub fn local_config(&self) -> Result<Option<sace_sgp::repo_config::LocalConfig>, String> {
         self.lock().server.local_config()
     }
 
@@ -749,8 +750,8 @@ impl McpRuntime {
 
 impl McpRuntime {
     /// `session_key`'s warning-cursor slot, created (evicting the oldest key at
-    /// `MCP_MAX_SESSIONS`, like `McpServer`'s own session table) on first use.
-    fn cursor_slot(&self, session_key: &str) -> Arc<Mutex<sace_mcp::sgp_session::SessionCursor>> {
+    /// `MCP_MAX_SESSIONS`, like `SgpServer`'s own session table) on first use.
+    fn cursor_slot(&self, session_key: &str) -> Arc<Mutex<sace_sgp::sgp_session::SessionCursor>> {
         let mut slots = self.cursors.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(slot) = slots.get(session_key) {
             return Arc::clone(slot);
@@ -760,7 +761,7 @@ impl McpRuntime {
         {
             slots.remove(&oldest);
         }
-        let slot = Arc::new(Mutex::new(sace_mcp::sgp_session::SessionCursor::new(
+        let slot = Arc::new(Mutex::new(sace_sgp::sgp_session::SessionCursor::new(
             MCP_MAX_WARNINGS,
         )));
         slots.insert(session_key.to_string(), Arc::clone(&slot));
@@ -771,16 +772,16 @@ impl McpRuntime {
     /// holding that session's slot throughout: the stateful half of the shared-cursor protocol.
     fn with_session_cursor<R>(
         &self,
-        server: &mut McpServer,
+        server: &mut SgpServer,
         session_key: &str,
-        call: impl FnOnce(&mut McpServer) -> R,
+        call: impl FnOnce(&mut SgpServer) -> R,
     ) -> R {
         let slot = self.cursor_slot(session_key);
         // A panicked holder left the cursor whole (it was only being read or replaced).
         let mut cursor = slot.lock().unwrap_or_else(PoisonError::into_inner);
         let attached = std::mem::replace(
             &mut *cursor,
-            sace_mcp::sgp_session::SessionCursor::new(MCP_MAX_WARNINGS),
+            sace_sgp::sgp_session::SessionCursor::new(MCP_MAX_WARNINGS),
         );
         server.put_warning_cursor(session_key, attached);
         let out = call(server);
@@ -791,14 +792,14 @@ impl McpRuntime {
     }
 
     /// An idle reader server for one pooled read (a new one when every reader is busy).
-    fn checkout_reader(&self) -> McpServer {
+    fn checkout_reader(&self) -> SgpServer {
         let idle = self
             .readers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .pop();
         idle.unwrap_or_else(|| {
-            mcp_server(
+            sgp_server(
                 &self.clock,
                 self.repo_root.as_ref(),
                 self.tx_warn_threshold,
@@ -823,7 +824,7 @@ impl McpRuntime {
 
     /// `true` when every idle reader AND the stateful server share [`Self::dep_cache`].
     pub fn readers_share_dep_cache(&self) -> bool {
-        let shared = |server: &McpServer| server.dep_cache().ptr_eq(&self.dep_cache);
+        let shared = |server: &SgpServer| server.dep_cache().ptr_eq(&self.dep_cache);
         shared(&self.lock().server)
             && self
                 .readers
@@ -842,7 +843,7 @@ impl McpRuntime {
     }
 
     /// Return `reader` to the idle pool (dropped beyond `MCP_MAX_IDLE_READERS`).
-    fn return_reader(&self, reader: McpServer) {
+    fn return_reader(&self, reader: SgpServer) {
         let mut idle = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
         if idle.len() < MCP_MAX_IDLE_READERS {
             idle.push(reader);

@@ -4,8 +4,8 @@
 //! executable instead of one per file (the dominant cost of `cargo test` on this workspace).
 //! Add new suites as `mod <name>;` here, never as new files directly under `tests/`.
 //!
-//! The only other integration-test binary in the workspace is `sace-mcp/tests/mcp_stdio_e2e.rs`,
-//! which must live in `sace-mcp` because it drives the real binary via `CARGO_BIN_EXE_sace-mcp`.
+//! The only other integration-test binary in the workspace is `sace-sgp/tests/mcp_stdio_e2e.rs`,
+//! which must live in `sace-sgp` because it drives the real binary via `CARGO_BIN_EXE_sace-sgp`.
 
 #![allow(
     clippy::unwrap_used,

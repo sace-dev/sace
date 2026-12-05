@@ -1,4 +1,4 @@
-//! `sace-server` — multi-repo HTTPS/MCP network server for 1,000+ concurrent VM agents.
+//! `sace-server` — multi-repo HTTPS/SGP network server for 1,000+ concurrent VM agents.
 
 pub mod adapter_pin;
 pub mod auth;
@@ -87,7 +87,7 @@ impl Default for ServerConfig {
             max_compile_queue: 256,
             rate_limit_per_sec: 120,
             two_phase_max_symbols: registry::DEFAULT_TWO_PHASE_MAX_SYMBOLS,
-            tx_warn_threshold: sace_mcp::stage_batch::DEFAULT_TX_WARN_THRESHOLD,
+            tx_warn_threshold: sace_sgp::stage_batch::DEFAULT_TX_WARN_THRESHOLD,
             test_slots_per_repo: default_test_slots(),
             memory_budget_mb: None,
             group_commit_window_ms: group_commit::DEFAULT_GROUP_COMMIT_WINDOW_MS,
@@ -294,7 +294,7 @@ pub fn build_router(state: AppState) -> Router {
     let mw_state = RequestLayerState {
         app: state.clone(),
         limiter,
-        clock: Arc::new(sace_mcp::SystemClock),
+        clock: Arc::new(sace_sgp::SystemClock),
     };
     Router::new()
         .merge(rest::routes())

@@ -11,7 +11,7 @@
 //!   merge base to the working tree). It is re-synced only when a changed file's content hash
 //!   differs from the last run, so an unchanged rerun never starts an adapter.
 //!
-//! The symbols that sync rewrote seed [`sace_mcp::runner_impact::find_impacted_tests_for_suites`]
+//! The symbols that sync rewrote seed [`sace_sgp::runner_impact::find_impacted_tests_for_suites`]
 //! and the runner port narrows each suite (`cargo nextest run -p <pkg> -E 'test(..)'`). Whatever
 //! the graph cannot vouch for fails closed: a changed global input, a changed file no adapter
 //! imported, a file the suite's sources mention by path, or a fallback walk runs the suite's FULL
@@ -29,12 +29,12 @@ use self::select::{Context, Selection, program_dirs};
 use super::{Result, options::Options};
 use crate::repo_layout::RepoLayout;
 use sace_engine::{CompatClass, LanguageAdapter, SoundnessMode};
-use sace_mcp::repo_config::ResolvedSuite;
-use sace_mcp::runner_impact::{
-    discover_test_suites, find_impacted_tests_for_suites, is_fallback_path,
-};
 use sace_model::{
     ContainerId, Contract, Diagnostic, ProjectedContainer, Snapshot, SymbolId, SymbolVersion,
+};
+use sace_sgp::repo_config::ResolvedSuite;
+use sace_sgp::runner_impact::{
+    discover_test_suites, find_impacted_tests_for_suites, is_fallback_path,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

@@ -2,7 +2,7 @@
 //! comment from its new body (`LanguageAdapter::analyze_symbol_with_doc` returns `doc: Some(..)`),
 //! `CommitEngine` stores it in `SymbolVersion::doc` BEFORE rehashing, so the committed version
 //! and the BM25 doc column match the body immediately (no re-import needed). Exercised directly
-//! and through the polyglot `RouterAdapter` (the production `sace-mcp` path).
+//! and through the polyglot `RouterAdapter` (the production `sace-sgp` path).
 
 #![allow(
     clippy::expect_used,

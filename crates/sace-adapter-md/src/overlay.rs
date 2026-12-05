@@ -304,7 +304,7 @@ impl LanguageAdapter for MarkdownOverlay {
                                     "symbol language `{}` has no registered adapter (only markdown); refusing to approve it unchecked",
                                     sv.language
                                 ),
-                                suggestion: Some("register an adapter for this language (sace-mcp --adapter <lang>=<cmd>)".into()),
+                                suggestion: Some("register an adapter for this language (sace-sgp --adapter <lang>=<cmd>)".into()),
                             });
                         }
                     }

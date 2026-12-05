@@ -62,7 +62,7 @@ async fn boot(tag: &str) -> Server {
     git_checkout(&root);
     let mut config = registry::RegistryConfig::new(&data);
     config.compiler.max_workers = 1;
-    let registry = registry::RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock)).unwrap();
+    let registry = registry::RepoRegistry::open(config, Arc::new(sace_sgp::SystemClock)).unwrap();
     registry
         .import_repo_with_adapters(
             "live",

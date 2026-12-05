@@ -149,7 +149,7 @@ impl McpClient {
     fn start(root: &Path, data: PathBuf, adapters: Vec<(String, Vec<String>)>) -> Self {
         let repo = registry::RepoRegistry::open(
             registry::RegistryConfig::new(data.clone()),
-            Arc::new(sace_mcp::SystemClock),
+            Arc::new(sace_sgp::SystemClock),
         )
         .unwrap();
         repo.import_repo_with_adapters("laravel", root, "seed", adapters)

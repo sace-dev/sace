@@ -4,16 +4,16 @@
 //!
 //! - **A, language-agnostic core:** no language-specific syntax heuristics (`"import ."`,
 //!   `"src/lib.rs"`, `"macro_rules!"`, `"#[proc_macro"` string literals, `squeeze_blank_lines`) in
-//!   `sace-engine` / `sace-mcp` production code.
+//!   `sace-engine` / `sace-sgp` production code.
 //! - **B, async hygiene:** no `std::thread::sleep` in `sace-server/src/sgp_http{,.rs,/*}` unless
 //!   it sits inside a `spawn_blocking(...)` call and carries a `// sace-arch:allow-blocking`
 //!   comment.
 //! - **C, no unchecked process-global state:** every `static` holding a `OnceLock` or an `Atomic*`
-//!   in `sace-adapter-*` / `sace-mcp` must be listed in [`GLOBAL_STATIC_ALLOWLIST`].
+//!   in `sace-adapter-*` / `sace-sgp` must be listed in [`GLOBAL_STATIC_ALLOWLIST`].
 //! - **D, proof honesty:** `models/check.sh` has no 1-sample, 1-step `sim ... 1 1` check, which
 //!   only evaluates the initial state. Lean proofs under `proofs/` contain no proof holes
 //!   or custom axioms.
-//! - **E, deferred SGP staging (#313):** `sace-mcp/src/sgp.rs` keeps deferred multi-step staging.
+//! - **E, deferred SGP staging (#313):** `sace-sgp/src/sgp.rs` keeps deferred multi-step staging.
 //! - **F, production file-size cap (#310):** production `.rs` files under `crates/*/src` and
 //!   `xtask/src` stay at or below `sace.toml`'s `policy.max_container_lines` (default 2,500),
 //!   with a shrinking allowlist for legacy files.
@@ -43,9 +43,10 @@ use crate::{Result, collect_files};
 use lexer::{RustViews, rust_views, test_scope};
 use rules::{
     blocking_sleeps, global_statics, hardcoded_python, language_boundary, lean_soundness_errors,
-    nested_live_symbol_scans, production_file_line_cap, production_file_size, quint_tautologies,
-    raw_rest_canonicalize, sgp_deferred_staging, single_http_client, single_scratch_dir,
-    unix_scope, unix_test_commands,
+    legacy_mcp_identifiers, nested_live_symbol_scans, production_file_line_cap,
+    production_file_size, quint_tautologies, raw_rest_canonicalize, sgp_deferred_staging,
+    single_http_client, single_scratch_dir, unix_scope, unix_test_commands,
+    workspace_crate_taxonomy,
 };
 
 /// A documented exception: `(repo-relative path, matched key, why it is allowed)`.
@@ -85,27 +86,27 @@ const GLOBAL_STATIC_ALLOWLIST: &[Allow] = &[
         "process-start epoch for relative last-use timestamps (immutable once set)",
     ),
     (
-        "crates/sace-mcp/src/affected_tests.rs",
+        "crates/sace-sgp/src/affected_tests.rs",
         "TEMP_ID",
         "monotonic counter for unique temporary file names",
     ),
     (
-        "crates/sace-mcp/src/runtime_trace.rs",
+        "crates/sace-sgp/src/runtime_trace.rs",
         "NEXT_SESSION",
         "monotonic trace session id",
     ),
     (
-        "crates/sace-mcp/src/test_runner.rs",
+        "crates/sace-sgp/src/test_runner.rs",
         "NEXT_RUN",
         "monotonic test run id",
     ),
     (
-        "crates/sace-mcp/src/test_runner.rs",
+        "crates/sace-sgp/src/test_runner.rs",
         "SCRATCH_ROOT_OVERRIDE",
         "immutable process-wide --scratch-root set once at server startup",
     ),
     (
-        "crates/sace-mcp/src/test_runner.rs",
+        "crates/sace-sgp/src/test_runner.rs",
         "SHORT_ROOT",
         "immutable once-probed Windows per-user short scratch root for this process",
     ),
@@ -144,7 +145,7 @@ impl Finding {
 /// Run every rule over the repository at `root`; returns the number of files scanned.
 pub(crate) fn check_architecture(root: &Path) -> Result<usize> {
     let mut report = Report::default();
-    let core = rust_sources(root, &["crates/sace-engine/src", "crates/sace-mcp/src"])?;
+    let core = rust_sources(root, &["crates/sace-engine/src", "crates/sace-sgp/src"])?;
     for src in &core {
         report.add(
             'A',
@@ -160,7 +161,7 @@ pub(crate) fn check_architecture(root: &Path) -> Result<usize> {
     }) {
         report.add('B', src, blocking_sleeps(src), &[]);
     }
-    let mut global_dirs = vec!["crates/sace-mcp/src".to_string()];
+    let mut global_dirs = vec!["crates/sace-sgp/src".to_string()];
     global_dirs.extend(adapter_src_dirs(root)?);
     let global_refs: Vec<&str> = global_dirs.iter().map(String::as_str).collect();
     let globals = rust_sources(root, &global_refs)?;
@@ -182,14 +183,14 @@ pub(crate) fn check_architecture(root: &Path) -> Result<usize> {
     let mut saw_sgp = false;
     for src in core
         .iter()
-        .filter(|s| s.path == "crates/sace-mcp/src/sgp.rs")
+        .filter(|s| s.path == "crates/sace-sgp/src/sgp.rs")
     {
         saw_sgp = true;
         report.add('E', src, sgp_deferred_staging(src), &[]);
     }
     if !saw_sgp {
         report.errors.push(
-            "crates/sace-mcp/src/sgp.rs:1: [E] missing SGP pipeline file; Rule E cannot verify \
+            "crates/sace-sgp/src/sgp.rs:1: [E] missing SGP pipeline file; Rule E cannot verify \
              deferred staging (#313)"
                 .into(),
         );
@@ -212,6 +213,7 @@ pub(crate) fn check_architecture(root: &Path) -> Result<usize> {
         report.add('H', src, single_http_client(src), &[]);
         report.add('I', src, hardcoded_python(src), &[]);
         report.add('J', src, raw_rest_canonicalize(src), &[]);
+        report.add('M', src, legacy_mcp_identifiers(src), &[]);
     }
     for src in rust_sources(root, &["xtask/src"])? {
         production_count += 1;
@@ -222,7 +224,9 @@ pub(crate) fn check_architecture(root: &Path) -> Result<usize> {
             LARGE_FILE_ALLOWLIST,
         );
         report.add('I', &src, hardcoded_python(&src), &[]);
+        report.add('M', &src, legacy_mcp_identifiers(&src), &[]);
     }
+    report.errors.extend(workspace_crate_taxonomy(root)?);
 
     let test_dirs: Vec<String> = all_dirs
         .iter()

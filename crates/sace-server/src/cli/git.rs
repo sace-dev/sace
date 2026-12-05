@@ -121,17 +121,17 @@ pub(super) fn configured_remote(
     data_dir: &Path,
     repo: &str,
 ) -> super::Result<Option<String>> {
-    let committed = match fs::read_to_string(root.join(sace_mcp::repo_config::CONFIG_PATH)) {
-        Ok(text) => sace_mcp::repo_config::RepoConfig::parse(&text)
+    let committed = match fs::read_to_string(root.join(sace_sgp::repo_config::CONFIG_PATH)) {
+        Ok(text) => sace_sgp::repo_config::RepoConfig::parse(&text)
             .map(|config| config.git)
             .unwrap_or_default(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            sace_mcp::repo_config::GitBridge::default()
+            sace_sgp::repo_config::GitBridge::default()
         }
         Err(error) => return Err(error.into()),
     };
     let local = crate::repo_layout::read_local_text(data_dir, repo)?
-        .map(|text| sace_mcp::repo_config::LocalConfig::parse(&text))
+        .map(|text| sace_sgp::repo_config::LocalConfig::parse(&text))
         .transpose()
         .map_err(|_| "the repo's local.toml is invalid: fix it before `sace up`")?;
     Ok(match local {

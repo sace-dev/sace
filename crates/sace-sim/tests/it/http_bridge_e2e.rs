@@ -3,17 +3,17 @@
 //! import AND incrementally on commit, so `callers` of the route (and the transitive callers of
 //! its controller, action and policy) reach the TypeScript function.
 //!
-//! One `SqliteStore` + one in-process `McpServer` + a `RouterAdapter` over stand-in children: the
+//! One `SqliteStore` + one in-process `SgpServer` + a `RouterAdapter` over stand-in children: the
 //! PHP stand-in emits the route table exactly as the real PHP adapter does (`Routes::surface`:
 //! `<VERB> /api/<uri> -> <Controller>@<method>`); the TypeScript stand-in keeps bodies as faces.
 
 use sace_engine::cross_lang;
 use sace_engine::{CompatClass, LanguageAdapter, RouterAdapter, SoundnessMode};
-use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{
     Container, ContainerId, Contract, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer,
     Snapshot, SymbolId, SymbolVersion,
 };
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -123,7 +123,7 @@ fn http_route_bridge_links_ts_clients_to_laravel_routes_through_mcp() {
     }
 
     struct Mcp<'a> {
-        server: McpServer,
+        server: SgpServer,
         store: SqliteStore,
         adapter: &'a RouterAdapter,
     }
@@ -324,7 +324,7 @@ fn http_route_bridge_links_ts_clients_to_laravel_routes_through_mcp() {
     let mut store = SqliteStore::open_in_memory(0).unwrap(); // no LRU: real closure slices
     store.ensure_root(root, "main").unwrap();
     let mut mcp = Mcp {
-        server: McpServer::new(2, 10),
+        server: SgpServer::new(2, 10),
         store,
         adapter: &router,
     };

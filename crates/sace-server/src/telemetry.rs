@@ -334,7 +334,7 @@ fn tool_name(name: &Value) -> &str {
         return "invalid_tool";
     };
     let names = NAMES.get_or_init(|| {
-        sace_mcp::McpServer::tool_schemas()
+        sace_sgp::SgpServer::tool_schemas()
             .as_array()
             .into_iter()
             .flatten()

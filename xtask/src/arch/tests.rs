@@ -1,8 +1,9 @@
 use super::rules::{
     blocking_sleeps, global_statics, hardcoded_python, language_boundary, lean_soundness_errors,
-    nested_live_symbol_scans, production_file_line_cap, production_file_size, quint_tautologies,
-    raw_rest_canonicalize, sgp_deferred_staging, shell_words, single_http_client,
-    single_scratch_dir, unix_scope, unix_test_commands,
+    legacy_mcp_identifiers, nested_live_symbol_scans, production_file_line_cap,
+    production_file_size, quint_tautologies, raw_rest_canonicalize, sgp_deferred_staging,
+    shell_words, single_http_client, single_scratch_dir, unix_scope, unix_test_commands,
+    workspace_crate_taxonomy,
 };
 use super::{Finding, PRODUCTION_FILE_MAX_LINES, RustSource};
 
@@ -183,12 +184,12 @@ fn rule_d_scans_nested_lean_files_and_ignores_comments() {
 fn rule_e_requires_deferred_staging_in_sgp_production_code() {
     let wired = "fn stage(e: &mut Engine, tx: u64) {\n    let _s = e.begin_deferred(tx);\n    debug_assert_eq!(e.stage_mode(), StageMode::Deferred);\n}\n";
     assert!(
-        sgp_deferred_staging(&RustSource::parse("crates/sace-mcp/src/sgp.rs", wired)).is_empty()
+        sgp_deferred_staging(&RustSource::parse("crates/sace-sgp/src/sgp.rs", wired)).is_empty()
     );
 
     let missing = "fn stage() {}\n";
     let missing_keys: Vec<String> =
-        sgp_deferred_staging(&RustSource::parse("crates/sace-mcp/src/sgp.rs", missing))
+        sgp_deferred_staging(&RustSource::parse("crates/sace-sgp/src/sgp.rs", missing))
             .into_iter()
             .map(|f| f.key)
             .collect();
@@ -197,7 +198,7 @@ fn rule_e_requires_deferred_staging_in_sgp_production_code() {
     let comments_and_tests_only = "// begin_deferred + StageMode::Deferred\n\
         #[cfg(test)]\nmod tests {\n    fn t(e: &mut E) { let _ = e.begin_deferred(1); let _ = StageMode::Deferred; }\n}\n";
     let fake_keys: Vec<String> = sgp_deferred_staging(&RustSource::parse(
-        "crates/sace-mcp/src/sgp.rs",
+        "crates/sace-sgp/src/sgp.rs",
         comments_and_tests_only,
     ))
     .into_iter()
@@ -396,4 +397,50 @@ mod tests {
     assert!(lines(unix_test_commands, integration).is_empty());
     let (_, modules) = unix_scope("#[cfg(unix)]\nmod unix_tests;\nmod portable;");
     assert_eq!(modules, vec!["unix_tests"]);
+}
+
+#[test]
+fn rule_m_enforces_crate_taxonomy_and_forbids_legacy_mcp_names() {
+    let repo = sace_host::ScratchDir::new("sace-rule-m").unwrap();
+    for (dir, pkg) in [
+        ("sace-sgp", "sace-sgp"),
+        ("sace-adapter-go", "sace-adapter-go"),
+        ("sace-store-sqlite", "sace-store-sqlite"),
+    ] {
+        let p = repo.path().join("crates").join(dir);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(
+            p.join("Cargo.toml"),
+            format!("[package]\nname = \"{pkg}\"\n"),
+        )
+        .unwrap();
+    }
+    assert!(workspace_crate_taxonomy(repo.path()).unwrap().is_empty());
+
+    let bad = repo.path().join("crates/sace-mcp");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(bad.join("Cargo.toml"), "[package]\nname = \"sace-mcp\"\n").unwrap();
+    let mismatch = repo.path().join("crates/sace-engine");
+    std::fs::create_dir_all(&mismatch).unwrap();
+    std::fs::write(
+        mismatch.join("Cargo.toml"),
+        "[package]\nname = \"wrong-name\"\n",
+    )
+    .unwrap();
+    let errors = workspace_crate_taxonomy(repo.path()).unwrap();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("outside the registered taxonomy"))
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("does not match directory"))
+    );
+
+    let planted = "use sace_mcp::McpServer;\nconst NAME: &str = \"sace-mcp\";\n\
+                   #[cfg(test)]\nmod tests {\n    const OK: &str = \"sace-mcp\";\n}\n";
+    assert_eq!(lines(legacy_mcp_identifiers, planted), vec![1, 1, 2]);
 }

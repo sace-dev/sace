@@ -25,8 +25,8 @@
 //!    on `main` never disagree.
 
 use sace_engine::{LanguageAdapter, ObjectStore, StoreError, apply_overlay};
-use sace_mcp::adapter_catalog;
 use sace_model::{Commit, Container, ContainerId, Snapshot, SymbolId, SymbolVersion};
+use sace_sgp::adapter_catalog;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

@@ -1,5 +1,5 @@
 //! Issue #3 end-to-end: plain-text containers (custom DSLs) living next to Rust in ONE polyglot
-//! SACE graph, driven through the in-process `sace-mcp` `McpServer` over a persistent
+//! SACE graph, driven through the in-process `sace-sgp` `SgpServer` over a persistent
 //! `SqliteStore` and the real `sace-git` surgical exporter.
 //!
 //! The text-DSL files (`flow.txt`, `template.tmpl`, `flake.nix`, a BOM + CRLF `notes.txt`) are
@@ -26,11 +26,11 @@ use sace_engine::slice::{GENERATED_BANNER_MARKER, text_changed_containers};
 use sace_engine::{
     CompatClass, LanguageAdapter, ObjectStore, ParsedSymbol, RouterAdapter, SoundnessMode,
 };
-use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{
     Container, ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot,
     SymbolId, SymbolMapEntry, SymbolVersion,
 };
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -591,7 +591,7 @@ fn ctr_id(snap: &Snapshot, path: &str) -> ContainerId {
 }
 
 fn call(
-    server: &mut McpServer,
+    server: &mut SgpServer,
     store: &mut SqliteStore,
     adapter: &dyn LanguageAdapter,
     tool: &str,
@@ -610,7 +610,7 @@ fn call(
 }
 
 fn ok(
-    server: &mut McpServer,
+    server: &mut SgpServer,
     store: &mut SqliteStore,
     adapter: &dyn LanguageAdapter,
     tool: &str,
@@ -791,7 +791,7 @@ fn text_containers_atomic_rust_and_flow_edit_surgical_export_minimal_diff() {
     let base = adapter.import_repo(repo.to_str().unwrap()).unwrap();
     let mut store = open_store("atomic");
     let root_cid = store.ensure_root(base.clone(), "main").unwrap();
-    let mut server = McpServer::new(2, 16);
+    let mut server = SgpServer::new(2, 16);
     let s = &mut server;
     let st = &mut store;
 
@@ -967,7 +967,7 @@ fn printed(report: &Value, key: &str) -> String {
 }
 
 fn cargo_test(
-    s: &mut McpServer,
+    s: &mut SgpServer,
     st: &mut SqliteStore,
     adapter: &dyn LanguageAdapter,
     tx: Option<u64>,
@@ -996,10 +996,10 @@ fn text_containers_run_tests_warm_cargo_target_dir_keeps_repo_root_immutable() {
     let base = adapter.import_repo(repo.to_str().unwrap()).unwrap();
     let mut store = open_store("runtests");
     store.ensure_root(base.clone(), "main").unwrap();
-    let mut server = McpServer::new(2, 16).with_repo_root(&repo);
+    let mut server = SgpServer::new(2, 16).with_repo_root(&repo);
     let s = &mut server;
     let st = &mut store;
-    let expected_target = sace_mcp::test_runner::isolated_cargo_target_dir(Some(repo.as_path()));
+    let expected_target = sace_sgp::test_runner::isolated_cargo_target_dir(Some(repo.as_path()));
 
     // Cold run on the committed base: passes (3 steps == step_count() 3).
     let cold = cargo_test(s, st, &adapter, None);

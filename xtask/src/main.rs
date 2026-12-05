@@ -280,7 +280,7 @@ fn ci_steps(ci: &mut Ci, flags: &[String]) -> Result {
             "--skip",
             "swift_adapter_e2e::",
             "--skip",
-            "hcl_builtin_imports_projects_and_renames_via_sace_mcp",
+            "hcl_builtin_imports_projects_and_renames_via_sace_sgp",
         ]);
     }
     ci.run("test", ".", "cargo", &test)?;

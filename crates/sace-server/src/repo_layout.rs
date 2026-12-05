@@ -7,8 +7,8 @@
 //! `sace.toml` the layout is empty and adapters spawn exactly as before.
 
 use sace_engine::{LanguageAdapter, ObjectStore, PathFilter};
-use sace_mcp::repo_config::snapshot::{self, LoadError};
-use sace_mcp::repo_config::{CONFIG_PATH, RepoConfig};
+use sace_sgp::repo_config::snapshot::{self, LoadError};
+use sace_sgp::repo_config::{CONFIG_PATH, RepoConfig};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -62,7 +62,7 @@ impl RepoLayout {
                     Ok(config) => return Self::new(Some(config)),
                     Err(issues) => (
                         LoadError::Invalid(issues),
-                        sace_mcp::repo_config::extract_repo_excludes_best_effort(&text),
+                        sace_sgp::repo_config::extract_repo_excludes_best_effort(&text),
                     ),
                 },
                 Err(error) => (LoadError::Read(error), Vec::new()),
@@ -96,7 +96,7 @@ impl RepoLayout {
             exclude.len()
         );
         let config = (!exclude.is_empty()).then_some(RepoConfig {
-            repo: sace_mcp::repo_config::RepoSection { exclude },
+            repo: sace_sgp::repo_config::RepoSection { exclude },
             ..RepoConfig::default()
         });
         Self {
@@ -206,7 +206,7 @@ pub struct ConfigReport {
     /// The validated committed file (`None`: none, or invalid; see `errors`).
     pub config: Option<RepoConfig>,
     /// The validated `local.toml` (`None`: none, or invalid).
-    pub local: Option<sace_mcp::repo_config::LocalConfig>,
+    pub local: Option<sace_sgp::repo_config::LocalConfig>,
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -223,7 +223,7 @@ impl ConfigReport {
         adapters: &[(String, Vec<String>)],
         repo_root: Option<&Path>,
     ) -> Self {
-        use sace_mcp::repo_config::{LocalConfig, render_issues};
+        use sace_sgp::repo_config::{LocalConfig, render_issues};
         let mut report = Self::default();
         if let Some(local_text) = local_text {
             match LocalConfig::parse(local_text) {
@@ -299,8 +299,8 @@ pub fn snapshot_config_text(
 }
 
 /// The repo's resolved `[bridges.git]`: the one strict resolver
-/// ([`sace_mcp::repo_config::resolve_git_bridge`], #193) over `main` of `store` and
-/// `{data_dir}/{repo_id}.local.toml`, for hosts that hold no `McpServer` (the `/v1/status`
+/// ([`sace_sgp::repo_config::resolve_git_bridge`], #193) over `main` of `store` and
+/// `{data_dir}/{repo_id}.local.toml`, for hosts that hold no `SgpServer` (the `/v1/status`
 /// reader, `sace pr`).
 ///
 /// # Errors
@@ -310,14 +310,14 @@ pub fn git_bridge_strict(
     store: &dyn ObjectStore,
     data_dir: &Path,
     repo_id: &str,
-) -> Result<sace_mcp::repo_config::GitBridge, String> {
-    let local = data_dir.join(sace_mcp::repo_config::local_file_name(repo_id));
-    sace_mcp::repo_config::resolve_git_bridge(store, Some(&local))
+) -> Result<sace_sgp::repo_config::GitBridge, String> {
+    let local = data_dir.join(sace_sgp::repo_config::local_file_name(repo_id));
+    sace_sgp::repo_config::resolve_git_bridge(store, Some(&local))
 }
 
 /// `{data_dir}/{repo_id}.local.toml` text, `None` when it does not exist.
 pub fn read_local_text(data_dir: &Path, repo_id: &str) -> Result<Option<String>, String> {
-    let path = data_dir.join(sace_mcp::repo_config::local_file_name(repo_id));
+    let path = data_dir.join(sace_sgp::repo_config::local_file_name(repo_id));
     match std::fs::read_to_string(&path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),

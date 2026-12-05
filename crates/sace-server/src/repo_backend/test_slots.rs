@@ -1,6 +1,6 @@
 //! Cargo / shell command classification for [`super::TestSlotPool`].
 
-use sace_mcp::test_runner::RunTestsCall;
+use sace_sgp::test_runner::RunTestsCall;
 use serde_json::Value;
 
 /// Shells whose `-c` / `/C` / `-Command` argument is a script of further commands.
@@ -160,7 +160,7 @@ pub(super) fn is_cargo_run(args: &Value) -> bool {
         && args
             .get("suite")
             .and_then(Value::as_str)
-            .and_then(sace_mcp::sgp::cargo_suite_fallback)
+            .and_then(sace_sgp::sgp::cargo_suite_fallback)
             .is_some_and(|words| runs_cargo(&words));
     runs_cargo(&single) || compound || cargo_suite
 }

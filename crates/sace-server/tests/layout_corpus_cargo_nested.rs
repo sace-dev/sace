@@ -2,8 +2,8 @@
 
 #![allow(clippy::unwrap_used, reason = "integration test helper")]
 
-use sace_mcp::{McpServer, ToolRequest, ToolResponse};
 use sace_server::registry::{RepoHandle, RepoRegistry};
+use sace_sgp::{SgpServer, ToolRequest, ToolResponse};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -94,7 +94,7 @@ fn fixture(repo: &Path) {
     git(repo, &["commit", "-q", "-m", "Import fixture"]);
 }
 
-fn tool(server: &mut McpServer, repo: &RepoHandle, name: &str, params: Value) -> ToolResponse {
+fn tool(server: &mut SgpServer, repo: &RepoHandle, name: &str, params: Value) -> ToolResponse {
     repo.mcp().with_writer_store(|store| {
         server.handle(
             store,
@@ -108,13 +108,13 @@ fn tool(server: &mut McpServer, repo: &RepoHandle, name: &str, params: Value) ->
     })
 }
 
-fn ok(server: &mut McpServer, repo: &RepoHandle, name: &str, params: Value) -> Value {
+fn ok(server: &mut SgpServer, repo: &RepoHandle, name: &str, params: Value) -> Value {
     let response = tool(server, repo, name, params);
     assert!(response.ok, "{name}: {}", response.result);
     response.result
 }
 
-fn stage(server: &mut McpServer, repo: &RepoHandle, symbol: &str, old: &str, new: &str) -> Value {
+fn stage(server: &mut SgpServer, repo: &RepoHandle, symbol: &str, old: &str, new: &str) -> Value {
     let tx = ok(server, repo, "begin_tx", json!({}))["tx_id"].clone();
     ok(
         server,
@@ -156,7 +156,7 @@ fn nested_cargo_path_dependency_round_trip() {
         )
         .unwrap();
     let repo = registry.open_or_get("nested-cargo").unwrap();
-    let mut server = McpServer::new(2, 10).with_repo_root(root.clone());
+    let mut server = SgpServer::new(2, 10).with_repo_root(root.clone());
     let symbols = ok(
         &mut server,
         &repo,

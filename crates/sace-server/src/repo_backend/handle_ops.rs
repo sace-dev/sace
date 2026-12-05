@@ -101,7 +101,7 @@ impl RepoHandle {
     }
 
     /// `begin_tx`: open the engine tx, then its durable lease (fail closed: no lease, no tx).
-    pub(super) fn mcp_begin_tx(
+    pub(super) fn sgp_begin_tx(
         &self,
         session_key: &str,
         msg: &Value,
@@ -231,7 +231,7 @@ impl RepoHandle {
     }
 
     /// `abort`: close the engine tx, then delete its durable lease row (and pin).
-    pub(super) fn mcp_abort(
+    pub(super) fn sgp_abort(
         &self,
         session_key: &str,
         msg: &Value,
@@ -268,7 +268,7 @@ impl RepoHandle {
 
     /// `commit`: lease check, then the two-phase commit (legacy in-lock commit outside a Tokio
     /// runtime). On success both the engine tx and the durable lease are closed and unpinned.
-    pub(super) fn mcp_commit(
+    pub(super) fn sgp_commit(
         &self,
         session_key: &str,
         msg: &Value,
@@ -435,7 +435,7 @@ impl RepoHandle {
                 phase1_runs,
                 adapter_advisory_warnings,
             }) => {
-                // Close the engine tx (drops it, releases its GC pin) through `McpServer`; its
+                // Close the engine tx (drops it, releases its GC pin) through `SgpServer`; its
                 // reply carries this session's piggybacked stale-contract warnings.
                 // `sibling_additions` (#184) never report this session's own new symbols.
                 let store: &dyn sace_engine::ObjectStore = self.store().as_ref();
@@ -497,7 +497,7 @@ impl RepoHandle {
                 // Checked under the writer lock (#142): nothing landed, the tx stays open.
                 let mut extra = Map::new();
                 extra.insert("config_issues".into(), json!(issues));
-                let message = sace_mcp::repo_config::commit_refusal(&issues);
+                let message = sace_sgp::repo_config::commit_refusal(&issues);
                 tool_reply(
                     id,
                     false,

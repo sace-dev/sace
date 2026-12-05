@@ -354,7 +354,7 @@ async fn serve_repo(
     let root = dir.join("src").join("hammer");
     let mut config = registry::RegistryConfig::new(dir.join("data"));
     config.compiler.max_workers = 2;
-    let registry = registry::RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock)).unwrap();
+    let registry = registry::RepoRegistry::open(config, Arc::new(sace_sgp::SystemClock)).unwrap();
     registry
         .import_repo_with_adapters(repo, &root, "seed", adapters)
         .unwrap();

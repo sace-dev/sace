@@ -30,7 +30,7 @@ sace-store-sqlite.workspace = true
 sace-adapter-stdio.workspace = true
 sace-adapter-text.workspace = true
 sace-git.workspace = true
-sace-mcp.workspace = true
+sace-sgp.workspace = true
 # Live adapter promotion engine (`sace_server::promote`) driven in-process by the DST.
 sace-server.workspace = true
 sace-adapter-sql.workspace = true

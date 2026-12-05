@@ -362,8 +362,8 @@ pub trait RestBackend: Clone + Send + Sync + 'static {
     /// The repo's `[bridges.git]` defaults (#142: `main`'s `sace.toml` overlaid by its
     /// `local.toml`) for `git/status` and `git/pull` fields the request omits. Default: none
     /// (the built-in `origin` / `main` / `origin-main`).
-    fn git_defaults(&self, _repo_id: &str) -> Result<sace_mcp::repo_config::GitBridge, RestError> {
-        Ok(sace_mcp::repo_config::GitBridge::default())
+    fn git_defaults(&self, _repo_id: &str) -> Result<sace_sgp::repo_config::GitBridge, RestError> {
+        Ok(sace_sgp::repo_config::GitBridge::default())
     }
 
     /// Run `sace_git::pull_from_git` as `claims.agent_id` (`POST /v1/repos/{repo}/git/pull`) and

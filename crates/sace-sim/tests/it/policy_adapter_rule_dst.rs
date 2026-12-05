@@ -5,8 +5,8 @@ use sace_engine::{
     CommitEngine, CommitError, CommitMeta, MemoryStore, MergeConflict, MergeEngine, ObjectStore,
     PolicyContext, TxId,
 };
-use sace_mcp::McpServer;
 use sace_model::{AdapterAdvisory, CallerPolicyScope, Diagnostic, Snapshot, SymbolId};
+use sace_sgp::SgpServer;
 use sace_store_sqlite::SqliteStore;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -141,7 +141,7 @@ fn hard_errors_cannot_be_disabled_and_empty_policy_skips_advisories() {
     for config in [BROAD_OFF, "# no policy\n"] {
         for_each_store(config, |store| {
             let adapter = adapter();
-            let policy = McpServer::load_repo_policy(store, "main").unwrap();
+            let policy = SgpServer::load_repo_policy(store, "main").unwrap();
             let mut engine = CommitEngine::new(3).with_policy(policy);
             let tx = engine.begin_tx(store, "admin", "main").unwrap();
             stage(
@@ -186,7 +186,7 @@ fn strictest_rule_wins_in_preview_and_commit() {
     ] {
         for_each_store(&config, |store| {
             let adapter = adapter();
-            let policy = McpServer::load_repo_policy(store, "main").unwrap();
+            let policy = SgpServer::load_repo_policy(store, "main").unwrap();
             let mut engine = CommitEngine::new(3).with_policy(policy);
             let tx = engine.begin_tx(store, "admin", "main").unwrap();
             stage(
@@ -198,7 +198,7 @@ fn strictest_rule_wins_in_preview_and_commit() {
                 "advisory_marker\n",
             )
             .unwrap();
-            let preview = sace_mcp::tx_preview::preview_tx_report(
+            let preview = sace_sgp::tx_preview::preview_tx_report(
                 store,
                 &adapter,
                 engine.active_tx(tx).unwrap(),
@@ -237,7 +237,7 @@ fn policy_tamper_is_blocked_at_publication_even_if_staged_by_admin() {
     ] {
         for_each_store(&config, |store| {
             let adapter = adapter();
-            let policy = McpServer::load_repo_policy(store, "main").unwrap();
+            let policy = SgpServer::load_repo_policy(store, "main").unwrap();
             let mut engine = CommitEngine::new(3).with_policy(policy);
             let before = store.get_ref("main").unwrap();
             let tx = engine.begin_tx(store, "admin", "main").unwrap();
@@ -256,7 +256,7 @@ fn policy_tamper_is_blocked_at_publication_even_if_staged_by_admin() {
             }
             engine.commit(store, &adapter, tx).unwrap();
             assert_eq!(
-                McpServer::load_repo_policy(store, "main")
+                SgpServer::load_repo_policy(store, "main")
                     .unwrap()
                     .adapter_rules
                     .len(),
@@ -273,7 +273,7 @@ fn rebase_and_merge_use_target_policy_after_head_changes() {
         let root = store.get_ref("main").unwrap();
         store.cas_ref("peer", None, root.clone()).unwrap();
         let mut engine =
-            CommitEngine::new(3).with_policy(McpServer::load_repo_policy(store, "main").unwrap());
+            CommitEngine::new(3).with_policy(SgpServer::load_repo_policy(store, "main").unwrap());
         let pending = engine.begin_tx(store, "admin", "main").unwrap();
         stage(
             &mut engine,
@@ -308,7 +308,7 @@ fn rebase_and_merge_use_target_policy_after_head_changes() {
         )
         .unwrap();
         let tightened = engine.commit(store, &adapter, tighten).unwrap();
-        let active = McpServer::load_repo_policy(store, "main").unwrap();
+        let active = SgpServer::load_repo_policy(store, "main").unwrap();
         engine.set_policy(active.clone());
 
         assert_denied(engine.rebase_tx(store, &adapter, pending), "example/check");
@@ -342,7 +342,7 @@ fn rebase_and_merge_use_target_policy_after_head_changes() {
         let relax = engine.begin_tx(store, "admin", "descendant").unwrap();
         stage(&mut engine, store, &adapter, relax, "config", BROAD_OFF).unwrap();
         engine.commit(store, &adapter, relax).unwrap();
-        engine.set_policy(McpServer::load_repo_policy(store, "descendant").unwrap());
+        engine.set_policy(SgpServer::load_repo_policy(store, "descendant").unwrap());
         let incoming = engine.begin_tx(store, "admin", "descendant").unwrap();
         stage(
             &mut engine,
@@ -377,7 +377,7 @@ fn warning_is_reported_when_rebase_and_merge_succeed() {
         let adapter = adapter();
         let root = store.get_ref("main").unwrap();
         store.cas_ref("peer", None, root.clone()).unwrap();
-        let policy = McpServer::load_repo_policy(store, "main").unwrap();
+        let policy = SgpServer::load_repo_policy(store, "main").unwrap();
         let mut engine = CommitEngine::new(3).with_policy(policy.clone());
         let tx = engine.begin_tx(store, "peer", "peer").unwrap();
         stage(
@@ -414,7 +414,7 @@ fn warning_is_reported_when_rebase_and_merge_succeed() {
 fn rebase_advances_and_returns_advisory_diagnostics_on_hard_error_with_adapter_rules() {
     for_each_store(&narrow("warn", "example/*"), |store| {
         let adapter = adapter();
-        let policy = McpServer::load_repo_policy(store, "main").unwrap();
+        let policy = SgpServer::load_repo_policy(store, "main").unwrap();
         let mut engine = CommitEngine::new(3).with_policy(policy);
         let tx = engine.begin_tx(store, "agent-a", "main").unwrap();
         // Stage a hard validation error alongside an advisory warning.
@@ -456,7 +456,7 @@ fn rebase_advances_and_returns_advisory_diagnostics_on_hard_error_with_adapter_r
         let tamper = engine.begin_tx(store, "non-admin", "main").unwrap();
         stage(&mut engine, store, &adapter, tamper, "config", BROAD_OFF).unwrap();
         let tx_copy = engine.active_tx(tamper).unwrap().clone();
-        let preview = sace_mcp::tx_preview::preview_tx_with_context(
+        let preview = sace_sgp::tx_preview::preview_tx_with_context(
             store,
             &adapter,
             &tx_copy,

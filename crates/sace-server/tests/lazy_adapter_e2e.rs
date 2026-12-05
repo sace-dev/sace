@@ -71,7 +71,7 @@ impl Fixture {
         let mut config = RegistryConfig::new(&dir);
         config.compiler.max_workers = 4;
         config.adapter_idle_secs = idle_secs;
-        let registry = RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock)).unwrap();
+        let registry = RepoRegistry::open(config, Arc::new(sace_sgp::SystemClock)).unwrap();
         let python = sace_host::resolve_python(None).unwrap();
         let adapters = LANGUAGES
             .iter()

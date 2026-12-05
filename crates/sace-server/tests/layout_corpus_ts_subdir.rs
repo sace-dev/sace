@@ -249,7 +249,7 @@ mod corpus {
         let base = registered["imported_commit_id"].as_str().unwrap();
         let mut config = RegistryConfig::new(data.clone());
         config.compiler.max_workers = 1;
-        let registry = RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock)).unwrap();
+        let registry = RepoRegistry::open(config, Arc::new(sace_sgp::SystemClock)).unwrap();
         let auth = Arc::new(TokenStore::new());
         let token = auth
             .mint_token("corpus", Role::Admin, vec!["corpus".to_owned()])

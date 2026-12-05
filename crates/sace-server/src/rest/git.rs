@@ -16,7 +16,7 @@ use axum::response::Response;
 use sace_engine::ObjectStore;
 use sace_engine::StoreError;
 use sace_git::GitBridgeError;
-use sace_mcp::repo_config::GitBridge;
+use sace_sgp::repo_config::GitBridge;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -382,7 +382,7 @@ pub(super) fn pull_on_runtime(
         };
         report.map_err(|error| git_bridge_error(&error))
     });
-    let now_ms = sace_engine::Clock::now_ms(&sace_mcp::SystemClock);
+    let now_ms = sace_engine::Clock::now_ms(&sace_sgp::SystemClock);
     state.status.record_git_pull(repo_id, now_ms);
     let mut report = pull?;
     report.fetched = params.fetch;

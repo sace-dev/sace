@@ -811,7 +811,7 @@ mod tests {
         let url = format!("file://{}", src.display());
         let token = "ghp_TOPSECRET_0123456789";
         let dest = root.join("checkouts").join("demo");
-        let clock = sace_mcp::SystemClock;
+        let clock = sace_sgp::SystemClock;
         super::run_clone(&url, GitUrlKind::Https, Some(token), &dest, &clock).unwrap();
         assert!(dest.join("app.py").is_file());
         let config = std::fs::read_to_string(dest.join(".git").join("config")).unwrap();
@@ -885,7 +885,7 @@ mod tests {
         let dest = root.join("checkouts").join("demo");
         let token = "ghp_HEADER_ONLY_42";
         let url = format!("http://127.0.0.1:{port}/org/repo.git");
-        let clock = sace_mcp::SystemClock;
+        let clock = sace_sgp::SystemClock;
         let err = super::clone_checkout(&url, Some(token), &dest, &clock).unwrap_err();
         let request = server.join().unwrap();
         let expected = format!(

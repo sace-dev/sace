@@ -20,8 +20,8 @@ use crate::bench_timer;
 use sace_engine::search::SearchFilter;
 use sace_engine::slice::text_changed_containers;
 use sace_engine::{LanguageAdapter, MemoryStore, ObjectStore};
-use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{Container, DependencyEdge, EdgeKind, Snapshot, SymbolVersion};
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_sim::{MockAdapter, MockBody, make_symbol};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
@@ -33,9 +33,9 @@ use std::path::Path;
 // Harness
 // ─────────────────────────────────────────────────────────────────────────────────────────
 
-/// In-process `sace-mcp` server over a boxed store, called as named sessions.
+/// In-process `sace-sgp` server over a boxed store, called as named sessions.
 struct Mcp<'a> {
-    server: McpServer,
+    server: SgpServer,
     store: Box<dyn ObjectStore>,
     adapter: &'a dyn LanguageAdapter,
 }
@@ -46,7 +46,7 @@ impl<'a> Mcp<'a> {
         adapter: &'a dyn LanguageAdapter,
         repo: Option<&Path>,
     ) -> Self {
-        let mut server = McpServer::new(3, 64);
+        let mut server = SgpServer::new(3, 64);
         if let Some(r) = repo {
             server = server.with_repo_root(r);
         }
@@ -1041,7 +1041,7 @@ fn rename_symbol_refactors_definition_and_all_callers_atomically() {
             ],
         },
     );
-    let _ = fs::remove_dir_all(sace_mcp::test_runner::per_process_target_dir(
+    let _ = fs::remove_dir_all(sace_sgp::test_runner::per_process_target_dir(
         Some(Path::new(&repo)),
         std::process::id(),
     ));
@@ -1655,7 +1655,7 @@ fn agent_ergonomics_commit_sha_reads_import_wipe_guard_authorship_and_coverage()
     assert!(!mcp.call("x", "begin_tx", json!({ "ref": root_commit })).0);
 
     // Forced operator agent id (--agent-id / SACE_AGENT_ID) beats clientInfo; begin_tx(agent_id) still wins.
-    mcp.server = McpServer::new(3, 64).with_agent_id("ci-runner");
+    mcp.server = SgpServer::new(3, 64).with_agent_id("ci-runner");
     mcp.server.handle_jsonrpc(
         &mut *mcp.store,
         &ad,
@@ -1694,7 +1694,7 @@ fn agent_ergonomics_commit_sha_reads_import_wipe_guard_authorship_and_coverage()
     );
 
     // tools/list advertises the new parameters.
-    let schemas = McpServer::tool_schemas();
+    let schemas = SgpServer::tool_schemas();
     let text = schemas.to_string();
     for needle in [
         "update_references",
@@ -1936,7 +1936,7 @@ fn commit_history_metadata_and_git_sha_refs() {
     let root_id = store.ensure_root(mock_monorepo(4, 2), "main").unwrap();
     let clock = std::sync::Arc::new(sace_engine::SimClock::new(1_700_000_000_000));
     let mut mcp = Mcp {
-        server: McpServer::new(3, 64).with_clock(clock.clone()),
+        server: SgpServer::new(3, 64).with_clock(clock.clone()),
         store: Box::new(store),
         adapter: &ad,
     };
@@ -2506,7 +2506,7 @@ fn rejected_commit_keeps_tx_alive_for_fix_and_retry() {
     ];
     for (kind, store) in stores {
         let mut mcp = Mcp {
-            server: McpServer::new(3, 64),
+            server: SgpServer::new(3, 64),
             store,
             adapter: &ad,
         };
@@ -2850,7 +2850,7 @@ fn prototype_branches_create_commit_test_merge_delete_and_gc() {
 /// Issue #7: the branch-name grammar and the advertised branch tool schemas.
 #[test]
 fn branch_names_follow_the_safe_ref_grammar_and_tools_are_advertised() {
-    use sace_mcp::branches::{BRANCH_TOOLS, MAX_BRANCH_NAME_LEN, validate_branch_name};
+    use sace_sgp::branches::{BRANCH_TOOLS, MAX_BRANCH_NAME_LEN, validate_branch_name};
     for ok in ["proto/experiment", "main", "a", "v1.2-rc_3", "team/x/y"] {
         assert_eq!(validate_branch_name(ok), Ok(()), "{ok}");
     }
@@ -2875,7 +2875,7 @@ fn branch_names_follow_the_safe_ref_grammar_and_tools_are_advertised() {
         let err = validate_branch_name(bad).unwrap_err();
         assert!(err.starts_with("invalid branch name"), "{bad:?}: {err}");
     }
-    let schemas = McpServer::tool_schemas();
+    let schemas = SgpServer::tool_schemas();
     for tool in BRANCH_TOOLS {
         let schema = schemas
             .as_array()
@@ -2916,7 +2916,7 @@ fn dependency_index_is_lockfile_keyed_read_only_and_isolated_from_the_repo_graph
     );
     let mut store = SqliteStore::open(tmp.join("deps.sace.db"), 4).unwrap();
     store.ensure_root(mock_monorepo(2, 2), "main").unwrap();
-    let server = McpServer::new(3, 64)
+    let server = SgpServer::new(3, 64)
         .with_repo_root(&repo)
         .with_dep_cache_dir(&cache);
     let mut mcp = Mcp {
@@ -3045,7 +3045,7 @@ fn dependency_index_is_lockfile_keyed_read_only_and_isolated_from_the_repo_graph
 
     // A fresh server (new process) reopens the keyed cache file without re-indexing.
     let modified = fs::metadata(&db_path).unwrap().modified().unwrap();
-    let mut reopened = McpServer::new(3, 64)
+    let mut reopened = SgpServer::new(3, 64)
         .with_repo_root(&repo)
         .with_dep_cache_dir(&cache);
     let again = reopened.handle(

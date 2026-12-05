@@ -8,7 +8,7 @@ SACE answers this by separating the repository into **three concentric rings** w
 
 | Ring | What lives here | Approximate share | Churn rate | Upstream trigger |
 |---|---|---:|---|---|
-| **Ring 0: Frozen Substrate & Proofs** | `sace-model`, `sace-engine` (commit protocol, N-way causal merge, GC, staleness, impact, PR slicing, universal `Provides`/`Consumes` linker, downward ratchet), `sace-store-sqlite`, `sace-git`, `sace-mcp`, `sace-server`, `sace-sim`, `models/` (Quint), `proofs/` (Lean 4) | ~55% | **Zero** for language or framework releases | Only SACE's own concurrency, storage, or MCP protocol semantics |
+| **Ring 0: Frozen Substrate & Proofs** | `sace-model`, `sace-engine` (commit protocol, N-way causal merge, GC, staleness, impact, PR slicing, universal `Provides`/`Consumes` linker, downward ratchet), `sace-store-sqlite`, `sace-git`, `sace-sgp`, `sace-server`, `sace-sim`, `models/` (Quint), `proofs/` (Lean 4) | ~55% | **Zero** for language or framework releases | Only SACE's own concurrency, storage, or MCP protocol semantics |
 | **Ring 1: Thin Language Adapters** | [Core adapters for SACE and Worth](#core-sace--worth) and [experimental adapters](#experimental--parked) | ~42% | **Slow** (~1-2x/year per language) | New language syntax or compiler/parser major versions |
 | **Ring 2: Framework & Runner Surface** | Declarative boundary rule packs (`.sace/bridges.toml`), route/template extractors, test-runner argument narrowing | ~3% | **Fastest** (isolated as data where possible) | New framework router/template APIs or test-runner CLI changes |
 
@@ -19,7 +19,7 @@ SACE answers this by separating the repository into **three concentric rings** w
 3. **Declarative `.sace/bridges.toml` for long-tail frameworks:** Repositories with custom in-house routers, RPC wrappers, or event buses declare linear-time matching rules in `.sace/bridges.toml` instead of waiting for a SACE release.
 4. **Runtime call-edge harvesting (`EdgeKind::ObservedRuntime`):** For dynamic languages where static analysis hits reflection or magic dispatch, `run_tests(record_runtime_edges: true)` harvests real `(caller -> callee)` transitions during test execution and feeds them into `callers`, `impact`, `graph_health`, and `list_unresolved`.
 5. **Safe fallback for unadapted files:** Any file without a dedicated language adapter still lives cleanly in SACE via config/raw handling and lossless Git export.
-6. **Language syntax lives only in adapters:** Visibility vocabularies, test recognition, test-disabling markers and test probe markers are `LanguageAdapter` hooks (`is_public`, `is_test`, `skipped_test_markers`, `test_probe_markers`), and single-file parsing is `parse_in_memory` (see [Writing an adapter](WRITING_AN_ADAPTER.md)). A syntax change touches one adapter (or the stdio per-language table in `crates/sace-adapter-stdio/src/conventions.rs`), never `sace-engine` or `sace-mcp`.
+6. **Language syntax lives only in adapters:** Visibility vocabularies, test recognition, test-disabling markers and test probe markers are `LanguageAdapter` hooks (`is_public`, `is_test`, `skipped_test_markers`, `test_probe_markers`), and single-file parsing is `parse_in_memory` (see [Writing an adapter](WRITING_AN_ADAPTER.md)). A syntax change touches one adapter (or the stdio per-language table in `crates/sace-adapter-stdio/src/conventions.rs`), never `sace-engine` or `sace-sgp`.
 
 ---
 
@@ -81,8 +81,8 @@ Keep Ring 2 changes declarative (`.sace/bridges.toml` or data tables) whenever p
 | SFC component props & templates | `adapters/sfc/src/` (`vue.ts`, `svelte.ts`, `astro.ts`, `check.ts`) | Vue `defineProps` / `defineEmits` / slots, Svelte `$props()` / `{#snippet}`, Astro `Astro.props` / `<slot>`; parent -> child prop checks | `npm --prefix adapters/sfc test` + `sfc_adapter_e2e` |
 | Laravel framework facts | `adapters/php/src/` | `Route::*`, Policy dispatch, `__invoke`, Blade views, PSR-4 moves | `adapters/php/tests/` |
 | Python / Rust framework routes & env | `adapters/py/sace_adapter_py.py`, `crates/sace-adapter-rs/src/bridges.rs` | FastAPI, Flask, Django; Axum, Actix, Rocket; `os.environ` / `std::env::var` | `test_sace_adapter_py.py`, `sace-adapter-rs` tests, `bridges_e2e` |
-| Affected-test narrowing | `crates/sace-mcp/src/runner_port/` and `runner_impact.rs`; `sace impacted-tests` (`crates/sace-server/src/cli/impacted.rs`) | Cargo, cargo-nextest (`-E` filterset + `-p` owning packages), pytest, Node, PHPUnit, Go, SwiftPM, Xcode, Gradle, Quint, Vitest, Nx, Bun, Jest, Deno, Playwright and config-only suite templates. | `cargo nextest run -p sace-mcp -p sace-server -p sace-sim` |
-| Runtime call-edge tracers | `crates/sace-mcp/src/runtime_trace.rs` | Python `sys.setprofile` (neutral file:line -> symbol ingestor) | `graph_audit_e2e` |
+| Affected-test narrowing | `crates/sace-sgp/src/runner_port/` and `runner_impact.rs`; `sace impacted-tests` (`crates/sace-server/src/cli/impacted.rs`) | Cargo, cargo-nextest (`-E` filterset + `-p` owning packages), pytest, Node, PHPUnit, Go, SwiftPM, Xcode, Gradle, Quint, Vitest, Nx, Bun, Jest, Deno, Playwright and config-only suite templates. | `cargo nextest run -p sace-sgp -p sace-server -p sace-sim` |
+| Runtime call-edge tracers | `crates/sace-sgp/src/runtime_trace.rs` | Python `sys.setprofile` (neutral file:line -> symbol ingestor) | `graph_audit_e2e` |
 
 
 
@@ -151,4 +151,4 @@ A malformed rules file is rejected on commit with a diagnostic on the offending 
 
 ## Adding to This Document
 
-Whenever a PR introduces a new language adapter, framework extractor, or test-runner heuristic, update the corresponding table above and verify that Ring 0 crates (`sace-model`, `sace-engine`, `sace-store-sqlite`, `sace-git`, `sace-mcp`, `sace-server`) remain free of language-specific parsing logic.
+Whenever a PR introduces a new language adapter, framework extractor, or test-runner heuristic, update the corresponding table above and verify that Ring 0 crates (`sace-model`, `sace-engine`, `sace-store-sqlite`, `sace-git`, `sace-sgp`, `sace-server`) remain free of language-specific parsing logic.

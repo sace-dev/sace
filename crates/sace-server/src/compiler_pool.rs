@@ -148,7 +148,7 @@ impl CompilerPool {
         caller: &sace_model::policy::CallerPolicyScope,
     ) -> Result<serde_json::Value, CompilerPoolError> {
         self.with_worker_blocking(runtime, |adapter| {
-            sace_mcp::tx_preview::preview_tx_with_context(store, adapter, tx, repo_root, caller)
+            sace_sgp::tx_preview::preview_tx_with_context(store, adapter, tx, repo_root, caller)
         })
     }
 

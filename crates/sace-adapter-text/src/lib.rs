@@ -10,7 +10,7 @@
 //! - Selection: [`DEFAULT_PATTERNS`], or the comma / whitespace separated patterns of
 //!   `SACE_TEXT_EXTENSIONS` (replaces the defaults; a leading `+` appends to them). A pattern is
 //!   a `.ext` suffix (case-insensitive), an exact file name (`flow.txt`) or a glob
-//!   (`templates/*.txt`, `**/ci/*.pipeline`, `*.tmpl`); see [`Pattern`]. `sace-mcp` and
+//!   (`templates/*.txt`, `**/ci/*.pipeline`, `*.tmpl`); see [`Pattern`]. `sace-sgp` and
 //!   `sace-server` register the adapter as the polyglot router's FALLBACK
 //!   (`RouterAdapter::register_fallback`): a file a configured specific adapter (`rust`,
 //!   `config`, the Markdown overlay, ...) owns stays with that adapter even when a pattern
@@ -196,7 +196,7 @@ impl TextAdapter {
     }
 
     /// The built-in adapter an `--adapter text=<program>[,<arg>...]` route selects, or `None` when
-    /// the route is a sidecar command (shared by `sace-mcp` and `sace-server`):
+    /// the route is a sidecar command (shared by `sace-sgp` and `sace-server`):
     /// - `builtin` (no args): [`Self::from_env`] (`SACE_TEXT_EXTENSIONS`, else the defaults);
     /// - `builtin:<pattern>[,<pattern>...]` (the CLI splits on `,`, so the first pattern rides in
     ///   `program`): [`Self::from_spec`] of exactly that list (`+` first appends to the defaults).

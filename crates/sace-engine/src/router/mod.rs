@@ -1,5 +1,5 @@
 //! Multi-language polyglot router: ONE [`LanguageAdapter`] over several per-language adapters,
-//! so a single `sace-mcp` server and a single store manage TypeScript + Python + Rust (and any
+//! so a single `sace-sgp` server and a single store manage TypeScript + Python + Rust (and any
 //! future language) together, with cross-language contracts ([`crate::cross_lang`]) on top.
 //!
 //! Every call is routed by `SymbolVersion::language` / `Container::language`. Each child only
@@ -522,7 +522,7 @@ fn router_diag(symbol_id: &str, message: String) -> Diagnostic {
         line: 1,
         message,
         suggestion: Some(
-            "register an adapter for this language (sace-mcp --adapter <lang>=<cmd>)".into(),
+            "register an adapter for this language (sace-sgp --adapter <lang>=<cmd>)".into(),
         ),
     }
 }

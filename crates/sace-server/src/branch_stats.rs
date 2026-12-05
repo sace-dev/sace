@@ -1,6 +1,6 @@
 use sace_engine::{ObjectStore, StoreError};
-use sace_mcp::tx_diff::unified_diff;
 use sace_model::{Container, SymbolVersion};
+use sace_sgp::tx_diff::unified_diff;
 use sace_store_sqlite::{SqliteStore, SymbolDiffKind};
 use serde::Serialize;
 use serde_json::{Value, json};

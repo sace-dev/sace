@@ -224,7 +224,7 @@ fn projected_scratch_prefix_is_the_compact_slot_workspace_outside_the_repo() {
     assert!(!prefix.starts_with(root), "{}", prefix.display());
     let name = prefix.file_name().and_then(|n| n.to_str()).unwrap();
     assert_eq!(
-        sace_mcp::scratch_gc::parse_slot_workspace_pid(name),
+        sace_sgp::scratch_gc::parse_slot_workspace_pid(name),
         Some(std::process::id()),
         "{name}"
     );
@@ -261,7 +261,7 @@ fn report_fails_only_on_a_failed_check_and_renders_one_line_per_check_with_hints
 
 #[test]
 fn test_suites_check_lists_suites_and_warns_on_missing_runners_or_none() {
-    let suite = |name: &str, command: &[&str]| sace_mcp::repo_config::ResolvedSuite {
+    let suite = |name: &str, command: &[&str]| sace_sgp::repo_config::ResolvedSuite {
         name: name.to_owned(),
         matches: Vec::new(),
         runner: None,
@@ -308,11 +308,11 @@ fn the_repos_own_declared_suites_win_over_detection() {
         .parent()
         .and_then(Path::parent)
         .unwrap();
-    let config = sace_mcp::repo_config::RepoConfig::parse(
+    let config = sace_sgp::repo_config::RepoConfig::parse(
         &std::fs::read_to_string(root.join("sace.toml")).unwrap(),
     )
     .unwrap();
-    let suites = sace_mcp::runner_impact::discover_test_suites(root, Some(&config));
+    let suites = sace_sgp::runner_impact::discover_test_suites(root, Some(&config));
     assert_eq!(
         suites.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
         config.tests.keys().map(String::as_str).collect::<Vec<_>>(),

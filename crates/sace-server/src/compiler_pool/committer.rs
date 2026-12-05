@@ -121,7 +121,7 @@ pub enum CommitOutcome {
     /// The merged post-commit `sace.toml` (#142) is invalid or names a path the result lacks,
     /// checked under the writer lock against the head the commit would land on. Nothing was
     /// written; the tx stays open.
-    ConfigRefused(Vec<sace_mcp::repo_config::ConfigIssue>),
+    ConfigRefused(Vec<sace_sgp::repo_config::ConfigIssue>),
     /// The caller's [`CommitPreconditions`] do not hold at the head the commit would land on
     /// (checked under the commit lock). Nothing was written; the tx stays open.
     PreconditionFailed(PreconditionFailed),
@@ -147,7 +147,7 @@ enum Checked {
 
 /// Phase 2 outcome of either store kind ([`Phase2Outcome`] / [`Phase2DeltaOutcome`]).
 enum Landing {
-    ConfigRefused(Vec<sace_mcp::repo_config::ConfigIssue>),
+    ConfigRefused(Vec<sace_sgp::repo_config::ConfigIssue>),
     PreconditionFailed(PreconditionFailed),
     Landed {
         commit: Commit,
@@ -419,14 +419,14 @@ impl RepoCommitter {
                             }
                             .into());
                         }
-                        sace_mcp::McpServer::load_repo_policy_at_snapshot(
+                        sace_sgp::SgpServer::load_repo_policy_at_snapshot(
                             store,
                             snapshot_id,
                             repo_root,
                         )
                         .map(|policy| {
                             let classify: sace_engine::policy::TestClassifier =
-                                sace_mcp::runner_impact::is_test;
+                                sace_sgp::runner_impact::is_test;
                             (policy, classify)
                         })
                         .map_err(CommitError::PolicyUnavailable)
@@ -442,7 +442,7 @@ impl RepoCommitter {
             let head = store.get_ref(&tx.target_ref)?;
             let snapshot_id = store.get_commit(&head)?.snapshot_id;
             let repo_policy =
-                sace_mcp::McpServer::load_repo_policy_at_snapshot(store, &snapshot_id, repo_root)
+                sace_sgp::SgpServer::load_repo_policy_at_snapshot(store, &snapshot_id, repo_root)
                     .map_err(CommitError::PolicyUnavailable)?;
             if !repo_policy.adapter_rules.is_empty()
                 && checked.check_snapshot.snapshot_id != snapshot_id
@@ -460,7 +460,7 @@ impl RepoCommitter {
                 &checked.derived_writes,
                 &repo_policy,
                 caller,
-                sace_mcp::runner_impact::is_test,
+                sace_sgp::runner_impact::is_test,
                 Some(adapter),
             )?;
             full_advisory_warnings = checked.check_adapter_advisories(&repo_policy, adapter)?;
@@ -652,7 +652,7 @@ impl RepoCommitter {
                     // `sace.toml` (#142) on the merged view at the head this lands on, under the
                     // same lock as the CAS: no commit can change the file in between.
                     if let Err(issues) =
-                        sace_mcp::repo_config::snapshot::check_commit(&*store, &reanalyzed)
+                        sace_sgp::repo_config::snapshot::check_commit(&*store, &reanalyzed)
                     {
                         return Ok(Landing::ConfigRefused(issues));
                     }

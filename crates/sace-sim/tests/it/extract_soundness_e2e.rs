@@ -14,11 +14,11 @@
 //! 1. DST: seeded simulation (64 seeds x {`MemoryStore`, `SqliteStore`}) where agents add brand-new
 //!    calls inside existing symbols while others change callee signatures without updating the
 //!    stored contract. Oracle: every ref's HEAD is valid under body-derived semantics.
-//! 2. TypeScript (`tsgo`) through `sace-mcp`: `orderTotal` gains a new `calculateTax(100, 0.08)` call
+//! 2. TypeScript (`tsgo`) through `sace-sgp`: `orderTotal` gains a new `calculateTax(100, 0.08)` call
 //!    while `calculateTax(number, number)` becomes `calculateTax(Money, number)` with no
 //!    `contract_surface`. Both commit orders. Stale commit rejected with an exact
 //!    `orderTotal:2` TS2322 diagnostic in the MCP `commit` reply; `main` stays clean.
-//! 3. Python (`adapters/py`) through `sace-mcp`: the same scenario with an arity-changing
+//! 3. Python (`adapters/py`) through `sace-sgp`: the same scenario with an arity-changing
 //!    signature (`calculate_tax(amount, rate)` -> `calculate_tax(amount, rate, region)`).
 //!
 //! Requires `adapters/ts` to be built (`npm ci && npm run build` inside `adapters/ts`) and `python3`.
@@ -28,11 +28,11 @@ use sace_engine::{
     CommitEngine, CommitError, CompatClass, LanguageAdapter, MemoryStore, ObjectStore,
     SoundnessMode,
 };
-use sace_mcp::McpServer;
 use sace_model::{
     Container, ContainerId, Contract, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer,
     Snapshot, SymbolId, SymbolVersion,
 };
+use sace_sgp::SgpServer;
 use sace_sim::SplitMix64;
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
@@ -561,7 +561,7 @@ fn dst_negative_controls_skipping_either_extraction_land_unsound_commits() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// Shared MCP harness (in-process `McpServer` + on-disk `SqliteStore` + real adapter sidecar)
+// Shared MCP harness (in-process `SgpServer` + on-disk `SqliteStore` + real adapter sidecar)
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
 fn workspace_root() -> PathBuf {
@@ -617,7 +617,7 @@ fn spawn_py_adapter() -> StdioAdapter {
 }
 
 struct Mcp {
-    server: McpServer,
+    server: SgpServer,
     store: SqliteStore,
     adapter: Ablated<StdioAdapter>,
     next_rpc_id: u64,
@@ -635,7 +635,7 @@ impl Mcp {
         let mut store = SqliteStore::open(dir.join("sace.db"), 4).expect("open WAL db");
         store.ensure_root(snapshot, "main").expect("init main");
         Self {
-            server: McpServer::new(2, 16),
+            server: SgpServer::new(2, 16),
             store,
             adapter: Ablated {
                 inner: adapter,
@@ -938,7 +938,7 @@ fn assert_lands_unsound(o: &Outcome, order: Order, mode: Extraction) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// 2. TypeScript (`tsgo`) regression through `sace-mcp`
+// 2. TypeScript (`tsgo`) regression through `sace-sgp`
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
 const TS_FILES: &[(&str, &str)] = &[
@@ -1031,7 +1031,7 @@ fn ts_negative_controls_without_reextraction_land_a_broken_main() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// 3. Python (`adapters/py`) regression through `sace-mcp`
+// 3. Python (`adapters/py`) regression through `sace-sgp`
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
 const PY_FILES: &[(&str, &str)] = &[

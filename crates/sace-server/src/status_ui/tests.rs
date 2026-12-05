@@ -762,8 +762,8 @@ async fn status_policy_and_auth_are_scoped_and_secret_free()
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt as _;
     use sace_adapter_text::TextAdapter;
-    use sace_mcp::SystemClock;
     use sace_model::Snapshot;
+    use sace_sgp::SystemClock;
     use std::sync::Arc;
     use tower::ServiceExt as _;
 

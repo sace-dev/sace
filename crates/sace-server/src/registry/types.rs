@@ -2,7 +2,7 @@ use crate::compiler_pool::CompilerPoolConfig;
 use crate::events::{BROADCAST_CAPACITY, RING_CAPACITY};
 use crate::reload::WatchState;
 use sace_adapter_stdio::StdioAdapter;
-use sace_mcp::adapter_catalog;
+use sace_sgp::adapter_catalog;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -194,7 +194,7 @@ pub struct RegistryConfig {
     /// Soft tx-size advisory threshold of every repo's MCP server (`serve --tx-warn-threshold`,
     /// `0` = off): staging calls on a tx holding at least this many staged items carry a
     /// non-blocking `result.warnings` advisory. Default
-    /// [`sace_mcp::stage_batch::DEFAULT_TX_WARN_THRESHOLD`].
+    /// [`sace_sgp::stage_batch::DEFAULT_TX_WARN_THRESHOLD`].
     pub tx_warn_threshold: usize,
     /// Concurrent Cargo `run_tests` slots per repo (`serve --test-slots`, values below 1 behave
     /// as 1): slot `i` builds into its own warm `CARGO_TARGET_DIR`
@@ -228,7 +228,7 @@ pub struct RegistryConfig {
     pub test_targets: Arc<crate::scratch_maintenance::TestTargetGate>,
     /// Opt every repo's MCP servers in to sweeping orphaned scratch dirs on `gc_sweep`
     /// (`sace-server serve`); `None` (the default) for library and test registries.
-    pub scratch_gc: Option<sace_mcp::scratch_gc::ScratchGcConfig>,
+    pub scratch_gc: Option<sace_sgp::scratch_gc::ScratchGcConfig>,
 }
 
 /// Default idle sidecar lifetime in seconds.
@@ -251,7 +251,7 @@ impl RegistryConfig {
             event_broadcast_capacity: BROADCAST_CAPACITY,
             default_adapters: Vec::new(),
             two_phase_max_symbols: DEFAULT_TWO_PHASE_MAX_SYMBOLS,
-            tx_warn_threshold: sace_mcp::stage_batch::DEFAULT_TX_WARN_THRESHOLD,
+            tx_warn_threshold: sace_sgp::stage_batch::DEFAULT_TX_WARN_THRESHOLD,
             test_slots_per_repo: crate::default_test_slots(),
             scheduler: Arc::new(crate::scheduler::LaneScheduler::unbounded()),
             group_commit_window_ms: crate::group_commit::DEFAULT_GROUP_COMMIT_WINDOW_MS,

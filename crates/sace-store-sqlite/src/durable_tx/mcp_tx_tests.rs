@@ -11,7 +11,7 @@ impl TempDb {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         Self(std::env::temp_dir().join(format!(
-            "sace-mcp-tx-{name}-{}-{seq}.db",
+            "sace-sgp-tx-{name}-{}-{seq}.db",
             std::process::id()
         )))
     }

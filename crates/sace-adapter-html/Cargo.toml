@@ -1,6 +1,6 @@
 [package]
 name = "sace-adapter-html"
-description = "SACE built-in pure-Rust HTML, SVG, and Laravel Blade (.html, .htm, .svg, .blade.php) LanguageAdapter"
+description = "SACE built-in pure-Rust HTML, SVG, Laravel Blade, and Angular v17-v22 (.html, .htm, .svg, .blade.php) LanguageAdapter"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

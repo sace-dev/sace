@@ -1,19 +1,19 @@
 //! Issue #57: `merge_branches` / `preview_merge` accept a `resolutions` map
 //! (`symbol_id -> resolved body`) that resolves `SymbolConflict`s atomically through the real
-//! in-process `McpServer`: the resolved merge lands one N-parent commit that keeps both
+//! in-process `SgpServer`: the resolved merge lands one N-parent commit that keeps both
 //! branches' non-conflicting edits, while an invalid resolved body, an extraneous key for a
 //! non-conflicting symbol, or a malformed `resolutions` value fails closed with `main` untouched.
 
 use sace_engine::{MemoryStore, ObjectStore};
-use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{Container, Snapshot};
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_sim::{MockAdapter, MockBody, make_symbol};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// In-process `McpServer` over a `MemoryStore` + sound `MockAdapter`.
+/// In-process `SgpServer` over a `MemoryStore` + sound `MockAdapter`.
 struct Harness {
-    server: McpServer,
+    server: SgpServer,
     store: MemoryStore,
     adapter: MockAdapter,
 }
@@ -21,7 +21,7 @@ struct Harness {
 impl Harness {
     fn new() -> Self {
         Self {
-            server: McpServer::new(3, 64),
+            server: SgpServer::new(3, 64),
             store: MemoryStore::init_with_root(root(), "main").0,
             adapter: MockAdapter::sound(),
         }

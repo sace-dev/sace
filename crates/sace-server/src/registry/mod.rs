@@ -144,7 +144,7 @@ impl RepoRegistry {
         ));
         Self {
             config,
-            clock: Arc::new(sace_mcp::SystemClock),
+            clock: Arc::new(sace_sgp::SystemClock),
             state: Mutex::new(RegistryState::default()),
             events,
             persist_metadata: false,
@@ -155,7 +155,7 @@ impl RepoRegistry {
     pub fn open_at(data_dir: impl Into<PathBuf>) -> Result<Self, RegistryError> {
         Self::open(
             RegistryConfig::new(data_dir),
-            Arc::new(sace_mcp::SystemClock),
+            Arc::new(sace_sgp::SystemClock),
         )
     }
 

@@ -1,4 +1,4 @@
-//! #259 over an in-process `McpServer` with the native TypeScript adapter: a TypeScript import
+//! #259 over an in-process `SgpServer` with the native TypeScript adapter: a TypeScript import
 //! of a module named by `[[policy.forbid_import]]` is refused with `policy_denied` by
 //! `write_file`, `create_symbol` and `write_symbol` (the tx is left as it was), and an allowed
 //! import still stages, validates and commits.
@@ -13,8 +13,8 @@
 
 use sace_adapter_ts::TsAdapter;
 use sace_engine::{LanguageAdapter, MemoryStore, ObjectStore, RouterAdapter};
-use sace_mcp::{McpServer, ToolRequest};
 use sace_model::Snapshot;
+use sace_sgp::{SgpServer, ToolRequest};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -35,7 +35,7 @@ const FORBIDDEN: &[&str] = &[
 
 struct Harness {
     root: PathBuf,
-    server: McpServer,
+    server: SgpServer,
     store: MemoryStore,
     adapter: RouterAdapter,
 }
@@ -74,7 +74,7 @@ impl Harness {
         );
         let snapshot = adapter.import_repo(&root.to_string_lossy()).unwrap();
         Self {
-            server: McpServer::with_limits(3, 64, 8, 64).with_repo_root(&root),
+            server: SgpServer::with_limits(3, 64, 8, 64).with_repo_root(&root),
             store: MemoryStore::init_with_root(snapshot, "main").0,
             adapter,
             root,

@@ -32,7 +32,7 @@ pub const MAX_TOKEN_LEN: usize = 4096;
 
 /// Domain separator authenticated in front of every payload, so a tag can never be replayed as
 /// the MAC of some other protocol message under the same key.
-const MAC_DOMAIN: &[u8] = b"sace-mcp-session-id\0";
+const MAC_DOMAIN: &[u8] = b"sace-sgp-session-id\0";
 
 /// SHA-256 block size (RFC 2104 `B`).
 const SHA256_BLOCK: usize = 64;

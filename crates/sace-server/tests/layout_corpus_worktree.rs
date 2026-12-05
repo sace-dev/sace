@@ -105,7 +105,7 @@ fn run_worktree_round_trip(label: &str, python_adapter: Vec<String>) {
 
     let registry = RepoRegistry::open(
         RegistryConfig::new(scratch.0.join("data")),
-        Arc::new(sace_mcp::SystemClock),
+        Arc::new(sace_sgp::SystemClock),
     )
     .unwrap();
     let adapters =

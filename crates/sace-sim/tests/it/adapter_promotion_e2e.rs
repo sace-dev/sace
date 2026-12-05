@@ -3,7 +3,7 @@
 //!
 //! 1. A file tracked from Day 0 by an opaque passthrough adapter (ONE `document` symbol) is
 //!    promoted LIVE to the built-in SQL AST adapter on a real `SqliteStore` driven through the
-//!    real `McpServer`: byte-exact round trip, symbol-level `search_symbols` / `callers`
+//!    real `SgpServer`: byte-exact round trip, symbol-level `search_symbols` / `callers`
 //!    immediately, a concurrent tx on an unrelated container still commits, a concurrent tx on
 //!    the promoted container is refused with a standard MVCC conflict.
 //! 2. A byte-mismatching adapter is rejected and leaves `main` untouched.
@@ -15,12 +15,12 @@
 use sace_engine::{
     CompatClass, LanguageAdapter, MemoryStore, ObjectStore, RouterAdapter, SoundnessMode,
 };
-use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{
     Commit, Container, ContainerId, Contract, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
     SymbolVersion,
 };
 use sace_server::promote::{self, PromotionError};
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_sim::SplitMix64;
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
@@ -205,7 +205,7 @@ const SCHEMA: &str = "-- core schema\nCREATE TABLE users (\n  id INT PRIMARY KEY
 const NOTES: &str = "release notes\n- nothing yet\n";
 
 struct Mcp {
-    server: McpServer,
+    server: SgpServer,
     store: SqliteStore,
 }
 
@@ -254,7 +254,7 @@ fn passthrough_file_promotes_live_to_sql_ast_with_mvcc_safety() {
         .ensure_root(day0_snapshot("text", &files), "main")
         .unwrap();
     let mut mcp = Mcp {
-        server: McpServer::new(2, 10),
+        server: SgpServer::new(2, 10),
         store,
     };
     // Day 0: the router only knows the opaque passthrough.

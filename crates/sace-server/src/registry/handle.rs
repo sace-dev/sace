@@ -156,7 +156,7 @@ impl RepoHandle {
         .with_local_config_path(
             config
                 .data_dir
-                .join(sace_mcp::repo_config::local_file_name(&entry.repo_id)),
+                .join(sace_sgp::repo_config::local_file_name(&entry.repo_id)),
         );
         let store = Arc::new(store);
         let tx_store = DurableTxStore::new(

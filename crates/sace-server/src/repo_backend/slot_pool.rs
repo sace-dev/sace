@@ -16,7 +16,7 @@ pub(super) const MCP_MAX_NON_CARGO_RUNS: usize = 16;
 /// wakes one waiter and raises the shared [`CapacitySignal`] for queued-test dispatchers.
 ///
 /// The pool OWNS its warm-workspace state: a process-unique `workspace_id` naming its slot
-/// workspaces and each used slot's [`sace_mcp::test_runner::WarmSlot`] manifest. Both live and
+/// workspaces and each used slot's [`sace_sgp::test_runner::WarmSlot`] manifest. Both live and
 /// die with the pool (no side table keyed by its address), so two pools never share a workspace
 /// and a dropped pool leaves nothing behind.
 #[derive(Debug)]
@@ -25,7 +25,7 @@ pub struct TestSlotPool {
     returned: Condvar,
     capacity: usize,
     workspace_id: u64,
-    slots: Mutex<BTreeMap<usize, sace_mcp::test_runner::WarmSlot>>,
+    slots: Mutex<BTreeMap<usize, sace_sgp::test_runner::WarmSlot>>,
     pub(super) released: Arc<CapacitySignal>,
 }
 
@@ -59,7 +59,7 @@ impl TestSlotPool {
     }
 
     /// The warm manifest of slot `index` (created empty on first use).
-    pub(super) fn warm_state(&self, index: usize) -> sace_mcp::test_runner::WarmSlot {
+    pub(super) fn warm_state(&self, index: usize) -> sace_sgp::test_runner::WarmSlot {
         self.slots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -124,7 +124,7 @@ impl Drop for TestSlot<'_> {
 /// `<isolated_cargo_target_dir>/slot-<index>`, outside `repo_root` and persistent across runs,
 /// so each slot stays warm (incremental) and no two concurrent Cargo runs ever share one.
 pub fn slot_target_dir(repo_root: Option<&std::path::Path>, index: usize) -> std::path::PathBuf {
-    sace_mcp::test_runner::isolated_cargo_target_dir(repo_root).join(format!("slot-{index}"))
+    sace_sgp::test_runner::isolated_cargo_target_dir(repo_root).join(format!("slot-{index}"))
 }
 
 /// Stable `run_tests` workspace of slot `index` of repo `repo_id` (root `repo_root`, issue
@@ -138,14 +138,14 @@ pub fn slot_workspace_dir(
     index: usize,
 ) -> std::path::PathBuf {
     slot_workspace_dir_in(
-        &sace_mcp::test_runner::isolated_cargo_target_dir(repo_root),
+        &sace_sgp::test_runner::isolated_cargo_target_dir(repo_root),
         repo_id,
         std::process::id(),
         index,
     )
 }
 
-/// `<base>/w-<sha256(repo id)[..8]>-p<pid>-s<index>` ([`sace_mcp::scratch_gc::slot_workspace_name`]).
+/// `<base>/w-<sha256(repo id)[..8]>-p<pid>-s<index>` ([`sace_sgp::scratch_gc::slot_workspace_name`]).
 /// A slot index is exclusive only within ONE repo of ONE server process, and `base` is shared by
 /// every repo when `SACE_CARGO_TARGET_DIR` is set (or when repos share a root, or have none), so
 /// the name carries both a hash of the repo id (one path-safe segment whatever the id holds) and
@@ -158,7 +158,7 @@ pub fn slot_workspace_dir_in(
     pid: u32,
     index: usize,
 ) -> std::path::PathBuf {
-    base.join(sace_mcp::scratch_gc::slot_workspace_name(
+    base.join(sace_sgp::scratch_gc::slot_workspace_name(
         repo_id, pid, index,
     ))
 }
@@ -167,7 +167,7 @@ pub fn slot_workspace_dir_in(
 pub(super) struct WarmTestSlot<'a> {
     _lease: TestSlot<'a>,
     pub(super) workspace: std::path::PathBuf,
-    pub(super) state: sace_mcp::test_runner::WarmSlot,
+    pub(super) state: sace_sgp::test_runner::WarmSlot,
     pub(super) cargo_target: Option<std::path::PathBuf>,
 }
 

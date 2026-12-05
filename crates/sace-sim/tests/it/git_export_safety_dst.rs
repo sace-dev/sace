@@ -5,11 +5,11 @@
 use sace_engine::{CompatClass, LanguageAdapter, ObjectStore, ParsedSymbol, SoundnessMode};
 use sace_git::pr::{GitTarget, import_merge_base, with_import_baseline};
 use sace_git::{export_branch_anchored, export_surgical, export_surgical_verified};
-use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{
     Commit, Container, ContainerId, Contract, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
     SymbolMapEntry, SymbolVersion,
 };
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -255,7 +255,7 @@ fn init_py_repo(tag: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf, String)
 }
 
 fn mcp_call(
-    srv: &mut McpServer,
+    srv: &mut SgpServer,
     store: &mut SqliteStore,
     adapter: &MultiSymAdapter,
     tool: &str,
@@ -313,7 +313,7 @@ fn dst_drifted_head_refuses_surgical_export_with_zero_writes() {
         .unwrap();
 
     // Agent edits alpha.py and beta.py in SACE `main`.
-    let mut srv = McpServer::new(2, 10);
+    let mut srv = SgpServer::new(2, 10);
     let tx = mcp_call(
         &mut srv,
         &mut store,

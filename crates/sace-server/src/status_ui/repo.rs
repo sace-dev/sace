@@ -283,7 +283,7 @@ fn resolved_git_target(
     );
     let (bridge, config_error) = match resolved {
         Ok(bridge) => (bridge, None),
-        Err(error) => (sace_mcp::repo_config::GitBridge::default(), Some(error)),
+        Err(error) => (sace_sgp::repo_config::GitBridge::default(), Some(error)),
     };
     let target = bridge.export_target();
     ResolvedGitTarget {
@@ -385,7 +385,7 @@ struct RepoPolicySummary {
 }
 
 fn repo_policy_summary(store: &SqliteStore) -> Option<RepoPolicySummary> {
-    let policy = sace_mcp::repo_config::snapshot::load_at_ref(store, TARGET_REF)
+    let policy = sace_sgp::repo_config::snapshot::load_at_ref(store, TARGET_REF)
         .ok()??
         .policy;
     Some(RepoPolicySummary {

@@ -3,9 +3,9 @@ use super::report::shell_words;
 use super::select::{Context, local_crates, program_dirs};
 use super::{Conventions, load_suites};
 use sace_engine::LanguageAdapter;
-use sace_mcp::repo_config::RepoConfig;
-use sace_mcp::repo_config::ResolvedSuite;
-use sace_mcp::test_runner::TestRunSpec;
+use sace_sgp::repo_config::RepoConfig;
+use sace_sgp::repo_config::ResolvedSuite;
+use sace_sgp::test_runner::TestRunSpec;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -80,7 +80,7 @@ fn the_repos_own_sace_toml_parses_names_real_paths_and_matches_files() {
         ["cargo", "nextest", "run", "--workspace"]
     );
     assert_eq!(
-        sace_mcp::test_runner::test_runner_kind(&TestRunSpec::new(
+        sace_sgp::test_runner::test_runner_kind(&TestRunSpec::new(
             "cargo",
             suites[0].1.command[1..].to_vec(),
             None,
@@ -176,7 +176,7 @@ fn a_cargo_suite_is_reached_through_its_workspaces_path_dependencies() {
         );
     }
     assert!(
-        !crates.contains(&root.join("crates/sace-mcp")),
+        !crates.contains(&root.join("crates/sace-sgp")),
         "{crates:?}"
     );
 
@@ -211,7 +211,7 @@ fn a_cargo_suite_is_reached_through_its_workspaces_path_dependencies() {
         upstream(&[r"crates\sace-model/src\lib.rs"]).as_deref(),
         Some(reason.as_str()),
     );
-    assert_eq!(upstream(&["crates/sace-mcp/src/lib.rs"]), None);
+    assert_eq!(upstream(&["crates/sace-sgp/src/lib.rs"]), None);
     // Not a Cargo run: path dependencies are not consulted.
     let pytest = TestRunSpec::new("pytest", Vec::new(), None, None);
     let changed = BTreeSet::from(["crates/sace-model/src/lib.rs".to_owned()]);
@@ -265,7 +265,7 @@ fn shell_words_quote_only_what_needs_it() {
             "nextest",
             "run",
             "-p",
-            "sace-mcp",
+            "sace-sgp",
             "-E",
             "test(/^(.*::)?(a|b)$/)",
             "it's",
@@ -277,7 +277,7 @@ fn shell_words_quote_only_what_needs_it() {
     );
     assert_eq!(
         shell_words(&spec),
-        r"cargo nextest run -p sace-mcp -E 'test(/^(.*::)?(a|b)$/)' 'it'\''s'"
+        r"cargo nextest run -p sace-sgp -E 'test(/^(.*::)?(a|b)$/)' 'it'\''s'"
     );
 }
 

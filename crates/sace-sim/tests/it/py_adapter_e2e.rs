@@ -1,16 +1,16 @@
 //! End-to-end tests for Adapter #2: the real Python `LanguageAdapter` sidecar
 //! (`adapters/py/sace_adapter_py.py`, pure Python 3 stdlib) driven by the UNCHANGED `sace-engine`
 //! engine (`CommitEngine`, `MergeEngine`, `SqliteStore`, `MemoryStore`) and the UNCHANGED
-//! `sace-mcp` server binary. The in-process adapter declares `SoundnessMode::DynamicPartial`
-//! (`sace-mcp` hard-codes `StaticSound` for its own sidecar; core does not branch on the mode).
+//! `sace-sgp` server binary. The in-process adapter declares `SoundnessMode::DynamicPartial`
+//! (`sace-sgp` hard-codes `StaticSound` for its own sidecar; core does not branch on the mode).
 
 use sace_adapter_stdio::StdioAdapter;
 use sace_engine::{
     CommitEngine, CommitError, LanguageAdapter, MemoryStore, MergeConflict, MergeEngine,
     MergeOutcome, ObjectStore, SoundnessMode,
 };
-use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{Contract, DependencyEdge, EdgeKind, Snapshot, SymbolId, SymbolVersion};
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -676,14 +676,14 @@ fn python_concurrent_same_file_edits_and_breaking_signature_skew_caught() {
 // ── In-process SACE server client over persistent SQLite WAL DB ──────────────────────────────
 
 struct InProcessPyServer {
-    server: McpServer,
+    server: SgpServer,
     store: SqliteStore,
     adapter: StdioAdapter,
 }
 
 impl InProcessPyServer {
     /// Opens `db_path` (importing `import_dir` on first boot) and serves requests through the
-    /// in-process `sace_mcp::McpServer` over the real Python `StdioAdapter`.
+    /// in-process `sace_sgp::SgpServer` over the real Python `StdioAdapter`.
     fn open(db_path: &Path, import_dir: &Path) -> Self {
         let adapter = spawn_py_adapter();
         let mut store = SqliteStore::open(db_path, 8).expect("open sqlite store");
@@ -694,7 +694,7 @@ impl InProcessPyServer {
             store.ensure_root(snap, "main").expect("seed main root");
         }
         Self {
-            server: McpServer::new(3, 8),
+            server: SgpServer::new(3, 8),
             store,
             adapter,
         }
@@ -724,7 +724,7 @@ impl InProcessPyServer {
 }
 
 #[test]
-fn python_three_way_merge_and_live_sace_mcp_server() {
+fn python_three_way_merge_and_live_sace_sgp_server() {
     let adapter = spawn_py_adapter();
     let tmp = unique_tmp("merge_mcp");
     let repo_dir = tmp.join("repo");
@@ -845,7 +845,7 @@ fn python_three_way_merge_and_live_sace_mcp_server() {
         let mcp_tax_id = hit["symbol_id"].as_str().unwrap().to_string();
         assert_eq!(
             mcp_tax_id, tax_id,
-            "same deterministic symbol_id through sace-mcp"
+            "same deterministic symbol_id through sace-sgp"
         );
 
         let read = client.tool_ok("read_symbol", &json!({ "symbol_id": mcp_tax_id }));
@@ -942,7 +942,7 @@ fn python_three_way_merge_and_live_sace_mcp_server() {
 }
 
 /// `write_symbol` / `create_symbol` re-sync `SymbolVersion::doc` from the body through the REAL
-/// Python adapter behind the polyglot router (the `sace-mcp` path), and the `SqliteStore`
+/// Python adapter behind the polyglot router (the `sace-sgp` path), and the `SqliteStore`
 /// `head_search_fts` doc column follows on commit: adding, editing or removing a docstring is
 /// searchable immediately, with no re-import.
 #[test]

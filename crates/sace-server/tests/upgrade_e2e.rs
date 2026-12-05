@@ -111,7 +111,7 @@ fn fixture(tag: &str) -> Fixture {
     git(&root, &["commit", "-q", "-m", "seed"]);
     let mut config = registry::RegistryConfig::new(&data);
     config.compiler.max_workers = 1;
-    let reg = registry::RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock)).unwrap();
+    let reg = registry::RepoRegistry::open(config, Arc::new(sace_sgp::SystemClock)).unwrap();
     reg.import_repo_with_adapters(
         "live",
         &root,

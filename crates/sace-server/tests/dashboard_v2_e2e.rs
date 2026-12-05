@@ -8,11 +8,11 @@ use axum::http::{Method, Request, StatusCode, header};
 use axum::response::Response;
 use http_body_util::BodyExt as _;
 use sace_engine::ObjectStore as _;
-use sace_mcp::{McpServer, SystemClock, ToolRequest};
 use sace_server::auth::{ALL_REPOS, Role, TokenStore};
 use sace_server::metrics::ServerMetrics;
 use sace_server::registry::{RegistryConfig, RepoRegistry};
 use sace_server::{AppState, ServerConfig, build_router};
+use sace_sgp::{SgpServer, SystemClock, ToolRequest};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 #[cfg(feature = "experimental-ui")]
@@ -157,7 +157,7 @@ impl TestServer {
             .registry
             .open_or_get("fixture")
             .expect("open fixture repo");
-        let mut mcp = McpServer::new(4, 0);
+        let mut mcp = SgpServer::new(4, 0);
         let mut call = |tool: &str, params| {
             let reply = mcp.handle(
                 store,

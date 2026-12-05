@@ -6,7 +6,7 @@ use std::fs;
 
 #[test]
 fn cargo_suite_fallback_reserves_a_cargo_slot() {
-    let mut args = json!({"suite":"cargo test -p sace-mcp"});
+    let mut args = json!({"suite":"cargo test -p sace-sgp"});
     assert!(!super::super::is_cargo_run(&args));
     args["sgp_cargo_suite_fallback"] = Value::Bool(true);
     assert!(super::super::is_cargo_run(&args));
@@ -18,7 +18,7 @@ fn queued_test_gates_are_owned_revision_bound_and_fail_closed_on_restart()
     let root = std::env::temp_dir().join(format!(
         "sace-queued-test-{}-{}",
         std::process::id(),
-        sace_mcp::SystemClock.now_ms()
+        sace_sgp::SystemClock.now_ms()
     ));
     fs::create_dir_all(&root)?;
     let db = root.join("repo.sqlite");
@@ -129,7 +129,7 @@ fn hosted_staged_test_waits_for_budget_without_blocking_staging()
     let root = std::env::temp_dir().join(format!(
         "sace-queued-hosted-test-{}-{}",
         std::process::id(),
-        sace_mcp::SystemClock.now_ms()
+        sace_sgp::SystemClock.now_ms()
     ));
     let mut config = RegistryConfig::new(root.join("data"));
     let lanes = Arc::new(LaneScheduler::new(COMPILE_WEIGHT_MB, 1));

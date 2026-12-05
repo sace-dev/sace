@@ -141,7 +141,7 @@ cargo +nightly miri test -p sace-model -p sace-engine
 The workspace is split so that the hot core is small and I/O lives at the leaves:
 
 ```text
-sace-model ← sace-engine ← { sace-store-sqlite, sace-adapter-stdio, sace-git } ← sace-mcp ← sace-sim
+sace-model ← sace-engine ← { sace-store-sqlite, sace-adapter-stdio, sace-git } ← sace-sgp ← sace-sim
    (pure)       (pure)          (rusqlite)         (subprocess)       (git, fs)
 ```
 
@@ -173,16 +173,16 @@ Reverse-impact closure per crate, from the graph above:
 |---|---|
 | `sace-model` | all 7 |
 | `sace-engine` | all except `sace-model` |
-| `sace-store-sqlite` | `sace-store-sqlite`, `sace-mcp`, `sace-sim` |
-| `sace-adapter-stdio` | `sace-adapter-stdio`, `sace-mcp`, `sace-sim` |
-| `sace-git` | `sace-git`, `sace-mcp`, `sace-sim` |
-| `sace-mcp` | `sace-mcp`, `sace-sim` |
+| `sace-store-sqlite` | `sace-store-sqlite`, `sace-sgp`, `sace-sim` |
+| `sace-adapter-stdio` | `sace-adapter-stdio`, `sace-sgp`, `sace-sim` |
+| `sace-git` | `sace-git`, `sace-sgp`, `sace-sim` |
+| `sace-sgp` | `sace-sgp`, `sace-sim` |
 | `sace-sim` | `sace-sim` |
 
 ```bash
 # Edited sace-git, public API unchanged: check one crate, test the closure.
 cargo check -p sace-git
-cargo nextest run -p sace-git -p sace-mcp -p sace-sim
+cargo nextest run -p sace-git -p sace-sgp -p sace-sim
 ```
 
 **Limits.** Rule 2 is only as good as your claim that the public contract didn't change. When

@@ -1,5 +1,5 @@
 use sace_engine::Clock;
-use sace_mcp::scratch_gc::{
+use sace_sgp::scratch_gc::{
     PidProbe, ScratchSweepConfig, ScratchSweepReport, SystemPidProbe, cleanup_own_targets,
     sweep_stale_scratch_with,
 };
@@ -244,8 +244,8 @@ fn log_report(trigger: &str, report: &ScratchSweepReport) {
 mod tests {
     use super::{ScratchMaintenance, TestTargetGate};
     use sace_engine::{Clock, SimClock};
-    use sace_mcp::SystemClock;
-    use sace_mcp::scratch_gc::{PidLiveness, PidProbe, ScratchSweepConfig, TARGET_ROOT};
+    use sace_sgp::SystemClock;
+    use sace_sgp::scratch_gc::{PidLiveness, PidProbe, ScratchSweepConfig, TARGET_ROOT};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;

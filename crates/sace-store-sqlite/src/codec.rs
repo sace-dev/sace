@@ -30,7 +30,7 @@ pub(crate) const CTR_TOMBSTONE: &str = "";
 /// before giving up (callers then diff full snapshots).
 pub(crate) const MAX_CHANGED_DELTA_STEPS: usize = 256;
 
-/// The long-lived ref (`sace_mcp::branches::MAIN_REF`) whose materialized HEAD index is never
+/// The long-lived ref (`sace_sgp::branches::MAIN_REF`) whose materialized HEAD index is never
 /// handed to a diverging branch: when a branch takes its first delta commit while this ref still
 /// sits on the shared parent snapshot, the branch gets an O(k) overlay over it instead (#77).
 pub(crate) const PRIMARY_REF: &str = "main";

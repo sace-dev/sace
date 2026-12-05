@@ -2196,8 +2196,8 @@ dependencies = [
  "sace-adapter-config",
  "sace-engine",
  "sace-host",
- "sace-mcp",
  "sace-model",
+ "sace-sgp",
  "serde_json",
 ]
 
@@ -2227,29 +2227,6 @@ dependencies = [
 [[package]]
 name = "sace-host"
 version = "0.1.0"
-
-[[package]]
-name = "sace-mcp"
-version = "0.1.0"
-dependencies = [
- "sace-adapter-config",
- "sace-adapter-css",
- "sace-adapter-hcl",
- "sace-adapter-html",
- "sace-adapter-md",
- "sace-adapter-rs",
- "sace-adapter-sql",
- "sace-adapter-stdio",
- "sace-adapter-text",
- "sace-engine",
- "sace-git",
- "sace-host",
- "sace-model",
- "sace-store-sqlite",
- "serde",
- "serde_json",
- "toml",
-]
 
 [[package]]
 name = "sace-model"
@@ -2290,8 +2267,8 @@ dependencies = [
  "sace-engine",
  "sace-git",
  "sace-host",
- "sace-mcp",
  "sace-model",
+ "sace-sgp",
  "sace-store-sqlite",
  "serde",
  "serde_json",
@@ -2302,6 +2279,29 @@ dependencies = [
  "tokio-stream",
  "tower",
  "tower-service",
+]
+
+[[package]]
+name = "sace-sgp"
+version = "0.1.0"
+dependencies = [
+ "sace-adapter-config",
+ "sace-adapter-css",
+ "sace-adapter-hcl",
+ "sace-adapter-html",
+ "sace-adapter-md",
+ "sace-adapter-rs",
+ "sace-adapter-sql",
+ "sace-adapter-stdio",
+ "sace-adapter-text",
+ "sace-engine",
+ "sace-git",
+ "sace-host",
+ "sace-model",
+ "sace-store-sqlite",
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]
@@ -2321,9 +2321,9 @@ dependencies = [
  "sace-engine",
  "sace-git",
  "sace-host",
- "sace-mcp",
  "sace-model",
  "sace-server",
+ "sace-sgp",
  "sace-store-sqlite",
  "serde",
  "serde_json",

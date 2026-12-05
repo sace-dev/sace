@@ -6,14 +6,14 @@
 //! exported Git working tree as the SAME bytes: never decoded, never re-escaped, side by side
 //! with real UTF-8 (`é`), real CR LF and real control bytes.
 //!
-//! 1. In-process `sace-mcp` `McpServer` (`create_symbol`, `write_symbol`, `replace_in_symbol`,
+//! 1. In-process `sace-sgp` `SgpServer` (`create_symbol`, `write_symbol`, `replace_in_symbol`,
 //!    `stage_batch`, `read_symbol`, `read_container`, `commit`) over a persistent `SqliteStore`,
 //!    then the real `sace-git` surgical `export_git` into a Git working tree. Rust is the
 //!    hermetic [`BlockAdapter`]; `.ts`, `.json` and `.txt` are whole-file documents of the REAL
 //!    built-in `sace-adapter-text` (router fallback).
-//! 2. Stdio framing: hand-written JSON-RPC lines through `McpServer::handle_jsonrpc`, the entry
-//!    the `sace-mcp` stdio binary feeds every line to (the binary itself is driven by
-//!    `sace-mcp/tests/mcp_stdio_e2e.rs`).
+//! 2. Stdio framing: hand-written JSON-RPC lines through `SgpServer::handle_jsonrpc`, the entry
+//!    the `sace-sgp` stdio binary feeds every line to (the binary itself is driven by
+//!    `sace-sgp/tests/mcp_stdio_e2e.rs`).
 //!
 //! The HTTP twin (the real `sace-server` router and built-in config adapter, driven by a raw
 //! `TcpStream` client) is `escape_fidelity_66` in `crates/sace-server/tests/server_e2e.rs`.
@@ -28,8 +28,8 @@ use crate::authoring_and_tests_e2e::unique_tmp;
 use crate::text_containers_e2e::BlockAdapter;
 use sace_adapter_text::{DOCUMENT_NAME, TextAdapter};
 use sace_engine::{LanguageAdapter, RouterAdapter};
-use sace_mcp::{McpServer, ToolRequest};
 use sace_model::Snapshot;
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -616,15 +616,15 @@ fn paths(list: &Value) -> BTreeSet<String> {
         .collect()
 }
 
-/// The in-process `sace-mcp` server over a persistent `SqliteStore`, as one agent session.
+/// The in-process `sace-sgp` server over a persistent `SqliteStore`, as one agent session.
 struct Local {
-    server: McpServer,
+    server: SgpServer,
     store: SqliteStore,
     adapter: RouterAdapter,
 }
 
 impl Local {
-    /// One `tools/call` through `McpServer::handle`, asserted successful.
+    /// One `tools/call` through `SgpServer::handle`, asserted successful.
     fn ok(&mut self, tool: &str, params: Value) -> Value {
         let request = ToolRequest {
             session_id: "escape-agent".into(),
@@ -681,7 +681,7 @@ impl Local {
 }
 
 /// Rust (hermetic blocks), TypeScript + CRLF text (built-in text adapter) and JSON config
-/// (built-in config adapter) through the in-process `McpServer` tools, a persistent
+/// (built-in config adapter) through the in-process `SgpServer` tools, a persistent
 /// `SqliteStore` and the real surgical `export_git`, then hand-written stdio JSON-RPC lines.
 #[test]
 fn escape_bytes_survive_mcp_tools_sqlite_and_surgical_export() {
@@ -704,7 +704,7 @@ fn escape_bytes_survive_mcp_tools_sqlite_and_surgical_export() {
     let mut store = SqliteStore::open(db, 8).unwrap();
     let root_cid = store.ensure_root(base.clone(), "main").unwrap();
     let mut mcp = Local {
-        server: McpServer::new(2, 16),
+        server: SgpServer::new(2, 16),
         store,
         adapter,
     };
@@ -890,7 +890,7 @@ fn escape_bytes_survive_mcp_tools_sqlite_and_surgical_export() {
     );
     git(&repo, &["commit", "-qam", "tx 2"]);
 
-    // ── Stdio framing: hand-written JSON-RPC lines through `McpServer::handle_jsonrpc` ──
+    // ── Stdio framing: hand-written JSON-RPC lines through `SgpServer::handle_jsonrpc` ──
     let init = mcp.rpc_line(&fx(WIRE_INIT));
     assert_eq!(init["id"], json!(1), "{init}");
     let tx = tool_result(&mcp.rpc_line(&fx(WIRE_BEGIN)))["tx_id"]
