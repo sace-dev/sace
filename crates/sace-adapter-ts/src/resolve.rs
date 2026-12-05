@@ -16,14 +16,59 @@ use sace_model::{
 };
 
 use self::files::{GraphFiles, module_resolver};
-use self::semantic::{Module, Request, Target, Usage, analyze_module};
+use self::semantic::{MemberAccess, Module, Request, Target, Usage, analyze_module};
 
 type Projection<'a> = dyn Fn(&Snapshot, &ContainerId) -> Result<ProjectedContainer, String> + 'a;
+
+type ClassMembers<'a> = BTreeMap<&'a str, BTreeMap<&'a str, Vec<&'a SymbolVersion>>>;
+
+fn without_occurrence(name: &str) -> &str {
+    name.rsplit_once('#')
+        .filter(|(_, suffix)| {
+            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .map_or(name, |(name, _)| name)
+}
+
+fn class_members<'a>(snapshot: &'a Snapshot, container: &str) -> ClassMembers<'a> {
+    let mut members = ClassMembers::new();
+    for symbol in snapshot.live_symbols_in_container(container) {
+        let Some(parent) = symbol
+            .parent_id
+            .as_ref()
+            .and_then(|id| snapshot.symbols.get(id))
+            .filter(|parent| {
+                parent.alive
+                    && parent.container_id == container
+                    && matches!(
+                        parent.kind.as_str(),
+                        "class" | "interface" | "const" | "let" | "var"
+                    )
+            })
+        else {
+            continue;
+        };
+        let name = without_occurrence(&symbol.display_name);
+        let prefix = without_occurrence(&parent.display_name);
+        let name = name
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .unwrap_or(name);
+        members
+            .entry(&parent.symbol_id)
+            .or_default()
+            .entry(name)
+            .or_default()
+            .push(symbol);
+    }
+    members
+}
 
 struct Index<'a> {
     snapshot: &'a Snapshot,
     project: &'a Projection<'a>,
     paths: BTreeMap<PathBuf, &'a ContainerId>,
+    members: RefCell<BTreeMap<&'a str, ClassMembers<'a>>>,
     modules: RefCell<BTreeMap<PathBuf, Rc<Module>>>,
     value_resolver: ResolverGeneric<GraphFiles>,
     type_resolver: ResolverGeneric<GraphFiles>,
@@ -98,6 +143,7 @@ impl<'a> Index<'a> {
             snapshot,
             project,
             paths,
+            members: RefCell::default(),
             modules: RefCell::default(),
             value_resolver,
             type_resolver,
@@ -156,7 +202,7 @@ impl<'a> Index<'a> {
         &self,
         path: PathBuf,
         names: Vec<String>,
-        is_type: bool,
+        usage: &Usage,
     ) -> Result<(BTreeSet<(SymbolId, bool)>, bool), String> {
         let mut pending = vec![(path, names)];
         let mut seen = BTreeSet::new();
@@ -169,12 +215,15 @@ impl<'a> Index<'a> {
             let Some(module) = self.module(&path)? else {
                 continue;
             };
-            let mut follow =
-                |specifier: &str, names| match self.module_path(&path, specifier, is_type) {
-                    ResolvedModule::Graph(next) => pending.push((next, names)),
-                    ResolvedModule::External => has_external = true,
-                    ResolvedModule::Missing => {}
-                };
+            let mut follow = |specifier: &str, names| match self.module_path(
+                &path,
+                specifier,
+                usage.kind == EdgeKind::TypeRef || usage.access == MemberAccess::Typed,
+            ) {
+                ResolvedModule::Graph(next) => pending.push((next, names)),
+                ResolvedModule::External => has_external = true,
+                ResolvedModule::Missing => {}
+            };
             let Some((name, rest)) = names.split_first() else {
                 for specifier in &module.stars {
                     follow(specifier, Vec::new());
@@ -189,7 +238,7 @@ impl<'a> Index<'a> {
             };
             match module.exports.get(name) {
                 Some(Target::Symbol(symbol)) => {
-                    targets.insert((symbol.clone(), rest.is_empty()));
+                    self.symbol_targets(symbol, rest, usage.access, &mut targets);
                 }
                 Some(Target::Import(import)) => {
                     let names = import.names.iter().chain(rest).cloned().collect();
@@ -206,6 +255,44 @@ impl<'a> Index<'a> {
         Ok((targets, has_external))
     }
 
+    fn symbol_targets(
+        &self,
+        symbol: &SymbolId,
+        names: &[String],
+        access: MemberAccess,
+        targets: &mut BTreeSet<(SymbolId, bool)>,
+    ) {
+        let Some((name, rest)) = names.split_first() else {
+            targets.insert((symbol.clone(), true));
+            return;
+        };
+        if access == MemberAccess::Static {
+            targets.insert((symbol.clone(), false));
+        }
+        let Some(parent) = self.snapshot.symbols.get(symbol) else {
+            return;
+        };
+        let mut modules = self.members.borrow_mut();
+        let members = modules
+            .entry(&parent.container_id)
+            .or_insert_with(|| class_members(self.snapshot, &parent.container_id));
+        let Some(children) = members
+            .get(symbol.as_str())
+            .and_then(|members| members.get(name.as_str()))
+        else {
+            return;
+        };
+        let is_static = matches!(access, MemberAccess::Static | MemberAccess::StaticReceiver);
+        for child in children {
+            // Extracted method contracts preserve the static modifier, including for accessors.
+            if child.kind != "method"
+                || child.contract.surface.starts_with("method static ") == is_static
+            {
+                targets.insert((child.symbol_id.clone(), rest.is_empty()));
+            }
+        }
+    }
+
     fn use_edges(
         &self,
         owner: &SymbolId,
@@ -213,38 +300,42 @@ impl<'a> Index<'a> {
         usage: &Usage,
         edges: &mut BTreeSet<DependencyEdge>,
     ) -> Result<(), String> {
+        let mut targets = BTreeSet::new();
         match &usage.target {
-            Target::Symbol(to) if to != owner => {
-                edges.insert(DependencyEdge {
-                    to: to.clone(),
-                    kind: usage.kind.clone(),
-                });
+            Target::Symbol(symbol) => {
+                self.symbol_targets(symbol, &usage.members, usage.access, &mut targets);
             }
-            Target::Symbol(_) => {}
             Target::Import(Request { specifier, names }) => {
-                let is_type = usage.kind == EdgeKind::TypeRef;
-                let (targets, has_external) = match self.module_path(path, specifier, is_type) {
-                    ResolvedModule::Graph(next) => self.targets(next, names.clone(), is_type)?,
+                let names: Vec<_> = names.iter().chain(&usage.members).cloned().collect();
+                let is_type =
+                    usage.kind == EdgeKind::TypeRef || usage.access == MemberAccess::Typed;
+                let (resolved, has_external) = match self.module_path(path, specifier, is_type) {
+                    ResolvedModule::Graph(next) => self.targets(next, names.clone(), usage)?,
                     ResolvedModule::External => return Ok(()),
                     ResolvedModule::Missing => (BTreeSet::new(), false),
                 };
-                if targets.is_empty() && !has_external && !names.is_empty() {
+                if resolved.is_empty()
+                    && !has_external
+                    && !names.is_empty()
+                    && usage.access == MemberAccess::Static
+                {
                     let name = names.first().map_or("*", String::as_str);
                     edges.insert(DependencyEdge {
                         to: format!("{specifier}#{name}"),
                         kind: EdgeKind::Unresolved,
                     });
                 }
-                for (to, direct) in targets {
-                    if &to != owner {
-                        let kind = if !direct && usage.kind == EdgeKind::Calls {
-                            EdgeKind::References
-                        } else {
-                            usage.kind.clone()
-                        };
-                        edges.insert(DependencyEdge { to, kind });
-                    }
-                }
+                targets = resolved;
+            }
+        }
+        for (to, direct) in targets {
+            if &to != owner {
+                let kind = if !direct && usage.kind == EdgeKind::Calls {
+                    EdgeKind::References
+                } else {
+                    usage.kind.clone()
+                };
+                edges.insert(DependencyEdge { to, kind });
             }
         }
         Ok(())

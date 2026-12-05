@@ -2932,6 +2932,193 @@ mod memory_budget_tests {
     }
 
     #[test]
+    fn cold_snapshot_joins_match_stored_snapshot_and_fail_closed() {
+        use sace_engine::StoreError;
+
+        let _guard = crate::HEAVY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut store = SqliteStore::open_in_memory(0).unwrap();
+        let expected = make_snap(
+            (0..300)
+                .map(|i| make_sym(&format!("sym_{i}"), "fn original() {}", true))
+                .collect(),
+        );
+        let id = store.put_snapshot(expected.clone()).unwrap();
+        assert_eq!(store.get_snapshot(&id).unwrap(), expected);
+
+        let hash = &expected.symbols["sym_0"].version_hash;
+        let corrupt = b"not JSON".as_slice();
+        store
+            .conn()
+            .execute(
+                "UPDATE symbol_blobs SET payload = ?2 WHERE version_hash = ?1",
+                rusqlite::params![hash, corrupt],
+            )
+            .unwrap();
+        let expected_error = crate::codec::decode_blob::<SymbolVersion>(corrupt).unwrap_err();
+        assert_eq!(
+            store.get_snapshot(&id).unwrap_err().to_string(),
+            expected_error.to_string(),
+        );
+        store
+            .conn()
+            .execute("DELETE FROM symbol_blobs WHERE version_hash = ?1", [hash])
+            .unwrap();
+        assert!(matches!(
+            store.get_snapshot(&id),
+            Err(StoreError::SnapshotNotFound(message)) if message.contains(hash)
+        ));
+        store
+            .conn()
+            .execute(
+                "INSERT INTO symbol_blobs VALUES (?1, ?2)",
+                rusqlite::params![
+                    hash,
+                    crate::codec::encode_blob(&expected.symbols["sym_0"]).unwrap()
+                ],
+            )
+            .unwrap();
+        let hash = &expected.containers["ctr_a"].container_hash;
+        store
+            .conn()
+            .execute(
+                "DELETE FROM container_blobs WHERE container_hash = ?1",
+                [hash],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.get_snapshot(&id),
+            Err(StoreError::SnapshotNotFound(message)) if message.contains(hash)
+        ));
+    }
+
+    #[test]
+    fn large_cached_ancestor_reconstructs_four_deltas_without_base_blobs() {
+        use sace_engine::{CommitPins, DeltaCommit};
+
+        let _guard = crate::HEAVY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut store = SqliteStore::open_in_memory(8).unwrap();
+        let mut base = make_snap(
+            (0..=crate::snapshot_cache::MAX_CACHED_SNAP_SYMS)
+                .map(|i| make_sym(&format!("sym_{i}"), "fn original() {}", true))
+                .collect(),
+        );
+        let removed = Container::new("removed", "rust", "file", "removed.rs", false);
+        base.containers
+            .insert(removed.container_id.clone(), removed.clone());
+        base.compute_id();
+        let mut parent = store.ensure_root(base.clone(), "main").unwrap();
+        let mut expected = base.clone();
+        let mut intermediate = String::new();
+        let extra = Container::new("extra", "rust", "file", "extra.rs", false);
+        for step in 1..=4 {
+            let old_id = expected.snapshot_id.clone();
+            let mut symbols = BTreeMap::new();
+            let mut containers = BTreeMap::new();
+            let mut deleted = BTreeSet::new();
+            match step {
+                1 => {
+                    let edited = make_sym("sym_0", "fn edited() {}", true);
+                    symbols.insert(edited.symbol_id.clone(), edited);
+                }
+                2 => {
+                    let killed = make_sym("sym_1", "fn original() {}", false);
+                    symbols.insert(killed.symbol_id.clone(), killed);
+                }
+                3 => {
+                    containers.insert(extra.container_id.clone(), extra.clone());
+                }
+                4 => {
+                    deleted.insert(removed.container_id.clone());
+                }
+                _ => unreachable!(),
+            }
+            expected.symbols.extend(symbols.clone());
+            expected.containers.extend(containers.clone());
+            for id in &deleted {
+                expected.containers.remove(id);
+            }
+            expected.compute_id();
+            if step == 2 {
+                intermediate.clone_from(&expected.snapshot_id);
+            }
+            let commit = Commit::new(
+                vec![parent.clone()],
+                expected.snapshot_id.clone(),
+                "main",
+                step,
+                symbols.keys().cloned().collect(),
+            );
+            parent = store
+                .commit_delta_full(DeltaCommit {
+                    ref_name: "main",
+                    expected_parent_commit: &parent,
+                    parent_snapshot_id: &old_id,
+                    new_snapshot_id: &expected.snapshot_id,
+                    commit: &commit,
+                    delta_symbols: &symbols,
+                    delta_containers: &containers,
+                    deleted_containers: &deleted,
+                    pins: CommitPins::NONE,
+                })
+                .unwrap();
+        }
+
+        assert_eq!(
+            SqliteStore::delta_chain(&store.conn(), &expected.snapshot_id)
+                .unwrap()
+                .len(),
+            5,
+        );
+        store.cache().clear();
+        assert_eq!(store.get_snapshot(&expected.snapshot_id).unwrap(), expected);
+        store.cache().clear();
+        assert_eq!(store.get_snapshot(&base.snapshot_id).unwrap(), base);
+        store
+            .conn()
+            .execute(
+                "DELETE FROM symbol_blobs WHERE version_hash = ?1",
+                [&base.symbols["sym_2"].version_hash],
+            )
+            .unwrap();
+        // This succeeds only if the cold-loaded large base was cached and reused.
+        assert_eq!(store.get_snapshot(&expected.snapshot_id).unwrap(), expected);
+        assert_eq!(store.cache().len(), 2);
+        assert_eq!(store.get_snapshot(&base.snapshot_id).unwrap(), base);
+
+        // A cached intermediate ancestor also bypasses every earlier blob load.
+        store.cache().clear();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO symbol_blobs VALUES (?1, ?2)",
+                rusqlite::params![
+                    base.symbols["sym_2"].version_hash,
+                    crate::codec::encode_blob(&base.symbols["sym_2"]).unwrap()
+                ],
+            )
+            .unwrap();
+        assert!(!store.get_snapshot(&intermediate).unwrap().symbols["sym_1"].alive);
+        store
+            .conn()
+            .execute(
+                "DELETE FROM symbol_blobs WHERE version_hash = ?1",
+                [&expected.symbols["sym_0"].version_hash],
+            )
+            .unwrap();
+        assert_eq!(store.get_snapshot(&expected.snapshot_id).unwrap(), expected);
+        store.cache().clear();
+        assert!(matches!(
+            store.get_snapshot(&expected.snapshot_id),
+            Err(sace_engine::StoreError::SnapshotNotFound(message))
+                if message.contains(&expected.symbols["sym_0"].version_hash)
+        ));
+    }
+
+    #[test]
     fn bounded_snapshot_cache_evicts_lru_by_byte_budget() {
         let s1 = make_snap(vec![make_sym("a", &"x".repeat(2048), true)]);
         let s2 = make_snap(vec![make_sym("b", &"y".repeat(2048), true)]);

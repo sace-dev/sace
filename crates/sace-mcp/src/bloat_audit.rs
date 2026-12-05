@@ -2,7 +2,9 @@
 //! `commit`, `diff_refs`, `export_pr`, and `slice_pr` (issue #311).
 
 use crate::{McpServer, str_param, to_json, usize_param};
-use sace_engine::bloat_guard::{BloatPolicyOptions, analyze_snapshots_with_store};
+use sace_engine::bloat_guard::{
+    BloatPolicyOptions, analyze_diff_with_store, analyze_snapshots_with_store,
+};
 use sace_engine::{LanguageAdapter, ObjectStore, apply_overlay_full};
 use sace_model::{Commit, PolicyEnforcement, Snapshot};
 use serde_json::{Value, json};
@@ -143,8 +145,12 @@ pub(crate) fn audit_bloat_tool(
     let mut options = BloatPolicyOptions::audit_default(&policy);
     apply_param_overrides(&mut options, params)?;
 
-    let report =
-        analyze_snapshots_with_store(Some(store), &before, &after, Some(adapter), &options);
+    let report = if tx_id.is_some() {
+        analyze_snapshots_with_store(Some(store), &before, &after, Some(adapter), &options)
+    } else {
+        analyze_diff_with_store(store, &before, &after, Some(adapter), &options)
+            .map_err(|e| e.to_string())?
+    };
     let mut out = to_json(report)?;
     if let Value::Object(obj) = &mut out {
         obj.insert("from".into(), json!(from_label));
@@ -173,8 +179,7 @@ pub(crate) fn commit_bloat_advisory(
         .and_then(|id| store.get_commit(id).ok());
     let (before, after) = crate::diff_refs::diff_snapshots(store, base.as_ref(), commit).ok()?;
     let options = BloatPolicyOptions::from_repo_policy(&policy);
-    let report =
-        analyze_snapshots_with_store(Some(store), &before, &after, Some(adapter), &options);
+    let report = analyze_diff_with_store(store, &before, &after, Some(adapter), &options).ok()?;
     if report.signals.is_empty() {
         return None;
     }
@@ -209,7 +214,8 @@ pub(crate) fn diff_bloat_advisory(
     path_prefix
         .trim_start_matches("./")
         .clone_into(&mut options.path_prefix);
-    let report = analyze_snapshots_with_store(Some(store), before, after, Some(adapter), &options);
+    let report = analyze_diff_with_store(store, before, after, Some(adapter), &options)
+        .map_err(|e| e.to_string())?;
     let value = serde_json::to_value(report).map_err(|e| e.to_string())?;
     Ok(Some(value))
 }

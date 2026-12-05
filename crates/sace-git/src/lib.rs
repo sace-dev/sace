@@ -390,9 +390,12 @@ pub fn export_surgical_scoped(
     let mut ledger = ExportLedger::load(ledger_path.as_deref(), &base.snapshot_id);
     // Phase 1 (pure / read-only): plan every write/delete/skip before touching disk.
     // On any splice miss or invalid path, return Err with zero files written or restored.
-    let ops = export_changed_containers(
-        adapter, base, target, base_dir, out_dir, candidates, &ledger,
-    )?;
+    let source = DiskExportSource {
+        base_dir,
+        out_dir,
+        ledger: &ledger,
+    };
+    let ops = export_changed_containers(adapter, base, target, candidates, &source)?;
     // Phase 2 (apply): restore previously exported paths, then apply every planned op.
     let result = ledger.restore(out_dir).and_then(|restored| {
         let report = apply_planned_export(base, target, out_dir, ops, &mut ledger)?;
@@ -555,36 +558,68 @@ pub fn verify_base_dir_git_sha(
     )))
 }
 
-/// Phase 1 of [`export_surgical_scoped`]: plan every write, delete, and skip without modifying
-/// any file on disk or mutating `ledger`. Fails closed on any splice miss over an existing file
-/// (#307), guaranteeing zero files are written on drift/conflict.
+trait ExportSource {
+    fn check_path(&self, path: &str) -> Result<(), GitBridgeError>;
+    fn read(&self, path: &str) -> Result<Option<String>, GitBridgeError>;
+    fn read_for_removal(&self, path: &str) -> Result<Option<String>, GitBridgeError> {
+        self.check_path(path)?;
+        self.read(path)
+    }
+    fn clean_matches(&self, path: &str, projected: &str) -> bool;
+    fn in_place(&self) -> bool;
+}
+
+struct DiskExportSource<'a> {
+    base_dir: &'a Path,
+    out_dir: &'a Path,
+    ledger: &'a ExportLedger,
+}
+
+impl ExportSource for DiskExportSource<'_> {
+    fn check_path(&self, path: &str) -> Result<(), GitBridgeError> {
+        checked_export_path(self.out_dir, path).map(|_| ())
+    }
+
+    fn read(&self, path: &str) -> Result<Option<String>, GitBridgeError> {
+        effective_base_file(self.base_dir, self.out_dir, path, self.ledger)
+    }
+
+    fn read_for_removal(&self, path: &str) -> Result<Option<String>, GitBridgeError> {
+        let out_path = checked_export_path(self.out_dir, path)?;
+        match self.read(path)? {
+            None if !self.in_place() && out_path.is_file() => {
+                Ok(Some(fs::read_to_string(out_path)?))
+            }
+            text => Ok(text),
+        }
+    }
+
+    fn clean_matches(&self, path: &str, projected: &str) -> bool {
+        git_clean_blob_matches_head(self.base_dir, path, projected)
+    }
+
+    fn in_place(&self) -> bool {
+        self.base_dir == self.out_dir
+    }
+}
+
+/// Plan surgical operations without modifying the source. Both disk and Git
+/// exports use the same projections, splice policies, and drift checks.
 fn export_changed_containers(
     adapter: &dyn LanguageAdapter,
     base: &Snapshot,
     target: &Snapshot,
-    base_dir: &Path,
-    out_dir: &Path,
     candidates: Option<&BTreeSet<ContainerId>>,
-    ledger: &ExportLedger,
+    source: &impl ExportSource,
 ) -> Result<Vec<PlannedExportOp>, GitBridgeError> {
     fn verify_safe_remove(
         adapter: &dyn LanguageAdapter,
         base_idx: &MemberIndex<'_>,
         cid: &ContainerId,
         old_path: &str,
-        base_dir: &Path,
-        out_dir: &Path,
-        ledger: &ExportLedger,
+        source: &impl ExportSource,
     ) -> Result<(), GitBridgeError> {
-        let out_path = checked_export_path(out_dir, old_path)?;
-        let disk_text = match effective_base_file(base_dir, out_dir, old_path, ledger)? {
-            Some(text) => Some(text),
-            None if out_dir != base_dir && out_path.is_file() => {
-                Some(fs::read_to_string(&out_path)?)
-            }
-            None => None,
-        };
-        let Some(disk_text) = disk_text else {
+        let Some(disk_text) = source.read_for_removal(old_path)? else {
             return Ok(());
         };
         let base_proj = base_idx
@@ -594,8 +629,8 @@ fn export_changed_containers(
             let stripped = strip_banner(base_projected);
             match_checkout_line_endings(stripped.clone(), &disk_text) == disk_text
                 || match_checkout_line_endings(base_projected.clone(), &disk_text) == disk_text
-                || git_clean_blob_matches_head(base_dir, old_path, &stripped)
-                || git_clean_blob_matches_head(base_dir, old_path, base_projected)
+                || source.clean_matches(old_path, &stripped)
+                || source.clean_matches(old_path, base_projected)
         });
         if !matches_base {
             return Err(GitBridgeError::Invalid(format!(
@@ -627,15 +662,7 @@ fn export_changed_containers(
             if let Some(bc) = base_ctr
                 && !target_paths.contains(bc.path_meta.as_str())
             {
-                verify_safe_remove(
-                    adapter,
-                    &base_idx,
-                    &cid,
-                    &bc.path_meta,
-                    base_dir,
-                    out_dir,
-                    ledger,
-                )?;
+                verify_safe_remove(adapter, &base_idx, &cid, &bc.path_meta, source)?;
                 ops.push(PlannedExportOp::Remove(bc.path_meta.clone()));
             }
             continue;
@@ -645,27 +672,19 @@ fn export_changed_containers(
             && bc.path_meta != path
             && !target_paths.contains(bc.path_meta.as_str())
         {
-            verify_safe_remove(
-                adapter,
-                &base_idx,
-                &cid,
-                &bc.path_meta,
-                base_dir,
-                out_dir,
-                ledger,
-            )?;
+            verify_safe_remove(adapter, &base_idx, &cid, &bc.path_meta, source)?;
             ops.push(PlannedExportOp::Remove(bc.path_meta.clone()));
         }
 
         let same_base_path = base_ctr.is_some_and(|bc| bc.path_meta == path);
         let effective_base = if same_base_path {
-            effective_base_file(base_dir, out_dir, &path, ledger)?
+            source.read(&path)?
         } else {
             None
         };
 
         if let Some(base_text) = effective_base {
-            let _ = checked_export_path(out_dir, &path)?;
+            source.check_path(&path)?;
             let base_proj = base_idx
                 .project(adapter, &cid)
                 .map_err(GitBridgeError::Adapter)?;
@@ -681,7 +700,7 @@ fn export_changed_containers(
                 && let Some(text) = target_proj.files.get(&path)
             {
                 let text = match_checkout_line_endings(text.clone(), &base_text);
-                if text == base_text && out_dir == base_dir {
+                if text == base_text && source.in_place() {
                     ops.push(PlannedExportOp::SkipIdentical(path));
                 } else {
                     ops.push(PlannedExportOp::Write {
@@ -699,7 +718,7 @@ fn export_changed_containers(
                 .and_then(|(before, after)| splice_projection(&base_text, &before, &after));
             match spliced {
                 Some(text) => {
-                    if text == base_text && out_dir == base_dir {
+                    if text == base_text && source.in_place() {
                         ops.push(PlannedExportOp::SkipIdentical(path));
                     } else {
                         ops.push(PlannedExportOp::Write {
@@ -717,11 +736,11 @@ fn export_changed_containers(
                     if let Some(base_projected) = base_proj.files.get(&path)
                         && target_proj.files.len() == 1
                         && let Some(target_text) = target_proj.files.get(&path)
-                        && git_clean_blob_matches_head(base_dir, &path, base_projected)
+                        && source.clean_matches(&path, base_projected)
                     {
                         let text =
                             match_checkout_line_endings(strip_banner(target_text), &base_text);
-                        if text == base_text && out_dir == base_dir {
+                        if text == base_text && source.in_place() {
                             ops.push(PlannedExportOp::SkipIdentical(path));
                         } else {
                             ops.push(PlannedExportOp::Write {
@@ -749,18 +768,18 @@ fn export_changed_containers(
         // Full projection is only valid for brand-new files not present in `base` (or when
         // exporting into a base_dir that does not hold the file).
         for (rel, text) in full_projection_files(adapter, &target_idx, &cid)? {
-            let _ = checked_export_path(out_dir, &rel)?;
-            let existing = effective_base_file(base_dir, out_dir, &rel, ledger)?;
+            source.check_path(&rel)?;
+            let existing = source.read(&rel)?;
             let text = if let Some(base_text) = existing.as_deref() {
                 match_checkout_line_endings(text, base_text)
             } else {
                 text
             };
-            if existing.as_deref() == Some(text.as_str()) && out_dir == base_dir {
+            if existing.as_deref() == Some(text.as_str()) && source.in_place() {
                 ops.push(PlannedExportOp::SkipIdentical(rel));
                 continue;
             }
-            if existing.is_some() && out_dir == base_dir {
+            if existing.is_some() && source.in_place() {
                 return Err(GitBridgeError::Invalid(format!(
                     "refusing surgical export overwrite of unexpected existing file `{rel}` not \
                      present in base snapshot `{}`. Zero files were written. Sync & symbol-merge \
@@ -1140,7 +1159,7 @@ fn ensure_plan_valid(plan: &SlicePlan) -> Result<(), GitBridgeError> {
 
 /// Materialize a slice plan as a stack of real Git branches `<prefix>/<n>`: branch 1 starts at
 /// `base_rev` (whose tree must correspond to `base`), branch n starts at branch n-1. Each branch
-/// gets one commit produced by [`export_surgical`] in a temporary worktree, so the caller's
+/// gets one surgical commit through a private Git index, so the caller's
 /// working tree is never touched. Existing branches are never overwritten.
 pub fn materialize_slices_git(
     adapter: &dyn LanguageAdapter,
@@ -1152,45 +1171,17 @@ pub fn materialize_slices_git(
     message_prefix: &str,
 ) -> Result<Vec<MaterializedSlice>, GitBridgeError> {
     ensure_plan_valid(plan)?;
-    let mut start = rev_parse_str(repo, base_rev)?;
+    let timing = plumbing::phase_start();
+    let start = rev_parse_str(repo, base_rev)?;
     let prefix = pr::git_line(repo, &["rev-parse", "--show-prefix"])?;
-    let prefix = prefix.as_str();
-    let ident = identity_args(repo);
-    let ident_refs: Vec<&str> = ident.iter().map(String::as_str).collect();
-    // Check out and stage like the registered checkout the base snapshot was imported from.
-    let conversion = pr::line_ending_config(repo);
-    let mut add: Vec<&str> = conversion
-        .iter()
-        .flat_map(|setting| ["-c", setting.as_str()])
-        .collect();
-    add.extend(["-c", "core.safecrlf=false", "add", "-A", "--", "."]);
+    let mut git = plumbing::SliceIndex::new(repo, &prefix, &start)?;
     let n = plan.slices.len();
-    let mut prev_snap = base.clone();
+    let mut prev_snap = base;
     let mut out = Vec::new();
     for s in &plan.slices {
         let branch = format!("{branch_prefix}/{}", s.index + 1);
-        if git_ok(
-            repo,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{branch}"),
-            ],
-        ) {
-            return Err(GitBridgeError::Invalid(format!(
-                "branch `{branch}` already exists"
-            )));
-        }
-        let wt = TempWorktree::add(repo, "slice", &["-b", &branch, &start], &conversion)?;
-        let work_root = sace_host::canonical_plain(&wt.dir.join(prefix))?;
-        if !work_root.starts_with(sace_host::canonical_plain(&wt.dir)?) {
-            return Err(GitBridgeError::Invalid(
-                "registered directory escapes the slice checkout".into(),
-            ));
-        }
-        let rep = export_surgical(adapter, &prev_snap, &s.snapshot, &work_root, &work_root)?;
-        git(&work_root, &add)?;
+        let branch = GitRefName::new(&branch)?;
+        let rep = git.stage(adapter, prev_snap, s, false)?;
         let mut names = s.symbol_names.clone();
         names.sort();
         let msg = format!(
@@ -1201,23 +1192,19 @@ pub fn materialize_slices_git(
             s.snapshot.snapshot_id,
             s.paths.join(", ")
         );
-        let mut args = ident_refs.clone();
-        args.extend_from_slice(&["commit", "--allow-empty", "-q", "-m", &msg]);
-        git(&wt.dir, &args)?;
-        let sha = git(&wt.dir, &["rev-parse", "HEAD"])?.trim().to_string();
-        drop(wt);
+        let sha = git.commit(branch.as_str(), &msg)?;
         out.push(MaterializedSlice {
             index: s.index,
-            location: branch,
-            git_sha: Some(sha.clone()),
+            location: branch.as_str().to_owned(),
+            git_sha: Some(sha),
             files_written: rep.files_written,
             files_deleted: rep.files_deleted,
             spliced: rep.spliced,
             full_projection: rep.full_projection,
         });
-        start = sha;
-        prev_snap = s.snapshot.clone();
+        prev_snap = &s.snapshot;
     }
+    plumbing::phase("git", timing);
     Ok(out)
 }
 
@@ -1623,6 +1610,32 @@ pub fn sync_from_git_with_options(
     parent_ref: Option<&str>,
     options: SyncOptions,
 ) -> Result<SyncReport, GitBridgeError> {
+    sync_git_sources(
+        store,
+        adapter,
+        (repo, None),
+        from,
+        to,
+        target_ref,
+        parent_ref,
+        options,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal variant of sync_from_git_with_options"
+)]
+fn sync_git_sources(
+    store: &mut dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    (repo, index): (&Path, Option<&plumbing::SliceIndex>),
+    from: &str,
+    to: Option<&str>,
+    target_ref: &str,
+    parent_ref: Option<&str>,
+    options: SyncOptions,
+) -> Result<SyncReport, GitBridgeError> {
     let repo = sace_host::canonical_plain(repo)?;
     // #234: both revisions are validated before they reach `git` (never an option like `--all`).
     let from = GitRev::new(from)?;
@@ -1642,6 +1655,7 @@ pub fn sync_from_git_with_options(
     let mut worktree_guard: Option<TempWorktree> = None;
     let import_root: PathBuf = match &to_sha {
         None => repo.clone(),
+        Some(_) if index.is_some() => repo.clone(),
         Some(sha) => {
             let head = rev_parse_str(&repo, "HEAD").ok();
             let clean = git_ok(&repo, &["diff", "--quiet", "HEAD", "--", "."]);
@@ -1693,6 +1707,8 @@ pub fn sync_from_git_with_options(
     reimport.sort();
     let mut partial = if reimport.is_empty() {
         Snapshot::default()
+    } else if let Some(index) = index {
+        index.import_files(adapter, &reimport)?
     } else {
         adapter
             .import_files(&import_root.to_string_lossy(), &reimport)
@@ -1851,6 +1867,35 @@ pub fn clean_head_sha(dir: &Path) -> Option<String> {
     )
     .ok()?;
     (dirty.trim().is_empty() && !sha.is_empty()).then_some(sha)
+}
+
+/// Fail-closed checkout equivalence proof for delta validation (#334): returns `true` only when
+/// the entire Git working tree at `dir` is clean (no tracked, staged, or untracked changes), its
+/// `HEAD` equals `expected_sha` (if given), and `store` records `commit_id` as the SACE commit
+/// imported/synced for that exact Git SHA.
+pub fn checkout_matches_commit(
+    dir: &Path,
+    store: &dyn ObjectStore,
+    commit_id: &str,
+    expected_sha: Option<&str>,
+) -> bool {
+    let Ok(sha) = rev_parse_str(dir, "HEAD") else {
+        return false;
+    };
+    if sha.is_empty() || expected_sha.is_some_and(|want| want != sha) {
+        return false;
+    }
+    let Ok(dirty) = git(dir, &["status", "--porcelain", "--untracked-files=normal"]) else {
+        return false;
+    };
+    if !dirty.trim().is_empty() {
+        return false;
+    }
+    store
+        .resolve_git_sha(&sha)
+        .ok()
+        .flatten()
+        .is_some_and(|recorded| recorded == commit_id)
 }
 
 /// Parameters of [`pull_from_git`]; [`Default`] is `origin/main` -> `origin-main` -> `main`.
@@ -2259,7 +2304,7 @@ pub fn worktree_file_list(root: &Path) -> Result<Option<Vec<String>>, GitBridgeE
 }
 
 /// Reject traversal, Git metadata and symlinks before touching a checkout path.
-fn checked_export_path(root: &Path, relative: &str) -> Result<PathBuf, GitBridgeError> {
+fn validate_export_path(relative: &str) -> Result<(), GitBridgeError> {
     sace_engine::validate_container_path(relative)
         .map_err(|error| GitBridgeError::Invalid(error.to_string()))?;
     if relative.contains(['\\', ':']) {
@@ -2267,13 +2312,20 @@ fn checked_export_path(root: &Path, relative: &str) -> Result<PathBuf, GitBridge
             "invalid export path: {relative}"
         )));
     }
-    let mut path = root.to_path_buf();
     for part in relative.split('/') {
         if part.eq_ignore_ascii_case(".git") {
             return Err(GitBridgeError::Invalid(format!(
                 "Git metadata cannot be exported: {relative}"
             )));
         }
+    }
+    Ok(())
+}
+
+fn checked_export_path(root: &Path, relative: &str) -> Result<PathBuf, GitBridgeError> {
+    validate_export_path(relative)?;
+    let mut path = root.to_path_buf();
+    for part in relative.split('/') {
         path.push(part);
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -2294,6 +2346,8 @@ fn git_command(dir: &Path) -> Command {
     command.args(["-c", "core.longpaths=true"]);
     command
 }
+
+mod plumbing;
 
 pub mod forge;
 

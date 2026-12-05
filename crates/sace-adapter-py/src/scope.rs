@@ -137,6 +137,7 @@ pub(crate) struct Access<'a> {
     pub(crate) attributes: Vec<&'a str>,
     pub(crate) kind: EdgeKind,
     pub(crate) receiver: bool,
+    pub(crate) super_receiver: bool,
     pub(crate) import: Option<LocalImport<'a>>,
     pub(crate) captures_replacement: bool,
 }
@@ -197,6 +198,32 @@ impl<'a> Uses<'a> {
             attributes.push(attribute.attr.as_str());
             root = &attribute.value;
         }
+        if let Expr::Call(call) = root
+            && !attributes.is_empty()
+            && self.scopes.len() == 2
+            && self
+                .scopes
+                .last()
+                .is_some_and(|scope| scope.receiver.is_some())
+            && call.arguments.args.is_empty()
+            && call.arguments.keywords.is_empty()
+            && let Expr::Name(name) = call.func.as_ref()
+            && name.id.as_str() == "super"
+            && self.binding("super").is_none()
+        {
+            attributes.reverse();
+            self.accesses.push(Access {
+                name: "super",
+                name_range: name.range(),
+                attributes,
+                kind: self.usage.clone(),
+                receiver: false,
+                super_receiver: true,
+                import: None,
+                captures_replacement: false,
+            });
+            return true;
+        }
         let Expr::Name(name) = root else { return false };
         let name_text = name.id.as_str();
         let renaming_global = self.replacement.is_some()
@@ -221,6 +248,7 @@ impl<'a> Uses<'a> {
                 attributes,
                 kind: self.usage.clone(),
                 receiver,
+                super_receiver: false,
                 import,
                 captures_replacement: self
                     .replacement

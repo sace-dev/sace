@@ -22,6 +22,7 @@ use sace_model::{
     Container, ContainerId, Contract, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer,
     RuntimeEdge, Snapshot, SymbolId, SymbolVersion,
 };
+use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -215,7 +216,7 @@ fn init_store(
 
 fn call_tool(
     server: &mut McpServer,
-    store: &mut MemoryStore,
+    store: &mut dyn ObjectStore,
     session: &str,
     tool: &str,
     params: Value,
@@ -252,16 +253,20 @@ orphan_symbols = false
         "sym_scratch_dir",
         "ctr_host",
         "generic",
-        "struct",
+        "fn",
         "sace_host::ScratchDir",
         "public",
-        "struct ScratchDir {}",
+        "fn ScratchDir() { return resolve_temp_path(config, prefix); }",
         &[],
     );
     let util_c = make_container("ctr_util", "generic", "crates/app/src/util", &[]);
 
-    let (mut store, root_commit, mut server) =
-        init_store(vec![cfg_c, host_c, util_c], vec![cfg_s, host_s]);
+    let (memory, root, mut server) = init_store(vec![cfg_c, host_c, util_c], vec![cfg_s, host_s]);
+    let snapshot = memory
+        .get_snapshot(&memory.get_commit(&root).unwrap().snapshot_id)
+        .unwrap();
+    let mut store = SqliteStore::open_in_memory(0).unwrap();
+    let root_commit = store.ensure_root(snapshot, "main").unwrap();
 
     let (ok, begin) = call_tool(
         &mut server,
@@ -284,7 +289,7 @@ orphan_symbols = false
             "display_name": "scratch_dir",
             "kind": "fn",
             "visibility": "private",
-            "body": "fn scratch_dir() {}"
+            "body": "fn scratch_dir() { return resolve_temp_path(config, prefix); }"
         }),
     );
     assert!(ok, "{created1}");
@@ -300,7 +305,7 @@ orphan_symbols = false
             "display_name": "make_scratch_dir",
             "kind": "fn",
             "visibility": "private",
-            "body": "fn make_scratch_dir() {}"
+            "body": "fn make_scratch_dir() { return resolve_temp_path(config, prefix); }"
         }),
     );
     assert!(ok, "{created2}");
@@ -333,8 +338,14 @@ orphan_symbols = false
     assert!(ok, "{committed}");
     assert_eq!(committed["bloat_signals"]["counts"]["duplicate_helpers"], 2);
     let head_commit = committed["commit_id"].as_str().unwrap().to_owned();
+    let head_snapshot = store.get_commit(&head_commit).unwrap().snapshot_id;
+    let base_snapshot = store.get_commit(&root_commit).unwrap().snapshot_id;
+    let changed = store
+        .changed_containers_between(&base_snapshot, &head_snapshot)
+        .unwrap();
+    assert_eq!(changed, Some(BTreeSet::from(["ctr_util".into()])));
 
-    // `diff_refs(seam_signals: true)` automatically attaches `bloat_signals` when `[policy]` opts in.
+    // The configured policy and matching helper both live outside the changed container.
     let (ok, diff) = call_tool(
         &mut server,
         &mut store,
@@ -343,7 +354,8 @@ orphan_symbols = false
         json!({
             "from": root_commit,
             "to": head_commit,
-            "seam_signals": true
+            "seam_signals": true,
+            "bloat_signals": true
         }),
     );
     assert!(ok, "{diff}");
@@ -711,10 +723,10 @@ orphan_symbols = false
         "sym_scratch_struct",
         "ctr_host",
         "generic",
-        "struct",
+        "fn",
         "ScratchDir",
         "public",
-        "struct ScratchDir {}",
+        "fn ScratchDir() { return resolve_temp_path(config, prefix); }",
         &[],
     );
     let shared_c = make_container(
@@ -808,7 +820,7 @@ orphan_symbols = false
                 "display_name": "scratch_dir",
                 "kind": "fn",
                 "visibility": "private",
-                "body": "fn scratch_dir() {}"
+                "body": "fn scratch_dir() { return resolve_temp_path(config, prefix); }"
             })
         )
         .0
@@ -860,10 +872,10 @@ fn opt_in_default_emits_no_unsolicited_bloat_signals_without_policy() {
         "sym_scratch_struct",
         "ctr_host",
         "generic",
-        "struct",
+        "fn",
         "ScratchDir",
         "public",
-        "struct ScratchDir {}",
+        "fn ScratchDir() { return resolve_temp_path(config, prefix); }",
         &[],
     );
     let util_c = make_container("ctr_util", "generic", "src/util", &[]);
@@ -891,7 +903,7 @@ fn opt_in_default_emits_no_unsolicited_bloat_signals_without_policy() {
                 "display_name": "scratch_dir",
                 "kind": "fn",
                 "visibility": "private",
-                "body": "fn scratch_dir() {}"
+                "body": "fn scratch_dir() { return resolve_temp_path(config, prefix); }"
             })
         )
         .0

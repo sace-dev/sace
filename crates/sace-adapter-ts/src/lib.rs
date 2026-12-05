@@ -263,12 +263,21 @@ impl LanguageAdapter for TsAdapter {
         snapshot: &Snapshot,
         to_check: &BTreeSet<SymbolId>,
     ) -> Result<(), Vec<Diagnostic>> {
+        self.validate_scoped_with_hints(snapshot, to_check, sace_engine::ValidationHints::default())
+    }
+
+    fn validate_scoped_with_hints(
+        &self,
+        snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+        hints: sace_engine::ValidationHints,
+    ) -> Result<(), Vec<Diagnostic>> {
         let workspace = validate::ValidationWorkspace {
             repo_root: self.repo_root(),
             project: self.layout_project(),
             checker: self.checker,
         };
-        validate::validate(self, &self.lsp, &workspace, snapshot, to_check)
+        validate::validate(self, &self.lsp, &workspace, snapshot, to_check, &hints)
     }
 
     fn rename_symbol_body(

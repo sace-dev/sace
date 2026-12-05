@@ -361,6 +361,42 @@ impl<'a> Index<'a> {
         }
     }
 
+    fn single_base(&self, class: &SymbolVersion) -> Option<&'a SymbolVersion> {
+        let (_, parsed, offset) = parse_body(&class.body)?;
+        let [Stmt::ClassDef(class_def)] = declarations(parsed.syntax(), offset) else {
+            return None;
+        };
+        let [base] = class_def.arguments.as_ref()?.args.as_ref() else {
+            return None;
+        };
+        let mut base = base;
+        let mut attributes = Vec::new();
+        while let Expr::Attribute(attribute) = base {
+            attributes.push(attribute.attr.as_str());
+            base = &attribute.value;
+        }
+        let Expr::Name(name) = base else {
+            return None;
+        };
+        attributes.reverse();
+        let scope = self.scopes.get(class.container_id.as_str())?;
+        let (binding, _) = scope.bindings.get(name.id.as_str())?;
+        let (symbol, exact) = self.resolve(binding, &attributes)?;
+        (exact && symbol.kind == "class").then_some(symbol)
+    }
+
+    fn super_method(&self, owner: &SymbolVersion, name: &str) -> Option<&'a SymbolVersion> {
+        let mut class = self.snapshot.symbols.get(owner.parent_id.as_ref()?)?;
+        let mut seen = BTreeSet::new();
+        while seen.insert(class.symbol_id.as_str()) {
+            class = self.single_base(class)?;
+            if let Some(method) = self.methods.get(&(class.symbol_id.as_str(), name)) {
+                return Some(method);
+            }
+        }
+        None
+    }
+
     pub(crate) fn refs(&self, symbol: &SymbolVersion, body: &[Stmt]) -> BTreeSet<DependencyEdge> {
         let mut refs = BTreeSet::new();
         let Some(scope) = self.scopes.get(symbol.container_id.as_str()) else {
@@ -377,7 +413,17 @@ impl<'a> Index<'a> {
         }
         let uses = Uses::of(body, symbol.parent_id.is_some());
         for access in uses.accesses {
-            let target = if access.receiver {
+            let target = if access.super_receiver {
+                if scope.bindings.contains_key("super") {
+                    None
+                } else {
+                    access
+                        .attributes
+                        .first()
+                        .and_then(|name| self.super_method(symbol, name))
+                        .map(|method| (method, access.attributes.len() == 1))
+                }
+            } else if access.receiver {
                 symbol
                     .parent_id
                     .as_deref()

@@ -2830,6 +2830,7 @@ impl CommitEngine {
                 ValidationHints {
                     direct_packages_only,
                     advisory,
+                    ..ValidationHints::default()
                 },
             )
             .map_err(CommitError::ValidationFailed)?;

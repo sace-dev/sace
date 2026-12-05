@@ -1059,3 +1059,48 @@ fn header_groups_follow_pep8_and_stdlib_lookup_is_exact() {
     );
     assert_eq!(header.slot(Group::Other), header.text.len());
 }
+
+#[test]
+fn links_class_receivers_and_super_method_calls() {
+    let snapshot = fixture(&[
+        ("base.py", "class Base:\n    def run(self): pass\n"),
+        (
+            "main.py",
+            concat!(
+                "from base import Base as Parent\n",
+                "class Child(Parent):\n",
+                "    def start(self): self.helper()\n",
+                "    def helper(self): super().run()\n",
+                "    @classmethod\n",
+                "    def create(cls): cls.build()\n",
+                "    @staticmethod\n",
+                "    def build(): pass\n",
+                "    @staticmethod\n",
+                "    def factory(): Child.build()\n",
+                "    def shadowed(self, super): super().run()\n",
+            ),
+        ),
+    ]);
+    for (caller, path, target) in [
+        ("start", "main.py", "helper"),
+        ("create", "main.py", "build"),
+        ("factory", "main.py", "build"),
+        ("helper", "base.py", "run"),
+    ] {
+        assert!(
+            symbol(&snapshot, "main.py", caller)
+                .refs
+                .contains(&DependencyEdge {
+                    to: symbol(&snapshot, path, target).symbol_id.clone(),
+                    kind: EdgeKind::Calls,
+                }),
+            "{caller} -> {target}"
+        );
+    }
+    assert!(
+        !symbol(&snapshot, "main.py", "shadowed")
+            .refs
+            .iter()
+            .any(|edge| { edge.to == symbol(&snapshot, "base.py", "run").symbol_id })
+    );
+}

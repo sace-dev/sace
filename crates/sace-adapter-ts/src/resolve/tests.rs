@@ -338,3 +338,127 @@ fn native_projection_and_symbol_edits_use_the_same_edges() -> Result<(), String>
     assert!(refs.is_empty());
     Ok(())
 }
+
+#[test]
+fn links_command_style_class_method_calls() -> Result<(), String> {
+    let reader = r"
+export class OrdersDatabaseReader {
+    protected conditionsFor() { this.#normalize(); }
+    #normalize() {}
+    getOrder() { this.conditionsFor(); }
+    getOrders() { this['conditionsFor'](); }
+    callback() { return this.conditionsFor; }
+    static fromConfig() { return new OrdersDatabaseReader(); }
+    actuallyDeadMethod() {}
+}
+export function localStatic() { return OrdersDatabaseReader.fromConfig(); }
+export class LocalDerived extends OrdersDatabaseReader {
+    localDerived() { return super.conditionsFor(); }
+    static localStaticDerived() { return super.fromConfig(); }
+}
+
+";
+    let service = r"
+import { OrdersDatabaseReader as Reader } from './reader';
+import * as readers from './reader';
+export class OrdersService {
+    private fallback!: Readonly<Reader> | undefined;
+    constructor(private readonly reader: Reader) {}
+    load() { this.reader.getOrder(); }
+    loadFallback() { this.fallback?.getOrders(); }
+    fromConfig() { readers.OrdersDatabaseReader.fromConfig(); }
+}
+export class DerivedReader extends Reader {
+    derived() { super.conditionsFor(); return super.conditionsFor; }
+}
+export function typed(repo: Reader | null) { repo?.getOrder(); }
+export function annotated() { const r: Reader = new Reader(); r.getOrder(); }
+export function constructed() { const r = new Reader(); r.getOrder(); }
+export function unknown() {
+    const r = { actuallyDeadMethod() {} };
+    r.actuallyDeadMethod();
+    const fake: any = r;
+    fake.actuallyDeadMethod();
+    let reassigned = new Reader();
+    reassigned = fake;
+    reassigned.actuallyDeadMethod();
+    function shadows(r: any) { r.actuallyDeadMethod(); }
+    shadows(r);
+}
+";
+    let mut snapshot = Snapshot::default();
+    for (path, source) in [("reader.ts", reader), ("service.ts", service)] {
+        let source_type = oxc_span::SourceType::ts();
+        let (container, symbols) = crate::project::build_file(path, source, source_type);
+        snapshot
+            .containers
+            .insert(container.container_id.clone(), container);
+        snapshot
+            .symbols
+            .extend(symbols.into_iter().map(|s| (s.symbol_id.clone(), s)));
+    }
+    link_snapshot(&mut snapshot, None, None, &crate::project::project)?;
+
+    let incoming = |name: &str, kind: Option<EdgeKind>| -> Result<Vec<&str>, String> {
+        let target = snapshot
+            .live_symbols()
+            .find(|(_, s)| s.display_name == name)
+            .ok_or_else(|| format!("Missing symbol {name}"))?
+            .0;
+        let mut callers: Vec<_> = snapshot
+            .live_symbols()
+            .filter(|(_, s)| {
+                s.refs.iter().any(|edge| {
+                    &edge.to == target && kind.as_ref().is_none_or(|kind| &edge.kind == kind)
+                })
+            })
+            .map(|(_, s)| s.display_name.as_str())
+            .collect();
+        callers.sort_unstable();
+        Ok(callers)
+    };
+    for (name, callers) in [
+        (
+            "conditionsFor",
+            vec![
+                "DerivedReader.derived",
+                "LocalDerived.localDerived",
+                "OrdersDatabaseReader.getOrder",
+                "OrdersDatabaseReader.getOrders",
+            ],
+        ),
+        ("#normalize", vec!["OrdersDatabaseReader.conditionsFor"]),
+        (
+            "getOrder",
+            vec!["OrdersService.load", "annotated", "constructed", "typed"],
+        ),
+        ("getOrders", vec!["OrdersService.loadFallback"]),
+        (
+            "fromConfig",
+            vec![
+                "LocalDerived.localStaticDerived",
+                "OrdersService.fromConfig",
+                "localStatic",
+            ],
+        ),
+    ] {
+        assert_eq!(
+            incoming(
+                &format!("OrdersDatabaseReader.{name}"),
+                Some(EdgeKind::Calls)
+            )?,
+            callers,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        incoming(
+            "OrdersDatabaseReader.conditionsFor",
+            Some(EdgeKind::References)
+        )?,
+        ["DerivedReader.derived", "OrdersDatabaseReader.callback"]
+    );
+    assert!(incoming("OrdersDatabaseReader.actuallyDeadMethod", None)?.is_empty());
+    assert!(incoming("OrdersDatabaseReader", Some(EdgeKind::References))?.contains(&"localStatic"));
+    Ok(())
+}

@@ -29,6 +29,12 @@ pub fn discover_pr_template(repo_root: &Path) -> Option<String> {
         .find_map(|relative| read_template(&root, relative))
 }
 
+pub(crate) fn discover_git_pr_template(index: &crate::plumbing::SliceIndex) -> Option<String> {
+    TEMPLATE_PATHS
+        .iter()
+        .find_map(|path| index.read_template(path, MAX_TEMPLATE_BYTES))
+}
+
 fn read_template(root: &Path, relative: &str) -> Option<String> {
     let path = sace_host::canonical_plain(&root.join(relative)).ok()?;
     if !path.starts_with(root) {

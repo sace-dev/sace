@@ -23,3 +23,24 @@ match = ["adapters/py/**"]
 command = ["npm", "test"]
 cwd = "adapters/quint"
 match = ["adapters/quint/**", "models/**/*.qnt"]
+
+[policy]
+protected_paths = [".github/workflows/**", "deny.toml", "sace.toml"]
+deny_delete_symbol_kinds = ["test"]
+deny_test_weakening = true
+enforcement = "warn"
+duplicate_helpers = true
+orphan_symbols = true
+max_container_lines = 2500
+max_symbol_lines = 200
+
+[[policy.forbid_import]]
+id = "engine-storage-boundary"
+from = ["crates/sace-engine/**", "crates/sace-model/**"]
+to = ["rusqlite", "zstd"]
+
+[[policy.forbid_pattern]]
+id = "production-no-panic-macros"
+paths = ["crates/*/src/**"]
+exclude = ["**/tests/**", "**/tests.rs", "**/*_tests.rs"]
+patterns = ["todo!()", "unimplemented!()"]

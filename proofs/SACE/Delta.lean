@@ -141,4 +141,35 @@ theorem delta_commit_storage_o_k (existingRows : Nat) (p : DeltaPatch) :
     totalDeltaRows existingRows p = existingRows + p.length :=
   rfl
 
+
+/-- A materialized symbol retains its row and version when tombstoned. -/
+structure CachedSymbol (Version : Type) where
+  version : Version
+  alive : Bool
+
+structure CachedSnapshot (Id Version Container : Type) where
+  symbols : Id → Option (CachedSymbol Version)
+  containers : Id → Option Container
+
+structure SnapshotPatch (Id Version Container : Type) where
+  symbols : Id → Option (CachedSymbol Version)
+  /-- Outer none means unchanged. Inner none is CTR_TOMBSTONE. -/
+  containers : Id → Option (Option Container)
+
+def applySnapshotPatch {Key Version Container : Type}
+    (snapshot : CachedSnapshot Key Version Container)
+    (patch : SnapshotPatch Key Version Container) : CachedSnapshot Key Version Container :=
+  { symbols := fun id => (patch.symbols id).orElse (fun _ => snapshot.symbols id)
+    containers := fun id => (patch.containers id).getD (snapshot.containers id) }
+
+/-- Every prefix/suffix split is valid, including a cached ancestor containing
+    symbol tombstones or container deletions. Replay runs oldest to newest. -/
+theorem cached_ancestor_delta_exact {Key Version Container : Type}
+    (base cached : CachedSnapshot Key Version Container)
+    (beforeCache afterCache : List (SnapshotPatch Key Version Container))
+    (exactCache : cached = beforeCache.foldl applySnapshotPatch base) :
+    afterCache.foldl applySnapshotPatch cached =
+      (beforeCache ++ afterCache).foldl applySnapshotPatch base := by
+  rw [exactCache, List.foldl_append]
+
 end SACE.Delta

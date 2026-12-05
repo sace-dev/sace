@@ -625,10 +625,10 @@ pub fn count_markers(body: &str, markers: &[&str]) -> usize {
         .sum()
 }
 
-/// Trusted hints computed by `CommitEngine` Phase 1 for [`LanguageAdapter::validate_scoped_with_hints`].
+/// Trusted caller hints for [`LanguageAdapter::validate_scoped_with_hints`].
 ///
 /// Defaults to the strictest, fail-closed setting (`direct_packages_only: false`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ValidationHints {
     /// True ONLY when engine Phase 1 verified that every written symbol existed alive at the
     /// check base with an identical public face/contract, no container or order operations
@@ -644,6 +644,14 @@ pub struct ValidationHints {
     /// keystroke. Never set for `commit` or `preview_tx` (#296): `would_commit` must predict
     /// the commit, so it runs the commit's full check.
     pub advisory: bool,
+    /// The caller verified the base snapshot matches the clean checkout used by the
+    /// adapter, and the checkout stays stable throughout validation.
+    pub base_matches_checkout: bool,
+    /// With `base_matches_checkout`, every container outside this set is unchanged
+    /// relative to the checkout, including its projected bytes and path. Include
+    /// deleted containers. If an old path cannot be represented by the overlay,
+    /// leave this unset. `None` requires the full overlay.
+    pub changed_containers: Option<BTreeSet<ContainerId>>,
 }
 
 impl ValidationHints {
@@ -651,6 +659,8 @@ impl ValidationHints {
     pub const ADVISORY: Self = Self {
         direct_packages_only: false,
         advisory: true,
+        base_matches_checkout: false,
+        changed_containers: None,
     };
 }
 
@@ -1130,11 +1140,12 @@ pub(crate) mod test_support {
             let hints = super::ValidationHints {
                 direct_packages_only,
                 advisory: direct_packages_only,
+                ..super::ValidationHints::default()
             };
             // `validate_scoped_with_hints` is forwarded to the VocabAdapter (which admits), not
             // routed through the trait default into the override.
             assert_eq!(
-                inner.validate_scoped_with_hints(&snapshot, &check, hints),
+                inner.validate_scoped_with_hints(&snapshot, &check, hints.clone()),
                 Ok(())
             );
             assert_eq!(

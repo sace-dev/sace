@@ -2,24 +2,25 @@ use crate::forge::{
     CliForge, CommandRunner, ForgeError, ForgeKind, ForgePort, ForgeRepo, OpenPrRequest,
     parse_forge_remote,
 };
+use crate::plumbing::{SliceIndex, phase, phase_start};
 use crate::pr_template::{
-    PrBodyOptions, StackEntry, StackNav, discover_pr_template, render_pr_body, render_slice_title,
-    render_stack_nav, upsert_stack_nav,
+    PrBodyOptions, StackEntry, StackNav, discover_git_pr_template, render_pr_body,
+    render_slice_title, render_stack_nav, upsert_stack_nav,
 };
 use crate::{
-    GitBridgeError, SyncOptions, ensure_plan_valid, export_receipts, export_surgical, git, git_ok,
-    identity_args, rev_parse_commit, rev_parse_str, scratch_dir, sync_from_git_with_options,
+    GitBridgeError, SyncOptions, ensure_plan_valid, export_receipts, git, git_ok, rev_parse_commit,
+    rev_parse_str, sync_from_git_with_options, sync_git_sources,
 };
 use sace_engine::merge::{MergeEngine, MergeOutcome};
 use sace_engine::slice::{
-    PrSelection, SlicePlan, changed_symbols, plan_single_pr, plan_slices, pr_commit_edits,
-    pr_commits, select_pr_snapshot,
+    PrSelection, SlicePlan, changed_symbols, plan_single_pr_with_hints, plan_slices_with_hints,
+    pr_commit_edits, pr_commits, select_pr_snapshot,
 };
-use sace_engine::{LanguageAdapter, ObjectStore};
+use sace_engine::{LanguageAdapter, ObjectStore, ValidationHints};
 use sace_model::{Snapshot, SymbolId};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 /// Options for an isolated Git export against the freshly fetched base branch.
@@ -134,13 +135,7 @@ pub struct ExportedPr {
     pub instructions: Option<String>,
 }
 
-struct PrWorkspace(PathBuf);
-
-impl Drop for PrWorkspace {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+type PrWorkspace = sace_host::ScratchDir;
 
 /// Run a non-interactive Git command with a deadline and a credential-safe diagnostic.
 fn remote_git(dir: &Path, args: &[&str], operation: &str) -> Result<String, GitBridgeError> {
@@ -193,7 +188,10 @@ pub(crate) fn scrub_git_error(stderr: &[u8]) -> String {
 
 /// Run a network Git or forge process with a wall-clock deadline. Capture to files so a
 /// descendant holding a pipe open cannot keep the caller blocked after a timeout.
-fn run_bridge_command(command: Command, operation: &str) -> Result<String, GitBridgeError> {
+pub(crate) fn run_bridge_command(
+    command: Command,
+    operation: &str,
+) -> Result<String, GitBridgeError> {
     let timeout =
         sace_host::timeout_from_env("SACE_GIT_TIMEOUT_MS", std::time::Duration::from_mins(1));
     run_bridge_command_within(command, operation, timeout)
@@ -212,18 +210,9 @@ fn run_bridge_command_within(
 
     const ERROR_BYTES: u64 = 8192;
 
-    let scratch = scratch_dir("git-output");
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&scratch)?;
-    let capture = PrWorkspace(scratch);
-    let stdout = capture.0.join("stdout");
-    let stderr = capture.0.join("stderr");
+    let capture = sace_host::ScratchDir::new("git-output")?;
+    let stdout = capture.path().join("stdout");
+    let stderr = capture.path().join("stderr");
     command
         .stdout(fs::File::create_new(&stdout)?)
         .stderr(fs::File::create_new(&stderr)?);
@@ -272,7 +261,7 @@ fn run_bridge_command_within(
 fn refresh_pr_base(
     store: &mut dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
-    work_root: &Path,
+    (work_root, index): (&Path, &SliceIndex),
     git_sha: &str,
     target: &GitTarget,
 ) -> Result<String, GitBridgeError> {
@@ -309,10 +298,10 @@ fn refresh_pr_base(
         }
         Err(error) => return Err(error.into()),
     }
-    let sync = sync_from_git_with_options(
+    let sync = sync_git_sources(
         store,
         adapter,
-        work_root,
+        (work_root, Some(index)),
         &from_sha,
         Some(git_sha),
         tracking,
@@ -360,12 +349,13 @@ fn stack_plan(
     base: &Snapshot,
     target: &Snapshot,
     groups: Option<&[Vec<String>]>,
+    hints: &ValidationHints,
 ) -> Result<SlicePlan, GitBridgeError> {
     let Some(groups) = groups else {
         if changed_symbols(base, target).is_empty() {
-            return Ok(plan_single_pr(adapter, base, target));
+            return Ok(plan_single_pr_with_hints(adapter, base, target, hints));
         }
-        return Ok(plan_slices(adapter, base, target, None)?);
+        return Ok(plan_slices_with_hints(adapter, base, target, None, hints)?);
     };
     let ahead = pr_commits(store, commits.0, commits.1)?;
     let edits = changed_symbols(base, target);
@@ -385,9 +375,15 @@ fn stack_plan(
         }
     }
     if edits.is_empty() && expanded.is_empty() {
-        return Ok(plan_single_pr(adapter, base, target));
+        return Ok(plan_single_pr_with_hints(adapter, base, target, hints));
     }
-    Ok(plan_slices(adapter, base, target, Some(&expanded))?)
+    Ok(plan_slices_with_hints(
+        adapter,
+        base,
+        target,
+        Some(&expanded),
+        hints,
+    )?)
 }
 
 fn push_pr_stack(
@@ -500,30 +496,21 @@ fn retain_pr_stack(
     Ok(())
 }
 
-/// Clone `repo` into a scratch workspace whose `origin` is `repo`'s `target.remote`, checked out
-/// at the fetched `target.branch`. Only a remote `repo` already configures is used, never a URL
+/// Clone `repo` into a scratch workspace and fetch the configured base without a checkout.
+/// Only a remote `repo` already configures is used, never a URL
 /// or path written into `[bridges.git]`.
 fn prepare_pr_checkout(
     repo: &Path,
     target: &GitTarget,
     configure: &impl Fn(&str, &mut Command) -> Result<(), GitBridgeError>,
-) -> Result<(PrWorkspace, PathBuf, String, (String, String)), GitBridgeError> {
+) -> Result<(PrWorkspace, String, String, (String, String)), GitBridgeError> {
     let top = git_line(repo, &["rev-parse", "--show-toplevel"])?;
     let subdir = git_line(repo, &["rev-parse", "--show-prefix"])?;
     let url = git(repo, &["remote", "get-url", "--", &target.remote])?;
     let url = url.trim();
     let push_url = git(repo, &["remote", "get-url", "--push", "--", &target.remote])?;
-    let scratch = scratch_dir("export-pr");
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&scratch)?;
-    let workspace = PrWorkspace(scratch);
-    let work = workspace.0.join("repo");
+    let workspace = PrWorkspace::new("export-pr")?;
+    let work = workspace.path().join("repo");
     let work_path = work.to_string_lossy();
     // `--shared` borrows the source's object store through `objects/info/alternates` instead of
     // copying every pack on each export. The clone's own writes (fetched base, slice commits)
@@ -588,19 +575,7 @@ fn prepare_pr_checkout(
         configure,
     )?;
     let base_git_sha = rev_parse_str(&work, &base)?;
-    git(&work, &["checkout", "--quiet", "--detach", &base_git_sha])?;
-    let work_root = sace_host::canonical_plain(&work.join(&subdir))?;
-    if !work_root.starts_with(sace_host::canonical_plain(&work)?) {
-        return Err(GitBridgeError::Invalid(
-            "Git checkout root escapes the export workspace".into(),
-        ));
-    }
-    Ok((
-        workspace,
-        work_root,
-        base_git_sha,
-        (url.to_owned(), push_url),
-    ))
+    Ok((workspace, subdir, base_git_sha, (url.to_owned(), push_url)))
 }
 
 /// Keep source identity, signing and repository-specific transport settings in the private
@@ -702,7 +677,7 @@ type PrReceipt = (
 
 fn write_pr_stack(
     adapter: &dyn LanguageAdapter,
-    work: &Path,
+    index: &mut SliceIndex,
     base: &Snapshot,
     plan: &SlicePlan,
     (prefix, title, marker): (&str, &str, &str),
@@ -713,40 +688,20 @@ fn write_pr_stack(
     let mut previous_snapshot = base;
     let mut base_branch = base_branch.to_owned();
     for slice in &plan.slices {
-        check_pr_paths(work, previous_snapshot, slice)?;
         let branch = if stack {
             stacked_pr_branch(prefix, slice)
         } else {
             prefix.into()
         };
-        git(work, &["switch", "--quiet", "--create", &branch])?;
-        let report = export_surgical(adapter, previous_snapshot, &slice.snapshot, work, work)?;
-        git(work, &["-c", "core.safecrlf=false", "add", "-A", "--", "."])?;
-        let staged = git(
-            work,
-            &["diff", "--cached", "--name-only", "--relative", "-z"],
-        )?;
-        let paths: std::collections::BTreeSet<_> = staged.split_terminator('\0').collect();
-        if paths.is_empty() {
-            previous_snapshot = &slice.snapshot;
+        let report = index.stage(adapter, previous_snapshot, slice, true)?;
+        previous_snapshot = &slice.snapshot;
+        if index.is_empty() {
             continue;
         }
-        let files_written: Vec<_> = report
-            .files_written
-            .into_iter()
-            .filter(|path| paths.contains(path.as_str()))
-            .collect();
-        let files_deleted = report
-            .files_deleted
-            .into_iter()
-            .filter(|path| paths.contains(path.as_str()))
-            .collect();
+        let files_written = report.files_written;
+        let files_deleted = report.files_deleted;
         let message = format!("{title}\n\n{marker}");
-        let identity = identity_args(work);
-        let mut args: Vec<&str> = identity.iter().map(String::as_str).collect();
-        args.extend(["commit", "--quiet", "-m", &message]);
-        remote_git(work, &args, "commit the PR slice")?;
-        let git_sha = rev_parse_str(work, "HEAD")?;
+        let git_sha = index.commit(&branch, &message)?;
         receipts.extend(export_receipts(&slice.snapshot, &files_written));
         slices.push(ExportedPr {
             branch: branch.clone(),
@@ -760,34 +715,8 @@ fn write_pr_stack(
             instructions: None,
         });
         base_branch = branch;
-        previous_snapshot = &slice.snapshot;
     }
     Ok((slices, receipts))
-}
-
-/// Keep the cloned checkout isolated from symlinks in upstream trees.
-fn check_pr_paths(
-    work: &Path,
-    base: &Snapshot,
-    slice: &sace_engine::PrSlice,
-) -> Result<(), GitBridgeError> {
-    let links = gitlinks(work, None)?;
-    for id in &slice.containers {
-        for container in [base.containers.get(id), slice.snapshot.containers.get(id)]
-            .into_iter()
-            .flatten()
-        {
-            let path = Path::new(&container.path_meta);
-            if links.iter().any(|link| path.starts_with(link)) {
-                return Err(GitBridgeError::Invalid(format!(
-                    "cannot export into a Git submodule: {}",
-                    container.path_meta
-                )));
-            }
-            super::checked_export_path(work, &container.path_meta)?;
-        }
-    }
-    Ok(())
 }
 
 /// The fetched Git base and effective SACE snapshot selected for a PR export.
@@ -1042,14 +971,26 @@ pub fn export_pr_with_host<T>(
             ));
         }
     };
-    let (workspace, work_root, base_git_sha, (fetch_url, push_url)) =
+    let start = phase_start();
+    let (workspace, subdir, base_git_sha, (fetch_url, push_url)) =
         prepare_pr_checkout(repo, git_target, &|url, command| {
             host.configure_git(url, command)
         })?;
-    let work = workspace.0.join("repo");
+    let work = workspace.path().join("repo");
+    let mut index = SliceIndex::new(&work, &subdir, &base_git_sha)?;
+    let work_root = work.join(&subdir);
+    // Give Git a real cwd for its registration-relative diff. No files are checked out.
+    fs::create_dir_all(&work_root)?;
+    phase("git_prepare", start);
     let (base_commit_id, base, target, plan) = host.with_store(|store| {
-        let base_commit_id =
-            refresh_pr_base(store, adapter, &work_root, &base_git_sha, git_target)?;
+        let start = phase_start();
+        let base_commit_id = refresh_pr_base(
+            store,
+            adapter,
+            (&work_root, &index),
+            &base_git_sha,
+            git_target,
+        )?;
         let base = store.get_snapshot(&store.get_commit(&base_commit_id)?.snapshot_id)?;
         let target = pr_target(store, adapter, &base_commit_id, &target_commit_id, &base)?;
         let target = match selection {
@@ -1063,6 +1004,17 @@ pub fn export_pr_with_host<T>(
             )?,
             None => target,
         };
+        phase("load", start);
+        let start = phase_start();
+        let hints = ValidationHints {
+            base_matches_checkout: super::checkout_matches_commit(
+                repo,
+                store,
+                &base_commit_id,
+                Some(&base_git_sha),
+            ),
+            ..ValidationHints::default()
+        };
         let plan = if request.stack {
             stack_plan(
                 store,
@@ -1071,23 +1023,27 @@ pub fn export_pr_with_host<T>(
                 &base,
                 &target,
                 request.groups.as_deref(),
+                &hints,
             )?
         } else {
-            plan_single_pr(adapter, &base, &target)
+            plan_single_pr_with_hints(adapter, &base, &target, &hints)
         };
         ensure_plan_valid(&plan)?;
+        phase("plan", start);
         Ok::<_, GitBridgeError>((base_commit_id, base, target, plan))
     })?;
     let title = request.title.as_deref().unwrap_or(target_ref);
     let marker = format!("SACE-Export: {owner} {target_ref} {prefix}");
+    let start = phase_start();
     let (mut slices, receipts) = write_pr_stack(
         adapter,
-        &work_root,
+        &mut index,
         &base,
         &plan,
         (prefix, title, &marker),
         (request.stack, &git_target.branch),
     )?;
+    phase("git", start);
     let (metadata, body_section) = host.with_store(|store| {
         prepare_metadata(
             store,
@@ -1150,7 +1106,7 @@ pub fn export_pr_with_host<T>(
     };
     let open = pushed && request.open_pr;
     let template = if open {
-        discover_pr_template(&work)
+        discover_git_pr_template(&index)
     } else {
         None
     };

@@ -147,8 +147,11 @@ patterns = [".unwrap()", "todo!()"]
 - Protected paths require an administrator or a token explicitly granted protected-path access.
   Deleting a protected symbol kind requires both privileges. Kind matching ignores ASCII case.
   Changing an active policy in `sace.toml` requires administrator access.
-- Test weakening checks existing test edits for newly added skip or expected-failure markers
-  and empty executable bodies.
+- `deny_test_weakening` guards existing tests against being disabled. It denies edits that add
+  skip or expected-failure markers or empty the executable body.
+- A symbol diff can include a `test_assertion_advisory` with `before_count` and `after_count`
+  when an existing test contains fewer assertion-like identifiers. The counts are lexical
+  estimates for reviewers. The advisory does not affect write policy.
 - Import rules match forbidden prefixes in container imports and dependency references.
   Pattern rules match literal text in live staged bodies. Each rule ID must be non-empty and
   unique within the policy.

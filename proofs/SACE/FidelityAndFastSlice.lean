@@ -999,4 +999,74 @@ theorem counter_witness_guard_partial_kinds (apply : Op α → σ → σ) (r : R
 
 end Empty
 
+
+namespace DeltaValidation
+
+abbrev Sources (Path Bytes : Type) := Path → Option Bytes
+
+structure Inputs (Path Bytes Sha : Type) where
+  head : Sha
+  baseSha : Sha
+  clean : Bool
+  imported : Sources Path Bytes
+  base : Sources Path Bytes
+  checkout : Sources Path Bytes
+  snapshot : Sources Path Bytes
+  targets : Path → Prop
+  changed : Path → Prop
+  config : Path → Prop
+
+def Inputs.safe (i : Inputs Path Bytes Sha) : Prop :=
+  i.head = i.baseSha ∧ i.clean = true ∧ i.base = i.imported ∧
+    (∀ p, i.config p → ¬ i.changed p) ∧
+    (∀ p, i.base p ≠ none → i.snapshot p = none → i.checkout p = none)
+
+noncomputable def effectiveSources (i : Inputs Path Bytes Sha) : Sources Path Bytes := by
+  classical
+  exact if i.safe then fun p =>
+    if i.targets p ∨ i.changed p then (i.snapshot p).orElse (fun _ => i.checkout p)
+    else i.checkout p
+  else i.snapshot
+
+/-- A failed guard selects the full snapshot without consulting checkout bytes. -/
+theorem guard_failure_uses_full_projection (i : Inputs Path Bytes Sha)
+    (failed : ¬ i.safe) : effectiveSources i = i.snapshot := by
+  classical
+  simp [effectiveSources, failed]
+
+/-- Clean checkout evidence identifies the imported source map at the base SHA.
+    The change set accounts for every projected difference outside the targets,
+    including changes arising from cross-container projection. -/
+theorem delta_projection_exact (i : Inputs Path Bytes Sha)
+    (cleanCheckout : i.head = i.baseSha → i.clean = true → i.checkout = i.imported)
+    (complete : ∀ p, ¬ (i.targets p ∨ i.changed p) → i.snapshot p = i.base p) :
+    effectiveSources i = i.snapshot := by
+  classical
+  by_cases safe : i.safe
+  · have disk : i.checkout = i.base :=
+      (cleanCheckout safe.1 safe.2.1).trans safe.2.2.1.symm
+    funext p
+    simp only [effectiveSources, ite_eq_left safe]
+    by_cases selected : i.targets p ∨ i.changed p
+    · rw [ite_eq_left selected]
+      cases entry : i.snapshot p with
+      | some bytes => rfl
+      | none =>
+        have absent : i.checkout p = none := by
+          by_cases deleted : i.base p ≠ none
+          · exact safe.2.2.2.2 p deleted entry
+          · simpa [disk] using deleted
+        simp [absent]
+    · rw [ite_eq_right selected, disk, complete p selected]
+  · exact guard_failure_uses_full_projection i safe
+
+theorem delta_diagnostics_exact (i : Inputs Path Bytes Sha)
+    (diagnose : Sources Path Bytes → Diagnostics)
+    (cleanCheckout : i.head = i.baseSha → i.clean = true → i.checkout = i.imported)
+    (complete : ∀ p, ¬ (i.targets p ∨ i.changed p) → i.snapshot p = i.base p) :
+    diagnose (effectiveSources i) = diagnose i.snapshot :=
+  congrArg diagnose (delta_projection_exact i cleanCheckout complete)
+
+end DeltaValidation
+
 end SACE.FidelityAndFastSlice

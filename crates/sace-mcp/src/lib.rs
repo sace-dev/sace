@@ -2503,13 +2503,28 @@ impl McpServer {
                     .and_then(|groups| Self::resolve_commit(store, base_c).map(|bc| (groups, bc)))
                     .and_then(|(groups, bc)| {
                         let tc = Self::resolve_commit(store, target_c)?;
-                        let plan = sace_engine::slice::slice_pr(
+                        let checkout_repo = materialize
+                            .as_ref()
+                            .filter(|m| {
+                                m.get("mode").and_then(Value::as_str).unwrap_or("git") == "git"
+                            })
+                            .and_then(|m| m.get("repo").and_then(Value::as_str))
+                            .map(Path::new)
+                            .or(self.repo_root.as_deref());
+                        let hints = sace_engine::ValidationHints {
+                            base_matches_checkout: checkout_repo.is_some_and(|repo| {
+                                sace_git::checkout_matches_commit(repo, store, &bc.commit_id, None)
+                            }),
+                            ..sace_engine::ValidationHints::default()
+                        };
+                        let plan = sace_engine::slice::slice_pr_with_hints(
                             store,
                             adapter,
                             &bc.commit_id,
                             &tc.commit_id,
                             groups.as_deref(),
                             store_refs,
+                            &hints,
                         )
                         .map_err(|e| e.to_string())?;
                         let base = store

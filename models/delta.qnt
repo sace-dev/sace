@@ -417,3 +417,77 @@ module delta_bug_delete_ref_purge {
     BUG_DELETE_REF_EAGER_PURGE = true,
   ).*
 }
+
+// #334: cache one exact intermediate snapshot, then replay the suffix in order.
+module cached_delta_core {
+  const BUG_SKIP_TOMBSTONES: bool
+
+  // A symbol tombstone retains its version, unlike a deleted container.
+  type Symbol = { version: int, alive: bool }
+  type Snapshot = { symbol: Symbol, container: int }
+  type Patch = { symbol: int, container: int }
+  pure val base: Snapshot = { symbol: { version: 0, alive: true }, container: 0 }
+  // -1 means no update. -2 represents CTR_TOMBSTONE.
+  pure val CTR_TOMBSTONE = -2
+
+  var chain: List[Patch]
+  var suffix: List[Patch]
+  var cached: Snapshot
+  var hasCache: bool
+
+  pure def applyPatch(s: Snapshot, d: Patch): Snapshot = {
+    symbol: if (d.symbol == -1) s.symbol
+            else if (d.symbol == CTR_TOMBSTONE) { version: s.symbol.version, alive: false }
+            else { version: d.symbol, alive: true },
+    container: if (d.container == -1) s.container else d.container,
+  }
+
+  pure def resumePatch(s: Snapshot, d: Patch): Snapshot =
+    if (BUG_SKIP_TOMBSTONES) applyPatch(s, {
+      symbol: if (d.symbol == CTR_TOMBSTONE) -1 else d.symbol,
+      container: if (d.container == CTR_TOMBSTONE) -1 else d.container,
+    }) else applyPatch(s, d)
+
+  action init = all {
+    chain' = [],
+    suffix' = [],
+    cached' = base,
+    hasCache' = false,
+  }
+
+  action step = any {
+    all {
+      not(hasCache),
+      chain.length() > 0,
+      chain.length() < 3,
+      chain' = chain,
+      suffix' = [],
+      cached' = chain.foldl(base, (s, d) => applyPatch(s, d)),
+      hasCache' = true,
+    },
+    all {
+      chain.length() < 3,
+      nondet symbol = Set(-2, -1, 1, 2).oneOf()
+      nondet container = Set(-2, -1, 1, 2).oneOf()
+      val patch = { symbol: symbol, container: container }
+      all {
+        chain' = chain.append(patch),
+        suffix' = if (hasCache) suffix.append(patch) else suffix,
+        cached' = cached,
+        hasCache' = hasCache,
+      },
+    },
+  }
+
+  val invCachedDeltaExact =
+    not(hasCache) or suffix.foldl(cached, (s, d) => resumePatch(s, d)) ==
+      chain.foldl(base, (s, d) => applyPatch(s, d))
+}
+
+module cached_delta_real {
+  import cached_delta_core(BUG_SKIP_TOMBSTONES = false).*
+}
+
+module cached_delta_bug_skip_tombstones {
+  import cached_delta_core(BUG_SKIP_TOMBSTONES = true).*
+}

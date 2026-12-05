@@ -789,3 +789,123 @@ module surgical_export_safety_bug_non_atomic {
     BUG_NON_ATOMIC_MULTI_FILE = true,
   ).*
 }
+
+// #334: read-tree seeds a private index. Only guarded text changes reach
+// update-index, and only a successfully prepared tree reaches update-ref.
+module plumbing_export_core {
+  const BUG_SKIP_PREFIX: bool
+
+  pure val paths = Set("dir/file.ts", "other.ts", "untouched.ts")
+  pure val touchedPaths = Set("dir/file.ts", "other.ts")
+  pure val modePaths = paths.union(Set("dir"))
+  pure val absent = -1
+  type Entry = { mode: int, oid: int }
+  pure val noEntry: Entry = { mode: 0, oid: absent }
+  pure val initialWorktree = modePaths.mapBy(_ => { mode: 100644, oid: 2 })
+  pure val initialRealIndex = modePaths.mapBy(_ => { mode: 100644, oid: 3 })
+
+  var userWorktree: str -> Entry
+  var realIndex: str -> Entry
+  var baseModes: str -> int
+  var changed: Set[str]
+  var content: str -> int
+  var privateIndex: str -> Entry
+  var commitTree: str -> Entry
+  var phase: str
+  var refUpdated: bool
+
+  pure def unsafeMode(mode: int): bool = mode == 120000 or mode == 160000
+
+  def unsafeTarget = changed.exists(p => unsafeMode(baseModes.get(p)))
+  def unsafePrefix = changed.contains("dir/file.ts") and unsafeMode(baseModes.get("dir"))
+
+  // Flatten the tree to leaf entries. A directory is implicit in its children.
+  def base = modePaths.mapBy(p =>
+    if (baseModes.get(p) == 0 or baseModes.get(p) == 40000) noEntry
+    else { mode: baseModes.get(p), oid: 1 })
+
+  def hashedEntry(p: str): Entry =
+    if (content.get(p) == absent) noEntry else {
+      mode: if (baseModes.get(p) == 0) 100644 else baseModes.get(p),
+      oid: content.get(p),
+    }
+
+  // Both exporters stage the same canonical blob and preserve the file mode.
+  def surgicalTree = modePaths.mapBy(p =>
+    if (changed.contains(p)) hashedEntry(p) else base.get(p))
+
+  action init = {
+    nondet dirMode = Set(40000, 120000, 160000).oneOf()
+    nondet fileMode = Set(0, 100644, 100755, 120000, 160000).oneOf()
+    nondet selected = touchedPaths.powerset().oneOf()
+    nondet fileContent = Set(absent, 4).oneOf()
+    all {
+      userWorktree' = initialWorktree,
+      realIndex' = initialRealIndex,
+      baseModes' = modePaths.mapBy(p =>
+        if (p == "dir") dirMode
+        else if (p == "dir/file.ts") (if (dirMode == 40000) fileMode else 0)
+        else 100644),
+      changed' = selected,
+      content' = paths.mapBy(p => if (p == "dir/file.ts") fileContent else 5),
+      privateIndex' = Map(),
+      commitTree' = Map(),
+      phase' = "start",
+      refUpdated' = false,
+    }
+  }
+
+  action step = all {
+    userWorktree' = userWorktree,
+    realIndex' = realIndex,
+    baseModes' = baseModes,
+    changed' = changed,
+    content' = content,
+    any {
+      all {
+        phase == "start",
+        privateIndex' = base,
+        commitTree' = commitTree,
+        phase' = "loaded",
+        refUpdated' = false,
+      },
+      all {
+        phase == "loaded",
+        val rejected = unsafeTarget or (unsafePrefix and not(BUG_SKIP_PREFIX))
+        all {
+          privateIndex' = if (rejected) privateIndex else
+            changed.fold(privateIndex, (index, p) => index.set(p, hashedEntry(p))),
+          commitTree' = commitTree,
+          phase' = if (rejected) "rejected" else "staged",
+          refUpdated' = false,
+        },
+      },
+      all {
+        phase == "staged",
+        privateIndex' = privateIndex,
+        commitTree' = privateIndex,
+        phase' = "committed",
+        refUpdated' = false,
+      },
+      all {
+        phase == "committed",
+        privateIndex' = privateIndex,
+        commitTree' = commitTree,
+        phase' = "published",
+        refUpdated' = true,
+      },
+    },
+  }
+
+  val invUserStatePreserved = userWorktree == initialWorktree and realIndex == initialRealIndex
+  val invUnsafePathsRejected = not(refUpdated) or not(unsafeTarget or unsafePrefix)
+  val invPublishedTreeExact = not(refUpdated) or commitTree == surgicalTree
+}
+
+module plumbing_export_real {
+  import plumbing_export_core(BUG_SKIP_PREFIX = false).*
+}
+
+module plumbing_export_bug_skip_prefix {
+  import plumbing_export_core(BUG_SKIP_PREFIX = true).*
+}
