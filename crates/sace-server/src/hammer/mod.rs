@@ -1,14 +1,13 @@
 //! `sace-hammer` (#110, #67): a zero-LLM, real-machine synthetic load, chaos and soak harness.
 //!
 //! - **Load:** 1..2,000+ concurrent virtual agents (plain Tokio tasks, no model in the loop) drive
-//!   a live `sace-server` over the real MCP Streamable HTTP transport (hyper HTTP/1.1
-//!   keep-alive, `tokio-rustls` for `https://`). Every agent runs the whole agent loop:
-//!   `initialize`, fast AST reads (`list_containers`, `search_symbols`, `read_symbol`,
-//!   `read_symbols`, `grep_graph`), `begin_tx`, `stage_batch` (its own valid edits, a periodic
-//!   mid-file `create_symbol`, plus a configured share of deliberately broken poison edits and
-//!   of shared-symbol conflicts), `preview_tx` / `diff_tx`, `commit` under an `Idempotency-Key`
-//!   (periodically replayed) and optionally `run_tests`. Replies may be JSON or SSE; `429` /
-//!   `503` honor `Retry-After`.
+//!   a live `sace-server` over the direct SGP HTTP transport (`POST /v1/repos/{repo}/sgp`,
+//!   hyper HTTP/1.1 keep-alive, `tokio-rustls` for `https://`). Every agent uses a unique
+//!   `X-Sace-Session` and runs the full agent loop: fast AST reads (`list`, `search`, `read`,
+//!   `grep`), staging valid edits (plus a periodic mid-file `create`, a configured share of
+//!   deliberately broken poison edits and of shared-symbol conflicts), `preview` / `diff`,
+//!   `commit` under an `Idempotency-Key` (periodically replayed), `rebase` on conflict, `abort`
+//!   on cleanup, and optionally `test`. `429` / `503` honor `Retry-After` / `retry_after_ms`.
 //! - **Invariants:** tx aliasing across live agents, poison edits that landed, duplicate commits
 //!   on an idempotent replay, adapter broken pipes and landed writes missing on the post-run
 //!   read-back (lost writes), plus sessions that survived or were lost across a server restart.
@@ -28,10 +27,10 @@ use tokio::task::JoinSet;
 
 mod agent;
 mod config;
-mod mcp_client;
 mod metrics;
 mod report;
 mod resources;
+mod sgp_client;
 mod transport;
 
 #[cfg(test)]
@@ -69,7 +68,7 @@ pub async fn run_hammer(config: HammerConfig) -> HammerReport {
             return HammerReport::from_run(&config, &run_id, &rec, started.elapsed(), Some(e));
         }
     };
-    let shared = match setup(&config, &transport, &rec).await {
+    let shared = match setup(&config, &transport, &rec, &run_id).await {
         Ok(shared) => shared,
         Err(e) => {
             let error = Some(format!("setup failed: {e}"));
@@ -135,7 +134,7 @@ pub async fn run_hammer(config: HammerConfig) -> HammerReport {
     if let Some(sampler) = sampler {
         sampler.abort();
     }
-    finish_run(&cfg, &transport, &rec, baseline).await;
+    finish_run(&cfg, &transport, &rec, &run_id, baseline).await;
     HammerReport::from_run(&cfg, &run_id, &rec, started.elapsed(), None)
 }
 
@@ -145,6 +144,7 @@ async fn finish_run(
     cfg: &HammerConfig,
     transport: &Arc<Transport>,
     rec: &Recorder,
+    run_id: &str,
     baseline: DiskBaseline,
 ) {
     if let Some(token) = cfg.tokens.first()
@@ -155,7 +155,7 @@ async fn finish_run(
     let peak = rec.metrics_rss_max.load(Ordering::Relaxed);
     *lock(&rec.resources) = measure_resources(cfg, baseline, peak);
     if cfg.mode.commits()
-        && let Err(e) = verify_readback(cfg, transport, rec).await
+        && let Err(e) = verify_readback(cfg, transport, rec, run_id).await
     {
         *lock(&rec.readback_error) = Some(format!("read-back failed: {e}"));
     }

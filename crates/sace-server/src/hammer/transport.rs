@@ -15,16 +15,16 @@ use super::config::{
     BUSY_ATTEMPTS, HammerConfig, MAX_RETRY_AFTER, RATE_LIMIT_ATTEMPTS, TRANSPORT_ATTEMPTS,
 };
 
-/// MCP session header (`Mcp-Session-Id`).
-pub(super) const SESSION_HEADER: &str = "mcp-session-id";
+/// SGP session header (`X-Sace-Session`).
+pub(super) const SESSION_HEADER: &str = crate::http_client::SGP_SESSION_HEADER;
 
-/// Exactly-once header honored by `tools/call`.
-pub(super) const IDEMPOTENCY_HEADER: &str = "idempotency-key";
+/// Display client header (`X-Sace-Client`).
+pub(super) const CLIENT_HEADER: &str = crate::http_client::SGP_CLIENT_HEADER;
 
-/// MCP protocol version sent on `initialize`.
-pub(super) const PROTOCOL_VERSION: &str = "2025-03-26";
+/// Exactly-once header honored by `POST /v1/repos/{repo}/sgp`.
+pub(super) const IDEMPOTENCY_HEADER: &str = crate::http_client::IDEMPOTENCY_KEY_HEADER;
 
-/// The MCP endpoint a hammer run talks to.
+/// The SGP endpoint a hammer run talks to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Endpoint {
     pub(super) tls: bool,
@@ -32,17 +32,15 @@ pub(super) struct Endpoint {
     pub(super) port: u16,
     /// `host[:port]` as sent in `Host`.
     pub(super) authority: String,
-    /// `/v1/repos/{repo}/mcp` (plus any base path of the URL) and its query: the URL's own, else
-    /// `profile=full`, since the hammer drives canonical tools that a default (`sgp`-profile)
-    /// server refuses.
-    pub(super) mcp_path: String,
+    /// `/v1/repos/{repo}/sgp` (plus any base path and explicit query string of the URL).
+    pub(super) sgp_path: String,
     /// `/metrics` (plus any base path of the URL).
     pub(super) metrics_path: String,
 }
 
 impl Endpoint {
-    /// Parse a server base URL; the repo's MCP path is appended unless the URL already ends in
-    /// `/mcp`, and `?profile=full` unless the URL carries a query string.
+    /// Parse a server base URL; the repo's SGP path is appended unless the URL already ends in
+    /// `/sgp`. Any explicit query string on the URL is kept verbatim.
     pub(super) fn parse(base_url: &str, repo: &str) -> Result<Self, String> {
         let trimmed = base_url.trim();
         let (tls, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
@@ -55,11 +53,6 @@ impl Endpoint {
             ));
         };
         let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
-        let query = if query.is_empty() {
-            "profile=full"
-        } else {
-            query
-        };
         let (authority, path) = match rest.find('/') {
             Some(at) => rest.split_at(at),
             None => (rest, ""),
@@ -69,23 +62,27 @@ impl Endpoint {
         }
         let (host, port) = split_host_port(authority, if tls { 443 } else { 80 })?;
         let path = path.trim_end_matches('/');
-        let mcp_path = if path.ends_with("/mcp") {
+        let sgp_path = if path.ends_with("/sgp") {
             path.to_string()
         } else {
-            format!("{path}/v1/repos/{repo}/mcp")
+            format!("{path}/v1/repos/{repo}/sgp")
         };
-        let base = mcp_path
+        let base = sgp_path
             .find("/v1/repos/")
-            .and_then(|at| mcp_path.get(..at))
+            .and_then(|at| sgp_path.get(..at))
             .unwrap_or_default();
         let metrics_path = format!("{base}/metrics");
-        let mcp_path = format!("{mcp_path}?{query}");
+        let sgp_path = if query.is_empty() {
+            sgp_path
+        } else {
+            format!("{sgp_path}?{query}")
+        };
         Ok(Self {
             tls,
             host,
             port,
             authority: authority.to_string(),
-            mcp_path,
+            sgp_path,
             metrics_path,
         })
     }
@@ -152,7 +149,7 @@ impl Transport {
         let tcp = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
             .await
             .map_err(|e| HammerError::Transport(format!("connect {}: {e}", endpoint.authority)))?;
-        // Latency matters more than packet count for small JSON-RPC requests.
+        // Latency matters more than packet count for small SGP requests.
         tcp.set_nodelay(true)
             .map_err(|e| HammerError::Transport(format!("set_nodelay: {e}")))?;
         match &self.tls {
@@ -180,22 +177,20 @@ where
         .map_err(|e| HammerError::Transport(error_chain(&e)))
 }
 
-/// Why one MCP request failed.
+/// Why one SGP request failed.
 #[derive(Debug, Clone)]
 pub(super) enum HammerError {
     /// Connect, handshake or mid-request failure (the server is down or restarting).
     Transport(String),
     /// No answer within `--timeout-secs`.
     Timeout,
-    /// The server no longer knows the session (`404`): re-`initialize`.
-    SessionLost,
     /// A non-success HTTP answer.
     Http {
         status: u16,
         retry_after: Option<Duration>,
         body: String,
     },
-    /// A malformed reply, a JSON-RPC error or a refused setup step.
+    /// A malformed reply, a transport-level SGP error or a refused setup step.
     Protocol(String),
 }
 
@@ -204,7 +199,6 @@ impl fmt::Display for HammerError {
         match self {
             Self::Transport(e) => write!(f, "transport: {e}"),
             Self::Timeout => f.write_str("request timed out"),
-            Self::SessionLost => f.write_str("MCP session lost (404)"),
             Self::Http { status, body, .. } => write!(f, "http {status}: {body}"),
             Self::Protocol(e) => write!(f, "protocol: {e}"),
         }
@@ -218,7 +212,6 @@ pub(super) fn retry_delay(error: &HammerError, attempt: u32) -> Option<Duration>
         HammerError::Transport(_) | HammerError::Timeout => {
             (attempt < TRANSPORT_ATTEMPTS).then(|| backoff(attempt))
         }
-        HammerError::SessionLost => (attempt < TRANSPORT_ATTEMPTS).then_some(Duration::ZERO),
         HammerError::Http {
             status: 429 | 503,
             retry_after,
