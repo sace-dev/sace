@@ -14,7 +14,7 @@ pub const DEFAULT_CONFLICT_PCT: u8 = 10;
 /// Default `--branch`: the scratch ref every virtual agent commits to.
 pub const DEFAULT_BRANCH: &str = "hammer-bench";
 
-/// Concurrent `initialize` handshakes (below the 128-deep macOS listen backlog).
+/// Concurrent initial TCP/TLS connections (below the 128-deep macOS listen backlog).
 pub(super) const CONNECT_CONCURRENCY: usize = 64;
 
 /// Largest response body the client buffers.
@@ -212,12 +212,12 @@ impl FromStr for HammerLang {
 #[derive(Clone)]
 pub struct HammerConfig {
     /// Server base URL (`http://host:port` or `https://host:port`); a URL already ending in
-    /// `/v1/repos/{repo}/mcp` is used verbatim.
+    /// `/v1/repos/{repo}/sgp` is used verbatim.
     pub url: String,
     /// Repo id served by the server.
     pub repo: String,
-    /// Bearer tokens, assigned to virtual agents round-robin. The server caps MCP sessions per
-    /// agent identity, so runs far beyond 500 agents want several tokens.
+    /// Bearer tokens, assigned to virtual agents round-robin. Multiple tokens spread load across
+    /// distinct agent identities on large runs.
     pub tokens: Vec<String>,
     /// PEM bundle of trusted CA certificates (required for `https://`).
     pub ca_pem: Option<PathBuf>,
@@ -324,7 +324,7 @@ impl fmt::Debug for HammerConfig {
 pub fn usage() -> &'static str {
     r"usage: sace-hammer --url <http(s)://host:port> --repo <repo> [--token <token>]... [options]
 
-Zero-LLM synthetic load and chaos harness for a live sace-server (MCP Streamable HTTP).
+Zero-LLM synthetic load and chaos harness for a live sace-server (direct SGP HTTP).
 
   --url <url>            server base URL (default http://127.0.0.1:8443)
   --repo <repo>          repo id to hammer (required)

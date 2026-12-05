@@ -6,10 +6,10 @@
 )]
 
 use super::agent::{foreign_agent, helper_name};
-use super::mcp_client::{sse_messages, tool_envelope};
 use super::metrics::{ExpectedWrites, percentile};
 use super::report::threshold_checks;
 use super::resources::{is_sqlite_file, metrics_rss, proc_field, returned_value};
+use super::sgp_client::parse_sgp_reply;
 use super::transport::{Endpoint, HammerError, retry_delay};
 use super::{
     HammerConfig, HammerLang, HammerMode, LaneStats, ResourceUsage, ThresholdCheck, parse_args,
@@ -142,39 +142,57 @@ fn hammer_parse_args_rejects_bad_input() {
 }
 
 #[test]
-fn hammer_endpoint_parse_appends_the_repo_mcp_path() {
+fn hammer_endpoint_parse_appends_the_repo_sgp_path() {
     let e = Endpoint::parse("https://sace.example:8443", "sace").unwrap();
     assert!(e.tls);
     assert_eq!((e.host.as_str(), e.port), ("sace.example", 8443));
     assert_eq!(e.authority, "sace.example:8443");
-    assert_eq!(e.mcp_path, "/v1/repos/sace/mcp?profile=full");
+    assert_eq!(e.sgp_path, "/v1/repos/sace/sgp");
     assert_eq!(e.metrics_path, "/metrics");
-    let e = Endpoint::parse("http://127.0.0.1:9000/v1/repos/other/mcp/", "ignored").unwrap();
+    let e = Endpoint::parse("http://127.0.0.1:9000/v1/repos/other/sgp/", "ignored").unwrap();
     assert!(!e.tls);
-    assert_eq!(e.mcp_path, "/v1/repos/other/mcp?profile=full");
+    assert_eq!(e.sgp_path, "/v1/repos/other/sgp");
     assert_eq!(e.metrics_path, "/metrics");
     let e = Endpoint::parse("http://proxy:8080/sace/", "r").unwrap();
-    assert_eq!(e.mcp_path, "/sace/v1/repos/r/mcp?profile=full");
+    assert_eq!(e.sgp_path, "/sace/v1/repos/r/sgp");
     assert_eq!(e.metrics_path, "/sace/metrics");
-    // An explicit query string (e.g. another profile) is kept verbatim.
-    let e = Endpoint::parse("http://h:1/v1/repos/x/mcp?profile=core", "r").unwrap();
-    assert_eq!(e.mcp_path, "/v1/repos/x/mcp?profile=core");
+    // An explicit query string is kept verbatim.
+    let e = Endpoint::parse("http://h:1/v1/repos/x/sgp?foo=bar", "r").unwrap();
+    assert_eq!(e.sgp_path, "/v1/repos/x/sgp?foo=bar");
     assert_eq!(e.metrics_path, "/metrics");
-    let e = Endpoint::parse("http://h:1?profile=graph", "r").unwrap();
+    let e = Endpoint::parse("http://h:1?repo=r", "r").unwrap();
     assert_eq!(e.authority, "h:1");
-    assert_eq!(e.mcp_path, "/v1/repos/r/mcp?profile=graph");
+    assert_eq!(e.sgp_path, "/v1/repos/r/sgp?repo=r");
     let e = Endpoint::parse("http://[::1]", "r").unwrap();
     assert_eq!((e.host.as_str(), e.port), ("::1", 80));
+    assert_eq!(e.sgp_path, "/v1/repos/r/sgp");
     assert!(Endpoint::parse("http://host:notaport", "r").is_err());
 }
 
 #[test]
-fn hammer_sse_poison_and_aliasing_helpers() {
-    let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n\
-               : keepalive\n\ndata: {\"jsonrpc\":\"2.0\",\ndata: \"id\":7,\"result\":{}}\n\n";
-    let messages = sse_messages(sse);
-    assert_eq!(messages.len(), 2, "{messages:?}");
-    assert_eq!(messages[1]["id"], 7);
+fn hammer_sgp_poison_and_aliasing_helpers() {
+    let ok_reply = json!({
+        "ok": true,
+        "result": {
+            "steps": [{ "id": null, "op": "preview", "result": { "tx_id": 7 } }],
+            "tx_alive": true,
+            "tx_id": 7,
+        },
+    });
+    let parsed = parse_sgp_reply(&ok_reply).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["result"]["tx_id"], 7);
+    let poison_refusal = json!({
+        "ok": false,
+        "result": {
+            "steps": [],
+            "tx_alive": false,
+            "error": { "code": "step_failed", "reason": "syntax error" },
+        },
+    });
+    let parsed = parse_sgp_reply(&poison_refusal).unwrap();
+    assert_eq!(parsed["ok"], false);
+    assert!(parse_sgp_reply(&json!({ "unexpected": 1 })).is_err());
     assert_eq!(
         foreign_agent("sym_hammer_agent_0003_py__hammer_a0003", 3),
         None
@@ -455,18 +473,30 @@ fn hammer_soak_measurement_helpers() {
     assert_eq!(metrics_rss(metrics), Some(73_400_320));
     assert_eq!(metrics_rss("sace_active_txs 3\n"), None);
 
-    // A full compile lane answers a JSON-RPC error carrying its HTTP status: retried.
-    let busy = json!({ "jsonrpc": "2.0", "id": 3, "error": { "code": -32029,
-        "message": "compile lane over its memory budget",
-        "data": { "http_status": 429, "retry_after_secs": 2 } } });
-    let error = tool_envelope(&busy).unwrap_err();
+    // A full compile lane answers an SGP backpressure error carrying retry_after_ms: retried.
+    let busy = json!({
+        "ok": false,
+        "result": {
+            "steps": [],
+            "tx_alive": true,
+            "error": {
+                "code": "budget_full",
+                "reason": "compile lane over its memory budget",
+                "retry_after_ms": 2000,
+            }
+        }
+    });
+    let error = parse_sgp_reply(&busy).unwrap_err();
     assert!(
         matches!(error, HammerError::Http { status: 429, retry_after: Some(d), .. } if d.as_secs() == 2),
         "{error}"
     );
     assert_eq!(retry_delay(&error, 1).map(|d| d.as_secs()), Some(2));
-    let plain = json!({ "jsonrpc": "2.0", "id": 4, "error": { "code": -32602, "message": "bad" } });
-    let error = tool_envelope(&plain).unwrap_err();
+    let plain = json!({
+        "ok": false,
+        "error": { "code": "invalid_params", "message": "bad" }
+    });
+    let error = parse_sgp_reply(&plain).unwrap_err();
     assert!(matches!(error, HammerError::Protocol(_)), "{error}");
     assert_eq!(retry_delay(&error, 1), None);
     for name in [

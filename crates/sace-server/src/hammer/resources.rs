@@ -11,8 +11,8 @@ use std::sync::atomic::Ordering;
 
 use super::agent::container_outline;
 use super::config::{HammerConfig, METRICS_SAMPLE_EVERY, READBACK_CHUNK};
-use super::mcp_client::{CallOpts, McpConn, send_and_read};
 use super::metrics::{ExpectedWrites, Lane, Recorder, lock};
+use super::sgp_client::{CallOpts, SgpConn, send_and_read};
 use super::transport::{HammerError, Transport, short};
 
 /// Server footprint measured around one run.
@@ -195,6 +195,7 @@ pub(super) async fn verify_readback(
     cfg: &HammerConfig,
     transport: &Arc<Transport>,
     rec: &Recorder,
+    run_id: &str,
 ) -> Result<(), HammerError> {
     let expected: Vec<ExpectedWrites> = lock(&rec.expected)
         .values()
@@ -209,15 +210,19 @@ pub(super) async fn verify_readback(
         .first()
         .cloned()
         .ok_or_else(|| HammerError::Protocol("no bearer token".to_string()))?;
-    let mut conn = McpConn::new(Arc::clone(transport), token);
-    conn.ensure_session(rec).await?;
+    let mut conn = SgpConn::new(
+        Arc::clone(transport),
+        token,
+        format!("hammer-{run_id}-readback"),
+    );
+    conn.connect().await?;
     let outcome = readback_with(&mut conn, cfg, rec, &expected).await;
-    conn.close(rec).await;
+    conn.close();
     outcome
 }
 
 pub(super) async fn readback_with(
-    conn: &mut McpConn,
+    conn: &mut SgpConn,
     cfg: &HammerConfig,
     rec: &Recorder,
     expected: &[ExpectedWrites],
@@ -257,13 +262,16 @@ pub(super) async fn readback_with(
     }
     for chunk in found.chunks(READBACK_CHUNK) {
         let ids: Vec<&str> = chunk.iter().map(|(id, _)| id.as_str()).collect();
-        let args = json!({ "symbol_ids": ids, "ref": cfg.branch });
+        let pipeline = json!({
+            "tx": { "ref": cfg.branch },
+            "steps": [{ "op": "read", "targets": ids }],
+        });
         let out = conn
             .call(
                 rec,
                 Lane::Readback,
                 "read_symbols",
-                &args,
+                &pipeline,
                 CallOpts::default(),
             )
             .await?;
@@ -273,7 +281,7 @@ pub(super) async fn readback_with(
                 short(&out.envelope)
             )));
         }
-        let bodies = symbol_bodies(out.result());
+        let bodies = symbol_bodies(out.step_result(0));
         for (id, want) in chunk {
             let read = bodies.get(id).and_then(|body| returned_value(body));
             if !want.accepts(read) {
