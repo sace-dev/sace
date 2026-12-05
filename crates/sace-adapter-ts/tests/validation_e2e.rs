@@ -2,7 +2,7 @@ mod parity {
     //! Exercise the public native adapter contract against a real compiler when installed.
     use sace_adapter_config::ConfigAdapter;
     use sace_adapter_ts::{Checker, TsAdapter};
-    use sace_engine::{LanguageAdapter, RouterAdapter};
+    use sace_engine::{LanguageAdapter, RouterAdapter, ValidationHints};
     use sace_model::{Snapshot, SymbolId};
     use std::collections::BTreeSet;
     use std::fs;
@@ -701,6 +701,49 @@ mod parity {
     }
 
     const STRICT: &str = r#"{"compilerOptions":{"strict":true,"target":"ES2022","module":"ESNext","moduleResolution":"Bundler","noEmit":true},"include":["src"]}"#;
+
+    #[test]
+    fn checkout_delta_opens_an_edited_dependency_of_a_checked_target() {
+        if !in_place_checker() {
+            eprintln!("skipping checkout delta: tsgo is not installed or LSP is disabled");
+            return;
+        }
+        let (_fixture, adapter, mut snapshot) = workspace(
+            "checkout-delta",
+            &[
+                ("tsconfig.json", STRICT),
+                ("src/env.d.ts", "declare const LABEL: string;"),
+                ("src/dep.ts", "export const value = 1;"),
+                (
+                    "src/main.ts",
+                    "import { value } from './dep';
+export function read(): number {
+    return LABEL.length + value;
+}",
+                ),
+            ],
+            &["src/dep.ts", "src/main.ts", "tsconfig.json"],
+        );
+        let dependency = checked_symbol(&snapshot, "value");
+        let checked = BTreeSet::from([checked_symbol(&snapshot, "read")]);
+        let hints = ValidationHints {
+            base_matches_checkout: true,
+            changed_containers: Some(BTreeSet::from([snapshot.symbols[&dependency]
+                .container_id
+                .clone()])),
+            ..ValidationHints::default()
+        };
+        adapter
+            .validate_scoped_with_hints(&snapshot, &checked, hints.clone())
+            .unwrap();
+
+        edit(&mut snapshot, &dependency, "= 1", "= 'changed'");
+        let diagnostics = adapter
+            .validate_scoped_with_hints(&snapshot, &checked, hints)
+            .unwrap_err();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(diagnostics[0].message.contains("TS2322"), "{diagnostics:?}");
+    }
 
     /// #247 / #137: an ambient declaration file and a JSON module that SACE does not track are
     /// reached only through the project's own `include` and `resolveJsonModule`, exactly as the

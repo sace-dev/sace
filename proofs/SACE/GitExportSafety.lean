@@ -1119,4 +1119,80 @@ theorem import_merge_base_prefers_newer_sace_ref {C : Type} (anc : C → C → B
     selectImportBase anc (some remote) (some sace) localRef head = sace := by
   simp [selectImportBase, hnot, hnewer]
 
+
+namespace Plumbing
+
+abbrev Path := List String
+abbrev Tree (Entry : Type) := Path → Option Entry
+
+def forbiddenMode (mode : Nat) : Prop := mode = 120000 ∨ mode = 160000
+
+/-- The path and every proper prefix are inspected in the immutable base tree. -/
+def blocked (mode : Path → Nat) (changed : List Path) : Prop :=
+  ∃ path ∈ changed, ∃ ancestor remainder, ancestor ++ remainder = path ∧ forbiddenMode (mode ancestor)
+
+def updateIndex (content : Tree Entry) (index : Tree Entry) (path : Path) : Tree Entry :=
+  fun p => if p = path then content p else index p
+
+noncomputable def surgicalTree (base content : Tree Entry) (changed : List Path) : Tree Entry := by
+  classical
+  exact fun p => if p ∈ changed then content p else base p
+
+theorem private_index_tree_exact (base content : Tree Entry) (changed : List Path) :
+    changed.foldl (updateIndex content) base = surgicalTree base content changed := by
+  induction changed generalizing base with
+  | nil =>
+    funext p
+    simp [surgicalTree]
+  | cons path rest ih =>
+    rw [List.foldl_cons, ih]
+    funext p
+    simp only [surgicalTree, List.mem_cons, updateIndex]
+    by_cases changedLater : p ∈ rest
+    · simp [changedLater]
+    · simp [changedLater]
+
+structure UserState (Entry : Type) where
+  worktree : Tree Entry
+  realIndex : Tree Entry
+  refTree : Tree Entry
+
+/-- The private index starts at read-tree(base). Successful preparation models
+    canonical blob hashing and index edits, then write-tree and commit-tree.
+    Both exporters take the same canonical entries, including file mode, or
+    none for deletion. Git command failures may also abort before publication. -/
+noncomputable def prepare (base content : Tree Entry) (mode : Path → Nat)
+    (changed : List Path) (commandsSucceeded : Bool) : Option (Tree Entry) := by
+  classical
+  exact if blocked mode changed ∨ commandsSucceeded = false then none
+    else some (changed.foldl (updateIndex content) base)
+
+def publish (user : UserState Entry) (commit : Option (Tree Entry)) : UserState Entry :=
+  match commit with
+  | none => user
+  | some tree => { user with refTree := tree }
+
+theorem publish_preserves_user_state (user : UserState Entry) (commit : Option (Tree Entry)) :
+    (publish user commit).worktree = user.worktree ∧
+    (publish user commit).realIndex = user.realIndex := by
+  cases commit <;> exact ⟨rfl, rfl⟩
+
+theorem unsafe_path_rejected_before_ref_write (user : UserState Entry)
+    (base content : Tree Entry) (mode : Path → Nat) (changed : List Path)
+    (success : Bool) (unsafePath : blocked mode changed) :
+    prepare base content mode changed success = none ∧
+      publish user (prepare base content mode changed success) = user := by
+  classical
+  simp [prepare, unsafePath, publish]
+
+theorem plumbing_export_matches_surgical_tree (user : UserState Entry)
+    (base content : Tree Entry) (mode : Path → Nat) (changed : List Path)
+    (safe : ¬ blocked mode changed) :
+    (publish user (prepare base content mode changed true)).refTree =
+      surgicalTree base content changed := by
+  classical
+  simp [prepare, safe, publish, private_index_tree_exact]
+
+end Plumbing
+
 end SACE.GitExportSafety

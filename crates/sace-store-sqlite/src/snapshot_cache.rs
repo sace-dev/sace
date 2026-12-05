@@ -3,8 +3,13 @@
 use crate::BoundedSnapshotCache;
 use sace_model::{Container, Snapshot, SnapshotId, SymbolVersion};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 pub(crate) const MAX_CACHED_SNAP_SYMS: usize = 2_000;
+// Two adjacent Command snapshots have just over one million symbols between them.
+const LARGE_SNAPSHOT_CAPACITY: usize = 2;
+const MAX_LARGE_SNAPSHOT_SYMBOLS: usize = 1_100_000;
+const MAX_LARGE_SNAPSHOT_BYTES: usize = 1536 * 1024 * 1024;
 
 /// Conservative estimate of a [`Snapshot`]'s heap footprint in bytes for byte-budgeted LRU
 /// eviction in [`BoundedSnapshotCache`] (issue #301).
@@ -62,17 +67,58 @@ pub(crate) fn estimate_snapshot_bytes(snap: &Snapshot) -> usize {
 }
 
 impl BoundedSnapshotCache {
-    pub(crate) fn get(&mut self, id: &str) -> Option<Snapshot> {
-        let snap = self.entries.get(id)?.1.clone();
+    pub(crate) fn get(&mut self, id: &str) -> Option<Arc<Snapshot>> {
+        if let Some(index) = self.large.iter().position(|(key, _, _)| key == id)
+            && let Some(entry) = self.large.remove(index)
+        {
+            let snap = Arc::clone(&entry.2);
+            self.large.push_back(entry);
+            return Some(snap);
+        }
+        let snap = Arc::clone(&self.entries.get(id)?.1);
         self.touch(id);
         Some(snap)
     }
 
-    pub(crate) fn insert(&mut self, id: SnapshotId, snap: Snapshot) {
-        if self.capacity == 0 || self.max_bytes == 0 || snap.symbols.len() > MAX_CACHED_SNAP_SYMS {
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.large.iter().any(|(key, _, _)| key == id) || self.entries.contains_key(id)
+    }
+
+    pub(crate) fn insert(&mut self, id: SnapshotId, snap: impl Into<Arc<Snapshot>>) {
+        if self.capacity == 0 || self.max_bytes == 0 {
+            return;
+        }
+        let snap = snap.into();
+        let symbol_count = snap.symbols.len();
+        if symbol_count > MAX_LARGE_SNAPSHOT_SYMBOLS {
             return;
         }
         let bytes = estimate_snapshot_bytes(&snap);
+        if symbol_count > MAX_CACHED_SNAP_SYMS {
+            if bytes <= MAX_LARGE_SNAPSHOT_BYTES {
+                self.large.retain(|(key, _, _)| *key != id);
+                while self.large.len() >= LARGE_SNAPSHOT_CAPACITY
+                    || self
+                        .large
+                        .iter()
+                        .map(|(_, size, _)| size)
+                        .sum::<usize>()
+                        .saturating_add(bytes)
+                        > MAX_LARGE_SNAPSHOT_BYTES
+                    || self
+                        .large
+                        .iter()
+                        .map(|(_, _, s)| s.symbols.len())
+                        .sum::<usize>()
+                        + symbol_count
+                        > MAX_LARGE_SNAPSHOT_SYMBOLS
+                {
+                    self.large.pop_front();
+                }
+                self.large.push_back((id, bytes, snap));
+            }
+            return;
+        }
         if bytes > self.max_bytes {
             return;
         }
@@ -107,6 +153,7 @@ impl BoundedSnapshotCache {
     }
 
     pub(crate) fn retain_only(&mut self, keep: &BTreeSet<SnapshotId>) {
+        self.large.retain(|(id, _, _)| keep.contains(id));
         self.entries.retain(|k, _| keep.contains(k));
         self.order.retain(|k| keep.contains(k));
         self.used_bytes = self
@@ -117,7 +164,14 @@ impl BoundedSnapshotCache {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.large.len()
+    }
+
+    pub(crate) fn total_capacity(&self) -> usize {
+        if self.capacity == 0 || self.max_bytes == 0 {
+            return self.capacity;
+        }
+        self.capacity.saturating_add(LARGE_SNAPSHOT_CAPACITY)
     }
 }
 
@@ -129,11 +183,13 @@ impl BoundedSnapshotCache {
             used_bytes: 0,
             order: VecDeque::new(),
             entries: BTreeMap::new(),
+            large: VecDeque::new(),
         }
     }
 
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+        self.large.clear();
         self.order.clear();
         self.used_bytes = 0;
     }
@@ -141,5 +197,6 @@ impl BoundedSnapshotCache {
     #[cfg(test)]
     pub(crate) fn used_bytes(&self) -> usize {
         self.used_bytes
+            .saturating_add(self.large.iter().map(|(_, size, _)| size).sum())
     }
 }

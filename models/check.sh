@@ -473,6 +473,8 @@ check_sync() {
 
 check_delta() {
   local f=delta.qnt
+  tlc $f "real: cached ancestor replay is exact" cached_delta_real "invCachedDeltaExact" ok
+  tlc $f "bug: cached replay drops tombstones" cached_delta_bug_skip_tombstones "invCachedDeltaExact" violation
   echo "#### Model 7: O(k) delta snapshots, materialized HEAD indexes & delta-GC ($f)"
   tlc $f "real: delta == full, coherent HEAD/edges, delta-GC safe, O(k)" delta_real "invAll" ok
   tlc $f "bug: stale HEAD index       -> index divergence"               delta_bug_stale_head_idx "invHeadIndexCoherent" violation
@@ -691,6 +693,8 @@ check_rust_scale() {
 
 check_fidelity_slice() {
   local f=fidelity_and_fast_slice.qnt
+  tlc $f "real: delta validation is exact and fails closed" delta_validation_real "invDeltaSourcesExact invDeltaFailsClosed" ok
+  tlc $f "bug: delta validation trusts dirty checkout" delta_validation_bug_trust_dirty "invDeltaSourcesExact" violation
   local S="invMinimalSliceSound" P="invOrderPreservingProjection" T="invTestEdgesSound" D="invDeletedFileRoutedSound"
   local W="invWorkspaceCacheCoherent" B="invBaselineDeltaSound" E="invNoEmptyCommits" N="invNonEmptyCommitAccepted"
   echo "#### Model 16: fidelity & fast slice: minimal-slice validate_scoped, order-preserving projection, test edges + deleted-file routing + manifest cache, baseline-delta TS2307, empty-tx guard ($f)"
@@ -1336,6 +1340,8 @@ check_scratch_gc() {
 
 check_git_export_safety() {
   local f=git_export_safety.qnt
+  tlc $f "real: private index and guarded ref publication" plumbing_export_real "invUserStatePreserved invUnsafePathsRejected invPublishedTreeExact" ok
+  tlc $f "bug: plumbing skips unsafe ancestor mode" plumbing_export_bug_skip_prefix "invUnsafePathsRejected" violation
   local R="invReceiptRequiresLandedExport" O="invOwnerIsolatedForcePush" L="invOffLockNoLostCommits"
   local W="invWorktreeAdvanceScoped" N="invNetworkOffLock"
   echo "#### Model 35: Git bridge export safety: receipt ordering, owner-guarded branches, off-lock network Git (#219) ($f)"
@@ -1395,6 +1401,7 @@ case "$which" in
   scale)     check_scale_discovery ;;
   rscale)    check_rust_scale ;;
   fidelity)  check_fidelity_slice ;;
+  fidelity_and_fast_slice) check_fidelity_slice ;;
   ntx)       check_network_tx ;;
   dpool)     check_delta_and_readpool ;;
   twr)       check_text_warm_runner ;;

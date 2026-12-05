@@ -15,10 +15,10 @@ mod pipeline {
     use oxc_parser::Parser;
     use oxc_span::SourceType;
     use sace_adapter_config::ConfigAdapter;
-    use sace_engine::LanguageAdapter;
     use sace_engine::adapter::{VALIDATION_INPUT_KIND, matches_validation_auxiliary_file};
     use sace_engine::overlay::{self, ContainerOverlay, OverlayContainer};
-    use sace_model::{Diagnostic, Snapshot, SymbolId, SymbolMapEntry};
+    use sace_engine::{LanguageAdapter, ValidationHints};
+    use sace_model::{ContainerId, Diagnostic, Snapshot, SymbolId, SymbolMapEntry};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -66,6 +66,8 @@ mod pipeline {
         known_configs: BTreeSet<String>,
         /// Tracked sources with no live symbol: deleted in the snapshot, maybe still on disk.
         deleted: BTreeSet<String>,
+        /// Checkout-backed source paths used by the untracked-source guard.
+        unchanged_sources: BTreeSet<String>,
     }
 
     pub(crate) fn validate(
@@ -74,6 +76,7 @@ mod pipeline {
         workspace: &ValidationWorkspace<'_>,
         snapshot: &Snapshot,
         to_check: &BTreeSet<SymbolId>,
+        hints: &ValidationHints,
     ) -> Result<(), Vec<Diagnostic>> {
         let auxiliary = auxiliary_files(workspace.project);
         let mut checked = BTreeMap::new();
@@ -95,8 +98,23 @@ mod pipeline {
             return Ok(());
         };
         let fail = |message| vec![diagnostic(fallback, 1, message)];
-        let containers = validation_containers(snapshot, adapter.language(), &auxiliary);
         let check_all = checked_config.is_some();
+        let lint = std::env::var_os("SACE_TS_OXLINT").is_some_and(|value| value == "1");
+        let delta = hints
+            .changed_containers
+            .as_ref()
+            .filter(|_| hints.base_matches_checkout && !check_all && !lint);
+        if let Some(changed) = delta
+            && workspace.checker != Checker::Tsc
+            && workspace.repo_root.is_some()
+            && std::env::var_os("SACE_TS_LSP").is_none_or(|value| value != "0")
+            && let Some(result) = validate_delta(
+                adapter, workspace, snapshot, &checked, changed, to_check, fallback,
+            )
+        {
+            return result;
+        }
+        let containers = validation_containers(snapshot, adapter.language(), &auxiliary);
         let mut overlay =
             collect_overlay(adapter, snapshot, &checked, &containers, check_all).map_err(fail)?;
         let target_paths: Vec<String> = overlay
@@ -149,8 +167,8 @@ mod pipeline {
             fallback,
             check_all,
         };
-        let in_place = check_in_place(lsp, workspace, &context, &targets, &mut diagnostics);
-        let lint = std::env::var_os("SACE_TS_OXLINT").is_some_and(|value| value == "1");
+        let in_place = !hints.base_matches_checkout
+            && check_in_place(lsp, workspace, &context, &targets, &mut diagnostics);
         if in_place && !lint {
             return finish(diagnostics);
         }
@@ -235,18 +253,16 @@ mod pipeline {
         }
     }
 
-    #[test]
-    fn validation_overlay_scales_to_fifty_thousand_symbols() {
+    #[cfg(test)]
+    fn large_validation_snapshot() -> Snapshot {
         use sace_model::{Container, Contract, SymbolVersion};
-        use std::time::{Duration, Instant};
 
         let language = "typescript";
         let mut snapshot = Snapshot::default();
         for file in 0..5_000 {
             let container_id = format!("container_{file:04}");
             let path = format!("src/file_{file:04}.ts");
-            let container = Container::new(&container_id, language, "file", &path, false);
-            snapshot.containers.insert(container_id.clone(), container);
+            let mut container = Container::new(&container_id, language, "file", &path, false);
             for index in 0..10 {
                 let symbol_id = format!("symbol_{file:04}_{index}");
                 let symbol = SymbolVersion {
@@ -272,9 +288,20 @@ mod pipeline {
                     sym_ver: 0,
                     source_line: None,
                 };
+                container.members.push(symbol_id.clone());
                 snapshot.symbols.insert(symbol_id, symbol);
             }
+            snapshot.containers.insert(container_id, container);
         }
+        snapshot
+    }
+
+    #[test]
+    fn validation_overlay_scales_to_fifty_thousand_symbols() {
+        use std::time::{Duration, Instant};
+
+        let language = "typescript";
+        let snapshot = large_validation_snapshot();
         let auxiliary = vec!["tsconfig.json".into()];
         #[expect(
             clippy::disallowed_methods,
@@ -292,6 +319,172 @@ mod pipeline {
         assert_eq!(overlay.sources.len(), 5_000);
         assert_eq!(roots, 5_000);
         assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    }
+
+    #[test]
+    fn hinted_validation_projects_one_of_five_thousand_containers() {
+        use std::time::{Duration, Instant};
+
+        let mut snapshot = large_validation_snapshot();
+        let target = "symbol_0000_1".to_string();
+        snapshot.symbols.get_mut(&target).unwrap().body = "export const broken = ;".into();
+        let changed = BTreeSet::from(["container_0000".to_string()]);
+        let checked = BTreeMap::from([("container_0000", &target)]);
+        let root = sace_host::ScratchDir::new("sace-ts-scale").unwrap();
+        let adapter = crate::TsAdapter::with_repo_root(root.path().to_path_buf());
+        let auxiliary = auxiliary_files(None);
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the scale regression measures collection and projection time"
+        )]
+        let start = Instant::now();
+        let overlay = collect_delta_overlay(&adapter, &snapshot, &checked, &changed, &auxiliary)
+            .expect("clean checkout delta");
+        let elapsed = start.elapsed();
+        eprintln!("delta overlay collection and projection: {elapsed:?}");
+        assert_eq!(
+            overlay.sources.keys().collect::<Vec<_>>(),
+            ["src/file_0000.ts"]
+        );
+        assert!(overlay.unchanged_sources.is_empty());
+        assert!(elapsed < Duration::from_millis(100), "{elapsed:?}");
+
+        let diagnostics = adapter
+            .validate_scoped_with_hints(
+                &snapshot,
+                &BTreeSet::from([target.clone()]),
+                ValidationHints {
+                    base_matches_checkout: true,
+                    changed_containers: Some(changed),
+                    ..ValidationHints::default()
+                },
+            )
+            .expect_err("the edited declaration still receives syntax diagnostics");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.symbol_id == target)
+        );
+    }
+
+    fn validate_delta(
+        adapter: &dyn LanguageAdapter,
+        workspace: &ValidationWorkspace<'_>,
+        snapshot: &Snapshot,
+        checked: &BTreeMap<&str, &SymbolId>,
+        changed: &BTreeSet<ContainerId>,
+        to_check: &BTreeSet<SymbolId>,
+        fallback: &SymbolId,
+    ) -> Option<Result<(), Vec<Diagnostic>>> {
+        let auxiliary = auxiliary_files(workspace.project);
+        let mut overlay = collect_delta_overlay(adapter, snapshot, checked, changed, &auxiliary)?;
+        load_checkout_configs(
+            workspace,
+            &overlay.sources,
+            &mut overlay.configs,
+            &overlay.known_configs,
+            &auxiliary,
+        )
+        .ok()?;
+        let target_paths: Vec<String> = overlay
+            .sources
+            .iter()
+            .filter(|(_, file)| file.checked.is_some())
+            .map(|(path, _)| path.clone())
+            .collect();
+        let targets: Vec<&str> = target_paths.iter().map(String::as_str).collect();
+        if targets.is_empty() {
+            return None;
+        }
+        let mut diagnostics = Vec::new();
+        for path in &targets {
+            syntax_diagnostics(
+                path,
+                &overlay.sources[*path],
+                to_check,
+                fallback,
+                false,
+                &mut diagnostics,
+            );
+        }
+        if !diagnostics.is_empty() {
+            return Some(Err(diagnostics));
+        }
+        // Identify omitted sources for the untracked-file guard without
+        // collecting their symbols or reading their contents.
+        for (id, container) in &snapshot.containers {
+            if container.language == adapter.language()
+                && is_source(&container.path_meta)
+                && !changed.contains(id)
+                && !checked.contains_key(id.as_str())
+            {
+                if overlay.sources.contains_key(&container.path_meta) {
+                    return None;
+                }
+                overlay
+                    .unchanged_sources
+                    .insert(container.path_meta.clone());
+            }
+        }
+        let context = CheckContext {
+            overlay: &overlay,
+            to_check,
+            fallback,
+            check_all: false,
+        };
+        // The checkout proof applies to this invocation. A warm server from
+        // another checkout baseline can still cache files absent from this
+        // snapshot, so use a fresh server for the partial overlay.
+        check_in_place(
+            &LspPool::default(),
+            workspace,
+            &context,
+            &targets,
+            &mut diagnostics,
+        )
+        .then(|| finish(diagnostics))
+    }
+
+    fn collect_delta_overlay(
+        adapter: &dyn LanguageAdapter,
+        snapshot: &Snapshot,
+        checked: &BTreeMap<&str, &SymbolId>,
+        changed: &BTreeSet<ContainerId>,
+        auxiliary: &[String],
+    ) -> Option<ValidationOverlay> {
+        let ids: BTreeSet<&str> = changed
+            .iter()
+            .map(String::as_str)
+            .chain(checked.keys().copied())
+            .collect();
+        let mut selected = ContainerOverlay::default();
+        for id in ids {
+            let (id, container) = snapshot.containers.get_key_value(id)?;
+            let config = matches_validation_auxiliary_file(&container.path_meta, auxiliary);
+            if !config
+                && (container.language != adapter.language() || !is_source(&container.path_meta))
+            {
+                return None;
+            }
+            let mut symbols = snapshot.live_symbols_in_container(id);
+            symbols.sort_by_key(|symbol| &symbol.symbol_id);
+            let entry = OverlayContainer {
+                id,
+                container,
+                symbols,
+            };
+            if config {
+                selected.configs.push(entry);
+            } else if entry.symbols.is_empty() {
+                // A language server rooted in the checkout cannot hide a deleted source.
+                return None;
+            } else {
+                selected.sources.push(entry);
+            }
+        }
+        // Every selected source is projected, but only checked files become targets.
+        collect_overlay(adapter, snapshot, checked, &selected, true).ok()
     }
 
     fn validation_containers<'a>(
@@ -588,12 +781,16 @@ mod pipeline {
             sace_host::DEFAULT_GIT_TIMEOUT,
         ) {
             return listed.paths.iter().any(|rel| {
-                is_source(rel) && !is_declaration_file(rel) && !overlay.sources.contains_key(rel)
+                is_source(rel)
+                    && !is_declaration_file(rel)
+                    && !overlay.sources.contains_key(rel)
+                    && !overlay.unchanged_sources.contains(rel)
             });
         }
         let dirs: BTreeSet<&Path> = overlay
             .sources
             .keys()
+            .chain(&overlay.unchanged_sources)
             .filter_map(|path| Path::new(path).parent())
             .collect();
         for dir in dirs {
@@ -611,6 +808,7 @@ mod pipeline {
                 if is_source(&rel)
                     && !is_declaration_file(&rel)
                     && !overlay.sources.contains_key(&rel)
+                    && !overlay.unchanged_sources.contains(&rel)
                 {
                     return true;
                 }

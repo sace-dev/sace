@@ -271,6 +271,15 @@ impl SqliteStore {
                 commit_id TEXT NOT NULL
             ) WITHOUT ROWID;
 
+            -- Exact checkout provenance (`commit_id -> (git_sha, subdir_prefix)`) recorded only
+            -- for clean Git imports and exact-parent Git syncs (#334). Additive: older DBs gain
+            -- the (empty) table on open and fail closed on delta checkout validation.
+            CREATE TABLE IF NOT EXISTS git_checkout_provenance (
+                commit_id TEXT PRIMARY KEY,
+                git_sha   TEXT NOT NULL,
+                prefix    TEXT NOT NULL
+            ) WITHOUT ROWID;
+
             -- Export receipts (#56): provenance of every symbol version an export wrote to Git,
             -- so `sync_from_git` re-importing that exact version (GitHub squash / rebase merge)
             -- keeps it causally before newer local edits. Additive: older DBs gain the (empty)

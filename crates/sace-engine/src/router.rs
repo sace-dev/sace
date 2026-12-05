@@ -730,6 +730,7 @@ impl LanguageAdapter for RouterAdapter {
                 .or_default()
                 .insert(sid.clone());
         }
+        let mut jobs = Vec::new();
         for (lang, route) in &self.routes {
             let mut ids = groups.remove(lang.as_str()).unwrap_or_default();
             let base_count = ids.len();
@@ -760,25 +761,66 @@ impl LanguageAdapter for RouterAdapter {
             if ids.is_empty() {
                 continue;
             }
+            jobs.push((
+                lang.as_str(),
+                route.adapter.as_ref(),
+                ids,
+                auxiliary,
+                base_count,
+            ));
+        }
+        let validate = |(lang, adapter, ids, auxiliary, base_count): (
+            &str,
+            &dyn LanguageAdapter,
+            BTreeSet<SymbolId>,
+            Vec<String>,
+            usize,
+        )| {
             let route_hints = crate::adapter::ValidationHints {
                 direct_packages_only: hints.direct_packages_only
                     && ids.len() == base_count
                     && base_count == to_check.len(),
-                advisory: hints.advisory,
+                ..hints.clone()
             };
             let slice = validation_view(overlay_snapshot, lang, &auxiliary);
             let (slice, input_diags) =
-                self.with_validation_inputs(overlay_snapshot, route.adapter.as_ref(), slice, &ids);
+                self.with_validation_inputs(overlay_snapshot, adapter, slice, &ids);
             if !input_diags.is_empty() {
-                diags.extend(input_diags);
-                continue;
+                return input_diags;
             }
-            if let Err(more) = route
-                .adapter
+            let mut diagnostics = adapter
                 .validate_scoped_with_hints(&slice, &ids, route_hints)
-            {
-                diags.extend(more);
-            }
+                .err()
+                .unwrap_or_default();
+            diagnostics.sort_by(|a, b| {
+                (&a.symbol_id, a.line, &a.message, &a.suggestion).cmp(&(
+                    &b.symbol_id,
+                    b.line,
+                    &b.message,
+                    &b.suggestion,
+                ))
+            });
+            diagnostics
+        };
+        if jobs.len() <= 1 {
+            diags.extend(jobs.into_iter().flat_map(validate));
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = jobs
+                    .into_iter()
+                    .map(|job| (job.2.iter().next().cloned(), scope.spawn(|| validate(job))))
+                    .collect();
+                // Merge in route order, regardless of which validator finishes first.
+                for (symbol, handle) in handles {
+                    match handle.join() {
+                        Ok(more) => diags.extend(more),
+                        Err(_) => diags.push(router_diag(
+                            &symbol.unwrap_or_default(),
+                            "language validator stopped unexpectedly".to_string(),
+                        )),
+                    }
+                }
+            });
         }
         if let Err(more) = cross_lang::validate_cross_lang_contracts(overlay_snapshot, to_check) {
             diags.extend(more);

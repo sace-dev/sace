@@ -1,6 +1,6 @@
 //! `ObjectStore` method implementations for [`SqliteStore`].
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sace_engine::{
     CommitPins, DeltaCommit, ExportProvenance, GitSyncLanding, ObjectStore, ScoredSymbol,
     SearchFilter, StoreError,
@@ -11,14 +11,172 @@ use sace_model::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
+use std::sync::Arc;
+use std::thread;
 
 use crate::codec::{
     CTR_TOMBSTONE, EMPTY_MANIFEST, MASK_CTR, MAX_CHANGED_DELTA_STEPS, codec_err, decode_blob,
     encode_blob, sql_limit, trigram_and_query,
 };
 use crate::head_index::HeadIdx;
-use crate::snapshot_cache::MAX_CACHED_SNAP_SYMS;
 use crate::{Dedupe, MASK_SYM, SqliteStore, backend};
+
+const SYMBOL_BLOB_QUERIES: [&str; 2] = [
+    "SELECT ss.symbol_id, ss.version_hash, sb.payload FROM snapshot_symbols ss
+     LEFT JOIN symbol_blobs sb ON sb.version_hash = ss.version_hash WHERE ss.snapshot_id = ?1",
+    "SELECT ss.symbol_id, ss.version_hash, sb.payload FROM snapshot_sym_deltas ss
+     LEFT JOIN symbol_blobs sb ON sb.version_hash = ss.version_hash WHERE ss.snapshot_id = ?1",
+];
+const CONTAINER_BLOB_QUERIES: [&str; 2] = [
+    "SELECT sc.container_id, sc.container_hash, cb.payload FROM snapshot_containers sc
+     LEFT JOIN container_blobs cb ON cb.container_hash = sc.container_hash WHERE sc.snapshot_id = ?1",
+    "SELECT sc.container_id, sc.container_hash, cb.payload FROM snapshot_ctr_deltas sc
+     LEFT JOIN container_blobs cb ON cb.container_hash = sc.container_hash WHERE sc.snapshot_id = ?1",
+];
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "used directly by Result::map_err"
+)]
+fn snapshot_sql_error(error: rusqlite::Error) -> StoreError {
+    StoreError::SnapshotNotFound(error.to_string())
+}
+
+fn decode_snapshot_blobs<T: serde::de::DeserializeOwned + Send>(
+    blobs: Vec<(String, Vec<u8>)>,
+) -> Result<Vec<(String, T)>, StoreError> {
+    fn decode_chunk<T: serde::de::DeserializeOwned>(
+        rows: &mut [(String, Vec<u8>)],
+    ) -> Result<Vec<(String, T)>, StoreError> {
+        rows.iter_mut()
+            .map(|(id, payload)| {
+                let payload = std::mem::take(payload);
+                Ok((std::mem::take(id), decode_blob(&payload)?))
+            })
+            .collect()
+    }
+
+    let mut blobs = blobs;
+    if blobs.len() < 256 {
+        return decode_chunk(&mut blobs);
+    }
+    let workers = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    if workers == 1 {
+        return decode_chunk(&mut blobs);
+    }
+
+    thread::scope(|scope| {
+        let chunk_size = blobs.len().div_ceil(workers);
+        let mut decoded = Vec::with_capacity(blobs.len());
+        let mut jobs = Vec::new();
+        for chunk in blobs.chunks_mut(chunk_size) {
+            jobs.push(
+                thread::Builder::new()
+                    .spawn_scoped(scope, || decode_chunk(chunk))
+                    .map_err(backend)?,
+            );
+        }
+        for job in jobs {
+            decoded
+                .extend(job.join().map_err(|_| {
+                    StoreError::Backend("snapshot decode worker panicked".into())
+                })??);
+        }
+        Ok(decoded)
+    })
+}
+
+fn load_snapshot_objects<T: Clone + serde::de::DeserializeOwned + Send>(
+    conn: &Connection,
+    base_id: &str,
+    delta_ids: &[SnapshotId],
+    cached: Option<&BTreeMap<String, T>>,
+    [base_sql, delta_sql]: [&str; 2],
+    tombstone: Option<&str>,
+) -> Result<BTreeMap<String, T>, StoreError> {
+    let mut overrides = BTreeSet::new();
+    let mut deleted = Vec::new();
+    let mut blobs = Vec::new();
+    let mut delta_stmt = conn.prepare_cached(delta_sql).map_err(snapshot_sql_error)?;
+
+    // Newest rows win, equivalent to applying deltas oldest to newest. Do not decode
+    // superseded blobs: the legacy manifest resolver never read those payloads.
+    for id in delta_ids {
+        let mut rows = delta_stmt.query([id]).map_err(snapshot_sql_error)?;
+        while let Some(row) = rows.next().map_err(snapshot_sql_error)? {
+            let object_id: String = row.get(0).map_err(snapshot_sql_error)?;
+            if overrides.insert(object_id.clone()) {
+                collect_snapshot_blob(row, object_id, tombstone, &mut blobs, &mut deleted)?;
+            }
+        }
+    }
+
+    if cached.is_none() {
+        let mut base_stmt = conn.prepare_cached(base_sql).map_err(snapshot_sql_error)?;
+        let mut rows = base_stmt.query([base_id]).map_err(snapshot_sql_error)?;
+        while let Some(row) = rows.next().map_err(snapshot_sql_error)? {
+            let object_id: String = row.get(0).map_err(snapshot_sql_error)?;
+            if !overrides.contains(&object_id) {
+                collect_snapshot_blob(row, object_id, tombstone, &mut blobs, &mut deleted)?;
+            }
+        }
+    }
+
+    let decoded = decode_snapshot_blobs(blobs)?;
+    let Some(cached) = cached else {
+        return Ok(decoded.into_iter().collect());
+    };
+    let mut objects = cached.clone();
+    for id in deleted {
+        objects.remove(&id);
+    }
+    objects.extend(decoded);
+    Ok(objects)
+}
+
+fn collect_snapshot_blob(
+    row: &rusqlite::Row<'_>,
+    id: String,
+    tombstone: Option<&str>,
+    blobs: &mut Vec<(String, Vec<u8>)>,
+    deleted: &mut Vec<String>,
+) -> Result<(), StoreError> {
+    if let Some(marker) = tombstone {
+        let hash = row.get_ref(1).map_err(snapshot_sql_error)?;
+        if hash.as_str().is_ok_and(|text| text == marker) {
+            deleted.push(id);
+            return Ok(());
+        }
+    }
+    let payload = row
+        .get::<_, Option<Vec<u8>>>(2)
+        .map_err(snapshot_sql_error)?;
+    let Some(payload) = payload else {
+        let hash: String = row.get(1).map_err(snapshot_sql_error)?;
+        return Err(StoreError::SnapshotNotFound(format!(
+            "missing snapshot blob {hash}"
+        )));
+    };
+    blobs.push((id, payload));
+    Ok(())
+}
+
+fn has_legacy_manifest(conn: &Connection, chain: &[SnapshotId]) -> Result<bool, StoreError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT sym_hashes != ?2 OR ctr_hashes != ?2 FROM snapshots WHERE snapshot_id = ?1",
+        )
+        .map_err(snapshot_sql_error)?;
+    for id in chain {
+        if stmt
+            .query_row(params![id, EMPTY_MANIFEST], |row| row.get(0))
+            .map_err(snapshot_sql_error)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 #[expect(
     clippy::needless_pass_by_value,
@@ -102,23 +260,67 @@ impl SqliteStore {
     }
 
     pub(crate) fn os_get_snapshot(&self, id: &str) -> Result<Snapshot, StoreError> {
-        if let Some(hit) = self.cache().get(id) {
-            return Ok(hit);
+        let cached = self.cache().get(id);
+        if let Some(hit) = cached {
+            return Ok((*hit).clone());
         }
 
         let conn = self.read_conn();
         let chain = Self::delta_chain(&conn, id)?;
-        let (base_id, deltas) = chain
+        let (base_id, cold_deltas) = chain
             .split_last()
             .ok_or_else(|| StoreError::SnapshotNotFound(id.to_string()))?;
+        let ancestor = {
+            let mut cache = self.cache();
+            chain
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find_map(|(index, key)| cache.get(key).map(|snap| (index, snap)))
+        };
+        let (delta_ids, cached_base, manifest_chain) = match &ancestor {
+            Some((index, snap)) => (&chain[..*index], Some(snap.as_ref()), &chain[..*index]),
+            None => (cold_deltas, None, chain.as_slice()),
+        };
 
-        // Merge base rows, then delta rows oldest -> newest (`SACE.Delta.delta_chain_equiv_full`)
-        let mut order: Vec<&str> = Vec::with_capacity(chain.len());
-        order.push(base_id.as_str());
-        for d in deltas.iter().rev() {
-            order.push(d.as_str());
-        }
-        let (sym_hashes, ctr_hashes) = Self::manifest_from_index(&conn, &order)?;
+        let snapshot = if has_legacy_manifest(&conn, manifest_chain)? {
+            Self::load_legacy_snapshot(&conn, id, &chain)?
+        } else {
+            Snapshot {
+                snapshot_id: id.to_string(),
+                symbols: load_snapshot_objects(
+                    &conn,
+                    base_id,
+                    delta_ids,
+                    cached_base.map(|snap| &snap.symbols),
+                    SYMBOL_BLOB_QUERIES,
+                    None,
+                )?,
+                containers: load_snapshot_objects(
+                    &conn,
+                    base_id,
+                    delta_ids,
+                    cached_base.map(|snap| &snap.containers),
+                    CONTAINER_BLOB_QUERIES,
+                    Some(CTR_TOMBSTONE),
+                )?,
+            }
+        };
+        drop(conn);
+        drop(ancestor);
+        let snapshot = Arc::new(snapshot);
+        self.cache().insert(id.to_string(), Arc::clone(&snapshot));
+        Ok(Arc::try_unwrap(snapshot).unwrap_or_else(|cached| (*cached).clone()))
+    }
+
+    // Old stores can still have hashes in the JSON manifests alongside indexed rows.
+    fn load_legacy_snapshot(
+        conn: &Connection,
+        id: &str,
+        chain: &[SnapshotId],
+    ) -> Result<Snapshot, StoreError> {
+        let order: Vec<&str> = chain.iter().rev().map(String::as_str).collect();
+        let (sym_hashes, ctr_hashes) = Self::manifest_from_index(conn, &order)?;
 
         let mut symbols = BTreeMap::new();
         {
@@ -148,20 +350,15 @@ impl SqliteStore {
             }
         }
 
-        let snap = Snapshot {
+        Ok(Snapshot {
             snapshot_id: id.to_string(),
             symbols,
             containers,
-        };
-        drop(conn);
-        if snap.symbols.len() <= MAX_CACHED_SNAP_SYMS {
-            self.cache().insert(id.to_string(), snap.clone());
-        }
-        Ok(snap)
+        })
     }
 
     pub(crate) fn os_has_snapshot(&self, id: &str) -> bool {
-        if self.cache().entries.contains_key(id) {
+        if self.cache().contains(id) {
             return true;
         }
         let conn = self.read_conn();
@@ -1903,6 +2100,37 @@ impl SqliteStore {
             .query_row(
                 "SELECT git_sha, commit_id FROM git_ref_cursors WHERE ref_name = ?1",
                 params![ref_name],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(backend)
+    }
+
+    pub(crate) fn os_record_git_checkout_provenance(
+        &mut self,
+        commit_id: &str,
+        git_sha: &str,
+        prefix: &str,
+    ) -> Result<(), StoreError> {
+        let sha = sace_engine::normalized_git_sha(git_sha)?;
+        self.conn()
+            .execute(
+                "INSERT INTO git_checkout_provenance(commit_id, git_sha, prefix) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(commit_id) DO UPDATE SET git_sha = excluded.git_sha, prefix = excluded.prefix",
+                params![commit_id, sha, prefix],
+            )
+            .map_err(backend)?;
+        Ok(())
+    }
+
+    pub(crate) fn os_git_checkout_provenance(
+        &self,
+        commit_id: &str,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        self.read_conn()
+            .query_row(
+                "SELECT git_sha, prefix FROM git_checkout_provenance WHERE commit_id = ?1",
+                params![commit_id],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()

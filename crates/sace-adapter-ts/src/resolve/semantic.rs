@@ -1,4 +1,5 @@
 mod commonjs;
+mod receivers;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,8 +31,19 @@ pub(super) enum Target {
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Usage {
+    pub(super) members: Vec<String>,
+    pub(super) access: MemberAccess,
     pub(super) target: Target,
     pub(super) kind: EdgeKind,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum MemberAccess {
+    #[default]
+    Static,
+    StaticReceiver,
+    Instance,
+    Typed,
 }
 
 #[derive(Default)]
@@ -195,9 +207,10 @@ fn reference_use(
     semantic: &Semantic<'_>,
     node: NodeId,
     mut span: Span,
-    mut target: Target,
+    target: Target,
     is_type: bool,
 ) -> Usage {
+    let mut members = Vec::new();
     let mut kind = if is_type {
         EdgeKind::TypeRef
     } else {
@@ -209,33 +222,26 @@ fn reference_use(
                 span = expr.span;
             }
             AstKind::StaticMemberExpression(member) if member.object.span() == span => {
-                let Target::Import(import) = &mut target else {
-                    break;
-                };
-                import.names.push(member.property.name.to_string());
+                members.push(member.property.name.to_string());
                 span = member.span;
             }
             AstKind::ComputedMemberExpression(member) if member.object.span() == span => {
-                let (Target::Import(import), Expression::StringLiteral(property)) =
-                    (&mut target, &member.expression)
-                else {
+                let Expression::StringLiteral(property) = &member.expression else {
                     break;
                 };
-                import.names.push(property.value.to_string());
+                members.push(property.value.to_string());
+                span = member.span;
+            }
+            AstKind::PrivateFieldExpression(member) if member.object.span() == span => {
+                members.push(format!("#{}", member.field.name));
                 span = member.span;
             }
             AstKind::JSXMemberExpression(member) if member.object.span() == span => {
-                let Target::Import(import) = &mut target else {
-                    break;
-                };
-                import.names.push(member.property.name.to_string());
+                members.push(member.property.name.to_string());
                 span = member.span;
             }
             AstKind::TSQualifiedName(name) if name.left.span() == span => {
-                let Target::Import(import) = &mut target else {
-                    break;
-                };
-                import.names.push(name.right.name.to_string());
+                members.push(name.right.name.to_string());
                 span = name.span;
             }
             AstKind::ChainExpression(chain) if chain.expression.span() == span => {
@@ -256,7 +262,12 @@ fn reference_use(
             _ => break,
         }
     }
-    Usage { target, kind }
+    Usage {
+        target,
+        kind,
+        members,
+        access: MemberAccess::Static,
+    }
 }
 
 pub(super) fn analyze_module(
@@ -306,27 +317,20 @@ pub(super) fn analyze_module(
         &bindings,
         &mut module,
     );
+    let mut receivers = receivers::Receivers::default();
     for node in semantic.nodes().iter() {
-        let AstKind::IdentifierReference(id) = node.kind() else {
+        let span = match node.kind() {
+            AstKind::IdentifierReference(_) | AstKind::ThisExpression(_) | AstKind::Super(_) => {
+                node.kind().span()
+            }
+            _ => continue,
+        };
+        let Some(owner) = symbol_at(&maps, span.start) else {
             continue;
         };
-        let Some(owner) = symbol_at(&maps, id.span.start) else {
-            continue;
-        };
-        let Some(target) = reference_target(semantic, id, &bindings) else {
-            continue;
-        };
-        let Some(reference) = id.reference_id.get().map(|id| scoping.get_reference(id)) else {
-            continue;
-        };
-        let usage = reference_use(
-            semantic,
-            node.id(),
-            id.span,
-            target.clone(),
-            reference.flags().is_type(),
-        );
-        module.uses.entry(owner.clone()).or_default().insert(usage);
+        if let Some(usage) = receivers.usage(semantic, node, &maps, &bindings) {
+            module.uses.entry(owner.clone()).or_default().insert(usage);
+        }
     }
     Ok(module)
 }
@@ -338,10 +342,11 @@ fn record_module_use(module: &mut Module, owner: Option<&SymbolId>, target: Targ
         } else {
             EdgeKind::References
         };
-        module
-            .uses
-            .entry(owner.clone())
-            .or_default()
-            .insert(Usage { target, kind });
+        module.uses.entry(owner.clone()).or_default().insert(Usage {
+            target,
+            kind,
+            members: Vec::new(),
+            access: MemberAccess::Static,
+        });
     }
 }

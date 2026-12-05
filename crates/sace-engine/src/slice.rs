@@ -13,7 +13,7 @@
 //! (`slice_closure_preserves_valid`, `stacked_slices_reconstruct_target`,
 //! `surgical_splice_preserves_untouched`). Git and filesystem access live in `sace-git`.
 
-use crate::adapter::LanguageAdapter;
+use crate::adapter::{LanguageAdapter, ValidationHints};
 use crate::store::{ObjectStore, StoreError};
 use sace_model::{
     Commit, CommitId, Container, ContainerId, Diagnostic, EdgeKind, ProjectedContainer, Snapshot,
@@ -1308,8 +1308,23 @@ pub fn build_mixed_snapshot(
     graph: &EditGraph,
     applied: &BTreeSet<SymbolId>,
 ) -> Snapshot {
-    let mut symbols = base.symbols.clone();
-    for s in applied {
+    if graph.edits.is_subset(applied) {
+        // Preserve target records verbatim, including provenance.
+        return target.clone();
+    }
+    let mut snapshot = base.clone();
+    apply_slice_symbols(&mut snapshot.symbols, target, applied);
+    snapshot.containers = mixed_containers(base, target, graph, applied, &snapshot.symbols);
+    snapshot.compute_id();
+    snapshot
+}
+
+fn apply_slice_symbols(
+    symbols: &mut BTreeMap<SymbolId, SymbolVersion>,
+    target: &Snapshot,
+    introduced: &BTreeSet<SymbolId>,
+) {
+    for s in introduced {
         match target.symbols.get(s) {
             Some(t) => {
                 symbols.insert(s.clone(), t.clone());
@@ -1319,13 +1334,15 @@ pub fn build_mixed_snapshot(
             }
         }
     }
-    // Unchanged symbols keep base records; if every edit is applied we want target's records
-    // verbatim (identical version hashes, but provenance may differ).
-    let all_applied = graph.edits.iter().all(|e| applied.contains(e));
-    if all_applied {
-        return target.clone();
-    }
+}
 
+fn mixed_containers(
+    base: &Snapshot,
+    target: &Snapshot,
+    graph: &EditGraph,
+    applied: &BTreeSet<SymbolId>,
+    symbols: &BTreeMap<SymbolId, SymbolVersion>,
+) -> BTreeMap<ContainerId, Container> {
     let mut containers = BTreeMap::new();
     let ctr_ids: BTreeSet<&ContainerId> = base
         .containers
@@ -1417,7 +1434,7 @@ pub fn build_mixed_snapshot(
             ctr.rehash();
         }
     }
-    Snapshot::from_maps(symbols, containers)
+    containers
 }
 
 /// Auto grouping: cluster edits by container, condense container-level dependency cycles (SCCs),
@@ -1578,11 +1595,92 @@ fn resolve_group(
     Ok(out)
 }
 
+/// Index both endpoint records. A mixed snapshot can only take one of those two
+/// records, so the lookup is filtered against the actual live record for each slice.
+fn slice_reverse_refs<'a>(
+    base: &'a Snapshot,
+    target: &'a Snapshot,
+    edits: &BTreeSet<SymbolId>,
+) -> BTreeMap<SymbolId, Vec<&'a SymbolId>> {
+    let mut reverse = BTreeMap::<_, Vec<_>>::new();
+    for (id, symbol) in base.live_symbols().chain(target.live_symbols()) {
+        for dependency in slice_dependencies(symbol) {
+            if edits.contains(dependency) {
+                reverse.entry(dependency.clone()).or_default().push(id);
+            }
+        }
+    }
+    reverse
+}
+
+fn slice_dependencies(symbol: &SymbolVersion) -> impl Iterator<Item = &SymbolId> {
+    symbol.parent_id.iter().chain(
+        symbol
+            .refs
+            .iter()
+            .filter(|edge| edge.kind != EdgeKind::Unresolved)
+            .map(|edge| &edge.to),
+    )
+}
+
+fn slice_validation_hints(
+    hints: &ValidationHints,
+    base: &Snapshot,
+    snapshot: &Snapshot,
+    mut changed: BTreeSet<ContainerId>,
+) -> ValidationHints {
+    let mut hints = ValidationHints {
+        changed_containers: None,
+        ..hints.clone()
+    };
+    if !hints.base_matches_checkout {
+        return hints;
+    }
+    // A removed or renamed path may still exist in the checkout. An overlay
+    // containing only the new paths cannot hide the old path from the checker.
+    if base.containers.iter().any(|(id, before)| {
+        snapshot.containers.get(id).is_none_or(|after| {
+            before.path_meta != after.path_meta || before.language != after.language
+        })
+    }) {
+        return hints;
+    }
+    changed.extend(
+        snapshot
+            .containers
+            .iter()
+            .filter(|(id, container)| base.containers.get(*id) != Some(*container))
+            .map(|(id, _)| id.clone()),
+    );
+    hints.changed_containers = Some(changed);
+    hints
+}
+
+fn extend_changed_symbol_containers(
+    base: &Snapshot,
+    snapshot: &Snapshot,
+    changed: &mut BTreeSet<ContainerId>,
+) {
+    // A projector can observe record changes beyond the generic projection key
+    // (for example, source locations). Compare full records at the endpoint.
+    for (before, after) in [(base, snapshot), (snapshot, base)] {
+        changed.extend(
+            before
+                .symbols
+                .iter()
+                .filter(|(id, symbol)| after.symbols.get(*id) != Some(*symbol))
+                .map(|(_, symbol)| symbol.container_id.clone()),
+        );
+    }
+}
+
 fn validate_slice(
     adapter: &dyn LanguageAdapter,
     snap: &Snapshot,
     introduced: &BTreeSet<SymbolId>,
     touched_ctrs: &BTreeSet<ContainerId>,
+    reverse_refs: &BTreeMap<SymbolId, Vec<&SymbolId>>,
+    hints: ValidationHints,
 ) -> (BTreeSet<SymbolId>, Result<(), Vec<Diagnostic>>) {
     let mut to_check: BTreeSet<SymbolId> = BTreeSet::new();
     for s in introduced {
@@ -1592,9 +1690,13 @@ fn validate_slice(
         }
     }
     // Any live symbol still referencing an introduced symbol (incl. deleted ones) is checked too.
-    for sv in snap.symbols.values().filter(|sv| sv.alive) {
-        if sym_refs(sv).iter().any(|r| introduced.contains(r)) {
-            to_check.insert(sv.symbol_id.clone());
+    for target in introduced {
+        for id in reverse_refs.get(target).into_iter().flatten() {
+            if snap.symbols.get(*id).is_some_and(|symbol| {
+                symbol.alive && slice_dependencies(symbol).any(|dependency| dependency == target)
+            }) {
+                to_check.insert((*id).clone());
+            }
         }
     }
     if to_check.is_empty() {
@@ -1608,7 +1710,7 @@ fn validate_slice(
     if to_check.is_empty() {
         return (to_check, Ok(()));
     }
-    let res = adapter.validate_scoped(snap, &to_check);
+    let res = adapter.validate_scoped_with_hints(snap, &to_check, hints);
     (to_check, res)
 }
 
@@ -1618,11 +1720,29 @@ pub fn plan_single_pr(
     base: &Snapshot,
     target: &Snapshot,
 ) -> SlicePlan {
+    plan_single_pr_with_hints(adapter, base, target, &ValidationHints::default())
+}
+
+/// Plan one PR with optional checkout equivalence proved by the caller.
+/// The planner derives the container delta relative to `base`.
+pub fn plan_single_pr_with_hints(
+    adapter: &dyn LanguageAdapter,
+    base: &Snapshot,
+    target: &Snapshot,
+    hints: &ValidationHints,
+) -> SlicePlan {
     let symbols = changed_symbols(base, target);
     let containers = text_changed_containers(base, target);
     let mut slices = Vec::new();
     if !containers.is_empty() {
-        let (checked, validation) = validate_slice(adapter, target, &symbols, &containers);
+        let reverse_refs = slice_reverse_refs(base, target, &symbols);
+        let mut changed = containers.clone();
+        if hints.base_matches_checkout {
+            extend_changed_symbol_containers(base, target, &mut changed);
+        }
+        let hints = slice_validation_hints(hints, base, target, changed);
+        let (checked, validation) =
+            validate_slice(adapter, target, &symbols, &containers, &reverse_refs, hints);
         let symbol_names = symbols
             .iter()
             .filter_map(|id| target.symbols.get(id).or_else(|| base.symbols.get(id)))
@@ -1668,6 +1788,18 @@ pub fn plan_slices(
     target: &Snapshot,
     groups: Option<&[Vec<String>]>,
 ) -> Result<SlicePlan, SliceError> {
+    plan_slices_with_hints(adapter, base, target, groups, &ValidationHints::default())
+}
+
+/// Plan a slice stack with optional checkout equivalence proved by the caller.
+/// Each delta is relative to the original `base`, even for later slices.
+pub fn plan_slices_with_hints(
+    adapter: &dyn LanguageAdapter,
+    base: &Snapshot,
+    target: &Snapshot,
+    groups: Option<&[Vec<String>]>,
+    hints: &ValidationHints,
+) -> Result<SlicePlan, SliceError> {
     let graph = edit_graph(base, target);
     let mut seeds: Vec<BTreeSet<SymbolId>> = match groups {
         Some(gs) => gs
@@ -1682,9 +1814,10 @@ pub fn plan_slices(
         seeds.push(rest);
     }
 
+    let reverse_refs = slice_reverse_refs(base, target, &graph.edits);
     let mut applied: BTreeSet<SymbolId> = BTreeSet::new();
-    let mut prev = base.clone();
-    let mut slices = Vec::new();
+    let mut slices: Vec<PrSlice> = Vec::new();
+    let mut cumulative_changes = BTreeSet::new();
     for seed in seeds {
         let mut cum_seed = applied.clone();
         cum_seed.extend(seed);
@@ -1694,14 +1827,46 @@ pub fn plan_slices(
         if introduced.is_empty() {
             continue;
         }
-        let snap = build_mixed_snapshot(base, target, &graph, &cum);
-        let containers = text_changed_containers(&prev, &snap);
+        let prev = slices.last().map_or(base, |slice| &slice.snapshot);
+        let snap = if cum == graph.edits {
+            target.clone()
+        } else {
+            // Each returned slice owns its full snapshot. Clone the previous symbol
+            // map once for that output, then apply only the newly introduced records.
+            let mut symbols = prev.symbols.clone();
+            apply_slice_symbols(&mut symbols, target, &introduced);
+            let containers = mixed_containers(base, target, &graph, &cum, &symbols);
+            Snapshot::from_maps(symbols, containers)
+        };
+        let containers = text_changed_containers(prev, &snap);
         let paths = containers
             .iter()
             .filter_map(|c| snap.containers.get(c).or_else(|| prev.containers.get(c)))
             .map(|c| c.path_meta.clone())
             .collect();
-        let (checked, res) = validate_slice(adapter, &snap, &introduced, &containers);
+        if hints.base_matches_checkout {
+            cumulative_changes.extend(containers.iter().cloned());
+            for id in &introduced {
+                cumulative_changes.extend(
+                    [prev.symbols.get(id), snap.symbols.get(id)]
+                        .into_iter()
+                        .flatten()
+                        .map(|symbol| symbol.container_id.clone()),
+                );
+            }
+            if cum == graph.edits {
+                extend_changed_symbol_containers(base, &snap, &mut cumulative_changes);
+            }
+        }
+        let hints = slice_validation_hints(hints, base, &snap, cumulative_changes.clone());
+        let (checked, res) = validate_slice(
+            adapter,
+            &snap,
+            &introduced,
+            &containers,
+            &reverse_refs,
+            hints,
+        );
         let symbol_names = introduced
             .iter()
             .filter_map(|s| target.symbols.get(s).or_else(|| base.symbols.get(s)))
@@ -1713,7 +1878,7 @@ pub fn plan_slices(
             symbol_names,
             containers,
             paths,
-            snapshot: snap.clone(),
+            snapshot: snap,
             checked,
             valid: res.is_ok(),
             diagnostics: res.err().unwrap_or_default(),
@@ -1721,7 +1886,6 @@ pub fn plan_slices(
             ref_name: None,
         });
         applied = cum;
-        prev = snap;
     }
     debug_assert!(applied == graph.edits);
     Ok(SlicePlan {
@@ -1741,11 +1905,32 @@ pub fn slice_pr(
     groups: Option<&[Vec<String>]>,
     ref_prefix: Option<&str>,
 ) -> Result<SlicePlan, SliceError> {
+    slice_pr_with_hints(
+        store,
+        adapter,
+        base_commit,
+        target_commit,
+        groups,
+        ref_prefix,
+        &ValidationHints::default(),
+    )
+}
+
+/// [`slice_pr`] forwarding trusted [`ValidationHints`] to [`plan_slices_with_hints`].
+pub fn slice_pr_with_hints(
+    store: &mut dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    base_commit: &str,
+    target_commit: &str,
+    groups: Option<&[Vec<String>]>,
+    ref_prefix: Option<&str>,
+    hints: &ValidationHints,
+) -> Result<SlicePlan, SliceError> {
     let bc = store.get_commit(base_commit)?;
     let tc = store.get_commit(target_commit)?;
     let base = store.get_snapshot(&bc.snapshot_id)?;
     let target = store.get_snapshot(&tc.snapshot_id)?;
-    let mut plan = plan_slices(adapter, &base, &target, groups)?;
+    let mut plan = plan_slices_with_hints(adapter, &base, &target, groups, hints)?;
     if let Some(prefix) = ref_prefix {
         let mut parent = bc.commit_id.clone();
         let mut seq = bc.seq;
@@ -1817,6 +2002,43 @@ pub fn is_banner_line(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_slices_match_mixed_snapshots_including_partial_containers() {
+        use crate::adapter::test_support::{VocabAdapter, symbol};
+
+        let mut container = Container::new("c", "toy", "file", "c.toy", false);
+        let mut symbols = BTreeMap::new();
+        for id in ["a", "b", "c"] {
+            let mut record = symbol("visible", id);
+            record.symbol_id = id.into();
+            record.display_name = id.into();
+            record.rehash();
+            symbols.insert(id.into(), record);
+            container.members.push(id.into());
+        }
+        container.rehash();
+        let base = Snapshot::from_maps(symbols, BTreeMap::from([("c".into(), container)]));
+        let mut target = base.clone();
+        for record in target.symbols.values_mut() {
+            record.body.push_str(" edited");
+            record.rehash();
+        }
+        target.compute_id();
+
+        let groups = [vec!["a".into()], vec!["b".into()], vec!["c".into()]];
+        let graph = edit_graph(&base, &target);
+        let plan = plan_slices(&VocabAdapter::default(), &base, &target, Some(&groups)).unwrap();
+        assert_eq!(plan.slices.len(), 3);
+        let mut applied = BTreeSet::new();
+        for slice in plan.slices {
+            applied.extend(slice.symbols);
+            assert_eq!(
+                slice.snapshot,
+                build_mixed_snapshot(&base, &target, &graph, &applied)
+            );
+        }
+    }
 
     /// A projection shaped like the Rust / TS / Python adapters' output: each header statement
     /// one container-owned (`None`) map entry joined by `\n`, then every member as one symbol

@@ -50,14 +50,14 @@ pub(crate) fn diff_snapshots(
         };
         return Ok((
             Snapshot {
+                snapshot_id: base.snapshot_id.clone(),
                 symbols: load(&base.snapshot_id)?,
                 containers: before,
-                ..Snapshot::default()
             },
             Snapshot {
+                snapshot_id: target.snapshot_id.clone(),
                 symbols: load(&target.snapshot_id)?,
                 containers: after,
-                ..Snapshot::default()
             },
         ));
     }
@@ -65,7 +65,13 @@ pub(crate) fn diff_snapshots(
     Ok((load(&base.snapshot_id)?, load(&target.snapshot_id)?))
 }
 
-fn diff_symbol(before: &Snapshot, after: &Snapshot, id: &str, prefix: &str) -> Option<Value> {
+fn diff_symbol(
+    before: &Snapshot,
+    after: &Snapshot,
+    id: &str,
+    prefix: &str,
+    adapter: &dyn LanguageAdapter,
+) -> Option<Value> {
     let old = before.symbols.get(id).filter(|symbol| symbol.alive);
     let new = after.symbols.get(id).filter(|symbol| symbol.alive);
     let symbol = new.or(old)?;
@@ -98,7 +104,7 @@ fn diff_symbol(before: &Snapshot, after: &Snapshot, id: &str, prefix: &str) -> O
         (_, None) => "deleted",
         _ => "modified",
     };
-    Some(json!({
+    let mut entry = json!({
         "symbol_id": id,
         "name": symbol.display_name,
         "kind": symbol.kind,
@@ -106,7 +112,14 @@ fn diff_symbol(before: &Snapshot, after: &Snapshot, id: &str, prefix: &str) -> O
         "status": status,
         "contract_changed": contract_changed,
         "diff": diff,
-    }))
+    });
+    if let Some(((old, new), path)) = old.zip(new).zip(path)
+        && let Some(advisory) =
+            sace_engine::policy::test_assertion_advisory(old, new, path, Some(adapter))
+    {
+        entry["test_assertion_advisory"] = json!(advisory);
+    }
+    Some(entry)
 }
 
 fn symbol_container<'a>(
@@ -282,7 +295,7 @@ impl McpServer {
         let symbol_ids: BTreeSet<_> = before.symbols.keys().chain(after.symbols.keys()).collect();
         let symbols: Vec<_> = symbol_ids
             .into_iter()
-            .filter_map(|id| diff_symbol(&before, &after, id, prefix))
+            .filter_map(|id| diff_symbol(&before, &after, id, prefix, adapter))
             .take_while(&mut retain)
             .collect();
         let container_ids: BTreeSet<_> = before

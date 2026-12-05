@@ -798,3 +798,84 @@ module fs_bug_guard_partial_kinds {
     BUG_ALLOW_EMPTY_COMMIT = false, BUG_GUARD_PARTIAL_KINDS = true,
   ).*
 }
+
+// #334: outside targets and the complete change set, projection is inherited
+// from the imported base. The LSP overlays files but cannot hide disk files.
+module delta_validation_core {
+  const BUG_TRUST_DIRTY: bool
+
+  pure val paths = Set("target.ts", "dependency.ts", "unmodified.ts", "tsconfig.json")
+  pure val absent = -1
+  pure val imported = paths.mapBy(_ => 0)
+  type Inputs = {
+    checkoutSha: int,
+    worktreeClean: bool,
+    baseSnapshot: str -> int,
+    checkout: str -> int,
+    snapshot: str -> int,
+    changed: Set[str],
+  }
+
+  var input: Inputs
+  var validated: bool
+
+  def deletedOnDisk =
+    paths.exclude(Set("tsconfig.json")).exists(p =>
+      input.baseSnapshot.get(p) != absent and input.snapshot.get(p) == absent and
+        input.checkout.get(p) != absent)
+
+  def baseMatchesCheckout =
+    input.checkoutSha == 0 and input.worktreeClean and input.baseSnapshot == imported
+
+  def useDelta =
+    input.checkoutSha == 0 and (input.worktreeClean or BUG_TRUST_DIRTY) and
+      input.baseSnapshot == imported and not(input.changed.contains("tsconfig.json")) and
+      not(deletedOnDisk)
+
+  def effectiveSources =
+    if (useDelta) paths.mapBy(p =>
+      if (input.changed.union(Set("target.ts")).contains(p) and input.snapshot.get(p) != absent)
+        input.snapshot.get(p) else input.checkout.get(p))
+    else input.snapshot
+
+  action init = {
+    nondet checkoutSha = Set(0, 1).oneOf()
+    nondet worktreeClean = Bool.oneOf()
+    nondet baseExact = Bool.oneOf()
+    nondet changed = paths.powerset().oneOf()
+    nondet dependency = Set(absent, 1).oneOf()
+    val snapshotBase = imported.set("unmodified.ts", if (baseExact) 0 else 3)
+    all {
+      input' = {
+        checkoutSha: checkoutSha,
+        worktreeClean: worktreeClean,
+        baseSnapshot: snapshotBase,
+        checkout: imported.set("unmodified.ts", if (checkoutSha == 0 and worktreeClean) 0 else 2),
+        snapshot: paths.mapBy(p =>
+          if (not(changed.contains(p))) snapshotBase.get(p)
+          else if (p == "dependency.ts") dependency
+          else 1),
+        changed: changed,
+      },
+      validated' = false,
+    }
+  }
+
+  action step = all {
+    not(validated),
+    validated' = true,
+    input' = input,
+  }
+
+  val invDeltaSourcesExact = not(validated) or effectiveSources == input.snapshot
+  val invDeltaFailsClosed = not(validated) or not(useDelta) or
+    (baseMatchesCheckout and not(input.changed.contains("tsconfig.json")) and not(deletedOnDisk))
+}
+
+module delta_validation_real {
+  import delta_validation_core(BUG_TRUST_DIRTY = false).*
+}
+
+module delta_validation_bug_trust_dirty {
+  import delta_validation_core(BUG_TRUST_DIRTY = true).*
+}

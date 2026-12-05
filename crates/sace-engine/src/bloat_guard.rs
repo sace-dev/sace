@@ -16,7 +16,7 @@
 use crate::adapter::{LanguageAdapter, visibility_is_one_of};
 use crate::commit::{CommitError, TxHandle, apply_overlay_full};
 use crate::graph_audit::{declaration_covers, symbol_declared_targets};
-use crate::store::ObjectStore;
+use crate::store::{ObjectStore, StoreError};
 use sace_model::{
     EdgeKind, PolicyEnforcement, PolicyViolation, RepoPolicy, Snapshot, SymbolId, SymbolVersion,
 };
@@ -257,6 +257,10 @@ pub struct BloatReport {
     pub blocked: bool,
     pub counts: BloatCounts,
     pub signals: Vec<BloatSignal>,
+    #[serde(default)]
+    pub total_signals: usize,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Configuration for running bloat checks over a snapshot delta.
@@ -338,6 +342,67 @@ pub fn analyze_snapshots_with_store(
     adapter: Option<&dyn LanguageAdapter>,
     options: &BloatPolicyOptions,
 ) -> BloatReport {
+    analyze_with_candidates(store, before, after, adapter, options, &Snapshot::default())
+}
+
+/// Analyze committed snapshot slices, supplementing duplicate-helper comparisons with indexed
+/// candidates outside the changed containers.
+///
+/// # Errors
+/// Returns a store error if candidate or container lookup fails.
+pub fn analyze_diff_with_store(
+    store: &dyn ObjectStore,
+    before: &Snapshot,
+    after: &Snapshot,
+    adapter: Option<&dyn LanguageAdapter>,
+    options: &BloatPolicyOptions,
+) -> Result<BloatReport, StoreError> {
+    let mut peers = Snapshot::default();
+    if options.duplicate_helpers && !before.snapshot_id.is_empty() {
+        let searches: BTreeSet<String> = after
+            .live_symbols()
+            .filter(|(id, _)| !before.symbols.get(*id).is_some_and(|old| old.alive))
+            .filter(|(_, symbol)| is_helper_kind(&symbol.kind))
+            .filter(|(_, symbol)| {
+                let path = container_path(after, &symbol.container_id);
+                matches_prefix(path, &options.path_prefix) && !is_test_symbol(adapter, symbol, path)
+            })
+            .flat_map(|(_, symbol)| helper_normalization_keys(symbol))
+            // Every name sharing this key contains each token, including across casing styles.
+            .filter_map(|key| key.split('_').max_by_key(|token| token.len()).map(str::to_owned))
+            .collect();
+        for term in searches {
+            for symbol in store.search_symbols_in_snapshot(&after.snapshot_id, &term, usize::MAX)? {
+                if !after.symbols.contains_key(&symbol.symbol_id) {
+                    peers.symbols.insert(symbol.symbol_id.clone(), symbol);
+                }
+            }
+        }
+        let container_ids = peers
+            .symbols
+            .values()
+            .map(|symbol| symbol.container_id.clone())
+            .collect();
+        peers.containers = store.get_containers_in_snapshot(&after.snapshot_id, &container_ids)?;
+    }
+    Ok(analyze_with_candidates(
+        Some(store),
+        before,
+        after,
+        adapter,
+        options,
+        &peers,
+    ))
+}
+
+fn analyze_with_candidates(
+    store: Option<&dyn ObjectStore>,
+    before: &Snapshot,
+    after: &Snapshot,
+    adapter: Option<&dyn LanguageAdapter>,
+    options: &BloatPolicyOptions,
+    peers: &Snapshot,
+) -> BloatReport {
     let severity = BloatSeverity::from(options.enforcement);
     let mut signals = Vec::new();
     if options.duplicate_helpers {
@@ -347,6 +412,7 @@ pub fn analyze_snapshots_with_store(
             adapter,
             &options.path_prefix,
             severity,
+            peers,
         ));
     }
     if options.orphan_symbols {
@@ -366,8 +432,6 @@ pub fn analyze_snapshots_with_store(
             &b.summary,
         ))
     });
-    signals.truncate(MAX_BLOAT_SIGNALS);
-
     let mut counts = BloatCounts::default();
     for signal in &signals {
         match signal.kind {
@@ -377,12 +441,16 @@ pub fn analyze_snapshots_with_store(
             BloatSignalKind::SymbolGrowth => counts.symbol_growth += 1,
         }
     }
-    counts.total = signals.len();
+    let total_signals = signals.len();
+    counts.total = total_signals;
+    signals.truncate(MAX_BLOAT_SIGNALS);
 
     BloatReport {
         enforcement: options.enforcement,
         blocked: options.enforcement == PolicyEnforcement::Error && !signals.is_empty(),
         counts,
+        total_signals,
+        truncated: total_signals > signals.len(),
         signals,
     }
 }
@@ -427,13 +495,13 @@ pub fn check_tx_bloat_policy(
     let Some(first) = report.signals.first() else {
         return Ok(());
     };
-    let reason = if report.signals.len() == 1 {
+    let reason = if report.total_signals == 1 {
         first.summary.clone()
     } else {
         format!(
             "{} (+{} more bloat policy violation(s))",
             first.summary,
-            report.signals.len() - 1
+            report.total_signals - 1
         )
     };
     Err(CommitError::PolicyDenied(Box::new(PolicyViolation {
@@ -601,7 +669,7 @@ fn is_test_path(path: &str) -> bool {
             .is_some_and(|(_, suffix)| matches!(suffix, "test" | "spec"))
 }
 
-fn is_test_symbol(
+pub(crate) fn is_test_symbol(
     adapter: Option<&dyn LanguageAdapter>,
     symbol: &SymbolVersion,
     path: &str,
@@ -629,6 +697,34 @@ fn is_related_parent_or_sibling(a: &SymbolVersion, b: &SymbolVersion) -> bool {
         || (a.parent_id.is_some() && a.parent_id == b.parent_id)
 }
 
+fn body_bigrams(symbol: &SymbolVersion) -> BTreeSet<(&str, &str)> {
+    let name = base_name(&symbol.display_name);
+    let tokens: Vec<_> = symbol
+        .body
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+        .filter(|token| !token.is_empty() && *token != name)
+        .collect();
+    tokens.windows(2).map(|pair| (pair[0], pair[1])).collect()
+}
+
+fn has_similar_implementation(
+    new_symbol: &SymbolVersion,
+    new_body: &BTreeSet<(&str, &str)>,
+    existing: &SymbolVersion,
+) -> bool {
+    if new_symbol.language != existing.language
+        || new_symbol.contract.language != existing.contract.language
+        || (new_symbol.kind != existing.kind
+            && !(is_callable(&new_symbol.kind) && is_callable(&existing.kind)))
+    {
+        return false;
+    }
+    let existing_body = body_bigrams(existing);
+    let shared = new_body.intersection(&existing_body).count();
+    let union = new_body.len() + existing_body.len() - shared;
+    shared >= 2 && shared >= union - union / 3
+}
+
 /// Detector 1: Whole-repo duplicate-helper detection (`O(N_index + N_new * k)`).
 fn detect_duplicate_helpers(
     before: &Snapshot,
@@ -636,15 +732,20 @@ fn detect_duplicate_helpers(
     adapter: Option<&dyn LanguageAdapter>,
     path_prefix: &str,
     severity: BloatSeverity,
+    peers: &Snapshot,
 ) -> Vec<BloatSignal> {
     let mut index: BTreeMap<String, Vec<(&SymbolVersion, &str, bool)>> = BTreeMap::new();
     let mut new_helpers: Vec<(&SymbolVersion, &str, Vec<String>)> = Vec::new();
 
-    for (sid, sv) in after.live_symbols() {
+    for (snapshot, (sid, sv), unchanged) in after
+        .live_symbols()
+        .map(|item| (after, item, false))
+        .chain(peers.live_symbols().map(|item| (peers, item, true)))
+    {
         if !is_helper_kind(&sv.kind) {
             continue;
         }
-        let path = container_path(after, &sv.container_id);
+        let path = container_path(snapshot, &sv.container_id);
         if is_test_symbol(adapter, sv, path) {
             continue;
         }
@@ -652,7 +753,7 @@ fn detect_duplicate_helpers(
         if keys.is_empty() {
             continue;
         }
-        let existed_in_before = before.symbols.get(sid).is_some_and(|old| old.alive);
+        let existed_in_before = unchanged || before.symbols.get(sid).is_some_and(|old| old.alive);
         for key in &keys {
             index
                 .entry(key.clone())
@@ -666,6 +767,7 @@ fn detect_duplicate_helpers(
 
     let mut signals = Vec::new();
     for (new_sv, new_path, keys) in new_helpers {
+        let new_body = body_bigrams(new_sv);
         let mut matched: BTreeMap<&str, (&SymbolVersion, &str)> = BTreeMap::new();
         for key in &keys {
             let Some(candidates) = index.get(key) else {
@@ -678,6 +780,11 @@ fn detect_duplicate_helpers(
                 // Match against any pre-existing repo symbol; for two newly created duplicates,
                 // report once on the lexicographically greater symbol_id so pairs don't double-fire.
                 if !existed_in_before && existing_sv.symbol_id >= new_sv.symbol_id {
+                    continue;
+                }
+                if matched.contains_key(existing_sv.symbol_id.as_str())
+                    || !has_similar_implementation(new_sv, &new_body, existing_sv)
+                {
                     continue;
                 }
                 matched
@@ -1017,10 +1124,10 @@ mod tests {
         let existing = make_symbol(
             "sym_scratch_struct",
             "ctr_host",
-            "struct",
+            "fn",
             "sace_host::ScratchDir",
             "public",
-            "struct ScratchDir {}",
+            "fn ScratchDir() { return resolve_temp_path(config, prefix); }",
             &[],
         );
         let before = snapshot_from(
@@ -1038,7 +1145,7 @@ mod tests {
             "fn",
             "scratch_dir",
             "private",
-            "fn scratch_dir() {}",
+            "fn scratch_dir() { return resolve_temp_path(config, prefix); }",
             &[],
         );
         let new_prefixed = make_symbol(
@@ -1047,7 +1154,7 @@ mod tests {
             "fn",
             "make_scratch_dir",
             "private",
-            "fn make_scratch_dir() {}",
+            "fn make_scratch_dir() { return resolve_temp_path(config, prefix); }",
             &[],
         );
         let after = snapshot_from(
@@ -1081,6 +1188,68 @@ mod tests {
                 && s.related_symbol_ids.contains(&"sym_scratch_struct".into())
                 && s.summary.contains("sace_host::ScratchDir")
         }));
+    }
+
+    #[test]
+    fn same_name_with_unrelated_body_and_contract_is_not_a_duplicate() {
+        let mut acme = make_symbol(
+            "acme",
+            "certificates",
+            "method",
+            "openOrder",
+            "public",
+            "openOrder(account, identifiers) { return acme.createCertificateOrder(account, identifiers); }",
+            &[],
+        );
+        acme.contract = Contract::new("generic", "Account, Identifiers -> CertificateOrder");
+        let mut sales = make_symbol(
+            "sales",
+            "orders",
+            "function",
+            "OpenOrder",
+            "public",
+            "OpenOrder(cart, customer) { return sales.submitPurchase(cart, customer); }",
+            &[],
+        );
+        sales.contract = Contract::new("generic", "Cart, Customer -> SalesOrder");
+        let before = snapshot_from(vec![], vec![acme.clone()]);
+        let after = snapshot_from(vec![], vec![acme, sales]);
+        let options = BloatPolicyOptions {
+            duplicate_helpers: true,
+            ..BloatPolicyOptions::default()
+        };
+        assert!(
+            analyze_snapshots(&before, &after, None, &options)
+                .signals
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn report_includes_total_before_signal_cap() {
+        let symbols = (0..MAX_BLOAT_SIGNALS + 5)
+            .map(|index| {
+                make_symbol(
+                    &format!("symbol-{index}"),
+                    "app",
+                    "function",
+                    "helper",
+                    "private",
+                    "first line\nsecond line",
+                    &[],
+                )
+            })
+            .collect();
+        let after = snapshot_from(vec![], symbols);
+        let options = BloatPolicyOptions {
+            max_symbol_lines: Some(1),
+            ..BloatPolicyOptions::default()
+        };
+        let report = analyze_snapshots(&Snapshot::default(), &after, None, &options);
+        assert_eq!(report.signals.len(), MAX_BLOAT_SIGNALS);
+        assert_eq!(report.total_signals, MAX_BLOAT_SIGNALS + 5);
+        assert_eq!(report.counts.total, report.total_signals);
+        assert!(report.truncated);
     }
 
     #[test]

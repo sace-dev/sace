@@ -12,6 +12,55 @@ pub(crate) fn no_test_classification(_: &sace_model::SymbolVersion, _: &str) -> 
     false
 }
 
+/// Assertion counts before and after an existing test edit, for review only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct TestAssertionAdvisory {
+    pub before_count: usize,
+    pub after_count: usize,
+}
+
+/// Flag a decrease in assertion-like identifiers in an existing live test.
+/// This lexical heuristic counts common assertion verbs across language conventions.
+#[must_use]
+pub fn test_assertion_advisory(
+    before: &sace_model::SymbolVersion,
+    after: &sace_model::SymbolVersion,
+    path: &str,
+    adapter: Option<&dyn crate::LanguageAdapter>,
+) -> Option<TestAssertionAdvisory> {
+    if !before.alive
+        || !after.alive
+        || before.body == after.body
+        || ![before, after]
+            .into_iter()
+            .any(|symbol| crate::bloat_guard::is_test_symbol(adapter, symbol, path))
+    {
+        return None;
+    }
+    let before_count = assertion_count(before);
+    let after_count = assertion_count(after);
+    (after_count < before_count).then_some(TestAssertionAdvisory {
+        before_count,
+        after_count,
+    })
+}
+
+fn assertion_count(symbol: &sace_model::SymbolVersion) -> usize {
+    let name = crate::bloat_guard::base_name(&symbol.display_name);
+    symbol
+        .body
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+        .filter(|token| {
+            *token != name && (token.starts_with("assert") || token.starts_with("expect"))
+        })
+        .filter(|token| {
+            crate::bloat_guard::name_tokens(token)
+                .first()
+                .is_some_and(|verb| matches!(verb.as_str(), "assert" | "expect"))
+        })
+        .count()
+}
+
 /// Mandatory policy context of every ref-advancing merge (issue #212).
 ///
 /// [`crate::MergeEngine::merge_into_ref_with_resolutions`] cannot be called without one, so a
@@ -1001,6 +1050,57 @@ mod evaluation {
                     .expect_err("test container");
             assert_eq!(error.code, "test_weakening");
             assert!(error.fix_hint.contains("restore its executable body"));
+        }
+
+        #[test]
+        fn removed_assertions_are_advisory_while_disabled_tests_are_denied() {
+            use crate::adapter::test_support::VocabAdapter;
+            let adapter = VocabAdapter::default();
+            let before = symbol(
+                "test",
+                "check { assertEqual(actual, expected); assert valid; }",
+            );
+            let policy = RepoPolicy {
+                deny_test_weakening: true,
+                ..RepoPolicy::default()
+            };
+            let caller = CallerPolicyScope::unrestricted_admin();
+            let path = "tests/check";
+            for (body, denial, advisory_counts) in [
+                (
+                    "@@skip check { assertEqual(actual, expected); assert valid; }",
+                    true,
+                    None,
+                ),
+                (
+                    "check { assertEqual(actual, expected); }",
+                    false,
+                    Some((2, 1)),
+                ),
+                (
+                    "check { expect(actual).toEqual(expected); assert valid; }",
+                    false,
+                    None,
+                ),
+            ] {
+                let after = symbol("test", body);
+                let edit = PolicyEdit {
+                    adapter: Some(&adapter),
+                    ..test_edit(path, Some(&before), Some(&after))
+                };
+                let outcome = evaluate_stage_policy(&policy, &caller, &edit);
+                if denial {
+                    assert_eq!(outcome.expect_err("test disabled").code, "test_weakening");
+                } else {
+                    assert!(outcome.is_ok(), "{outcome:?}");
+                }
+                let advisory =
+                    crate::policy::test_assertion_advisory(&before, &after, path, Some(&adapter));
+                assert_eq!(
+                    advisory.map(|item| (item.before_count, item.after_count)),
+                    advisory_counts
+                );
+            }
         }
 
         /// Outside test directories, only the adapter knows a symbol is a test by its syntax.

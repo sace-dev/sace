@@ -2453,3 +2453,267 @@ fn fail_closed_surgical_export_refuses_delete_and_rename_of_human_edited_file() 
     assert_eq!(co.read("d_renamed.txt"), D_BASE);
     assert_eq!(co.read("a.txt"), "sace edit a\n");
 }
+
+#[test]
+fn plumbing_stacks_match_checkout_tree_ids() {
+    use sace_engine::{MemoryStore, ObjectStore};
+    use sace_git::pr::{ExportPrRequest, GitTarget, export_pr};
+    use sace_model::Commit;
+
+    let co = Checkout::new("plumbing-equivalence");
+    let registered = co.repo.join("registered space");
+    let files = [
+        ("run script.txt", "before\r\n"),
+        ("remove/old.txt", "remove me\n"),
+        ("keep.txt", "untouched\n"),
+    ];
+    write_files(&registered, &files);
+    write_files(
+        &co.repo,
+        &[(".gitattributes", "*script.txt text eol=crlf\n")],
+    );
+    git(&co.repo, &["add", "-A"]);
+    git(
+        &co.repo,
+        &[
+            "update-index",
+            "--chmod=+x",
+            "registered space/run script.txt",
+        ],
+    );
+    git(&co.repo, &["commit", "-qm", "plumbing base"]);
+    let sha = git(&co.repo, &["rev-parse", "HEAD"]);
+    let remote = co.root.join("remote.git");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "-q", "--bare"]);
+    git(
+        &co.repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(&co.repo, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    let base = WholeFileAdapter::build(
+        &files
+            .iter()
+            .map(|(p, t)| ((*p).into(), (*t).into()))
+            .collect::<Vec<_>>(),
+    );
+    let target = WholeFileAdapter::build(&[
+        ("run script.txt".into(), "after\r\n".into()),
+        ("new dir/deep/file name.txt".into(), "new file\n".into()),
+        ("keep.txt".into(), "untouched\n".into()),
+    ]);
+    let groups = vec![
+        vec!["run script.txt".into()],
+        vec!["remove/old.txt".into(), "new dir/deep/file name.txt".into()],
+    ];
+    let plan = sace_engine::slice::plan_slices(&co.adapter, &base, &target, Some(&groups)).unwrap();
+    assert_eq!(plan.slices.len(), 2);
+    let materialized = sace_git::materialize_slices_git(
+        &co.adapter,
+        &plan,
+        &base,
+        &registered,
+        "HEAD",
+        "plumbing-equivalence",
+        "Compare trees",
+    )
+    .unwrap();
+
+    let mut store = MemoryStore::default();
+    let base_id = store.put_snapshot(base.clone()).unwrap();
+    let root = store
+        .put_commit(Commit::new(vec![], base_id, "import", 0, BTreeSet::new()))
+        .unwrap();
+    store.record_git_sha(sha.trim(), &root).unwrap();
+    let target_id = store.put_snapshot(target).unwrap();
+    let head = store
+        .put_commit(Commit::new(
+            vec![root],
+            target_id,
+            "edit",
+            1,
+            BTreeSet::new(),
+        ))
+        .unwrap();
+    store.cas_ref("main", None, head).unwrap();
+    let prs = export_pr(
+        &mut store,
+        &co.adapter,
+        &registered,
+        &ExportPrRequest {
+            stack: true,
+            groups: Some(groups),
+            ..Default::default()
+        },
+        &GitTarget::default(),
+    )
+    .unwrap();
+    assert_eq!(prs.slices.len(), plan.slices.len());
+    let mut previous = &base;
+    for ((slice, branch), pr) in plan.slices.iter().zip(&materialized).zip(&prs.slices) {
+        export_surgical(
+            &co.adapter,
+            previous,
+            &slice.snapshot,
+            &registered,
+            &registered,
+        )
+        .unwrap();
+        git(
+            &registered,
+            &["-c", "core.filemode=false", "add", "-A", "--", "."],
+        );
+        let expected = git(&co.repo, &["write-tree"]);
+        for git_sha in [branch.git_sha.as_deref().unwrap(), &pr.git_sha] {
+            assert_eq!(
+                git(&co.repo, &["rev-parse", &format!("{git_sha}^{{tree}}")]),
+                expected
+            );
+            assert!(
+                git(
+                    &co.repo,
+                    &["ls-tree", git_sha, "--", "registered space/run script.txt"]
+                )
+                .starts_with("100755 ")
+            );
+        }
+        previous = &slice.snapshot;
+    }
+}
+
+#[test]
+fn plumbing_rejects_gitlinks_and_symlinks_at_paths_and_ancestors() {
+    let co = Checkout::new("plumbing-links");
+    let sha = git(&co.repo, &["rev-parse", "HEAD"]);
+    let blob = git(&co.repo, &["rev-parse", "HEAD:a.txt"]);
+    git(
+        &co.repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},module.txt", sha.trim()),
+        ],
+    );
+    git(
+        &co.repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{},link.txt", blob.trim()),
+        ],
+    );
+    git(&co.repo, &["commit", "-qm", "tree-only link fixture"]);
+    for (path, reason) in [
+        ("module.txt", "submodule"),
+        ("module.txt/nested.txt", "submodule"),
+        ("link.txt", "symlink"),
+        ("link.txt/nested.txt", "symlink"),
+    ] {
+        let target = WholeFileAdapter::build(&[(path.into(), "blocked\n".into())]);
+        let base = Snapshot::default();
+        let plan = sace_engine::slice::plan_slices(&co.adapter, &base, &target, None).unwrap();
+        let error = sace_git::materialize_slices_git(
+            &co.adapter,
+            &plan,
+            &base,
+            &co.repo,
+            "HEAD",
+            "blocked",
+            "Blocked",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        assert!(git(&co.repo, &["branch", "--list", "blocked/*"]).is_empty());
+    }
+}
+
+#[test]
+fn checkout_matches_commit_enforces_provenance_cleanliness_and_prefix() {
+    use sace_engine::ObjectStore as _;
+    let scratch = sace_host::ScratchDir::new("checkout-prov").unwrap();
+    let root = scratch.path();
+    let sub = root.join("packages").join("app");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("a.ts"), "export const a = 1;\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    );
+    let sha = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    let (mut store, cid) = sace_engine::MemoryStore::init_with_root(
+        Snapshot::from_maps(BTreeMap::new(), BTreeMap::new()),
+        "main",
+    );
+
+    // Recording only git_sha without checkout provenance fails closed.
+    store.record_git_sha(&sha, &cid).unwrap();
+    assert!(!sace_git::checkout_matches_commit(
+        root,
+        &store,
+        &cid,
+        Some(&sha)
+    ));
+
+    // Subdirectory provenance rejects repo root and matches only that exact subdirectory.
+    store
+        .record_git_checkout_provenance(&cid, &sha, "packages/app/")
+        .unwrap();
+    assert!(!sace_git::checkout_matches_commit(
+        root,
+        &store,
+        &cid,
+        Some(&sha)
+    ));
+    assert!(sace_git::checkout_matches_commit(
+        &sub,
+        &store,
+        &cid,
+        Some(&sha)
+    ));
+
+    // Root provenance matches clean repo root, rejects subdirectory and wrong expected SHA.
+    store
+        .record_git_checkout_provenance(&cid, &sha, "")
+        .unwrap();
+    assert!(sace_git::checkout_matches_commit(
+        root,
+        &store,
+        &cid,
+        Some(&sha)
+    ));
+    assert!(!sace_git::checkout_matches_commit(
+        &sub,
+        &store,
+        &cid,
+        Some(&sha)
+    ));
+    assert!(!sace_git::checkout_matches_commit(
+        root,
+        &store,
+        &cid,
+        Some("0000000000000000000000000000000000000000")
+    ));
+
+    // Any dirty or untracked file immediately fails closed.
+    fs::write(root.join("untracked.ts"), "export const dirty = true;\n").unwrap();
+    assert!(!sace_git::checkout_matches_commit(
+        root,
+        &store,
+        &cid,
+        Some(&sha)
+    ));
+}

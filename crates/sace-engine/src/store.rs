@@ -618,6 +618,16 @@ macro_rules! __object_store_methods {
                         Ok(None)
                     }
 
+                    /// The exact `(git_sha, subdir_prefix)` recorded for `commit_id` only when the
+                    /// commit was imported or synced cleanly from that exact Git tree and prefix
+                    /// (#334). Default: `Ok(None)` (fail-closed for delta checkout validation).
+                    fn git_checkout_provenance(
+                        &self,
+                        _commit_id: &str,
+                    ) -> Result<Option<(String, String)>, StoreError> {
+                        Ok(None)
+                    }
+
                     /// The export receipt for exactly `(symbol_id, version_hash)`, if one was recorded.
                     fn lookup_export_provenance(
                         &self,
@@ -680,6 +690,17 @@ macro_rules! __object_store_methods {
                     /// `commit_id` (`--import`, `sync_from_git`), so every `ref` parameter also accepts the Git
                     /// SHA. Re-recording a SHA re-points it. Default: not persisted (no-op).
                     fn record_git_sha(&mut self, _git_sha: &str, _commit_id: &str) -> Result<(), StoreError> {
+                        Ok(())
+                    }
+
+                    /// Record that `commit_id` represents the exact Git tree at `(git_sha, prefix)`
+                    /// with no intervening SACE-only commits or clobbered divergence (#334).
+                    fn record_git_checkout_provenance(
+                        &mut self,
+                        _commit_id: &str,
+                        _git_sha: &str,
+                        _prefix: &str,
+                    ) -> Result<(), StoreError> {
                         Ok(())
                     }
 
@@ -965,6 +986,8 @@ pub struct MemoryStore {
     git_shas: BTreeMap<String, CommitId>,
     /// Tracking ref -> `(git_sha, commit_id)` cursor (`record_git_ref_cursor`, #55).
     git_ref_cursors: BTreeMap<RefName, (String, CommitId)>,
+    /// Commit -> exact `(git_sha, prefix)` checkout provenance (`record_git_checkout_provenance`).
+    git_checkout_provenance: BTreeMap<CommitId, (String, String)>,
     /// Export receipts keyed by `(symbol_id, version_hash)` (#56).
     export_receipts: BTreeMap<(SymbolId, VersionHash), ExportProvenance>,
 }
@@ -1041,6 +1064,25 @@ impl ObjectStore for MemoryStore {
         let sha = normalized_git_sha(git_sha)?;
         self.git_shas.insert(sha, commit_id.to_string());
         Ok(())
+    }
+
+    fn record_git_checkout_provenance(
+        &mut self,
+        commit_id: &str,
+        git_sha: &str,
+        prefix: &str,
+    ) -> Result<(), StoreError> {
+        let sha = normalized_git_sha(git_sha)?;
+        self.git_checkout_provenance
+            .insert(commit_id.to_string(), (sha, prefix.to_string()));
+        Ok(())
+    }
+
+    fn git_checkout_provenance(
+        &self,
+        commit_id: &str,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        Ok(self.git_checkout_provenance.get(commit_id).cloned())
     }
 
     fn resolve_git_sha(&self, sha_or_prefix: &str) -> Result<Option<CommitId>, StoreError> {

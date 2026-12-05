@@ -16,7 +16,7 @@ use sace_model::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 mod codec;
 pub mod dep_index;
@@ -155,7 +155,8 @@ pub(crate) struct BoundedSnapshotCache {
     pub(crate) max_bytes: usize,
     pub(crate) used_bytes: usize,
     pub(crate) order: VecDeque<SnapshotId>,
-    pub(crate) entries: BTreeMap<SnapshotId, (usize, Snapshot)>,
+    entries: BTreeMap<SnapshotId, (usize, Arc<Snapshot>)>,
+    large: VecDeque<(SnapshotId, usize, Arc<Snapshot>)>,
 }
 
 impl BoundedSnapshotCache {
@@ -316,7 +317,7 @@ impl SqliteStore {
         };
         StoreStats {
             ram_cache_entries: cache.len(),
-            ram_cache_capacity: cache.capacity,
+            ram_cache_capacity: cache.total_capacity(),
             disk_snapshots: count("snapshots"),
             disk_symbol_blobs: count("symbol_blobs"),
             disk_container_blobs: count("container_blobs"),
@@ -997,11 +998,9 @@ impl SqliteStore {
         sv: &SymbolVersion,
     ) -> Result<String, StoreError> {
         let existing: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT payload FROM symbol_blobs WHERE version_hash = ?1",
-                params![sv.version_hash],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT payload FROM symbol_blobs WHERE version_hash = ?1")
+            .map_err(backend)?
+            .query_row(params![sv.version_hash], |r| r.get(0))
             .optional()
             .map_err(backend)?;
         match existing {
@@ -1346,6 +1345,22 @@ impl ObjectStore for SqliteStore {
 
     fn get_git_ref_cursor(&self, ref_name: &str) -> Result<Option<(String, CommitId)>, StoreError> {
         self.os_get_git_ref_cursor(ref_name)
+    }
+
+    fn record_git_checkout_provenance(
+        &mut self,
+        commit_id: &str,
+        git_sha: &str,
+        prefix: &str,
+    ) -> Result<(), StoreError> {
+        self.os_record_git_checkout_provenance(commit_id, git_sha, prefix)
+    }
+
+    fn git_checkout_provenance(
+        &self,
+        commit_id: &str,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        self.os_git_checkout_provenance(commit_id)
     }
 
     fn commit_delta(
