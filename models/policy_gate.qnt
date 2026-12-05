@@ -200,3 +200,163 @@ module policy_gate_bug {
 module policy_gate_merge_bug {
   import policy_gate(TRUST_STAGED_APPROVAL = false, MERGE_SKIPS_POLICY = true).*
 }
+
+// Issue #337. Paths stand for normalized glob-match classes. One diagnostic
+// suffices to exercise each disposition; Lean lifts the gate to arbitrary lists.
+module adapter_policy_gate {
+  const SILENCE_HARD_ERROR: bool
+  const FIRST_MATCH_WINS: bool
+
+  pure val OFF = 0
+  pure val WARN = 1
+  pure val ERROR = 2
+
+  type AdapterRule = { paths: Set[str], exclude: Set[str], rules: Set[str], enforcement: int }
+  type Diagnostic = { path: str, code: str, hardError: bool }
+  type Assessment = { blocked: bool, emitted: bool }
+  type Attempt = {
+    kind: str, isAdmin: bool, active: List[AdapterRule], proposed: List[AdapterRule],
+    diagnostic: Diagnostic, effective: int, assessment: Assessment, published: bool
+  }
+
+  pure val BROAD_OFF: AdapterRule = {
+    paths: Set("public", "strict", "excluded"), exclude: Set(), rules: Set("check"), enforcement: OFF
+  }
+  pure val NARROW_WARN: AdapterRule = {
+    ...BROAD_OFF, paths: Set("public", "strict", "excluded"), exclude: Set("excluded"),
+    enforcement: WARN
+  }
+  pure val NARROW_ERROR: AdapterRule = {
+    ...NARROW_WARN, paths: Set("strict", "excluded"), enforcement: ERROR
+  }
+  pure val CONFIGS = Set(
+    List(), List(BROAD_OFF), List(NARROW_WARN),
+    List(BROAD_OFF, NARROW_WARN, NARROW_ERROR), List(NARROW_ERROR, NARROW_WARN, BROAD_OFF)
+  )
+  pure def matches(rule: AdapterRule, d: Diagnostic): bool =
+    rule.paths.contains(d.path) and not(rule.exclude.contains(d.path)) and
+    rule.rules.contains(d.code)
+
+  pure def effectiveEnforcement(config: List[AdapterRule], d: Diagnostic): int = {
+    val rank = config.foldl(-1, (best, rule) =>
+      if (not(matches(rule, d))) best
+      else if (FIRST_MATCH_WINS and best >= OFF) best
+      else if (rule.enforcement > best) rule.enforcement
+      else best)
+    if (rank < OFF) OFF else rank
+  }
+
+  pure def assess(config: List[AdapterRule], d: Diagnostic, effective: int): Assessment = {
+    val explicitOff = config.foldl(false, (found, rule) =>
+      found or (matches(rule, d) and rule.enforcement == OFF))
+    val hardBlocks = d.hardError and not(SILENCE_HARD_ERROR and effective == OFF and explicitOff)
+    {
+      blocked: hardBlocks or effective == ERROR,
+      emitted: hardBlocks or effective != OFF
+    }
+  }
+
+  var active: List[AdapterRule]
+  var revision: int
+  var stagedAt: int
+  var last: Attempt
+
+  action init = all {
+    active' = List(BROAD_OFF, NARROW_WARN, NARROW_ERROR),
+    revision' = 0,
+    stagedAt' = -1,
+    last' = {
+      kind: "idle", isAdmin: false, active: List(), proposed: List(),
+      diagnostic: { path: "outside", code: "other", hardError: false },
+      effective: OFF, assessment: { blocked: false, emitted: false }, published: false
+    },
+  }
+
+  // Staging records a base revision. Publication always consumes the diagnostic
+  // from the effective candidate, including conflict resolutions after a rebase.
+  action stage(d: Diagnostic): bool = all {
+    stagedAt == -1,
+    not(assess(active, d, effectiveEnforcement(active, d)).blocked),
+    stagedAt' = revision,
+    active' = active, revision' = revision, last' = last,
+  }
+
+  action publish(kind: str, isAdmin: bool, proposed: List[AdapterRule], d: Diagnostic): bool = {
+    val effective = effectiveEnforcement(active, d)
+    val assessment = assess(active, d, effective)
+    val authorized = isAdmin or active == proposed
+    val published = authorized and not(assessment.blocked)
+    all {
+      last' = {
+        kind: kind, isAdmin: isAdmin, active: active, proposed: proposed,
+        diagnostic: d, effective: effective, assessment: assessment, published: published
+      },
+      active' = if (published) proposed else active,
+      revision' = if (published) revision + 1 else revision,
+      stagedAt' = if (published and kind != "merge") -1 else stagedAt,
+    }
+  }
+
+  action step = {
+    nondet isAdmin = Set(false, true).oneOf()
+    nondet proposed = CONFIGS.oneOf()
+    nondet path = Set("public", "strict", "excluded", "outside").oneOf()
+    nondet code = Set("check", "other").oneOf()
+    nondet hardError = Set(false, true).oneOf()
+    val d = { path: path, code: code, hardError: hardError }
+    any {
+      stage(d),
+      all { stagedAt == revision, publish("commit", isAdmin, proposed, d) },
+      all { stagedAt >= 0, stagedAt < revision, publish("rebase", isAdmin, proposed, d) },
+      publish("merge", isAdmin, proposed, d),
+    }
+  }
+
+  val HardErrorNeverSilenced =
+    last.diagnostic.hardError implies
+      (last.assessment.blocked and last.assessment.emitted and not(last.published))
+
+  // Independent specification of max over matching ranks, with Off as the floor.
+  val StrictestRuleWins = {
+    val matchingRanks = last.active.foldl(Set(OFF), (ranks, rule) =>
+      if (matches(rule, last.diagnostic)) ranks.union(Set(rule.enforcement)) else ranks)
+    matchingRanks.contains(last.effective) and matchingRanks.forall(rank => rank <= last.effective)
+  }
+
+  val ErrorBlocksCommitAndWarnAllows =
+    not(last.diagnostic.hardError) implies and {
+      last.assessment.blocked == (last.effective == ERROR),
+      last.assessment.emitted == (last.effective != OFF),
+      last.kind != "idle" implies
+        (last.published == ((last.isAdmin or last.active == last.proposed) and last.effective != ERROR)),
+    }
+
+  // Any non-admin change to the adapter-rule section is rejected. Rejected
+  // candidates leave the active policy intact, including merge resolutions.
+  val PolicyTamperBlocked = not(last.isAdmin) implies and {
+    active == (if (last.kind == "idle") List(BROAD_OFF, NARROW_WARN, NARROW_ERROR) else last.active),
+    last.active != last.proposed implies not(last.published),
+  }
+
+  val obsRebasedAdvisoryBlocked =
+    last.kind == "rebase" and not(last.diagnostic.hardError) and
+    last.effective == ERROR and last.assessment.blocked and not(last.published)
+  val obsMergeWarningPublished =
+    last.kind == "merge" and not(last.diagnostic.hardError) and
+    last.effective == WARN and last.assessment.emitted and last.published
+  val obsNonAdminRemovalBlocked =
+    last.kind != "idle" and not(last.isAdmin) and last.active != List() and
+    last.proposed == List() and not(last.assessment.blocked) and not(last.published)
+}
+
+module adapter_policy_real {
+  import adapter_policy_gate(SILENCE_HARD_ERROR = false, FIRST_MATCH_WINS = false).*
+}
+
+module adapter_policy_bug_silence_hard_error {
+  import adapter_policy_gate(SILENCE_HARD_ERROR = true, FIRST_MATCH_WINS = false).*
+}
+
+module adapter_policy_bug_first_match {
+  import adapter_policy_gate(SILENCE_HARD_ERROR = false, FIRST_MATCH_WINS = true).*
+}

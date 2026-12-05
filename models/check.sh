@@ -1244,6 +1244,18 @@ check_policy_gate() {
   tlc "$f" "bug: merge_branches skips policy -> denied path lands" policy_gate_merge_bug "DenyPrecedence" violation
   obs "$f" "reachable: a policy-checked merge lands" policy_gate_real "obsMergeLanded"
   obs "$f" "reachable: admin with protected grant deletes a test" policy_gate_real "obsAdminDeletedTest"
+  queue_check verify "$f" "real: adapter enforcement and policy tamper protection" ok "" \
+    logs/policy-gate-adapter-real.log verify "$f" --main adapter_policy_real --backend apalache --max-steps 4 \
+    --invariants HardErrorNeverSilenced StrictestRuleWins ErrorBlocksCommitAndWarnAllows PolicyTamperBlocked
+  queue_check verify "$f" "bug: Off suppresses a hard error" violation "" \
+    logs/policy-gate-adapter-silence-hard-error.log verify "$f" --main adapter_policy_bug_silence_hard_error \
+    --backend apalache --max-steps 2 --invariant HardErrorNeverSilenced
+  queue_check verify "$f" "bug: first matching Off masks Error" violation "" \
+    logs/policy-gate-adapter-first-match.log verify "$f" --main adapter_policy_bug_first_match \
+    --backend apalache --max-steps 2 --invariant StrictestRuleWins
+  obs "$f" "reachable: a rebased advisory at Error is blocked" adapter_policy_real obsRebasedAdvisoryBlocked
+  obs "$f" "reachable: a merge publishes with an advisory at Warn" adapter_policy_real obsMergeWarningPublished
+  obs "$f" "reachable: a non-admin policy removal is rejected" adapter_policy_real obsNonAdminRemovalBlocked
   echo
 }
 
