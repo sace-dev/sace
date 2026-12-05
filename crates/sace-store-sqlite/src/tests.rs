@@ -17,6 +17,25 @@ mod codec_tests {
     use super::*;
 
     #[test]
+    fn small_json_and_both_zstd_levels_round_trip() {
+        use crate::codec::{ZSTD_MAGIC, encode_blob};
+
+        let tiny = "ZSTD".to_string();
+        let raw = encode_blob(&tiny).unwrap();
+        assert_eq!(raw, br#""ZSTD""#);
+        assert_eq!(decode_blob::<String>(&raw).unwrap(), tiny);
+
+        let large = "ZSTD".repeat(100);
+        let framed = encode_blob(&large).unwrap();
+        assert!(framed.starts_with(ZSTD_MAGIC));
+        assert_eq!(decode_blob::<String>(&framed).unwrap(), large);
+
+        let mut legacy = ZSTD_MAGIC.to_vec();
+        legacy.extend(zstd::bulk::compress(&serde_json::to_vec(&large).unwrap(), 3).unwrap());
+        assert_eq!(decode_blob::<String>(&legacy).unwrap(), large);
+    }
+
+    #[test]
     fn decode_blob_rejects_huge_declared_frame_size_without_oom() {
         // Reproducer discovered by `fuzz/fuzz_targets/fuzz_zstd_blob_decode.rs`:
         // `ZSTD` + zstd magic + single-segment header declaring 2^62 bytes + empty raw block.
@@ -220,6 +239,228 @@ mod read_pool_tests {
                 .collect(),
             unresolved: store.unresolved_edge_stats_in_snapshot(sid, "target")?,
         })
+    }
+
+    #[test]
+    fn bulk_initial_import_matches_legacy_tables_and_queries() {
+        let mut snapshot = snapshot_at(2);
+        let dead = snapshot.symbols.get_mut("sym_c0_f1").unwrap();
+        dead.alive = false;
+        dead.rehash();
+        let dead = dead.clone();
+        snapshot
+            .symbols
+            .insert("sym_dead_alias".into(), dead.clone());
+        let changed = snapshot.symbols.get_mut("sym_c0_f2").unwrap();
+        changed.version_hash.clone_from(&dead.version_hash);
+        changed.sym_ver += 1;
+        changed.parent_id = Some(TARGET.into());
+        changed.refs.insert(DependencyEdge {
+            to: "external".into(),
+            kind: EdgeKind::Unresolved,
+        });
+        changed.refs.insert(DependencyEdge {
+            to: TARGET.into(),
+            kind: EdgeKind::TypeRef,
+        });
+        snapshot.compute_id();
+        let root = Commit::new(
+            vec![],
+            snapshot.snapshot_id.clone(),
+            "bulk-test",
+            0,
+            BTreeSet::new(),
+        );
+        let path = temp_db("bulk-initial.db");
+        let mut bulk = SqliteStore::open(&path, 0).unwrap();
+        let mut legacy = SqliteStore::open_in_memory(0).unwrap();
+        let sid = legacy.put_snapshot(snapshot.clone()).unwrap();
+        let cid = legacy.put_commit(root.clone()).unwrap();
+        legacy.cas_ref("main", None, cid.clone()).unwrap();
+
+        let mut without_id = snapshot.clone();
+        without_id.snapshot_id.clear();
+        assert_eq!(
+            bulk.bulk_initial_import(without_id, root.clone(), "main")
+                .unwrap(),
+            (sid.clone(), cid.clone())
+        );
+        assert!(matches!(
+            bulk.bulk_initial_import(snapshot.clone(), root, "main"),
+            Err(StoreError::Backend(_))
+        ));
+        let pragma = |name| {
+            bulk.conn()
+                .pragma_query_value(None, name, |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(pragma("synchronous"), 1);
+        assert_eq!(pragma("cache_size"), -16384);
+        assert_eq!(
+            std::fs::metadata(path.with_extension("db-wal"))
+                .unwrap()
+                .len(),
+            0
+        );
+        drop(bulk);
+        let bulk = SqliteStore::open(&path, 0).unwrap();
+        assert_eq!(bulk.get_ref("main").unwrap(), cid);
+        assert_eq!(
+            bulk.get_commit(&cid).unwrap(),
+            legacy.get_commit(&cid).unwrap()
+        );
+        assert_eq!(bulk.get_snapshot(&sid).unwrap(), snapshot);
+        assert_eq!(
+            bulk.get_snapshot(&sid).unwrap(),
+            legacy.get_snapshot(&sid).unwrap()
+        );
+        assert_eq!(
+            answers(&bulk, &sid).unwrap(),
+            answers(&legacy, &sid).unwrap()
+        );
+        assert!(answers(&bulk, &sid).unwrap().callers.contains("sym_c0_f2"));
+        assert!(!answers(&bulk, &sid).unwrap().callers.contains("sym_c0_f1"));
+
+        let conn = bulk.conn();
+        let legacy_conn = legacy.conn();
+        for table in [
+            "symbol_blobs",
+            "container_blobs",
+            "snapshot_symbols",
+            "snapshot_containers",
+            "head_refs_synced",
+            "head_symbols",
+            "head_containers",
+            "head_edges",
+            "head_symbols_fts",
+            "head_unresolved_edges",
+        ] {
+            let rows = |conn: &Connection| {
+                let mut stmt = conn
+                    .prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2"))
+                    .unwrap();
+                let columns = stmt.column_count();
+                stmt.query_map([], |row| {
+                    (0..columns)
+                        .map(|index| row.get::<_, rusqlite::types::Value>(index))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+            };
+            assert_eq!(rows(&conn), rows(&legacy_conn), "{table}");
+        }
+        let indexes = |conn: &Connection| {
+            conn.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name")
+                .unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let actual_indexes = indexes(&conn);
+        assert_eq!(actual_indexes, indexes(&legacy_conn));
+        for name in [
+            "idx_ss_ctr",
+            "idx_sc_path",
+            "idx_hs_ctr",
+            "idx_hs_scope",
+            "idx_hs_name",
+            "idx_hc_path",
+            "idx_he_rev",
+        ] {
+            assert!(
+                actual_indexes
+                    .iter()
+                    .any(|sql| sql.split_whitespace().nth(2) == Some(name)),
+                "missing {name}"
+            );
+        }
+        assert_eq!(
+            conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        drop(conn);
+        drop(bulk);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn bulk_initial_import_restores_settings_and_rolls_back_sql_error() {
+        let mut store = SqliteStore::open_in_memory(0).unwrap();
+        let snapshot = snapshot_at(1);
+        let root = Commit::new(
+            vec![],
+            snapshot.snapshot_id.clone(),
+            "bulk-test",
+            0,
+            BTreeSet::new(),
+        );
+        store
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_head_insert BEFORE INSERT ON head_edges
+             BEGIN SELECT RAISE(ABORT, 'injected head failure'); END;",
+            )
+            .unwrap();
+        let error = store
+            .bulk_initial_import(snapshot.clone(), root.clone(), "main")
+            .unwrap_err();
+        assert!(error.to_string().contains("injected head failure"));
+        assert!(store.is_empty_for_initial_import().unwrap());
+        let conn = store.conn();
+        assert_eq!(
+            conn.pragma_query_value(None, "synchronous", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.pragma_query_value(None, "cache_size", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            -16384
+        );
+        conn.execute_batch("DROP TRIGGER fail_head_insert").unwrap();
+        drop(conn);
+        store.bulk_initial_import(snapshot, root, "main").unwrap();
+    }
+
+    #[test]
+    fn bulk_initial_import_rejects_a_busy_checkpoint() {
+        let path = temp_db("bulk-checkpoint-busy.db");
+        let mut store = SqliteStore::open_with_pool(&path, 0, 0).unwrap();
+        store
+            .conn()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM snapshots;")
+            .unwrap();
+
+        let snapshot = snapshot_at(1);
+        let root = Commit::new(
+            vec![],
+            snapshot.snapshot_id.clone(),
+            "bulk-test",
+            0,
+            BTreeSet::new(),
+        );
+        let error = store
+            .bulk_initial_import(snapshot, root, "main")
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::Backend(message) if message.contains("checkpoint incomplete"))
+        );
+        assert_eq!(
+            store
+                .conn()
+                .pragma_query_value(None, "synchronous", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.cache().len(), 0);
+        drop(reader);
+        drop(store);
+        std::fs::remove_file(path).unwrap();
     }
 
     fn temp_db(name: &str) -> std::path::PathBuf {

@@ -290,34 +290,36 @@ impl MarkdownAdapter {
 
     /// Import the files [`sace_host::WorkspaceDiscovery`] loaded (non-UTF-8 documents cannot
     /// round-trip through a `String` body, so they stay out).
-    fn import_loaded(&self, root: &Path, loaded: &sace_host::Loaded) -> Snapshot {
-        let mut snap = Self::build_loaded(loaded);
+    fn import_loaded(&self, root: &Path, loaded: &sace_host::Loaded) -> Result<Snapshot, String> {
+        let mut snap = Self::build_loaded(loaded)?;
         self.relink(&mut snap, None, Some(root));
-        snap
+        Ok(snap)
     }
 
     /// [`Self::import_files`] of a root holding only `content` at `path`, read from memory: an
     /// off-snapshot link target does not exist, exactly as under such a scratch root.
-    pub(crate) fn import_in_memory(path: &str, content: &str) -> Snapshot {
+    pub(crate) fn import_in_memory(path: &str, content: &str) -> Result<Snapshot, String> {
         let loaded = discover::discovery(Path::new("")).load_in_memory(path, content);
-        let mut snap = Self::build_loaded(&loaded);
+        let mut snap = Self::build_loaded(&loaded)?;
         Self::relink_with(&mut snap, None, Disk::Empty);
-        snap
+        Ok(snap)
     }
 
     /// The unlinked containers and symbols of `loaded`.
-    fn build_loaded(loaded: &sace_host::Loaded) -> Snapshot {
+    fn build_loaded(loaded: &sace_host::Loaded) -> Result<Snapshot, String> {
         loaded.report("sace-adapter-md");
         let mut snap = Snapshot::default();
-        for (rel, text) in &loaded.files {
+        let extracted = sace_host::parallel_map(&loaded.files, |(rel, text)| {
             let path_slug = sace_model::sha256_hex(rel.as_bytes());
-            let (ctr, syms) = Self::build_file(rel, text, &path_slug);
+            Self::build_file(rel, text, &path_slug)
+        })?;
+        for (ctr, syms) in extracted {
             for sv in syms {
                 snap.symbols.insert(sv.symbol_id.clone(), sv);
             }
             snap.containers.insert(ctr.container_id.clone(), ctr);
         }
-        snap
+        Ok(snap)
     }
 
     /// Projected text of container `cid` plus its symbol map.
@@ -814,13 +816,13 @@ impl LanguageAdapter for MarkdownAdapter {
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
         let root = Path::new(repo_root);
         let loaded = discover::discovery(root).load_repo()?;
-        Ok(self.import_loaded(root, &loaded))
+        self.import_loaded(root, &loaded)
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
         let root = Path::new(repo_root);
         let loaded = discover::discovery(root).load_files(rel_paths)?;
-        Ok(self.import_loaded(root, &loaded))
+        self.import_loaded(root, &loaded)
     }
 
     fn parse_in_memory(
@@ -828,7 +830,7 @@ impl LanguageAdapter for MarkdownAdapter {
         path: &str,
         content: &str,
     ) -> Result<Snapshot, sace_engine::InMemoryParseError> {
-        Ok(Self::import_in_memory(path, content))
+        Ok(Self::import_in_memory(path, content)?)
     }
 
     fn is_public(&self, symbol: &SymbolVersion) -> bool {

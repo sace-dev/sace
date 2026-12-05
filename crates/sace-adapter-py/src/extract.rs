@@ -284,9 +284,9 @@ impl<'a> ModuleBuilder<'a> {
         }
     }
 
-    fn import(mut self) -> (Container, Vec<SymbolVersion>) {
-        if let Some(parsed) = parse(self.source) {
-            self.partition(&parsed);
+    fn import(mut self, parsed: Option<&Parsed<ModModule>>) -> (Container, Vec<SymbolVersion>) {
+        if let Some(parsed) = parsed {
+            self.partition(parsed);
         } else {
             self.add(
                 None,
@@ -570,12 +570,18 @@ impl<'a> ModuleBuilder<'a> {
     }
 }
 
-pub(crate) fn import_texts<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> Snapshot {
+pub(crate) fn import_texts<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<Snapshot, String> {
     let files: BTreeMap<_, _> = files.into_iter().collect();
+    let files: Vec<_> = files.into_iter().collect();
+    let modules = sace_host::parallel_map(&files, |(_, source)| parse(source))?;
+    // Assign IDs in path order because files can share a readable symbol ID prefix.
     let mut snapshot = Snapshot::default();
     let mut taken = BTreeSet::new();
-    for (path, source) in files {
-        let (container, symbols) = ModuleBuilder::new(path, source, &mut taken).import();
+    for ((path, source), parsed) in files.into_iter().zip(modules) {
+        let (container, symbols) =
+            ModuleBuilder::new(path, source, &mut taken).import(parsed.as_ref());
         snapshot
             .containers
             .insert(container.container_id.clone(), container);
@@ -584,7 +590,7 @@ pub(crate) fn import_texts<'a>(files: impl IntoIterator<Item = (&'a str, &'a str
         }
     }
     snapshot.compute_id();
-    snapshot
+    Ok(snapshot)
 }
 
 fn line_starts(source: &str) -> Vec<usize> {

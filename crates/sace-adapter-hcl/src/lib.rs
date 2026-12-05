@@ -74,19 +74,21 @@ impl HclAdapter {
 
     /// Import the files [`project::discovery`] loaded (a non-UTF-8 file cannot round-trip
     /// through a `String` body, so it stays out).
-    fn import_loaded(loaded: &sace_host::Loaded) -> Snapshot {
+    fn import_loaded(loaded: &sace_host::Loaded) -> Result<Snapshot, String> {
         loaded.report("sace-adapter-hcl");
         let mut snap = Snapshot::default();
-        for (rel, text) in &loaded.files {
+        let extracted = sace_host::parallel_map(&loaded.files, |(rel, text)| {
             let path_slug = sace_model::sha256_hex(rel.as_bytes());
-            let (ctr, syms) = project::build_file(rel, text, &path_slug);
+            project::build_file(rel, text, &path_slug)
+        })?;
+        for (ctr, syms) in extracted {
             for sv in syms {
                 snap.symbols.insert(sv.symbol_id.clone(), sv);
             }
             snap.containers.insert(ctr.container_id.clone(), ctr);
         }
         Self::relink(&mut snap, None);
-        snap
+        Ok(snap)
     }
 
     /// Refs, contract and doc of `symbol` against `overlay`.
@@ -239,12 +241,12 @@ impl LanguageAdapter for HclAdapter {
 
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
         let loaded = project::discovery(Path::new(repo_root)).load_repo()?;
-        Ok(Self::import_loaded(&loaded))
+        Self::import_loaded(&loaded)
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
         let loaded = project::discovery(Path::new(repo_root)).load_files(rel_paths)?;
-        Ok(Self::import_loaded(&loaded))
+        Self::import_loaded(&loaded)
     }
 
     /// [`Self::import_files`] of a root holding only `content` at `path`, without touching disk:
@@ -255,7 +257,7 @@ impl LanguageAdapter for HclAdapter {
         content: &str,
     ) -> Result<Snapshot, sace_engine::InMemoryParseError> {
         let loaded = project::discovery(Path::new("")).load_in_memory(path, content);
-        Ok(Self::import_loaded(&loaded))
+        Ok(Self::import_loaded(&loaded)?)
     }
 
     fn is_public(&self, symbol: &SymbolVersion) -> bool {

@@ -6,11 +6,12 @@ use serde::de::DeserializeOwned;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
+use std::thread;
 
 /// 4-byte magic prefix marking a zstd-compressed blob payload.
 pub(crate) const ZSTD_MAGIC: &[u8; 4] = b"ZSTD";
 
-pub(crate) const ZSTD_LEVEL: i32 = 3;
+pub(crate) const ZSTD_LEVEL: i32 = 1;
 
 /// Hard cap on any decompressed blob payload (64 MiB). Defends against corrupt or crafted zstd
 /// frames whose header declares a huge content size (e.g. 2^62 bytes) or unknown-size zip bombs.
@@ -91,9 +92,13 @@ pub(crate) fn codec_err(e: impl std::fmt::Display) -> StoreError {
     StoreError::SnapshotNotFound(format!("blob codec error: {e}"))
 }
 
-/// Serialize `value` to JSON and compress it into a `ZSTD`-prefixed blob payload.
+/// Serialize to raw JSON for small values or a `ZSTD`-prefixed frame for larger values.
 pub(crate) fn encode_blob<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
     let json = serde_json::to_vec(value).map_err(codec_err)?;
+    // Valid JSON cannot begin with the unquoted token ZSTD.
+    if json.len() < 256 {
+        return Ok(json);
+    }
     let frame = ZSTD_COMPRESSOR.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
@@ -108,6 +113,40 @@ pub(crate) fn encode_blob<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError
     out.extend_from_slice(ZSTD_MAGIC);
     out.extend_from_slice(&frame);
     Ok(out)
+}
+
+/// Encode independent values in parallel while preserving input order.
+pub(crate) fn encode_blobs<T: Serialize + Sync>(values: &[&T]) -> Result<Vec<Vec<u8>>, StoreError> {
+    let workers = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let chunk_size = values.len().div_ceil(workers).max(64);
+    let encode_chunk = |chunk: &[&T]| chunk.iter().map(|value| encode_blob(*value)).collect();
+    if values.len() <= chunk_size {
+        return encode_chunk(values);
+    }
+    thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut failure = None;
+        for chunk in values.chunks(chunk_size) {
+            match thread::Builder::new().spawn_scoped(scope, move || encode_chunk(chunk)) {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    failure = Some(StoreError::Backend(error.to_string()));
+                    break;
+                }
+            }
+        }
+        let mut encoded = Vec::with_capacity(values.len());
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(mut chunk)) => encoded.append(&mut chunk),
+                Ok(Err(error)) => failure = Some(error),
+                Err(_) => {
+                    failure = Some(StoreError::Backend("blob encoding worker panicked".into()));
+                }
+            }
+        }
+        failure.map_or(Ok(encoded), Err)
+    })
 }
 
 /// Decode a blob payload: `ZSTD`-prefixed zstd frame, or a legacy raw JSON row.

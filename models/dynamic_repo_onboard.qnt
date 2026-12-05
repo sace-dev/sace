@@ -383,3 +383,157 @@ module onb_bug_skip_rbac {
     BUG_DUP_IGNORES_INFLIGHT = false, BUG_SKIP_RBAC = true,
   ).*
 }
+
+// Fresh initial import before registration. Crash is observed after restart cleanup;
+// the .db and three sidecars here belong solely to this reservation.
+module bulk_initial_import {
+  const EARLY_REGISTER: bool
+  const HASH_ONLY: bool
+
+  type Record = { version: str, tag: str, refs: Set[int], symVer: int, provenance: int }
+  type Symbol = { id: int, container: int, record: Record }
+  type Container = { id: int, path: str }
+  pure val base: Record = { version: "v", tag: "base", refs: Set(), symVer: 1, provenance: 0 }
+  pure val otherRecord: Record = { ...base, tag: "variant", refs: Set(0), symVer: 2, provenance: 1 }
+  pure val symbols: Set[Symbol] = Set(
+    { id: 0, container: 0, record: base },
+    { id: 1, container: 1, record: otherRecord },
+    { id: 2, container: 1, record: base })
+  pure val containers: Set[Container] = Set({ id: 0, path: "a.ts" }, { id: 1, path: "b.py" })
+  pure val workers = Set(0, 1, 2)
+  pure val sqliteFiles = Set(".db", "-wal", "-shm", "-journal")
+
+  type Stored = { blobs: str -> Record, links: int -> str }
+  pure val emptyStored: Stored = { blobs: Map(), links: Map() }
+  pure def suffix(r: Record): str = if (r.tag == "variant") "v~variant" else "v~base"
+
+  // Snapshot map traversal is by symbol id, independent of worker delivery. The
+  // fixture includes two equal payloads plus a distinct payload at the same hash.
+  pure def ordered(rows: Set[Symbol]): List[Symbol] =
+    [0, 1, 2].foldl([], (acc, id) => acc.concat(rows.filter(s => s.id == id).fold(
+      [], (one, s) => one.append(s))))
+
+  pure def insertSymbol(st: Stored, s: Symbol, key: str): Stored = {
+    blobs: if (st.blobs.keys().contains(key)) st.blobs else st.blobs.put(key, s.record),
+    links: st.links.put(s.id, key),
+  }
+  pure def incremental(rows: List[Symbol]): Stored = rows.foldl(emptyStored, (st, s) => {
+    val v = s.record.version
+    val key = if (st.blobs.keys().contains(v) and st.blobs.get(v) != s.record) suffix(s.record) else v
+    insertSymbol(st, s, key)
+  })
+  pure def bulkKey(rows: List[Symbol], s: Symbol): str = {
+    val first = rows.select(row => row.record.version == s.record.version).head()
+    if (HASH_ONLY or first.record == s.record) s.record.version else suffix(s.record)
+  }
+
+  pure def edges(rows: Set[Symbol]): Set[(int, int)] =
+    rows.fold(Set(), (acc, s) => acc.union(s.record.refs.map(target => (s.id, target))))
+
+  var state: {
+    phase: str, registered: bool, files: Set[str], completed: Set[int],
+    symbols: Set[Symbol], containers: Set[Container], stored: Stored,
+    snapshotContainers: Set[Container], headSymbols: Set[Symbol],
+    headContainers: Set[Container], headEdges: Set[(int, int)], headFts: Set[int],
+    indexes: bool, syncNormal: bool, durable: bool,
+  }
+  pure val empty = {
+    phase: "idle", registered: false, files: Set(), completed: Set(),
+    symbols: Set(), containers: Set(), stored: emptyStored,
+    snapshotContainers: Set(), headSymbols: Set(), headContainers: Set(),
+    headEdges: Set(), headFts: Set(), indexes: false, syncNormal: true, durable: false,
+  }
+
+  action init = any {
+    state' = empty,
+    // Refused reservation with pre-existing SQLite artifacts.
+    state' = { ...empty, files: sqliteFiles },
+  }
+  action reserve = all {
+    (state.phase == "idle" or state.phase == "rolledBack") and
+      not(state.registered) and state.files == Set(),
+    state' = { ...empty, phase: "extracting" },
+  }
+  action worker(w: int): bool = all {
+    state.phase == "extracting" and not(state.completed.contains(w)),
+    state' = { ...state, completed: state.completed.union(Set(w)),
+      symbols: state.symbols.union(symbols.filter(s => s.id == w)),
+      containers: state.containers.union(containers.filter(c => c.id == w)) },
+  }
+  action openTemp = all {
+    state.phase == "extracting" and state.completed == workers,
+    state' = { ...state, phase: "loading", files: sqliteFiles, syncNormal: false },
+  }
+  action insertRow = {
+    val rows = ordered(state.symbols)
+    val rowIndex = state.stored.links.keys().size()
+    all {
+      state.phase == "loading" and rowIndex < rows.length(),
+      state' = { ...state, stored: insertSymbol(state.stored, rows[rowIndex], bulkKey(rows, rows[rowIndex])) },
+    }
+  }
+  action materializeHead = all {
+    state.phase == "loading" and state.stored.links.keys().size() == state.symbols.size(),
+    state' = { ...state, phase: "loaded", snapshotContainers: state.containers,
+      headSymbols: state.symbols, headContainers: state.containers,
+      headEdges: edges(state.symbols), headFts: state.symbols.map(s => s.id) },
+  }
+  action buildIndexes = all {
+    state.phase == "loaded",
+    state' = { ...state, phase: "indexed", indexes: true },
+  }
+  action restoreSync = all {
+    state.phase == "indexed",
+    state' = { ...state, phase: "restored", syncNormal: true },
+  }
+  action checkpointAndFsync = all {
+    state.phase == "restored",
+    state' = { ...state, phase: "durable", durable: true },
+  }
+  action persistRegistry = all {
+    state.phase == "durable" or (EARLY_REGISTER and state.phase == "indexed"),
+    state' = { ...state, phase: "registered", registered: true },
+  }
+  action crashOrError = all {
+    state.phase != "idle" and state.phase != "rolledBack" and not(state.registered),
+    state' = { ...empty, phase: "rolledBack" },
+  }
+  action step = any {
+    reserve,
+    nondet w = workers.oneOf()
+    worker(w),
+    openTemp, insertRow, materializeHead, buildIndexes, restoreSync, checkpointAndFsync,
+    persistRegistry, crashOrError, state' = state,
+  }
+
+  val NoHalfBakedVisibleRepo =
+    (state.registered implies
+      state.indexes and state.syncNormal and state.durable and state.files.contains(".db"))
+    and (state.phase == "rolledBack" implies not(state.registered) and state.files == Set())
+
+  val ParallelMergeDeterministic =
+    state.symbols == symbols.filter(s => state.completed.contains(s.id))
+    and state.containers == containers.filter(c => state.completed.contains(c.id))
+
+  val BulkImportEquivIncremental = {
+    val legacy = incremental(ordered(symbols))
+    val fromStored = symbols.map(s => { ...s, record: legacy.blobs.get(legacy.links.get(s.id)) })
+    state.registered implies
+      state.stored == legacy and state.snapshotContainers == containers
+      and state.headSymbols == fromStored and state.headContainers == containers
+      and state.headEdges == edges(fromStored) and state.headFts == fromStored.map(s => s.id)
+  }
+  val bulkAll = NoHalfBakedVisibleRepo and ParallelMergeDeterministic and BulkImportEquivIncremental
+  val bulkRegistered = state.registered
+  val bulkRolledBack = state.phase == "rolledBack"
+}
+
+module bulk_import_real {
+  import bulk_initial_import(EARLY_REGISTER = false, HASH_ONLY = false).*
+}
+module bulk_import_early_register {
+  import bulk_initial_import(EARLY_REGISTER = true, HASH_ONLY = false).*
+}
+module bulk_import_hash_only {
+  import bulk_initial_import(EARLY_REGISTER = false, HASH_ONLY = true).*
+}

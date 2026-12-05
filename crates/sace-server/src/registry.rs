@@ -23,6 +23,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 /// Descriptor of one registered repository hosted by `sace-server`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +81,7 @@ impl RepoRegistry {
                 path: registry_path.clone(),
                 source: Arc::new(source),
             })?;
+        recover_initial_imports(&config.data_dir)?;
         let entries = load_entries(&config.data_dir)?;
         let mut watch = WatchState::default();
         watch.applied(fingerprint);
@@ -325,6 +327,7 @@ impl RepoRegistry {
     pub fn register_repo(&self, mut entry: RepoEntry) -> Result<(), RegistryError> {
         self.check_entry(&entry)?;
         self.pin_entry(&mut entry)?;
+        let _import_lock = self.import_lock(&entry.repo_id)?;
         self.merge_disk_edits();
         let mut state = self.state();
         let repo_id = entry.repo_id.clone();
@@ -343,6 +346,7 @@ impl RepoRegistry {
     /// in use. The repo's DB file is kept on disk (re-register to serve it again).
     pub fn unregister_repo(&self, repo_id: &str) -> Result<RepoEntry, RegistryError> {
         validate_repo_id(repo_id)?;
+        let _import_lock = self.import_lock(repo_id)?;
         let (closed, removed) = {
             let mut state = self.state();
             if !state.entries.contains_key(repo_id) {
@@ -542,6 +546,8 @@ impl RepoRegistry {
         repo_root: &Path,
         agent_id: &str,
     ) -> Result<ImportOutcome, RegistryError> {
+        let started = import_timing_start();
+        self.check_entry(&entry)?;
         if entry.adapters.is_empty() {
             return Err(RegistryError::NoAdapters(entry.repo_id));
         }
@@ -578,7 +584,7 @@ impl RepoRegistry {
                 Ok::<_, RegistryError>((snapshot, git_sha.map(str::to_owned)))
             })
             .map_err(|error| RegistryError::Adapter(error.to_string()))??;
-        self.finish_import(entry, agent_id, snapshot, git_sha.as_deref())
+        self.finish_import(entry, agent_id, snapshot, git_sha.as_deref(), started)
     }
 
     /// Register `entry` and write `snapshot` as the root `main` commit of its fresh DB. Refused if
@@ -589,6 +595,7 @@ impl RepoRegistry {
         agent_id: &str,
         snapshot: Snapshot,
     ) -> Result<ImportOutcome, RegistryError> {
+        let started = import_timing_start();
         self.check_entry(&entry)?;
         let _reservation = self.reserve_import(&entry.repo_id)?;
         self.pin_entry(&mut entry)?;
@@ -596,7 +603,7 @@ impl RepoRegistry {
             .repo_root
             .as_deref()
             .and_then(sace_git::clean_head_sha);
-        self.finish_import(entry, agent_id, snapshot, git_sha.as_deref())
+        self.finish_import(entry, agent_id, snapshot, git_sha.as_deref(), started)
     }
 
     /// Reserve `repo_id` for an import so concurrent imports / registers of it are refused.
@@ -611,13 +618,47 @@ impl RepoRegistry {
         })
     }
 
+    fn import_lock(&self, repo_id: &str) -> Result<Option<ImportLock>, RegistryError> {
+        if !self.persist_metadata {
+            return Ok(None);
+        }
+        let dir = self.config.data_dir.join(INITIAL_IMPORTS_DIR);
+        fs::create_dir_all(&dir).map_err(|error| import_io(&dir, error))?;
+        let path = dir.join(format!("{repo_id}{INITIAL_IMPORT_SUFFIX}"));
+        let marker = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|error| import_io(&path, error))?;
+        match marker.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(RegistryError::AlreadyRegistered(repo_id.to_string()));
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(import_io(&path, error)),
+        }
+        let lock = ImportLock(marker);
+        recover_initial_import(&self.config.data_dir, repo_id, &lock)?;
+        Ok(Some(lock))
+    }
+
     fn finish_import(
         &self,
         entry: RepoEntry,
         agent_id: &str,
-        snapshot: Snapshot,
+        mut snapshot: Snapshot,
         git_sha: Option<&str>,
+        started: Option<Instant>,
     ) -> Result<ImportOutcome, RegistryError> {
+        let sqlite_started = started.map(|_| import_timing_now());
+        let marker = self.import_lock(&entry.repo_id)?;
+        self.merge_disk_edits();
+        if self.get_entry(&entry.repo_id).is_some() {
+            return Err(RegistryError::AlreadyRegistered(entry.repo_id));
+        }
+        let mut rollback = FreshImportDb::reserve(&entry.db_path, marker.as_deref())?;
         let store_err = |e: sace_engine::StoreError| RegistryError::Store {
             repo_id: entry.repo_id.clone(),
             message: e.to_string(),
@@ -630,17 +671,38 @@ impl RepoRegistry {
             .repo_root
             .as_ref()
             .map_or_else(|| entry.repo_id.clone(), |p| p.display().to_string());
-        let snapshot_id = store.put_snapshot(snapshot).map_err(store_err)?;
+        if snapshot.snapshot_id.is_empty() {
+            snapshot.compute_id();
+        }
         let import_message = match git_sha {
             Some(sha) => format!("initial import of {source} (git {sha})"),
             None => format!("initial import of {source}"),
         };
-        let root = Commit::new(vec![], snapshot_id, agent_id, 0, BTreeSet::new())
-            .with_meta(Some(import_message), Some(self.clock.now_ms()));
-        let commit_id = store.put_commit(root).map_err(store_err)?;
-        store
-            .cas_ref("main", None, commit_id.clone())
-            .map_err(store_err)?;
+        let root = Commit::new(
+            vec![],
+            snapshot.snapshot_id.clone(),
+            agent_id,
+            0,
+            BTreeSet::new(),
+        )
+        .with_meta(Some(import_message), Some(self.clock.now_ms()));
+        // Only a freshly reserved DB owned by `FreshImportDb` may enter `bulk_initial_import`
+        // (`PRAGMA synchronous = OFF`), matching `models/dynamic_repo_onboard.qnt` and
+        // `proofs/SACE/DynamicRepoOnboard.lean` (`s.files = []`). Pre-existing DBs take the
+        // durable `synchronous = NORMAL` incremental path.
+        let commit_id = if rollback.is_some() {
+            store
+                .bulk_initial_import(snapshot, root, "main")
+                .map_err(store_err)?
+                .1
+        } else {
+            store.put_snapshot(snapshot).map_err(store_err)?;
+            let commit_id = store.put_commit(root).map_err(store_err)?;
+            store
+                .cas_ref("main", None, commit_id.clone())
+                .map_err(store_err)?;
+            commit_id
+        };
         // Associate a clean Git import with its configured tracking ref and cursor.
         let layout = RepoLayout::at_ref(&store, "main", &entry.repo_id);
         let target = layout
@@ -678,13 +740,31 @@ impl RepoRegistry {
             }
         }
         drop(store);
+        let sqlite_ms = sqlite_started.map(|start| start.elapsed().as_millis());
         self.merge_disk_edits();
         let mut state = self.state();
+        if state.entries.contains_key(&entry.repo_id) {
+            return Err(RegistryError::AlreadyRegistered(entry.repo_id.clone()));
+        }
         state.entries.insert(entry.repo_id.clone(), entry.clone());
         if let Err(e) = self.persist(&mut state) {
             state.entries.remove(&entry.repo_id);
             return Err(e);
         }
+        if let Some(db) = rollback.as_mut() {
+            db.published = true;
+        }
+        if let (Some(started), Some(sqlite_started), Some(sqlite_ms)) =
+            (started, sqlite_started, sqlite_ms)
+        {
+            eprintln!(
+                "[sace-import] repo={} extract_ms={} sqlite_ms={sqlite_ms} total_ms={}",
+                entry.repo_id,
+                sqlite_started.duration_since(started).as_millis(),
+                started.elapsed().as_millis(),
+            );
+        }
+        drop(rollback);
         Ok(ImportOutcome { entry, commit_id })
     }
 
@@ -1917,6 +1997,220 @@ impl Drop for ImportReservation<'_> {
     }
 }
 
+fn import_timing_start() -> Option<Instant> {
+    (std::env::var("SACE_IMPORT_TIMINGS").as_deref() == Ok("1")).then(import_timing_now)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "opt-in import benchmark timing only"
+)]
+fn import_timing_now() -> Instant {
+    Instant::now()
+}
+
+const INITIAL_IMPORTS_DIR: &str = "initial-imports";
+const INITIAL_IMPORT_SUFFIX: &str = ".pending";
+
+fn import_io(path: &Path, source: std::io::Error) -> RegistryError {
+    RegistryError::Io {
+        path: path.to_path_buf(),
+        source: Arc::new(source),
+    }
+}
+
+/// Recover interrupted reservations. Keep lock files at stable paths so a recovering process
+/// and a new importer for the same repo always lock the same file.
+fn recover_initial_imports(data_dir: &Path) -> Result<(), RegistryError> {
+    let dir = data_dir.join(INITIAL_IMPORTS_DIR);
+    let files = match fs::read_dir(&dir) {
+        Ok(files) => files,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(import_io(&dir, error)),
+    };
+    for file in files {
+        let file = file.map_err(|error| import_io(&dir, error))?;
+        let name = file.file_name();
+        let Some(repo_id) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(INITIAL_IMPORT_SUFFIX))
+            .filter(|id| validate_repo_id(id).is_ok())
+        else {
+            continue;
+        };
+        let path = file.path();
+        let marker = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| import_io(&path, error))?;
+        match marker.try_lock() {
+            Ok(()) => {
+                let lock = ImportLock(marker);
+                recover_initial_import(data_dir, repo_id, &lock)?;
+            }
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(error)) => return Err(import_io(&path, error)),
+        }
+    }
+    Ok(())
+}
+
+/// Exclusive advisory lock on one repo's initial-import marker file.
+///
+/// Explicitly releases the `flock` on drop before closing the descriptor so a concurrent
+/// `fork()` + `exec()` in another thread of the same process cannot keep the lock pinned across
+/// the pre-`exec` `O_CLOEXEC` window.
+struct ImportLock(fs::File);
+
+impl std::ops::Deref for ImportLock {
+    type Target = fs::File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ImportLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn recover_initial_import(
+    data_dir: &Path,
+    repo_id: &str,
+    marker: &fs::File,
+) -> Result<(), RegistryError> {
+    let db = db_path_in(data_dir, repo_id);
+    if marker
+        .metadata()
+        .map_err(|error| import_io(&db, error))?
+        .len()
+        != 0
+    {
+        // Read after acquiring the repo lock: a previous writer may have published since startup.
+        if !load_entries(data_dir)?.contains_key(repo_id) {
+            remove_initial_db(&db)?;
+        }
+        clear_initial_import_marker(&db, marker)?;
+    }
+    Ok(())
+}
+
+fn clear_initial_import_marker(db: &Path, marker: &fs::File) -> Result<(), RegistryError> {
+    marker
+        .set_len(0)
+        .and_then(|()| marker.sync_all())
+        .map_err(|error| import_io(db, error))
+}
+
+fn remove_initial_db(db: &Path) -> Result<(), RegistryError> {
+    let mut failure = None;
+    for suffix in ["-wal", "-shm", "-journal", ""] {
+        let mut path = db.as_os_str().to_os_string();
+        path.push(suffix);
+        if let Err(error) = fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            failure = Some(import_io(Path::new(&path), error));
+        }
+    }
+    if let Some(dir) = db.parent() {
+        fsync_dir(dir);
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+/// Owns a newly created `SQLite` path until registry metadata publishes it.
+struct FreshImportDb<'a> {
+    path: &'a Path,
+    marker: Option<&'a fs::File>,
+    published: bool,
+}
+
+impl<'a> FreshImportDb<'a> {
+    fn reserve(
+        path: &'a Path,
+        marker: Option<&'a fs::File>,
+    ) -> Result<Option<Self>, RegistryError> {
+        if path.exists() {
+            return Ok(None);
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar = Path::new(&sidecar);
+            if sidecar
+                .try_exists()
+                .map_err(|error| import_io(sidecar, error))?
+            {
+                return Err(RegistryError::Io {
+                    path: sidecar.to_path_buf(),
+                    source: Arc::new(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "initial import requires an unused SQLite path",
+                    )),
+                });
+            }
+        }
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|error| import_io(dir, error))?;
+        }
+        if let Some(marker) = marker {
+            marker
+                .set_len(1)
+                .and_then(|()| marker.sync_all())
+                .map_err(|error| import_io(path, error))?;
+            if let Some(dir) = path.parent() {
+                fsync_dir(&dir.join(INITIAL_IMPORTS_DIR));
+                fsync_dir(dir);
+            }
+        }
+        let owned = Self {
+            path,
+            marker,
+            published: false,
+        };
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(_) => Ok(Some(owned)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // An external writer created the path. Clear our intent without deleting it.
+                let mut owned = owned;
+                owned.published = true;
+                Ok(None)
+            }
+            Err(error) => {
+                let mut owned = owned;
+                owned.published = true;
+                Err(import_io(path, error))
+            }
+        }
+    }
+}
+
+impl Drop for FreshImportDb<'_> {
+    fn drop(&mut self) {
+        let result = if self.published {
+            Ok(())
+        } else {
+            remove_initial_db(self.path)
+        };
+        let result = result.and_then(|()| {
+            self.marker.map_or(Ok(()), |marker| {
+                clear_initial_import_marker(self.path, marker)
+            })
+        });
+        if let Err(error) = result {
+            eprintln!("sace-server: initial import cleanup failed: {error}");
+        }
+    }
+}
+
 fn db_path_in(data_dir: &Path, repo_id: &str) -> PathBuf {
     data_dir.join(format!("{repo_id}.sace.db"))
 }
@@ -2584,6 +2878,130 @@ mod tests {
     fn register(reg: &RepoRegistry, repo_id: &str) {
         reg.register_repo(reg.new_entry(repo_id, None, Vec::new()).unwrap())
             .unwrap();
+    }
+
+    fn assert_no_import_files(path: &Path) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut file = path.as_os_str().to_os_string();
+            file.push(suffix);
+            assert!(!Path::new(&file).exists(), "leftover SQLite file: {file:?}");
+        }
+    }
+
+    #[test]
+    fn registry_failed_import_persist_removes_fresh_db_and_all_sidecars() {
+        let dir = test_dir("bulk-persist-failure");
+        let registry = registry(&dir, 1);
+        let entry = registry.new_entry("bulk", None, Vec::new()).unwrap();
+        fs::create_dir(registry.registry_path()).unwrap();
+        let snapshot = Snapshot::from_maps(BTreeMap::new(), BTreeMap::new());
+        let error = registry
+            .finish_import(entry.clone(), "agent", snapshot.clone(), None, None)
+            .unwrap_err();
+        assert!(
+            matches!(error, RegistryError::Io { path, .. } if path == registry.registry_path())
+        );
+        assert!(registry.get_entry("bulk").is_none());
+        assert_no_import_files(&entry.db_path);
+
+        fs::remove_dir(registry.registry_path()).unwrap();
+        registry
+            .import_snapshot(entry.clone(), "agent", snapshot.clone())
+            .unwrap();
+        let store = SqliteStore::open(&entry.db_path, 0).unwrap();
+        assert_eq!(store.get_snapshot(&snapshot.snapshot_id).unwrap(), snapshot);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn registry_restart_recovers_unpublished_import_files() {
+        let dir = test_dir("bulk-interrupted-import");
+        let initial = registry(&dir, 1);
+        let path = initial.db_path_for("interrupted").unwrap();
+        let marker = initial.import_lock("interrupted").unwrap().unwrap();
+        let mut db = FreshImportDb::reserve(&path, Some(&marker))
+            .unwrap()
+            .unwrap();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            fs::write(sidecar, "interrupted import").unwrap();
+        }
+        // A concurrent registry must leave an active reservation alone.
+        assert!(registry(&dir, 1).get_entry("interrupted").is_none());
+        assert!(path.exists());
+        // Leave the reservation marker on disk as an abrupt exit would.
+        db.marker = None;
+        db.published = true;
+        drop(db);
+        drop(marker);
+        drop(initial);
+
+        let recovered = registry(&dir, 1);
+        assert!(recovered.get_entry("interrupted").is_none());
+        assert_no_import_files(&path);
+
+        let entry = recovered
+            .new_entry("interrupted", None, Vec::new())
+            .unwrap();
+        let snapshot = Snapshot::from_maps(BTreeMap::new(), BTreeMap::new());
+        let imported = recovered.import_snapshot(entry, "agent", snapshot).unwrap();
+        // Emulate a crash immediately after publication but before clearing the marker.
+        let marker = recovered.import_lock("interrupted").unwrap().unwrap();
+        marker.set_len(1).unwrap();
+        drop(marker);
+        drop(recovered);
+
+        let recovered = registry(&dir, 1);
+        assert!(recovered.get_entry("interrupted").is_some());
+        let store = SqliteStore::open(&path, 0).unwrap();
+        assert_eq!(store.get_ref("main").unwrap(), imported.commit_id);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preexisting_empty_db_stays_on_durable_incremental_path_and_is_never_deleted() {
+        let dir = test_dir("preexisting-empty-db");
+        let reg = registry(&dir, 1);
+        let entry = reg.new_entry("preexisting", None, Vec::new()).unwrap();
+        // Pre-create an empty SQLite store before onboarding so `FreshImportDb::reserve` returns
+        // `None` (unowned DB).
+        let existing = SqliteStore::open(&entry.db_path, 0).unwrap();
+        assert!(existing.is_empty_for_initial_import().unwrap());
+        drop(existing);
+
+        let snapshot = Snapshot::from_maps(BTreeMap::new(), BTreeMap::new());
+        // Persist failure must NOT delete the pre-existing DB or arm the recovery marker.
+        fs::create_dir(reg.registry_path()).unwrap();
+        let error = reg
+            .finish_import(entry.clone(), "agent", snapshot.clone(), None, None)
+            .unwrap_err();
+        assert!(matches!(error, RegistryError::Io { path, .. } if path == reg.registry_path()));
+        assert!(
+            entry.db_path.exists(),
+            "pre-existing DB must not be deleted"
+        );
+        let marker_path = dir
+            .join(INITIAL_IMPORTS_DIR)
+            .join(format!("preexisting{INITIAL_IMPORT_SUFFIX}"));
+        assert_eq!(fs::metadata(&marker_path).unwrap().len(), 0);
+
+        // Fresh empty pre-existing DB succeeds cleanly through the durable incremental path.
+        fs::remove_dir(reg.registry_path()).unwrap();
+        let entry2 = reg.new_entry("preexisting2", None, Vec::new()).unwrap();
+        let existing2 = SqliteStore::open(&entry2.db_path, 0).unwrap();
+        assert!(existing2.is_empty_for_initial_import().unwrap());
+        drop(existing2);
+        let imported = reg
+            .import_snapshot(entry2.clone(), "agent", snapshot.clone())
+            .unwrap();
+        let store = SqliteStore::open(&entry2.db_path, 0).unwrap();
+        assert_eq!(store.get_ref("main").unwrap(), imported.commit_id);
+        assert_eq!(store.get_snapshot(&snapshot.snapshot_id).unwrap(), snapshot);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// #258 / #264: `[adapters.typescript] checker` reaches the built-in TypeScript adapter:

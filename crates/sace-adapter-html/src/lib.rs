@@ -174,19 +174,21 @@ impl HtmlAdapter {
 
     /// Import the files [`sace_host::WorkspaceDiscovery`] loaded (a non-UTF-8 file cannot
     /// round-trip through a `String` body, so it stays out).
-    fn import_loaded(loaded: &sace_host::Loaded) -> Snapshot {
+    fn import_loaded(loaded: &sace_host::Loaded) -> Result<Snapshot, String> {
         loaded.report("sace-adapter-html");
         let mut snap = Snapshot::default();
-        for (rel, text) in &loaded.files {
+        let extracted = sace_host::parallel_map(&loaded.files, |(rel, text)| {
             let path_slug = sace_model::sha256_hex(rel.as_bytes());
-            let (ctr, syms) = Self::build_file(rel, text, &path_slug);
+            Self::build_file(rel, text, &path_slug)
+        })?;
+        for (ctr, syms) in extracted {
             for sv in syms {
                 snap.symbols.insert(sv.symbol_id.clone(), sv);
             }
             snap.containers.insert(ctr.container_id.clone(), ctr);
         }
         Self::relink(&mut snap, None);
-        snap
+        Ok(snap)
     }
 
     fn diag(symbol_id: &str, line: u32, message: String, suggestion: &str) -> Diagnostic {
@@ -529,12 +531,12 @@ impl LanguageAdapter for HtmlAdapter {
 
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
         let loaded = discover::discovery(Path::new(repo_root)).load_repo()?;
-        Ok(Self::import_loaded(&loaded))
+        Self::import_loaded(&loaded)
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
         let loaded = discover::discovery(Path::new(repo_root)).load_files(rel_paths)?;
-        Ok(Self::import_loaded(&loaded))
+        Self::import_loaded(&loaded)
     }
 
     /// [`Self::import_files`] of a root holding only `content` at `path`, without touching disk:
@@ -545,7 +547,7 @@ impl LanguageAdapter for HtmlAdapter {
         content: &str,
     ) -> Result<Snapshot, sace_engine::InMemoryParseError> {
         let loaded = discover::discovery(Path::new("")).load_in_memory(path, content);
-        Ok(Self::import_loaded(&loaded))
+        Ok(Self::import_loaded(&loaded)?)
     }
 
     fn is_public(&self, symbol: &SymbolVersion) -> bool {
@@ -635,5 +637,58 @@ impl LanguageAdapter for HtmlAdapter {
         }
         partial.compute_id();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::HtmlAdapter;
+
+    #[test]
+    fn import_is_identical_across_worker_counts() {
+        // Give each test process its own environment.
+        const CHILD: &str = "SACE_IMPORT_DETERMINISM_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let files = (0..12)
+                .map(|i| {
+                    (
+                        format!("page-{i:02}.html"),
+                        "<main id=content><a href=page-00.html#content>Link</a></main>\n".into(),
+                    )
+                })
+                .collect();
+            let loaded = sace_host::Loaded {
+                files,
+                ..Default::default()
+            };
+            let snapshot = HtmlAdapter::import_loaded(&loaded).unwrap();
+            assert_eq!(snapshot.containers.len(), 12);
+            println!("snapshot: {snapshot:?}");
+            return;
+        }
+        let run = |jobs: &str| {
+            let output = sace_host::command(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "import_tests::import_is_identical_across_worker_counts",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("SACE_IMPORT_JOBS", jobs)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .find(|line| line.starts_with("snapshot: "))
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(run("1"), run("4"));
     }
 }

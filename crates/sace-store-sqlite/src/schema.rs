@@ -18,6 +18,23 @@ pub(crate) type SnapshotManifest = (
     BTreeMap<ContainerId, String>,
 );
 
+pub(crate) const INITIAL_IMPORT_INDEXES: &str = r"
+CREATE INDEX IF NOT EXISTS idx_ss_ctr
+                ON snapshot_symbols(snapshot_id, container_id, alive);
+CREATE INDEX IF NOT EXISTS idx_sc_path
+                ON snapshot_containers(snapshot_id, path_meta);
+CREATE INDEX IF NOT EXISTS idx_hs_ctr
+                ON head_symbols(ref_name, container_id, alive, symbol_id);
+CREATE INDEX IF NOT EXISTS idx_hs_scope
+                ON head_symbols(ref_name, container_id, namespace, display_name, alive);
+CREATE INDEX IF NOT EXISTS idx_hs_name
+                ON head_symbols(ref_name, alive, display_name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_hc_path
+                ON head_containers(ref_name, path_meta);
+CREATE INDEX IF NOT EXISTS idx_he_rev
+                ON head_edges(ref_name, to_id, from_id);
+";
+
 impl SqliteStore {
     pub(crate) fn init_conn_impl(
         mut conn: Connection,
@@ -66,8 +83,6 @@ impl SqliteStore {
                 alive        INTEGER NOT NULL,
                 PRIMARY KEY (snapshot_id, symbol_id)
             ) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS idx_ss_ctr
-                ON snapshot_symbols(snapshot_id, container_id, alive);
 
             CREATE TABLE IF NOT EXISTS snapshot_containers (
                 snapshot_id    TEXT NOT NULL,
@@ -76,8 +91,6 @@ impl SqliteStore {
                 path_meta      TEXT NOT NULL,
                 PRIMARY KEY (snapshot_id, container_id)
             ) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS idx_sc_path
-                ON snapshot_containers(snapshot_id, path_meta);
 
             -- Sparse O(k) delta tables (k rows per delta commit, NEVER N rows!)
             CREATE TABLE IF NOT EXISTS snapshot_sym_deltas (
@@ -119,12 +132,6 @@ impl SqliteStore {
                 alive        INTEGER NOT NULL,
                 PRIMARY KEY (ref_name, symbol_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_hs_ctr
-                ON head_symbols(ref_name, container_id, alive, symbol_id);
-            CREATE INDEX IF NOT EXISTS idx_hs_scope
-                ON head_symbols(ref_name, container_id, namespace, display_name, alive);
-            CREATE INDEX IF NOT EXISTS idx_hs_name
-                ON head_symbols(ref_name, alive, display_name COLLATE NOCASE);
 
             CREATE TABLE IF NOT EXISTS head_containers (
                 ref_name       TEXT NOT NULL,
@@ -133,8 +140,6 @@ impl SqliteStore {
                 path_meta      TEXT NOT NULL,
                 PRIMARY KEY (ref_name, container_id)
             ) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS idx_hc_path
-                ON head_containers(ref_name, path_meta);
 
             -- Reverse-dependency edge index: covering O(deg) sub-millisecond `callers` & `impacted`!
             CREATE TABLE IF NOT EXISTS head_edges (
@@ -143,8 +148,6 @@ impl SqliteStore {
                 to_id    TEXT NOT NULL,
                 PRIMARY KEY (ref_name, from_id, to_id)
             ) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS idx_he_rev
-                ON head_edges(ref_name, to_id, from_id);
 
             -- SQLite FTS5 trigram index for sub-millisecond substring `search_symbols` on 300k+ symbols!
             CREATE VIRTUAL TABLE IF NOT EXISTS head_symbols_fts USING fts5(
@@ -312,6 +315,8 @@ impl SqliteStore {
             ",
         )
         .map_err(|e| StoreError::SnapshotNotFound(format!("sqlite schema init failed: {e}")))?;
+        conn.execute_batch(INITIAL_IMPORT_INDEXES)
+            .map_err(backend)?;
         // Serialize the additive migration across concurrent openers.
         let migration = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)

@@ -890,6 +890,15 @@ check_dynamic_repo_onboard() {
   obs $f "reachable: live reload keeps open tx attached"            onb_real "obsReloadKeepsOpenTx"
   # Exhaustive (TLC): `crash` fires once, so random walks rarely spend it after an onboarding.
   tlc $f "reachable: crash-restart re-opens onboarded repo"         onb_real "not(obsCrashRecoversOnboarded)" violation
+  tlc $f "real: bulk import invariants (exhaustive)"                 bulk_import_real "bulkAll" ok
+  tlc $f "reachable: bulk import registers"                        bulk_import_real "not(bulkRegistered)" violation
+  tlc $f "reachable: bulk import rolls back"                       bulk_import_real "not(bulkRolledBack)" violation
+  queue_check apalache "$f" "bug A: register before durability barrier" violation "" \
+    "logs/bulk-import-early-register.log" verify "$f" --main bulk_import_early_register \
+    --invariant NoHalfBakedVisibleRepo --max-steps 12
+  queue_check apalache "$f" "bug B: version-only dedup drops a payload" violation "" \
+    "logs/bulk-import-hash-only.log" verify "$f" --main bulk_import_hash_only \
+    --invariant BulkImportEquivIncremental --max-steps 14
   echo
 }
 
@@ -1406,6 +1415,8 @@ case "$which" in
   dpool)     check_delta_and_readpool ;;
   twr)       check_text_warm_runner ;;
   onboard)   check_dynamic_repo_onboard ;;
+  dynamic_repo_onboard)
+    check_dynamic_repo_onboard ;;
   merge_res) check_merge_resolutions ;;
   git_provenance) check_git_provenance ;;
   promote)   check_adapter_promotion ;;

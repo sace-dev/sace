@@ -171,15 +171,15 @@ impl ConfigAdapter {
 
     /// Import the files [`Self::discovery`] loaded (a non-UTF-8 file cannot round-trip through a
     /// `String` body, so it stays out).
-    fn import_loaded(loaded: &sace_host::Loaded) -> Snapshot {
+    fn import_loaded(loaded: &sace_host::Loaded) -> Result<Snapshot, String> {
         loaded.report("sace-adapter-config");
         let mut snap = Snapshot::default();
-        for (rel, text) in &loaded.files {
-            let Some(format) = Format::for_path(rel) else {
-                continue;
-            };
+        let extracted = sace_host::parallel_map(&loaded.files, |(rel, text)| {
+            let format = Format::for_path(rel)?;
             let path_slug = sace_model::sha256_hex(rel.as_bytes());
-            let (ctr, syms) = Self::build_file(rel, text, format, &path_slug);
+            Some(Self::build_file(rel, text, format, &path_slug))
+        })?;
+        for (ctr, syms) in extracted.into_iter().flatten() {
             for sv in syms {
                 snap.symbols.insert(sv.symbol_id.clone(), sv);
             }
@@ -187,7 +187,7 @@ impl ConfigAdapter {
         }
         Self::link_workflows(&mut snap);
         snap.compute_id();
-        snap
+        Ok(snap)
     }
 
     /// Live members of container `cid` in projection order `(order_rank, symbol_id)`, with
@@ -828,12 +828,12 @@ impl LanguageAdapter for ConfigAdapter {
 
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
         let loaded = Self::discovery(Path::new(repo_root)).load_repo()?;
-        Ok(Self::import_loaded(&loaded))
+        Self::import_loaded(&loaded)
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
         let loaded = Self::discovery(Path::new(repo_root)).load_files(rel_paths)?;
-        Ok(Self::import_loaded(&loaded))
+        Self::import_loaded(&loaded)
     }
 
     /// [`Self::import_files`] of a root holding only `content` at `path`, without touching disk:
@@ -844,7 +844,7 @@ impl LanguageAdapter for ConfigAdapter {
         content: &str,
     ) -> Result<Snapshot, sace_engine::InMemoryParseError> {
         let loaded = Self::discovery(Path::new("")).load_in_memory(path, content);
-        Ok(Self::import_loaded(&loaded))
+        Ok(Self::import_loaded(&loaded)?)
     }
 
     fn is_public(&self, symbol: &SymbolVersion) -> bool {

@@ -768,4 +768,375 @@ theorem counter_witness_torn_registry_write :
 
 end CounterWitness
 
+/-! ## Fresh bulk SQLite import (#335) -/
+
+namespace BulkInitialImport
+
+structure Payload where
+  versionHash : String
+  contents : String
+  refs : List Nat
+  symVer : Nat
+  provenance : String
+  deriving DecidableEq
+
+structure Symbol where
+  id : Nat
+  container : Nat
+  payload : Payload
+  deriving DecidableEq
+
+structure Container where
+  id : Nat
+  contents : String
+  deriving DecidableEq
+
+/-- Key-addressed Snapshot contents. Enumerating this map by ascending key fixes traversal
+    order independently of worker completion. Conflicting writes are outside the accepted
+    domain: extraction must either agree on a shared key or reject it. -/
+def mergeByKey {V : Type} (rows : List (Nat × V)) (id : Nat) : Option V :=
+  ((rows.find? fun row => row.1 == id).map Prod.snd)
+
+private theorem mergeByKey_some {V : Type} {rows : List (Nat × V)} {id : Nat} {v : V}
+    (h : mergeByKey rows id = some v) : (id, v) ∈ rows := by
+  induction rows with
+  | nil => simp [mergeByKey] at h
+  | cons row rows ih =>
+    obtain ⟨key, value⟩ := row
+    by_cases hk : key = id
+    · subst key
+      simp [mergeByKey] at h
+      subst value
+      simp
+    · exact List.mem_cons_of_mem _ (ih (by simpa [mergeByKey, hk] using h))
+
+private theorem mergeByKey_complete {V : Type} {rows : List (Nat × V)} {id : Nat} {v : V}
+    (h : (id, v) ∈ rows) (agree : ∀ w, (id, w) ∈ rows → w = v) :
+    mergeByKey rows id = some v := by
+  induction rows with
+  | nil => simp at h
+  | cons row rows ih =>
+    obtain ⟨key, value⟩ := row
+    by_cases hk : key = id
+    · subst key
+      have hv := agree value List.mem_cons_self
+      simp [mergeByKey, hv]
+    · have ht : (id, v) ∈ rows := by
+        rcases List.mem_cons.mp h with he | ht
+        · cases he; exact False.elim (hk rfl)
+        · exact ht
+      simpa [mergeByKey, hk] using ih ht (fun w hw => agree w (List.mem_cons_of_mem _ hw))
+
+/-- Arbitrarily many worker/file batches can be reordered. The resulting symbol and
+    container maps have the same value at every key. Apply this theorem to each map. -/
+theorem ParallelMergeDeterministic {V : Type} {xs ys : List (Nat × V)}
+    (schedule : xs.Perm ys)
+    (agree : ∀ id a b, (id, a) ∈ xs → (id, b) ∈ xs → a = b) :
+    mergeByKey xs = mergeByKey ys := by
+  funext id
+  cases hx : mergeByKey xs id with
+  | some v =>
+    symm
+    have hv := mergeByKey_some hx
+    exact mergeByKey_complete (schedule.mem_iff.mp hv)
+      (fun w hw => agree id w v (schedule.mem_iff.mpr hw) hv)
+  | none =>
+    cases hy : mergeByKey ys id with
+    | none => rfl
+    | some v =>
+      have hv := schedule.mem_iff.mpr (mergeByKey_some hy)
+      have he := mergeByKey_complete hv (fun w hw => agree id w v hw hv)
+      simp [hx] at he
+
+-- The suffix represents the encoded content-hash prefix; its injectivity on the
+-- records sharing a version is an explicit premise of the losslessness theorem.
+abbrev BlobKey := String × Option String
+
+def firstVersion (v : String) (rows : List Symbol) : Option Symbol :=
+  rows.find? fun row => row.payload.versionHash == v
+
+def storageKey (contentPrefix : Payload → String) (first : Option Symbol) (s : Symbol) : BlobKey :=
+  (s.payload.versionHash, match first with
+    | none => none
+    | some base => if base.payload = s.payload then none else some (contentPrefix s.payload))
+
+def bulkRows (contentPrefix : Payload → String) (allRows rows : List Symbol) : List (Symbol × BlobKey) :=
+  rows.map fun s => (s, storageKey contentPrefix (firstVersion s.payload.versionHash allRows) s)
+
+/-- A fresh legacy store has the base key for exactly those versions seen in preceding rows.
+    INSERT OR IGNORE preserves the first payload assigned to that key. -/
+def incrementalRows (contentPrefix : Payload → String) (seen : List Symbol) :
+    List Symbol → List (Symbol × BlobKey)
+  | [] => []
+  | s :: rest =>
+    (s, storageKey contentPrefix (firstVersion s.payload.versionHash seen) s) ::
+      incrementalRows contentPrefix (seen ++ [s]) rest
+
+private theorem sameStorageKey (contentPrefix : Payload → String) (seen : List Symbol)
+    (s : Symbol) (rest : List Symbol) :
+    storageKey contentPrefix (firstVersion s.payload.versionHash (seen ++ s :: rest)) s =
+      storageKey contentPrefix (firstVersion s.payload.versionHash seen) s := by
+  induction seen with
+  | nil => simp [firstVersion, storageKey]
+  | cons x xs ih =>
+    by_cases he : x.payload.versionHash = s.payload.versionHash
+    · simp [firstVersion, he]
+    · simpa [firstVersion, he] using ih
+
+private theorem equivalentRows (contentPrefix : Payload → String) (seen rows : List Symbol) :
+    bulkRows contentPrefix (seen ++ rows) rows = incrementalRows contentPrefix seen rows := by
+  induction rows generalizing seen with
+  | nil => rfl
+  | cons s rest ih =>
+    have ht := ih (seen ++ [s])
+    rw [List.append_assoc] at ht
+    simp only [List.singleton_append] at ht
+    simp [bulkRows, incrementalRows, sameStorageKey, ← ht]
+
+/-- Distinct payloads sharing a version get distinct keys, assuming distinct encoded
+    prefixes within that version. Equal records for a version reuse one key. -/
+theorem bulkKeyPreservesPayload (contentPrefix : Payload → String) (rows : List Symbol)
+    (a b : Symbol)
+    (noCollision : a.payload.versionHash = b.payload.versionHash →
+      contentPrefix a.payload = contentPrefix b.payload → a.payload = b.payload)
+    (h : storageKey contentPrefix (firstVersion a.payload.versionHash rows) a =
+       storageKey contentPrefix (firstVersion b.payload.versionHash rows) b)
+    (baseExists : ∃ base, firstVersion a.payload.versionHash rows = some base) :
+    a.payload = b.payload := by
+  have hv := congrArg Prod.fst h
+  change a.payload.versionHash = b.payload.versionHash at hv
+  obtain ⟨base, hb⟩ := baseExists
+  have hb' : firstVersion b.payload.versionHash rows = some base := hv ▸ hb
+  have hk := congrArg Prod.snd h
+  by_cases ha : base.payload = a.payload <;> by_cases hc : base.payload = b.payload
+  · exact ha.symm.trans hc
+  · simpa [storageKey, hb, hb', ha] using hk
+  · symm
+    simpa [storageKey, hb, hb', hc] using hk
+  · exact noCollision hv (by simpa [storageKey, hb, hb', ha, hc] using hk)
+
+structure Tables where
+  symbolBlobs : List (BlobKey × Payload)
+  snapshotSymbols : List (Nat × BlobKey)
+  snapshotContainers : List Container
+  headSymbols : List Symbol
+  headContainers : List Container
+  headEdges : List (Nat × Nat)
+  headSymbolsFts : List Nat
+
+private def snapshotRows (rows : List (Symbol × BlobKey)) (containers : List Container) :
+    Tables :=
+  { symbolBlobs := (rows.map fun (s, k) => (k, s.payload)).eraseDups
+    snapshotSymbols := (rows.map fun (s, k) => (s.id, k))
+    snapshotContainers := containers
+    headSymbols := []
+    headContainers := []
+    headEdges := []
+    headSymbolsFts := [] }
+
+private def materialize (tables : Tables) (symbols : List Symbol) (containers : List Container) :
+    Tables :=
+  { tables with
+    headSymbols := symbols
+    headContainers := containers
+    headEdges := (symbols.flatMap fun s => s.payload.refs.map fun toId => (s.id, toId))
+    headSymbolsFts := symbols.map Symbol.id }
+
+def bulkTables (contentPrefix : Payload → String) (symbols : List Symbol) (containers : List Container) :
+    Tables :=
+  materialize (snapshotRows (bulkRows contentPrefix symbols symbols) containers) symbols containers
+
+private def decodeHead (blobs : List (BlobKey × Payload)) (rows : List (Symbol × BlobKey)) :
+    List Symbol :=
+  rows.filterMap fun (s, key) =>
+    (blobs.find? fun blob => decide (blob.1 = key)).map fun (_, payload) =>
+      { s with payload := payload }
+
+-- Legacy CAS follows the keys in the snapshot rows to materialize HEAD.
+def legacyTables (contentPrefix : Payload → String) (symbols : List Symbol)
+    (containers : List Container) : Tables :=
+  let rows := incrementalRows contentPrefix [] symbols
+  let stored := snapshotRows rows containers
+  materialize stored (decodeHead stored.symbolBlobs rows) stored.snapshotContainers
+
+private theorem decodeHead_eq (blobs : List (BlobKey × Payload)) (rows : List (Symbol × BlobKey))
+    (resolves : ∀ s key, (s, key) ∈ rows →
+      blobs.find? (fun blob => decide (blob.1 = key)) = some (key, s.payload)) :
+    decodeHead blobs rows = rows.map Prod.fst := by
+  induction rows with
+  | nil => rfl
+  | cons row rest ih =>
+    obtain ⟨s, key⟩ := row
+    have h := resolves s key List.mem_cons_self
+    have ht := ih (fun s key hm => resolves s key (List.mem_cons_of_mem _ hm))
+    simp [decodeHead, h, ← ht]
+
+private theorem baseExists {s : Symbol} {rows : List Symbol} (h : s ∈ rows) :
+    ∃ base, firstVersion s.payload.versionHash rows = some base := by
+  have hs : (firstVersion s.payload.versionHash rows).isSome :=
+    List.find?_isSome.mpr ⟨s, h, by simp⟩
+  cases he : firstVersion s.payload.versionHash rows with
+  | none => simp [he] at hs
+  | some base => exact ⟨base, rfl⟩
+
+/-- Full table equality for an arbitrary canonical snapshot. The hash premise is
+    explicit because a truncated hash may collide within an input snapshot. -/
+theorem BulkImportEquivIncremental (contentPrefix : Payload → String)
+    (symbols : List Symbol) (containers : List Container)
+    (noCollision : ∀ a b, a ∈ symbols → b ∈ symbols →
+      a.payload.versionHash = b.payload.versionHash →
+      contentPrefix a.payload = contentPrefix b.payload → a.payload = b.payload) :
+    bulkTables contentPrefix symbols containers = legacyTables contentPrefix symbols containers := by
+  let rows := bulkRows contentPrefix symbols symbols
+  let stored := snapshotRows rows containers
+  have hh : decodeHead stored.symbolBlobs rows = symbols := by
+    have hd := decodeHead_eq stored.symbolBlobs rows (fun s key hm => by
+      obtain ⟨source, hs, he⟩ := List.mem_map.mp hm
+      let keyOf := fun s : Symbol =>
+        storageKey contentPrefix (firstVersion s.payload.versionHash symbols) s
+      change (source, keyOf source) = (s, key) at he
+      obtain ⟨rfl, hk⟩ := Prod.mk.inj he
+      subst key
+      let key := keyOf source
+      have hmBlob : (key, source.payload) ∈ stored.symbolBlobs :=
+        List.mem_eraseDups.mpr (List.mem_map.mpr ⟨(source, key), hm, rfl⟩)
+      change stored.symbolBlobs.find? (fun blob => decide (blob.1 = key)) =
+        some (key, source.payload)
+      have found : (stored.symbolBlobs.find? (fun blob => decide (blob.1 = key))).isSome :=
+        List.find?_isSome.mpr ⟨(key, source.payload), hmBlob, by exact decide_eq_true rfl⟩
+      cases hf : stored.symbolBlobs.find? (fun blob => decide (blob.1 = key)) with
+      | none => simp [hf] at found
+      | some blob =>
+        have hkey : blob.1 = key := of_decide_eq_true (List.find?_some (p := fun row : BlobKey × Payload => decide (row.1 = key)) hf)
+        have hmem := List.mem_of_find?_eq_some hf
+        have hmStored : blob ∈ (rows.map fun (s, k) => (k, s.payload)) :=
+          List.mem_eraseDups.mp hmem
+        obtain ⟨⟨other, otherKey⟩, ho, he⟩ := List.mem_map.mp hmStored
+        subst blob
+        obtain ⟨input, hi, he⟩ := List.mem_map.mp ho
+        change (input, keyOf input) = (other, otherKey) at he
+        obtain ⟨rfl, hOtherKey⟩ := Prod.mk.inj he
+        subst otherKey
+        change keyOf input = key at hkey
+        have hp := bulkKeyPreservesPayload contentPrefix symbols input source
+          (noCollision input source hi hs) hkey (baseExists hi)
+        simp [hkey, hp])
+    simpa [rows, bulkRows, List.map_map, Function.comp_def] using hd
+  have hr : bulkRows contentPrefix symbols symbols = incrementalRows contentPrefix [] symbols :=
+    equivalentRows contentPrefix [] symbols
+  unfold bulkTables legacyTables
+  rw [← hr]
+  change materialize stored symbols containers =
+    materialize stored (decodeHead stored.symbolBlobs rows) containers
+  rw [hh]
+
+inductive ImportPhase where
+  | idle | extracting | loading (inserted : Nat) | loaded | indexed | restored
+  | durable | registered | rolledBack
+  deriving DecidableEq
+
+inductive SqliteFile where
+  | db | wal | shm | journal
+
+def sqliteFiles : List SqliteFile := [.db, .wal, .shm, .journal]
+
+structure Progress where
+  phase : ImportPhase
+  files : List SqliteFile := []
+  indexed : Bool := false
+  syncNormal : Bool := true
+  durable : Bool := false
+  tables : Option Tables := none
+
+def reserved : Progress := { phase := .extracting }
+def rolledBack : Progress := { phase := .rolledBack }
+
+/-- Atomic registry persistence is the visibility point. A crash before it is
+    observed after recovery has removed the reservation's four SQLite paths.
+    The transition abstracts successful SQLite calls and recovery/cleanup. -/
+inductive ImportStep (contentPrefix : Payload → String) (symbols : List Symbol)
+    (containers : List Container) : Progress → Progress → Prop where
+  | reserve {s} : (s.phase = .idle ∨ s.phase = .rolledBack) → s.files = [] →
+      ImportStep contentPrefix symbols containers s reserved
+  | extract {s} : s.phase = .extracting →
+      ImportStep contentPrefix symbols containers s s
+  | openTemp {s} : s.phase = .extracting →
+      ImportStep contentPrefix symbols containers s
+        { phase := .loading 0, files := sqliteFiles, syncNormal := false }
+  | insert {s n} : s.phase = .loading n → n < symbols.length →
+      ImportStep contentPrefix symbols containers s { s with phase := .loading (n + 1) }
+  | materialize {s} : s.phase = .loading symbols.length →
+      ImportStep contentPrefix symbols containers s
+        { s with phase := .loaded, tables := some (bulkTables contentPrefix symbols containers) }
+  | buildIndexes {s} : s.phase = .loaded →
+      ImportStep contentPrefix symbols containers s { s with phase := .indexed, indexed := true }
+  | restoreSync {s} : s.phase = .indexed →
+      ImportStep contentPrefix symbols containers s { s with phase := .restored, syncNormal := true }
+  | checkpointAndFsync {s} : s.phase = .restored →
+      ImportStep contentPrefix symbols containers s { s with phase := .durable, durable := true }
+  | persistRegistry {s} : s.phase = .durable →
+      ImportStep contentPrefix symbols containers s { s with phase := .registered }
+  | crashOrError {s} : s.phase ≠ .idle → s.phase ≠ .registered →
+      ImportStep contentPrefix symbols containers s rolledBack
+  | recoverRegistered {s} : s.phase = .registered →
+      ImportStep contentPrefix symbols containers s s
+
+def progressInvariant (expected : Tables) (s : Progress) : Prop :=
+  match s.phase with
+  | .idle | .extracting => True
+  | .loading _ => s.files = sqliteFiles
+  | .rolledBack => s.files = [] ∧ s.tables = none
+  | .loaded => s.tables = some expected ∧ s.files = sqliteFiles
+  | .indexed => s.tables = some expected ∧ s.files = sqliteFiles ∧ s.indexed = true
+  | .restored =>
+    s.tables = some expected ∧ s.files = sqliteFiles ∧ s.indexed = true ∧ s.syncNormal = true
+  | .durable | .registered =>
+    s.tables = some expected ∧ s.files = sqliteFiles ∧ s.indexed = true ∧
+      s.syncNormal = true ∧ s.durable = true
+
+theorem progressInvariant_reachable {contentPrefix : Payload → String} {symbols : List Symbol}
+    {containers : List Container} {s : Progress} (preexisting : List SqliteFile)
+    (trace : Star (ImportStep contentPrefix symbols containers)
+      { phase := .idle, files := preexisting } s) :
+    progressInvariant (bulkTables contentPrefix symbols containers) s := by
+  refine Star.induct_inv _ ?_ trace (by simp [progressInvariant])
+  intro before after step ih
+  cases step <;> simp_all [progressInvariant, reserved, rolledBack]
+
+/-- Unbounded safety for any trace, including retries and failure after any pre-publication
+    step. Existing artifacts forbid reservation. A failure from an owned, unpublished state
+    removes the DB, WAL, SHM and rollback journal and leaves no registered entry. -/
+theorem NoHalfBakedVisibleRepo {contentPrefix : Payload → String} {symbols : List Symbol}
+    {containers : List Container} {s : Progress} (preexisting : List SqliteFile)
+    (trace : Star (ImportStep contentPrefix symbols containers)
+      { phase := .idle, files := preexisting } s) :
+    (s.phase = .registered → s.files = sqliteFiles ∧ s.indexed = true ∧
+      s.syncNormal = true ∧ s.durable = true) ∧
+    (s.phase = .rolledBack → s.phase ≠ .registered ∧ s.files = [] ∧ s.tables = none) ∧
+    (s.phase ≠ .idle → s.phase ≠ .registered →
+      ImportStep contentPrefix symbols containers s rolledBack ∧
+      rolledBack.phase ≠ .registered ∧ rolledBack.files = []) := by
+  have h := progressInvariant_reachable preexisting trace
+  refine ⟨fun hs => ?_, fun hs => ?_, fun hi hr => ?_⟩
+  · simp only [progressInvariant, hs] at h
+    exact h.2
+  · exact ⟨by simp [hs], by simpa [progressInvariant, hs] using h⟩
+  · exact ⟨.crashOrError hi hr, by decide, rfl⟩
+
+theorem registeredTablesEquiv {contentPrefix : Payload → String} {symbols : List Symbol}
+    {containers : List Container} {s : Progress} (preexisting : List SqliteFile)
+    (trace : Star (ImportStep contentPrefix symbols containers)
+      { phase := .idle, files := preexisting } s)
+    (noCollision : ∀ a b, a ∈ symbols → b ∈ symbols →
+      a.payload.versionHash = b.payload.versionHash →
+      contentPrefix a.payload = contentPrefix b.payload → a.payload = b.payload)
+    (registered : s.phase = .registered) :
+    s.tables = some (legacyTables contentPrefix symbols containers) := by
+  rw [← BulkImportEquivIncremental contentPrefix symbols containers noCollision]
+  have h := progressInvariant_reachable preexisting trace
+  simp only [progressInvariant, registered] at h
+  exact h.1
+
+end BulkInitialImport
+
 end SACE.DynamicRepoOnboard

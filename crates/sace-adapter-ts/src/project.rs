@@ -23,6 +23,7 @@ use sace_model::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Component, Path};
+use std::time::{Duration, Instant};
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -444,7 +445,7 @@ pub(crate) fn project(
                 .map_or(&[][..], Vec::as_slice);
             if symbol.kind == "binding_group" {
                 result.binding_group(&symbol.body, children);
-            } else if symbol.source_line.is_some() || !children.is_empty() {
+            } else if !children.is_empty() {
                 result.class(symbol, children, source_type);
             } else {
                 result.push(&symbol.body, Some(symbol), 1);
@@ -478,13 +479,15 @@ pub(crate) fn source_type(relative: &str) -> Option<SourceType> {
     SourceType::from_path(path).ok()
 }
 
+#[expect(clippy::disallowed_methods, reason = "opt-in import benchmark timings")]
 pub(crate) fn import(
     root: &Path,
     paths: Option<&[String]>,
     configured_project: Option<&Path>,
 ) -> Result<Snapshot, String> {
     const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
-    let mut snapshot = Snapshot::default();
+    let timings = std::env::var("SACE_IMPORT_TIMINGS").as_deref() == Ok("1");
+    let discover_start = timings.then(Instant::now);
     let root = sace_host::canonical_plain(root)
         .map_err(|error| format!("cannot open {}: {error}", root.display()))?;
     // The shared workspace walk: Git's view of the work tree, symlinks and nested repositories
@@ -500,11 +503,14 @@ pub(crate) fn import(
         None => discovery.load_repo()?,
     };
     loaded.report("sace-adapter-ts");
-    for (relative, text) in loaded.files {
-        let Some(source_type) = source_type(&relative) else {
-            continue;
-        };
-        let (container, symbols) = build_file(&relative, &text, source_type);
+    let discover = discover_start.map_or(Duration::ZERO, |start| start.elapsed());
+    let extract_start = timings.then(Instant::now);
+    let extracted = sace_host::parallel_map(&loaded.files, |(relative, text)| {
+        source_type(relative).map(|source_type| build_file(relative, text, source_type))
+    })?;
+    drop(loaded);
+    let mut snapshot = Snapshot::default();
+    for (container, symbols) in extracted.into_iter().flatten() {
         snapshot
             .containers
             .insert(container.container_id.clone(), container);
@@ -514,13 +520,142 @@ pub(crate) fn import(
                 .map(|symbol| (symbol.symbol_id.clone(), symbol)),
         );
     }
-    crate::resolve::link_snapshot(&mut snapshot, Some(&root), configured_project, &project)?;
+    let extract = extract_start.map_or(Duration::ZERO, |start| start.elapsed());
+    let (analyze, link) =
+        crate::resolve::link_import(&mut snapshot, &root, configured_project, timings)?;
+    if timings {
+        eprintln!(
+            "[sace-import:ts] discover={}ms extract={}ms analyze={}ms link={}ms",
+            discover.as_millis(),
+            extract.as_millis(),
+            analyze.as_millis(),
+            link.as_millis(),
+        );
+    }
     snapshot.compute_id();
     Ok(snapshot)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    use sace_model::{EdgeKind, Snapshot};
+
+    #[test]
+    fn import_worker_snapshot() -> Result<(), Box<dyn std::error::Error>> {
+        let Some(root) = std::env::var_os("SACE_TS_IMPORT_TEST_ROOT") else {
+            return Ok(());
+        };
+        let root = Path::new(&root);
+        let output = std::env::var_os("SACE_TS_IMPORT_TEST_OUTPUT").ok_or("missing output file")?;
+        let snapshot = super::import(root, None, None)?;
+        std::fs::write(output, serde_json::to_vec(&snapshot)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_import_matches_serial_import_and_lazy_linker()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = sace_host::ScratchDir::new("sace-ts-parallel-import")?;
+        let root = scratch.path();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"@fixture/*":["./*"]},"jsx":"preserve"}}"#,
+        )?;
+        std::fs::write(
+            root.join("base.ts"),
+            concat!(
+                "export interface Options { title: string }\r\n",
+                "export class Base {\r\n",
+                "  /** Multi-line\r\n   * comment. */\r\n",
+                "  run() {}\r\n",
+                "}\r\n",
+            ),
+        )?;
+        std::fs::write(
+            root.join("barrel.ts"),
+            "export * from './base';
+export { View } from './view';",
+        )?;
+        std::fs::write(
+            root.join("view.tsx"),
+            "import type { Options } from './base';
+             export function View({ title }: Options) { return <div>{title}</div>; }",
+        )?;
+        std::fs::write(
+            root.join("child.ts"),
+            "import { Base } from './barrel';
+             export class Child extends Base {
+                 callInherited() { super.run(); }
+                 callLocal() { this.callInherited(); }
+                 callTyped(other: Base) { other.run(); }
+             }",
+        )?;
+        // Exceed the host's parallel threshold and resolve the same aliases from many modules.
+        for index in 0..16 {
+            std::fs::write(
+                root.join(format!("consumer{index}.tsx")),
+                "import { View, type Options } from '@fixture/barrel';
+                 export function Consumer(options: Options) { return <View {...options} />; }",
+            )?;
+        }
+
+        let executable = std::env::current_exe()?;
+        let run = |jobs: &str| -> Result<Snapshot, Box<dyn std::error::Error>> {
+            let snapshot_path = root.join(format!("snapshot-{jobs}.json"));
+            let output = sace_host::command(&executable)
+                .args(["--exact", "project::tests::import_worker_snapshot"])
+                .env("SACE_TS_IMPORT_TEST_ROOT", root)
+                .env("SACE_TS_IMPORT_TEST_OUTPUT", &snapshot_path)
+                .env("SACE_IMPORT_JOBS", jobs)
+                .output()?;
+            assert!(
+                output.status.success(),
+                "worker count {jobs}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            Ok(serde_json::from_slice(&std::fs::read(snapshot_path)?)?)
+        };
+        let serial = run("1")?;
+        let parallel = run("4")?;
+        assert_eq!(serial, parallel);
+
+        let mut lazy = serial.clone();
+        for symbol in lazy.symbols.values_mut() {
+            symbol.refs.clear();
+        }
+        crate::resolve::link_snapshot(&mut lazy, Some(root), None, &super::project)?;
+        lazy.compute_id();
+        assert_eq!(serial, lazy);
+
+        let symbol = |name: &str| {
+            serial
+                .symbols
+                .values()
+                .find(|symbol| symbol.display_name == name)
+                .unwrap()
+        };
+        for (caller, target, kind) in [
+            ("Child.callInherited", "Base.run", EdgeKind::Calls),
+            ("Child.callLocal", "Child.callInherited", EdgeKind::Calls),
+            ("Child.callTyped", "Base.run", EdgeKind::Calls),
+            ("Consumer", "View", EdgeKind::References),
+            ("Consumer", "Options", EdgeKind::TypeRef),
+        ] {
+            let target = &symbol(target).symbol_id;
+            assert!(
+                symbol(caller)
+                    .refs
+                    .iter()
+                    .any(|edge| &edge.to == target && edge.kind == kind),
+                "{caller} -> {target}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn partition_utf8_paths_keeps_valid_neighbors() {
         let listing = sace_host::GitListing::parse(b"ok.txt\0bad\xffname.txt\0also_ok.txt\0");

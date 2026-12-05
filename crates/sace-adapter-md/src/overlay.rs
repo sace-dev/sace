@@ -422,9 +422,9 @@ impl LanguageAdapter for MarkdownOverlay {
     ) -> Result<Snapshot, sace_engine::InMemoryParseError> {
         let markdown = is_markdown_path(path);
         let docs = if markdown && self.admits(path) {
-            MarkdownAdapter::import_in_memory(path, content)
+            MarkdownAdapter::import_in_memory(path, content)?
         } else {
-            MarkdownAdapter::import_in_memory("", "")
+            MarkdownAdapter::import_in_memory("", "")?
         };
         match self.inner.as_deref() {
             Some(inner) if !markdown => Self::merge(inner.parse_in_memory(path, content)?, docs)

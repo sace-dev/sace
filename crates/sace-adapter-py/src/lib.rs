@@ -286,7 +286,7 @@ impl LanguageAdapter for PyAdapter {
             files
                 .iter()
                 .map(|(path, source)| (path.as_str(), source.as_str())),
-        );
+        )?;
         resolve::link(None, &mut snapshot, &BTreeSet::new());
         Ok(snapshot)
     }
