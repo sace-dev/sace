@@ -115,9 +115,24 @@ where
     if items.len() < DEFAULT_MIN_PARALLEL_ITEMS || workers <= 1 {
         return items.iter().map(f).collect();
     }
+    parallel_try_map_with_workers(items, workers, stack_size, f)
+}
 
+fn parallel_try_map_with_workers<T, R, E, F>(
+    items: &[T],
+    workers: usize,
+    stack_size: Option<usize>,
+    f: F,
+) -> Result<Vec<R>, E>
+where
+    T: Sync,
+    R: Send,
+    E: Send + From<String>,
+    F: Fn(&T) -> Result<R, E> + Sync,
+{
     let chunk_size = items.len().div_ceil(workers);
     let mut chunk_results: Vec<Result<Vec<R>, E>> = Vec::with_capacity(workers);
+    let mut spawn_err: Option<E> = None;
 
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
@@ -127,32 +142,40 @@ where
             if let Some(bytes) = stack_size {
                 builder = builder.stack_size(bytes);
             }
-            let handle = builder
-                .spawn_scoped(scope, move || {
-                    chunk.iter().map(f_ref).collect::<Result<Vec<R>, E>>()
-                })
-                .map_err(|err| E::from(format!("failed to spawn worker thread: {err}")))?;
-            handles.push(handle);
+            match builder.spawn_scoped(scope, move || {
+                chunk.iter().map(f_ref).collect::<Result<Vec<R>, E>>()
+            }) {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    spawn_err = Some(E::from(format!("failed to spawn worker thread: {err}")));
+                    break;
+                }
+            }
         }
+        // Always join every spawned handle before exiting `thread::scope` so a panic in any
+        // second worker is converted to `Err` instead of triggering `resume_unwind`.
         for handle in handles {
-            let res = handle
-                .join()
-                .map_err(|_| E::from("parallel worker thread panicked".to_string()))?;
+            let res = match handle.join() {
+                Ok(res) => res,
+                Err(_) => Err(E::from("parallel worker thread panicked".to_string())),
+            };
             chunk_results.push(res);
         }
-        Ok::<(), E>(())
-    })?;
+    });
 
     let mut out = Vec::with_capacity(items.len());
     for chunk in chunk_results {
         out.extend(chunk?);
+    }
+    if let Some(err) = spawn_err {
+        return Err(err);
     }
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parallel_map, parallel_try_map};
+    use super::{parallel_map, parallel_try_map, parallel_try_map_with_workers};
 
     #[test]
     fn parallel_map_preserves_exact_order() {
@@ -174,5 +197,16 @@ mod tests {
         })
         .expect_err("expected error");
         assert_eq!(err, "boom at 17");
+    }
+
+    #[test]
+    fn parallel_map_catches_multiple_panicking_workers_without_unwinding() {
+        let input: Vec<usize> = (0..32).collect();
+        let err: String =
+            parallel_try_map_with_workers(&input, 4, None, |n| -> Result<usize, String> {
+                panic!("hostile input {n}");
+            })
+            .expect_err("all panicking workers must return Err, never unwind caller");
+        assert_eq!(err, "parallel worker thread panicked");
     }
 }

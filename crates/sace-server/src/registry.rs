@@ -686,20 +686,23 @@ impl RepoRegistry {
             BTreeSet::new(),
         )
         .with_meta(Some(import_message), Some(self.clock.now_ms()));
-        let commit_id =
-            if rollback.is_some() || store.is_empty_for_initial_import().map_err(store_err)? {
-                store
-                    .bulk_initial_import(snapshot, root, "main")
-                    .map_err(store_err)?
-                    .1
-            } else {
-                store.put_snapshot(snapshot).map_err(store_err)?;
-                let commit_id = store.put_commit(root).map_err(store_err)?;
-                store
-                    .cas_ref("main", None, commit_id.clone())
-                    .map_err(store_err)?;
-                commit_id
-            };
+        // Only a freshly reserved DB owned by `FreshImportDb` may enter `bulk_initial_import`
+        // (`PRAGMA synchronous = OFF`), matching `models/dynamic_repo_onboard.qnt` and
+        // `proofs/SACE/DynamicRepoOnboard.lean` (`s.files = []`). Pre-existing DBs take the
+        // durable `synchronous = NORMAL` incremental path.
+        let commit_id = if rollback.is_some() {
+            store
+                .bulk_initial_import(snapshot, root, "main")
+                .map_err(store_err)?
+                .1
+        } else {
+            store.put_snapshot(snapshot).map_err(store_err)?;
+            let commit_id = store.put_commit(root).map_err(store_err)?;
+            store
+                .cas_ref("main", None, commit_id.clone())
+                .map_err(store_err)?;
+            commit_id
+        };
         // Associate a clean Git import with its configured tracking ref and cursor.
         let layout = RepoLayout::at_ref(&store, "main", &entry.repo_id);
         let target = layout
@@ -2954,6 +2957,49 @@ mod tests {
         assert!(recovered.get_entry("interrupted").is_some());
         let store = SqliteStore::open(&path, 0).unwrap();
         assert_eq!(store.get_ref("main").unwrap(), imported.commit_id);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preexisting_empty_db_stays_on_durable_incremental_path_and_is_never_deleted() {
+        let dir = test_dir("preexisting-empty-db");
+        let reg = registry(&dir, 1);
+        let entry = reg.new_entry("preexisting", None, Vec::new()).unwrap();
+        // Pre-create an empty SQLite store before onboarding so `FreshImportDb::reserve` returns
+        // `None` (unowned DB).
+        let existing = SqliteStore::open(&entry.db_path, 0).unwrap();
+        assert!(existing.is_empty_for_initial_import().unwrap());
+        drop(existing);
+
+        let snapshot = Snapshot::from_maps(BTreeMap::new(), BTreeMap::new());
+        // Persist failure must NOT delete the pre-existing DB or arm the recovery marker.
+        fs::create_dir(reg.registry_path()).unwrap();
+        let error = reg
+            .finish_import(entry.clone(), "agent", snapshot.clone(), None, None)
+            .unwrap_err();
+        assert!(matches!(error, RegistryError::Io { path, .. } if path == reg.registry_path()));
+        assert!(
+            entry.db_path.exists(),
+            "pre-existing DB must not be deleted"
+        );
+        let marker_path = dir
+            .join(INITIAL_IMPORTS_DIR)
+            .join(format!("preexisting{INITIAL_IMPORT_SUFFIX}"));
+        assert_eq!(fs::metadata(&marker_path).unwrap().len(), 0);
+
+        // Fresh empty pre-existing DB succeeds cleanly through the durable incremental path.
+        fs::remove_dir(reg.registry_path()).unwrap();
+        let entry2 = reg.new_entry("preexisting2", None, Vec::new()).unwrap();
+        let existing2 = SqliteStore::open(&entry2.db_path, 0).unwrap();
+        assert!(existing2.is_empty_for_initial_import().unwrap());
+        drop(existing2);
+        let imported = reg
+            .import_snapshot(entry2.clone(), "agent", snapshot.clone())
+            .unwrap();
+        let store = SqliteStore::open(&entry2.db_path, 0).unwrap();
+        assert_eq!(store.get_ref("main").unwrap(), imported.commit_id);
+        assert_eq!(store.get_snapshot(&snapshot.snapshot_id).unwrap(), snapshot);
         drop(store);
         fs::remove_dir_all(dir).unwrap();
     }
