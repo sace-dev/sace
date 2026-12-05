@@ -38,13 +38,14 @@ An input object contains `steps` and optionally `tx`. Steps execute in the order
 | `search` | Canonical `search_symbols` filters, including `query`. |
 | `grep` | Canonical `grep_graph` pattern and filters. Use `prefix` to narrow by path. |
 | `callers` | Symbol `target` plus canonical caller options such as `depth`. |
+| `split` | Plan a cohesive split for one container (`suggest_split`) via `target` (path or `container_id`). Separates tests, clusters connected symbol groups, and lists cross-cluster visibility boundaries. |
 | `read` | `target` or `targets` for symbols. For `scope: "container"`, use `path` or `paths`, `container_id` or `container_ids`, or `target` or `targets`. Containers return an outline unless you pass `bodies: true`. |
 | `neighborhood` | Symbol `target` or `targets` plus the canonical neighborhood options. |
 | `edit` | Symbol `target` with replacement `body` or exact `old` and `new` text. Use `path` with `old` and `new` for file-level routing. |
 | `write_file` | Stage a whole file using `path`, `content`, and optional `overwrite`. |
 | `create` | Symbol scope takes `path` or `container_id` and `body`. Container scope uses `scope: "container"` and a `path`. Remaining fields follow the corresponding create tool. |
 | `delete` | `target` with symbol or container `scope`. Symbol scope is the default. |
-| `rename` | Symbol `target` and `new_name`. |
+| `rename` | Symbol `target` and `new_name` (set `update_references: false` for metadata-only rename). |
 | `imports` | Container `target` with `add` and/or `remove`, or `external_imports` and optional `confirm_clear`. |
 | `diff` | Uses `diff_tx` for the open transaction. Explicit `from`, `to`, or `commit_id` selects `diff_refs`. |
 | `test` | `cmd` for one shell-free command, or canonical `run_tests` arguments such as `command` plus `args`, `suite`, or compound `commands` and `fail_fast`. |

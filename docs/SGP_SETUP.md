@@ -103,8 +103,10 @@ curl -sS -X POST http://127.0.0.1:8443/v1/repos/myrepo/sgp \
 export SACE_AGENT=agent-1
 export SACE_SGP_SESSION=agent-1
 
-sgp grep 'fn parse_config'                # also: search, list, callers
+sgp grep 'fn parse_config'                # also: search, list, callers, split
 sgp read crates/app/src/config.rs::parse_config
+sgp split crates/app/src/config.rs        # plan cohesive module split + visibility boundaries
+sgp rename crates/app/src/config.rs::parse_config parse_app_config [--metadata-only]
 sgp edit crates/app/src/config.rs::parse_config <<'EOF'
 pub fn parse_config(text: &str) -> Result<Config, Error> {
     toml::from_str(text).map_err(Error::from)
@@ -116,7 +118,7 @@ sgp commit -m "Parse config with toml"
 sgp pr                                    # or: sgp export-git --out /tmp/out [--branch <b>] [--surgical]
 ```
 
-- **Sticky transaction:** the first write opens a transaction on `main`, and subsequent `edit`, `write-file`, `move`, `test`, `diff`, and `commit` commands in the same session attach to it automatically. Set distinct `SACE_AGENT` and `SACE_SGP_SESSION` values per parallel agent.
+- **Sticky transaction:** the first write opens a transaction on `main`, and subsequent `edit`, `write-file`, `rename`, `move`, `test`, `diff`, and `commit` commands in the same session attach to it automatically. Set distinct `SACE_AGENT` and `SACE_SGP_SESSION` values per parallel agent.
 - **Pipelines:** pipe multi-step JSON to `sgp run` on stdin (see [SGP.md](./SGP.md)).
 - **Remote servers:** pass `--server <url>` with `--token`, `--token-file`, or `$SACE_TOKEN` (and `$SACE_CA_PEM` for a custom CA).
 

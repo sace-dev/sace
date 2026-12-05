@@ -211,8 +211,7 @@ fn resolve_top_level_root<'a>(
     start: &'a str,
 ) -> &'a str {
     let mut current = start;
-    let mut visited: BTreeSet<&'a str> = BTreeSet::new();
-    visited.insert(current);
+    let mut path: Vec<&'a str> = vec![current];
     while let Some(parent) = container_syms
         .get(current)
         .and_then(|sv| sv.parent_id.as_deref())
@@ -220,10 +219,16 @@ fn resolve_top_level_root<'a>(
         let Some((&parent_key, _)) = container_syms.get_key_value(parent) else {
             break;
         };
-        if !visited.insert(parent_key) {
-            // Cycle protection: choose the lexicographically smallest id in the visited chain.
-            return visited.iter().copied().next().unwrap_or(start);
+        if let Some(cycle_start) = path.iter().position(|&id| id == parent_key) {
+            // Cycle protection: choose the lexicographically smallest id in the cycle itself
+            // (excluding any non-cycle stem) so every node reaching the cycle resolves to the
+            // same canonical root.
+            return path
+                .get(cycle_start..)
+                .and_then(|cycle| cycle.iter().copied().min())
+                .unwrap_or(parent_key);
         }
+        path.push(parent_key);
         current = parent_key;
     }
     current

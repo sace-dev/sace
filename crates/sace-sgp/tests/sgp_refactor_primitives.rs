@@ -769,4 +769,37 @@ fn typescript_rename_split_and_tx_overlay_end_to_end() {
     assert_eq!(meta_res["old_name"], "slugifyTitle");
     assert_eq!(meta_res["new_name"], "slugify");
     assert_eq!(meta_res["update_references"], false);
+
+    // 3. `suggest_split` schema forbids additional properties and rejects unknown parameters fail-closed.
+    let list_resp = server
+        .handle_jsonrpc(
+            &mut store,
+            &adapter,
+            "ts-test",
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        )
+        .expect("tools/list must return a response");
+    let tools = list_resp["result"]["tools"]
+        .as_array()
+        .expect("tools/list must return tools array");
+    let split_schema = tools
+        .iter()
+        .find(|t| t["name"] == "suggest_split")
+        .expect("suggest_split must be registered in tools/list");
+    assert_eq!(
+        split_schema["inputSchema"]["additionalProperties"],
+        json!(false)
+    );
+    let err_resp = server.handle(
+        &mut store,
+        &adapter,
+        &ToolRequest {
+            session_id: "ts-test".into(),
+            tool: "suggest_split".into(),
+            params: json!({ "path": "src/price.test.ts", "txid": 5 }),
+        },
+    );
+    assert!(!err_resp.ok, "unknown parameter `txid` must be rejected");
+    let err = err_resp.result["error"].as_str().unwrap_or("");
+    assert!(err.contains("unknown parameter `txid`"), "{err_resp:#?}");
 }

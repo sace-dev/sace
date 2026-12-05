@@ -13,6 +13,7 @@ pub(crate) fn suggest_split_tool_schema() -> Value {
         "description": "Plan a cohesive split for one container: separates tests, clusters connected symbol groups, and lists cross-cluster visibility boundaries",
         "inputSchema": {
             "type": "object",
+            "additionalProperties": false,
             "oneOf": [{ "required": ["path"] }, { "required": ["container_id"] }],
             "properties": {
                 "tx_id": { "type": "integer", "description": "Inspect YOUR open tx; exclusive with ref" },
@@ -31,6 +32,13 @@ pub(crate) fn suggest_split_tool(
     params: &Value,
     ref_name: &str,
 ) -> Result<Value, String> {
+    if let Some(obj) = params.as_object() {
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "container_id" | "path" | "ref" | "tx_id") {
+                return Err(format!("`suggest_split`: unknown parameter `{key}`"));
+            }
+        }
+    }
     let cid_param = str_param(params, "container_id");
     let path_param = str_param(params, "path");
     if cid_param.is_some() && path_param.is_some() {

@@ -324,3 +324,38 @@ fn snake_slug_handles_camel_pascal_acronyms_and_punctuation() {
     assert_eq!(to_snake_slug("MyMod::run_now"), "my_mod_run_now");
     assert_eq!(to_snake_slug("___"), "cluster");
 }
+
+#[test]
+fn parent_cycle_keeps_lexicographically_smaller_child_in_cycle_group() {
+    // s_b <-> s_c form a parent_id cycle; s_a is a child of s_b whose id sorts before s_b.
+    // All three must resolve to the same cycle root (`s_b`), never splitting s_a away.
+    let s_b = make_sym("s_b", "ctr_cyc", "test_cycle", Some("s_c"), 10, "b", &[]);
+    let s_c = make_sym("s_c", "ctr_cyc", "cycle_peer", Some("s_b"), 20, "c", &[]);
+    let s_a = make_sym("s_a", "ctr_cyc", "helper", Some("s_b"), 30, "a", &[]);
+    let ctr = make_container("ctr_cyc", "src/cyc.x", &[], &["s_b", "s_c", "s_a"]);
+    let snap = Snapshot::from_maps(
+        BTreeMap::from([
+            ("s_b".into(), s_b),
+            ("s_c".into(), s_c),
+            ("s_a".into(), s_a),
+        ]),
+        BTreeMap::from([("ctr_cyc".into(), ctr)]),
+    );
+
+    // With test classifier: all three belong to the test cycle group, with zero prod clusters
+    // and zero spurious cross_cluster_exports.
+    let with_tests = suggest_split(&snap, "ctr_cyc", name_starts_with_test).unwrap();
+    let tc = with_tests
+        .test_cluster
+        .expect("cycle with test root must land in test_cluster");
+    assert_eq!(tc.symbol_ids, vec!["s_b", "s_c", "s_a"]);
+    assert!(with_tests.clusters.is_empty());
+    assert!(with_tests.cross_cluster_exports.is_empty());
+
+    // Without test classifier: all three stay together in one production cluster anchored at s_b.
+    let prod_only = suggest_split(&snap, "ctr_cyc", no_tests).unwrap();
+    assert!(prod_only.test_cluster.is_none());
+    assert_eq!(prod_only.clusters.len(), 1);
+    assert_eq!(prod_only.clusters[0].symbol_ids, vec!["s_b", "s_c", "s_a"]);
+    assert!(prod_only.cross_cluster_exports.is_empty());
+}
