@@ -150,7 +150,7 @@ fn crlf_checkout_import_edit_and_surgical_export() {
 
     let mut config = RegistryConfig::new(fixture.0.join("data"));
     config.compiler.max_workers = 1;
-    let registry = RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock)).unwrap();
+    let registry = RepoRegistry::open(config, Arc::new(sace_sgp::SystemClock)).unwrap();
     let adapter =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/py/sace_adapter_py.py");
     registry
@@ -246,7 +246,7 @@ fn crlf_checkout_python_builtin_round_trip() {
 
     let mut config = RegistryConfig::new(fixture.0.join("data"));
     config.compiler.max_workers = 1;
-    let registry = RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock)).unwrap();
+    let registry = RepoRegistry::open(config, Arc::new(sace_sgp::SystemClock)).unwrap();
     registry
         .import_repo_with_adapters(
             "fixture",
@@ -361,7 +361,7 @@ fn crlf_checkout_typescript_builtin_round_trip() {
 
     let mut config = RegistryConfig::new(fixture.0.join("data"));
     config.compiler.max_workers = 1;
-    let registry = RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock)).unwrap();
+    let registry = RepoRegistry::open(config, Arc::new(sace_sgp::SystemClock)).unwrap();
     registry
         .import_repo_with_adapters(
             "fixture",

@@ -57,7 +57,7 @@ fn serve_main() -> ExitCode {
 const USAGE: &str = "\
 sace-server <command> [options]\n
 Commands:
-  serve        Run the multi-repo HTTPS/MCP server
+  serve        Run the multi-repo HTTPS/SGP server
                  --bind <addr:port> (127.0.0.1:8443)  --data-dir <dir> (./sace-data)
                  --cert <pem> --key <pem> [--client-ca <pem>] [--require-pq] | --insecure-http
                  [--lease-ms <ms>] [--workers <n> (cores/2 clamped to 4..=16)]
@@ -633,7 +633,7 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
     std::fs::create_dir_all(&config.data_dir)?;
     // Before any repo opens: every `run_tests` projection and target dir lives under it (#282).
     if let Some(root) = args.opt("scratch-root") {
-        sace_mcp::test_runner::set_scratch_root(PathBuf::from(root)).map_err(CliError)?;
+        sace_sgp::test_runner::set_scratch_root(PathBuf::from(root)).map_err(CliError)?;
     }
 
     // Fail closed on bad TLS material BEFORE binding the port.
@@ -723,7 +723,7 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
     // the (possibly short, #282) scratch root, sace-git and older processes under the temp dir:
     // both are swept.
     let scratch = crate::scratch_maintenance::ScratchMaintenance::from_env(temp_root)
-        .with_extra_root(sace_mcp::test_runner::scratch_base_dir())
+        .with_extra_root(sace_sgp::test_runner::scratch_base_dir())
         .with_test_targets(Arc::clone(&state.registry.config().test_targets));
     let (stop_scratch, scratch_stopped) = watch::channel(false);
     let scratch_clock = Arc::clone(state.registry.clock());
@@ -936,10 +936,10 @@ fn open_serve_registry(config: &ServerConfig) -> Result<RepoRegistry, CliError> 
     // Repos registered or extended over REST pin their stdio adapters too (#139).
     registry_config.pin_adapters = true;
     // `serve` opts its repos' `gc_sweep` in to reaping dead processes' scratch dirs (#231).
-    registry_config.scratch_gc = Some(sace_mcp::scratch_gc::default_scratch_gc_config());
+    registry_config.scratch_gc = Some(sace_sgp::scratch_gc::default_scratch_gc_config());
     Ok(RepoRegistry::open(
         registry_config,
-        Arc::new(sace_mcp::SystemClock),
+        Arc::new(sace_sgp::SystemClock),
     )?)
 }
 

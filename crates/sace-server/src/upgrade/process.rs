@@ -195,7 +195,7 @@ pub(super) fn wait_exit(pid: u32, timeout: Duration) -> bool {
     false
 }
 
-/// End `pid` and its children (the `kill_tree` pattern of `sace-mcp`'s test runner): `taskkill
+/// End `pid` and its children (the `kill_tree` pattern of `sace-sgp`'s test runner): `taskkill
 /// /T /F` on Windows; `SIGTERM` (which `serve` drains on), then `SIGKILL` elsewhere.
 pub(super) fn force_kill(pid: u32) {
     #[cfg(windows)]

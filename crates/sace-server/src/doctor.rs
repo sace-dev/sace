@@ -187,7 +187,7 @@ pub async fn run_runtime_checks(cfg: &DoctorConfig) -> DoctorReport {
         .map(|dir| local_entry(dir, &cfg.repo));
 
     if server_up {
-        let sgp = run_mcp_session(cfg).await;
+        let sgp = run_sgp_session(cfg).await;
         checks.extend(sgp);
         let git_status = fetch_git_status(&http, cfg).await;
         let repo_root = match &entry {
@@ -650,7 +650,7 @@ fn check_test_suites(entry: &RepoEntry) -> Check {
     };
     let config = match crate::repo_layout::snapshot_config_text(&store, "main") {
         Ok((None, _)) => None,
-        Ok((Some(text), _)) => match sace_mcp::repo_config::RepoConfig::parse(&text) {
+        Ok((Some(text), _)) => match sace_sgp::repo_config::RepoConfig::parse(&text) {
             Ok(config) => Some(config),
             Err(_) => return Check::skip(TEST_SUITES, "sace.toml is invalid (see repo_config)"),
         },
@@ -659,10 +659,10 @@ fn check_test_suites(entry: &RepoEntry) -> Check {
     let declared = config
         .as_ref()
         .is_some_and(|config| !config.tests.is_empty());
-    let suites: Vec<_> = sace_mcp::runner_impact::discover_test_suites(root, config.as_ref())
+    let suites: Vec<_> = sace_sgp::runner_impact::discover_test_suites(root, config.as_ref())
         .into_iter()
         .map(|suite| {
-            let available = sace_mcp::runner_impact::suite_program_available(root, &suite);
+            let available = sace_sgp::runner_impact::suite_program_available(root, &suite);
             (suite, available)
         })
         .collect();
@@ -672,7 +672,7 @@ fn check_test_suites(entry: &RepoEntry) -> Check {
 /// The `test_suites` check from the suites a zero-argument `run_tests` would run (`declared`:
 /// from `sace.toml`, else auto-detected), each with whether its program is available.
 pub fn evaluate_test_suites(
-    suites: &[(sace_mcp::repo_config::ResolvedSuite, bool)],
+    suites: &[(sace_sgp::repo_config::ResolvedSuite, bool)],
     declared: bool,
 ) -> Check {
     if suites.is_empty() {
@@ -758,11 +758,11 @@ fn check_path_headroom(entry: &RepoEntry, timeout: Duration) -> Check {
 /// The deepest directory `run_tests` projects the repo `repo_id` at `root` into: a server test
 /// slot's workspace ([`crate::repo_backend::slot_workspace_dir_in`]) under the warm
 /// `SACE_CARGO_TARGET_DIR` / `SACE_TEST_TARGET_DIR` when set, else under the per-process target
-/// dir of the scratch root ([`sace_mcp::test_runner::scratch_base_dir_for_report`]; nothing is
+/// dir of the scratch root ([`sace_sgp::test_runner::scratch_base_dir_for_report`]; nothing is
 /// created). Its cold-sync staging sibling and the plain `sace-run-tests-<pid>-<seq>` scratch
 /// dir are never longer.
 pub fn projected_scratch_prefix(root: &Path, repo_id: &str) -> PathBuf {
-    use sace_mcp::test_runner::{
+    use sace_sgp::test_runner::{
         per_process_target_dir_in, scratch_base_dir_for_report, warm_cargo_target_dir,
     };
     let pid = std::process::id();
@@ -818,7 +818,7 @@ pub fn evaluate_path_headroom(
     long_paths_enabled: Option<bool>,
     is_windows: bool,
 ) -> Check {
-    let max_path = sace_mcp::test_runner::WINDOWS_MAX_PATH;
+    let max_path = sace_sgp::test_runner::WINDOWS_MAX_PATH;
     let prefix_len = scratch_prefix.to_string_lossy().chars().count();
     let (rel, rel_len) = longest_rel_path.unwrap_or(("", 0));
     let worst = prefix_len + 1 + rel_len;
@@ -882,4 +882,4 @@ pub use probes::{evaluate_adapters, evaluate_diagnostics, evaluate_role};
 
 #[cfg(test)]
 use crate::adapter_pin::PinState;
-use probes::{DIAGNOSTICS, check_adapters, fetch_diagnostics, run_mcp_session};
+use probes::{DIAGNOSTICS, check_adapters, fetch_diagnostics, run_sgp_session};

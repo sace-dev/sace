@@ -211,7 +211,7 @@ impl Queue {
             tx_id,
             owner,
             state.next_id,
-            sace_mcp::SystemClock.now_ms(),
+            sace_sgp::SystemClock.now_ms(),
         ));
         let key = JobKey {
             id,
@@ -580,10 +580,10 @@ fn run(
     args: &Value,
     key: &JobKey,
     slot: super::WarmTestSlot<'_>,
-) -> sace_mcp::ToolResponse {
+) -> sace_sgp::ToolResponse {
     let runtime = handle.mcp();
     if !queue.start(key) {
-        return sace_mcp::ToolResponse {
+        return sace_sgp::ToolResponse {
             ok: false,
             warnings: sace_engine::WarningDelivery::default(),
             result: json!({
@@ -607,7 +607,7 @@ fn run(
             "error": refused["error"]["message"].as_str().unwrap_or("Could not verify the test transaction lease."),
         });
         queue.update(key, Status::Expired, Some(result.clone()));
-        return sace_mcp::ToolResponse {
+        return sace_sgp::ToolResponse {
             ok: false,
             warnings: sace_engine::WarningDelivery::default(),
             result,
@@ -626,7 +626,7 @@ fn run(
             })
         {
             queue.update(key, Status::Stale, None);
-            return sace_mcp::ToolResponse {
+            return sace_sgp::ToolResponse {
                 ok: false,
                 warnings: sace_engine::WarningDelivery::default(),
                 result: json!({
@@ -785,7 +785,7 @@ pub(super) fn schedule(
     )
 }
 
-fn reply(call: &super::ToolCall<'_>, response: sace_mcp::ToolResponse) -> Value {
+fn reply(call: &super::ToolCall<'_>, response: sace_sgp::ToolResponse) -> Value {
     let warnings =
         serde_json::to_value(&response.warnings).unwrap_or_else(|_| super::no_warnings());
     super::tool_reply(call.id.clone(), response.ok, warnings, response.result)

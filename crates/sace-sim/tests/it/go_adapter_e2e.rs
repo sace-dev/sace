@@ -1,7 +1,7 @@
 //! Go adapter E2E (issue #18): the multi-package Go fixture module
 //! `adapters/go/testdata/sample-mod/` (two packages, a same-package `_test.go`, unexported
 //! cross-file calls, `//go:build` twins, a `//go:embed` directive, raw-string / rune traps) driven
-//! through the UNCHANGED `sace-engine` + in-process `sace-mcp` server, plus the hostile inputs in
+//! through the UNCHANGED `sace-engine` + in-process `sace-sgp` server, plus the hostile inputs in
 //! `adapters/go/testdata/hostile/`.
 //!
 //! Two layers:
@@ -23,11 +23,11 @@ use sace_engine::{
     CompatClass, LanguageAdapter, MemoryStore, ObjectStore, ParsedSymbol, RouterAdapter,
     SoundnessMode, SyntaxError,
 };
-use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{
     Container, ContainerId, Contract, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer,
     Snapshot, SymbolId, SymbolMapEntry, SymbolVersion,
 };
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1068,9 +1068,9 @@ enum StoreKind {
     Sqlite,
 }
 
-/// In-process `sace-mcp` server + store + the Go fixture adapter behind the polyglot router.
+/// In-process `sace-sgp` server + store + the Go fixture adapter behind the polyglot router.
 struct GoMcp {
-    server: McpServer,
+    server: SgpServer,
     store: Box<dyn ObjectStore>,
     adapter: RouterAdapter,
     repo: PathBuf,
@@ -1094,7 +1094,7 @@ impl GoMcp {
         };
         let adapter = RouterAdapter::new().with("go", Box::new(go));
         let mut mcp = Self {
-            server: McpServer::new(3, 64).with_repo_root(&repo),
+            server: SgpServer::new(3, 64).with_repo_root(&repo),
             store,
             adapter,
             repo,

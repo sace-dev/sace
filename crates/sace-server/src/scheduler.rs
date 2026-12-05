@@ -24,7 +24,7 @@
 
 use crate::pressure::PressureLevel;
 use crate::sgp_http::{rpc_code, rpc_error};
-use sace_mcp::tool_registry::ToolLane;
+use sace_sgp::tool_registry::ToolLane;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -634,7 +634,7 @@ impl Drop for BudgetPermit {
 /// Child environment caps every `run_tests` command gets unless the run or the server's own
 /// environment already sets the key: a 2 GiB JVM heap (Gradle / Maven / Quint / Lean tooling
 /// otherwise size the heap from host RAM). `CARGO_BUILD_JOBS` is already bounded by
-/// `sace_mcp::test_runner`.
+/// `sace_sgp::test_runner`.
 pub const DEFAULT_CHILD_ENV: [(&str, &str); 1] = [("_JAVA_OPTIONS", "-Xmx2G")];
 
 /// The [`DEFAULT_CHILD_ENV`] entries `is_set` (the server's environment) does not override.
@@ -706,11 +706,11 @@ pub fn cgroup_scope_enabled(switch: Option<&str>, path_var: Option<&std::ffi::Os
 }
 
 /// The lane of one MCP `tools/call` (Model 27), from the single tool registry
-/// ([`sace_mcp::tool_registry`], issue #215): `run_tests` / `run_codegen` are `Test`, `commit` /
+/// ([`sace_sgp::tool_registry`], issue #215): `run_tests` / `run_codegen` are `Test`, `commit` /
 /// `preview_tx` on a tx are `Compile` (`validate_scoped`), everything else (reads, `stage_batch`
 /// and the other edits, `begin_tx`, `abort`) is `FastAst`.
 pub fn tool_lane(tool: &str, has_tx: bool) -> JobLane {
-    match sace_mcp::tool_registry::ToolDescriptor::of(tool).scheduler_lane {
+    match sace_sgp::tool_registry::ToolDescriptor::of(tool).scheduler_lane {
         ToolLane::Test => JobLane::Test,
         ToolLane::CompileOnTx if has_tx => JobLane::Compile,
         ToolLane::CompileOnTx | ToolLane::FastAst => JobLane::FastAst,

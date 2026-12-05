@@ -1,7 +1,7 @@
 //! Issue #11 end to end: the Swift fixture package `adapters/swift/Tests/Fixtures/SamplePkg`
 //! (multi-target `SwiftPM`: `Core` library, `App` executable, `CoreTests` mixing `XCTestCase`
 //! and Swift Testing `@Test`, `@Sendable` closures, extensions, an actor) driven through the
-//! UNCHANGED engine and in-process `sace-mcp` server.
+//! UNCHANGED engine and in-process `sace-sgp` server.
 //!
 //! The graph is built by a stand-in Swift child adapter whose symbol bodies are sliced verbatim
 //! out of the fixture files, so the suite needs no Swift toolchain. It pins:
@@ -22,14 +22,14 @@
 
 use sace_adapter_stdio::StdioAdapter;
 use sace_engine::{CompatClass, LanguageAdapter, SoundnessMode};
-use sace_mcp::runner_impact::is_fallback_path;
-use sace_mcp::runner_impact::{ImpactTestPlan, ImpactedTest};
-use sace_mcp::test_runner::{TestRunSpec, apply_impact_plan_in};
-use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{
     Container, ContainerId, Contract, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer,
     Snapshot, SymbolId, SymbolVersion,
 };
+use sace_sgp::runner_impact::is_fallback_path;
+use sace_sgp::runner_impact::{ImpactTestPlan, ImpactedTest};
+use sace_sgp::test_runner::{TestRunSpec, apply_impact_plan_in};
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -423,7 +423,7 @@ fn fixture_snapshot() -> Snapshot {
 }
 
 struct Mcp<'a> {
-    server: McpServer,
+    server: SgpServer,
     store: SqliteStore,
     adapter: &'a SwiftStandIn,
 }
@@ -436,7 +436,7 @@ impl Mcp<'_> {
         let mut store = SqliteStore::open_in_memory(0).unwrap();
         store.ensure_root(snapshot, "main").unwrap();
         Mcp {
-            server: McpServer::new(2, 10),
+            server: SgpServer::new(2, 10),
             store,
             adapter,
         }

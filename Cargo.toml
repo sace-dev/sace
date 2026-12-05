@@ -18,7 +18,7 @@ members = [
   "crates/sace-adapter-py",
   "crates/sace-adapter-rs",
   "crates/sace-git",
-  "crates/sace-mcp",
+  "crates/sace-sgp",
   "crates/sace-server",
   "crates/sace-sim",
   "xtask",
@@ -56,7 +56,7 @@ sace-adapter-ts = { path = "crates/sace-adapter-ts" }
 sace-adapter-py = { path = "crates/sace-adapter-py" }
 sace-adapter-rs = { path = "crates/sace-adapter-rs" }
 sace-git = { path = "crates/sace-git" }
-sace-mcp = { path = "crates/sace-mcp" }
+sace-sgp = { path = "crates/sace-sgp" }
 sace-server = { path = "crates/sace-server" }
 
 # ─── Strict lints, inherited by EVERY crate via `[lints] workspace = true` ───────────────

@@ -1,5 +1,5 @@
 //! End-to-end integration tests driving BOTH the native Go TypeScript 7 compiler (`tsgo`)
-//! AND TS 5.8 (`tsc`) from the Rust `sace-engine` engine + persistent `SqliteStore` + `sace-mcp`!
+//! AND TS 5.8 (`tsc`) from the Rust `sace-engine` engine + persistent `SqliteStore` + `sace-sgp`!
 
 use sace_adapter_stdio::StdioAdapter;
 use sace_engine::{
@@ -429,18 +429,18 @@ fn tsgo_three_way_merge_succeeds_cleanly() {
 }
 
 /// Angular templates <-> TypeScript `@Component` classes (#64), polyglot, on one `SqliteStore`
-/// and one `McpServer`: `callers` on a component class finds the template blocks binding to it
+/// and one `SgpServer`: `callers` on a component class finds the template blocks binding to it
 /// (`(click)="onSave()"`) and rendering it (`<app-asset-card>`), and a template block created
 /// and committed through MCP links to the component its new child tag names.
 mod angular_bridge {
     use sace_engine::{
         CompatClass, LanguageAdapter, ObjectStore, ParsedSymbol, RouterAdapter, SoundnessMode,
     };
-    use sace_mcp::{McpServer, ToolRequest};
     use sace_model::{
         Container, ContainerId, Contract, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer,
         Snapshot, SymbolId, SymbolVersion,
     };
+    use sace_sgp::{SgpServer, ToolRequest};
     use sace_store_sqlite::SqliteStore;
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
@@ -547,7 +547,7 @@ mod angular_bridge {
     }
 
     struct Mcp<'a> {
-        server: McpServer,
+        server: SgpServer,
         store: SqliteStore,
         adapter: &'a RouterAdapter,
     }
@@ -809,7 +809,7 @@ mod angular_bridge {
         let mut store = SqliteStore::open(tmp.join("ng.sace.db"), 16).unwrap();
         store.ensure_root(fixture(), "main").unwrap();
         let mut mcp = Mcp {
-            server: McpServer::new(2, 10).with_repo_root(&tmp),
+            server: SgpServer::new(2, 10).with_repo_root(&tmp),
             store,
             adapter: &router,
         };

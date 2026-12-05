@@ -17,7 +17,7 @@
 //! is missing (`npm ci && npm run build`).
 //!
 //! The routes use `SoundnessMode::DynamicPartial` explicitly (templates are not fully typed), the
-//! same mode `sace_mcp::adapter_catalog::soundness()` gives `vue` / `svelte` / `astro`.
+//! same mode `sace_sgp::adapter_catalog::soundness()` gives `vue` / `svelte` / `astro`.
 
 use sace_adapter_stdio::StdioAdapter;
 use sace_engine::{CommitEngine, CommitError, LanguageAdapter, RouterAdapter, SoundnessMode};

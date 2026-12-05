@@ -303,7 +303,7 @@ mod tests {
     #[tokio::test]
     async fn worker_syncs_the_only_remote_when_the_bridge_remote_is_unset()
     -> Result<(), Box<dyn std::error::Error>> {
-        let id = sace_mcp::SystemClock.now_ms();
+        let id = sace_sgp::SystemClock.now_ms();
         let scratch = Scratch(
             std::env::temp_dir().join(format!("sace-auto-sync-only-{}-{id}", std::process::id())),
         );
@@ -333,7 +333,7 @@ mod tests {
         )?;
         let checkout = scratch.0.join("local");
         let config = RegistryConfig::new(scratch.0.join("data"));
-        let registry = Arc::new(RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock))?);
+        let registry = Arc::new(RepoRegistry::open(config, Arc::new(sace_sgp::SystemClock))?);
         let mut entry = registry.new_entry(
             "only",
             Some(checkout.clone()),
@@ -367,7 +367,7 @@ mod tests {
     #[tokio::test]
     async fn worker_syncs_a_registered_repo_with_its_sace_toml_without_moving_its_checkout()
     -> Result<(), Box<dyn std::error::Error>> {
-        let id = sace_mcp::SystemClock.now_ms();
+        let id = sace_sgp::SystemClock.now_ms();
         let scratch = Scratch(
             std::env::temp_dir().join(format!("sace-auto-sync-{}-{id}", std::process::id())),
         );
@@ -402,7 +402,7 @@ mod tests {
         let checkout = scratch.0.join("local");
         let baseline = git(&checkout, &["rev-parse", "HEAD"])?;
         let config = RegistryConfig::new(scratch.0.join("data"));
-        let registry = RepoRegistry::open(config.clone(), Arc::new(sace_mcp::SystemClock))?;
+        let registry = RepoRegistry::open(config.clone(), Arc::new(sace_sgp::SystemClock))?;
         let mut entry = registry.new_entry(
             "test",
             Some(checkout.clone()),
@@ -419,7 +419,7 @@ mod tests {
             let cursor = store.get_git_ref_cursor("upstream-main")?;
             assert_eq!(cursor.as_ref().map(|(sha, _)| sha), Some(&baseline));
         }
-        let registry = Arc::new(RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock))?);
+        let registry = Arc::new(RepoRegistry::open(config, Arc::new(sace_sgp::SystemClock))?);
         assert_eq!(
             registry
                 .get_entry("test")

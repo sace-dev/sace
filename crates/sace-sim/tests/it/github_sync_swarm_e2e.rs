@@ -1,5 +1,5 @@
 //! Full-stack GitHub sync swarm (#54 + #55 + #56 + #57) against a real bare Git `origin`, a
-//! persistent `SqliteStore`, the in-process `McpServer` (one session per agent) and the real
+//! persistent `SqliteStore`, the in-process `SgpServer` (one session per agent) and the real
 //! `tsgo` TypeScript adapter sidecar:
 //!
 //! - A: ten local agents edit ten distinct symbols of `src/swarm.ts` from ONE base HEAD while a
@@ -16,8 +16,8 @@
 
 use sace_adapter_stdio::StdioAdapter;
 use sace_engine::{ObjectStore, SoundnessMode};
-use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{Snapshot, SymbolVersion};
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -140,7 +140,7 @@ struct Fixture {
     origin: PathBuf,
     store: SqliteStore,
     adapter: StdioAdapter,
-    server: McpServer,
+    server: SgpServer,
     tag: String,
 }
 
@@ -180,7 +180,7 @@ impl Fixture {
             .record_git_ref_cursor("origin-main", &seed, &root)
             .unwrap();
         // #234: pull_from_git only pulls into the server's registered checkout.
-        let server = McpServer::new(3, 64).with_repo_root(&repo);
+        let server = SgpServer::new(3, 64).with_repo_root(&repo);
         Self {
             repo,
             origin,

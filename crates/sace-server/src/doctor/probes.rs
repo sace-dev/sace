@@ -89,7 +89,7 @@ fn role_name(role: Role) -> &'static str {
 }
 
 /// `sgp`, `token` and `run_tests` directly over `POST /v1/repos/{repo}/sgp`.
-pub(super) async fn run_mcp_session(cfg: &DoctorConfig) -> Vec<Check> {
+pub(super) async fn run_sgp_session(cfg: &DoctorConfig) -> Vec<Check> {
     let endpoint_url = join(
         &cfg.url,
         &format!(

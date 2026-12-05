@@ -40,7 +40,7 @@ Global options:
   --tx <id>           Use this transaction instead of the sticky one
   --no-tx             Ignore (and do not record) the sticky transaction
   --repo <id>         Repository (default: the one containing the current directory)
-  --server <url>      Remote SACE server (origin or repository MCP URL)
+  --server <url>      Remote SACE server (origin or repository SGP URL)
   --token <t> | --token-file <p>   Bearer token (else $SACE_TOKEN, else the local admin token)
   --session <key>     Sticky-session key (else $SACE_SGP_SESSION, $CLAUDE_SESSION_ID, default)
 

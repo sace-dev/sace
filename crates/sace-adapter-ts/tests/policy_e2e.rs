@@ -16,11 +16,11 @@ use sace_engine::{
     CommitEngine, CommitError, CompatClass, InMemoryParseError, LanguageAdapter, MemoryStore,
     ParsedSymbol, SoundnessMode, SymbolAnalysis, TxId,
 };
-use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{
     ContainerId, Contract, DependencyEdge, Diagnostic, ForbidImportRule, ProjectedContainer,
     RepoPolicy, Snapshot, SymbolId, SymbolVersion,
 };
+use sace_sgp::{SgpServer, ToolRequest};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -325,12 +325,12 @@ fn allowed_typescript_imports_still_stage_validate_and_commit() {
 /// several top-level declarations: a new first-line import shifts every `order_rank`.
 const ENCODE: &str = "/**\n * @module\n * Encode utility.\n */\n\nexport function encodeBase64(buf: ArrayBuffer): string {\n  return String(buf.byteLength);\n}\n\nexport function decodeBase64(str: string): number {\n  return str.length;\n}\n\nexport const encodeBase64Url = (buf: ArrayBuffer): string => encodeBase64(buf);\n\nexport const decodeBase64Url = (str: string): number => decodeBase64(str);\n";
 
-/// An `McpServer` over a checkout whose `sace.toml` holds [`policy`]'s `forbid_import` rule.
+/// An `SgpServer` over a checkout whose `sace.toml` holds [`policy`]'s `forbid_import` rule.
 struct WriteFileFixture {
     dir: PathBuf,
     adapter: Counted,
     store: MemoryStore,
-    server: McpServer,
+    server: SgpServer,
 }
 
 impl Drop for WriteFileFixture {
@@ -363,7 +363,7 @@ impl WriteFileFixture {
         let adapter = Counted::default();
         let snapshot = adapter.import_repo(dir.to_str().unwrap()).unwrap();
         Self {
-            server: McpServer::with_limits(3, 64, 8, 512).with_repo_root(&dir),
+            server: SgpServer::with_limits(3, 64, 8, 512).with_repo_root(&dir),
             dir,
             adapter,
             store: MemoryStore::init_with_root(snapshot, "main").0,

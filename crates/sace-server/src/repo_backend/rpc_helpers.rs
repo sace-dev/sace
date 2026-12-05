@@ -8,19 +8,19 @@ use crate::auth::AgentClaims;
 use crate::compiler_pool::{CompilerPoolError, Phase2Path};
 use crate::sgp_http::{rpc_code, rpc_error, tool_response};
 use sace_engine::{Clock, CommitError};
-use sace_mcp::{McpServer, SharedDepCache, ToolResponse};
+use sace_sgp::{SgpServer, SharedDepCache, ToolResponse};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
-/// A fresh [`McpServer`] with this server's limits: the stateful one of [`McpRuntime::open`]
+/// A fresh [`SgpServer`] with this server's limits: the stateful one of [`McpRuntime::open`]
 /// and every pooled reader, all sharing `dep_cache`.
-pub(super) fn mcp_server(
+pub(super) fn sgp_server(
     clock: &Arc<dyn Clock>,
     repo_root: Option<&std::path::PathBuf>,
     tx_warn_threshold: usize,
     dep_cache: &SharedDepCache,
-) -> McpServer {
-    let server = McpServer::with_limits(
+) -> SgpServer {
+    let server = SgpServer::with_limits(
         MCP_MAX_RETRIES,
         MCP_MAX_WARNINGS,
         MCP_MAX_SESSIONS,
@@ -152,7 +152,7 @@ pub(super) fn tool_ok(reply: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// Error result of a refused commit whose tx stays open (mirrors `sace-mcp`'s shape).
+/// Error result of a refused commit whose tx stays open (mirrors `sace-sgp`'s shape).
 pub(super) fn commit_failure(
     tx_id: u64,
     message: &str,
@@ -233,7 +233,7 @@ pub(super) fn pool_error_reply(id: Value, tx_id: u64, e: &CompilerPoolError) -> 
     }
 }
 
-/// `McpServer::handle_jsonrpc`'s own `arguments` default.
+/// `SgpServer::handle_jsonrpc`'s own `arguments` default.
 pub(super) fn call_arguments(msg: &Value) -> Value {
     msg.pointer("/params/arguments")
         .cloned()
@@ -275,7 +275,7 @@ pub(super) fn is_pooled_read(call: &ToolCall<'_>) -> bool {
     descriptor(call.tool).pooled_read() && call.args.get("tx_id").is_none_or(Value::is_null)
 }
 
-/// The `tools/call` envelope [`McpServer::handle_jsonrpc`] builds around `response`, byte for
+/// The `tools/call` envelope [`SgpServer::handle_jsonrpc`] builds around `response`, byte for
 /// byte (the `ToolResponse` text keeps its `ok`, `warnings`, `result` field order).
 pub(super) fn detached_reply(id: &Value, response: &ToolResponse) -> Value {
     let text = serde_json::to_string(response).unwrap_or_default();

@@ -6,7 +6,7 @@
 //! `import_repo` or validation that is not reading stdin.
 //!
 //! Children deliberately stay in the adapter's process group, so a signal to the whole group
-//! (Ctrl-C on a foreground `sace-mcp`, a supervisor killing the group) still reaches them.
+//! (Ctrl-C on a foreground `sace-sgp`, a supervisor killing the group) still reaches them.
 //!
 //! A clean stdin EOF is NOT a reason to abort: `echo '{…}' | sace-adapter-rs` closes stdin before
 //! the reply is written, and the caller is still waiting for it. `main` drains queued requests and
@@ -486,7 +486,7 @@ mod tests {
         let row = |pid, ppid, created| ProcessRow { pid, ppid, created };
         let rows = [
             row(4, 0, 0),
-            row(100, 4, 10),   // sace-mcp
+            row(100, 4, 10),   // sace-sgp
             row(200, 100, 20), // the adapter (root)
             row(300, 200, 30), // cargo
             row(301, 300, 31), // rustc
@@ -534,8 +534,8 @@ mod tests {
     #[test]
     fn csv_fields_handle_quotes_commas_and_escapes() {
         assert_eq!(
-            csv_fields("\"sace-mcp.exe\",\"12\",\"Console\",\"1\",\"17,896 K\"\r"),
-            ["sace-mcp.exe", "12", "Console", "1", "17,896 K"]
+            csv_fields("\"sace-sgp.exe\",\"12\",\"Console\",\"1\",\"17,896 K\"\r"),
+            ["sace-sgp.exe", "12", "Console", "1", "17,896 K"]
         );
         assert_eq!(csv_fields("\"a \"\"b\"\"\",c"), ["a \"b\"", "c"]);
         assert_eq!(csv_fields(""), [""]);
@@ -543,7 +543,7 @@ mod tests {
 
     #[test]
     fn tasklist_pid_must_match_exactly() {
-        let twelve = "\"sace-mcp.exe\",\"12\",\"Console\",\"1\",\"17,896 K\"\r\n";
+        let twelve = "\"sace-sgp.exe\",\"12\",\"Console\",\"1\",\"17,896 K\"\r\n";
         assert_eq!(parse_tasklist_pid_alive(twelve, 12, None), Some(true));
         assert_eq!(parse_tasklist_pid_alive(twelve, 1, None), Some(false));
         assert_eq!(parse_tasklist_pid_alive(twelve, 2, None), Some(false));
@@ -568,10 +568,10 @@ mod tests {
 
     #[test]
     fn tasklist_image_name_guards_against_a_recycled_parent_pid() {
-        let row = "\"sace-mcp.exe\",\"812\",\"Console\",\"1\",\"17,896 K\"\r\n";
+        let row = "\"sace-sgp.exe\",\"812\",\"Console\",\"1\",\"17,896 K\"\r\n";
         assert_eq!(
             parse_tasklist_image(row, 812).as_deref(),
-            Some("sace-mcp.exe")
+            Some("sace-sgp.exe")
         );
         assert_eq!(parse_tasklist_image(row, 81), None);
         assert_eq!(
@@ -580,7 +580,7 @@ mod tests {
         );
         let reused = "\"notepad.exe\",\"812\",\"Console\",\"1\",\"9,000 K\"\r\n";
         assert_eq!(
-            parse_tasklist_pid_alive(reused, 812, Some("sace-mcp.exe")),
+            parse_tasklist_pid_alive(reused, 812, Some("sace-sgp.exe")),
             Some(false)
         );
     }

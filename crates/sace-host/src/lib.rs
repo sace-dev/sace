@@ -1,7 +1,7 @@
 //! # `sace-host` — host OS and toolchain portability
 //!
 //! The process and filesystem details every SACE component that starts an external tool needs,
-//! in ONE place (#221), so adapters, `sace-mcp` and `sace-server` stop re-implementing them
+//! in ONE place (#221), so adapters, `sace-sgp` and `sace-server` stop re-implementing them
 //! without the fixes:
 //!
 //! - [`plain_path`] / [`canonical_plain`] / [`path_to_uri`]: no verbatim `\\?\` path is ever

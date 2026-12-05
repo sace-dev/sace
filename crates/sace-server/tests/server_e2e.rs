@@ -337,7 +337,7 @@ async fn boot_server_with(
         repos,
         file_tokens,
         tune,
-        Arc::new(sace_mcp::SystemClock),
+        Arc::new(sace_sgp::SystemClock),
     )
     .await
 }
@@ -3945,7 +3945,7 @@ fn day0_text_snapshot(files: &[(&str, &str)]) -> sace_model::Snapshot {
 async fn reboot_server(dir: &Path) -> TestServer {
     let mut config = registry::RegistryConfig::new(dir.join("data"));
     config.compiler.max_workers = 1;
-    let registry = registry::RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock)).unwrap();
+    let registry = registry::RepoRegistry::open(config, Arc::new(sace_sgp::SystemClock)).unwrap();
     let state = AppState::new(
         ServerConfig {
             data_dir: dir.join("data"),
@@ -4546,7 +4546,7 @@ async fn slow_adapter_staging_never_blocks_other_agents_over_https() {
 /// `std::net::TcpStream` to `build_router` (Bearer auth, `sgp_http` sessions, `repo_backend`
 /// replies, the registry's built-in config + text adapters) stay byte-exact through
 /// `replace_in_symbol`, `write_symbol`, `commit`, `read_symbol`, `log_commits` and surgical
-/// `export_git`. The sync twin over `McpServer` + `SqliteStore` + stdio framing is
+/// `export_git`. The sync twin over `SgpServer` + `SqliteStore` + stdio framing is
 /// `crates/sace-sim/tests/it/escape_fidelity_e2e.rs`.
 ///
 /// The agent tool layer that authors this file decodes a lone backslash-u-XXXX sequence before
@@ -4964,7 +4964,7 @@ export const real = "café";
         // ── The real server: registry + built-in adapters + token auth + the full router ──
         let mut config = RegistryConfig::new(dir.join("data"));
         config.compiler.max_workers = 1;
-        let registry = RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock)).unwrap();
+        let registry = RepoRegistry::open(config, Arc::new(sace_sgp::SystemClock)).unwrap();
         let specs = parse_adapter_specs(&["config=builtin", "text=builtin:.ts,.txt"]).unwrap();
         let root_cid = registry
             .import_repo_with_adapters(REPO, &root, "seed", specs)

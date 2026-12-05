@@ -23,7 +23,7 @@ use axum::http::header::{AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json, Router, routing::post};
-use sace_mcp::tool_registry::{ToolDescriptor, ToolRole};
+use sace_sgp::tool_registry::{ToolDescriptor, ToolRole};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
@@ -139,7 +139,7 @@ pub trait IdempotencyLog: Send + Sync {
 }
 
 /// Executes SGP steps and canonical repository operations against ONE repository, e.g. a
-/// registry `RepoHandle` wrapping its `McpServer`, `ObjectStore`, and adapter.
+/// registry `RepoHandle` wrapping its `SgpServer`, `ObjectStore`, and adapter.
 pub trait SgpBackend: Send + Sync {
     /// Handle one operation request for warning-cursor session `session_key`.
     fn handle_jsonrpc(&self, session_key: &str, msg: &Value) -> Option<Value>;

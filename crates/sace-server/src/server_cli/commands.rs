@@ -293,7 +293,7 @@ fn cli_registry(
     if let Some(workers) = max_workers {
         config.compiler.max_workers = workers;
     }
-    Ok(RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock))?)
+    Ok(RepoRegistry::open(config, Arc::new(sace_sgp::SystemClock))?)
 }
 
 /// `repo show`: one repo's entry with the pin state of every adapter (hashes the pinned bundles

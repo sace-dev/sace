@@ -1,4 +1,4 @@
-use sace_mcp::adapter_catalog::{self, BuiltinAdapterSpec, Detection as Trigger};
+use sace_sgp::adapter_catalog::{self, BuiltinAdapterSpec, Detection as Trigger};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -85,7 +85,7 @@ pub(super) fn test_suites(root: &Path) -> serde_json::Value {
     } else {
         "detected"
     };
-    sace_mcp::runner_impact::discover_test_suites(root, config)
+    sace_sgp::runner_impact::discover_test_suites(root, config)
         .iter()
         .map(|suite| {
             json!({
@@ -93,7 +93,7 @@ pub(super) fn test_suites(root: &Path) -> serde_json::Value {
                 "command": suite.command,
                 "cwd": suite.cwd,
                 "source": source,
-                "available": sace_mcp::runner_impact::suite_program_available(root, suite),
+                "available": sace_sgp::runner_impact::suite_program_available(root, suite),
             })
         })
         .collect()
@@ -325,7 +325,7 @@ mod tests {
     fn detection_is_driven_by_the_adapter_catalog() {
         use super::detect_paths;
         use crate::registry::{parse_adapter_spec, spawn_adapters_checked};
-        use sace_mcp::adapter_catalog::{CATALOG, Detection};
+        use sace_sgp::adapter_catalog::{CATALOG, Detection};
 
         let always: Vec<&str> = CATALOG
             .iter()

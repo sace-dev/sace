@@ -37,7 +37,7 @@ impl Server {
         std::fs::write(root.join(TODO), "first line\n")?;
         let mut config = RegistryConfig::new(dir.join("data"));
         config.compiler.max_workers = 1;
-        let registry = RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock))?;
+        let registry = RepoRegistry::open(config, Arc::new(sace_sgp::SystemClock))?;
         let specs = parse_adapter_specs(&["text=builtin:.txt"])?;
         registry.import_repo_with_adapters(REPO, &root, "seed", specs)?;
         let auth = Arc::new(TokenStore::new());

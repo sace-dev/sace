@@ -118,7 +118,7 @@ impl SessionState {
 
 fn now_ms() -> u64 {
     use sace_engine::Clock as _;
-    sace_mcp::SystemClock.now_ms()
+    sace_sgp::SystemClock.now_ms()
 }
 
 /// Starting JSON-RPC request id for this CLI process.

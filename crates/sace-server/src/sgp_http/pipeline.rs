@@ -242,7 +242,7 @@ fn tx_access<E>(ctx: &SgpCallCtx<E>, tx_id: u64) -> TxAccess {
 pub(super) fn execute_sgp_pipeline<E: SgpEnv>(
     ctx: &SgpCallCtx<E>,
     pipeline: &Value,
-) -> sace_mcp::ToolResponse {
+) -> sace_sgp::ToolResponse {
     let requested_ref = pipeline.pointer("/tx/ref").and_then(Value::as_str);
     let tx_id = pipeline.pointer("/tx/tx_id").and_then(Value::as_u64);
     let tx_ref = tx_id
@@ -256,7 +256,7 @@ pub(super) fn execute_sgp_pipeline<E: SgpEnv>(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-    let mut response = sace_mcp::sgp::run_hosted(pipeline, &mut local_state, |tool, args| {
+    let mut response = sace_sgp::sgp::run_hosted(pipeline, &mut local_state, |tool, args| {
         run_sgp_step(ctx, tool, &args)
     });
     let ref_name = tx_ref
@@ -283,7 +283,7 @@ pub(super) fn execute_sgp_pipeline<E: SgpEnv>(
 pub(super) fn classify_sgp_response<E: SgpEnv>(
     ctx: &SgpCallCtx<E>,
     pipeline: &Value,
-    response: &sace_mcp::ToolResponse,
+    response: &sace_sgp::ToolResponse,
 ) -> (StatusCode, Value, Option<u64>, bool, bool) {
     let body = serde_json::to_value(response).unwrap_or_else(|e| {
         json!({
@@ -348,7 +348,7 @@ fn run_sgp_step<E: SgpEnv>(
     ctx: &SgpCallCtx<E>,
     tool: &str,
     raw_args: &Value,
-) -> sace_mcp::ToolResponse {
+) -> sace_sgp::ToolResponse {
     let mut args = match raw_args {
         Value::Null => Map::new(),
         Value::Object(map) => map.clone(),
@@ -442,7 +442,7 @@ fn run_sgp_step<E: SgpEnv>(
     if let Some(resp_val) = tool_response(&reply) {
         ctx.env.record_tool(tool, Some(&resp_val), elapsed_ms);
         after_step(ctx, tool, &args, &resp_val);
-        if let Ok(parsed) = serde_json::from_value::<sace_mcp::ToolResponse>(resp_val) {
+        if let Ok(parsed) = serde_json::from_value::<sace_sgp::ToolResponse>(resp_val) {
             return parsed;
         }
     }
@@ -479,7 +479,7 @@ fn run_sgp_step<E: SgpEnv>(
     if !error["data"].is_null() {
         err_obj.insert("data".into(), error["data"].clone());
     }
-    sace_mcp::ToolResponse {
+    sace_sgp::ToolResponse {
         ok: false,
         warnings: sace_engine::WarningDelivery::default(),
         result: json!({
@@ -493,14 +493,14 @@ fn step_error(
     code: &'static str,
     message: impl Into<String>,
     data: Option<Value>,
-) -> sace_mcp::ToolResponse {
+) -> sace_sgp::ToolResponse {
     let mut err_obj = Map::new();
     err_obj.insert("code".into(), json!(code));
     err_obj.insert("message".into(), json!(message.into()));
     if let Some(data) = data {
         err_obj.insert("data".into(), data);
     }
-    sace_mcp::ToolResponse {
+    sace_sgp::ToolResponse {
         ok: false,
         warnings: sace_engine::WarningDelivery::default(),
         result: json!({

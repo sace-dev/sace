@@ -180,7 +180,7 @@ impl Repo {
     }
 }
 
-/// GitHub Actions fixtures and `callers` (the engine's reverse-edge query, as `sace-mcp` runs it).
+/// GitHub Actions fixtures and `callers` (the engine's reverse-edge query, as `sace-sgp` runs it).
 impl Repo {
     const GHA_YML: &'static str = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm run build\n\n  test:\n    runs-on: ubuntu-latest\n    defaults:\n      run:\n        working-directory: adapters/ts\n    steps:\n      - run: npm ci && npm test\n\n  deploy:\n    needs: build\n    runs-on: ubuntu-latest\n";
     const GHA_FILES: [(&'static str, &'static str); 3] = [

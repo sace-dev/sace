@@ -74,7 +74,7 @@ fn layout_mcp_with_adapters(
 ) -> (Router, String, String) {
     let repo = registry::RepoRegistry::open(
         registry::RegistryConfig::new(data.clone()),
-        Arc::new(sace_mcp::SystemClock),
+        Arc::new(sace_sgp::SystemClock),
     )
     .unwrap();
     repo.import_repo_with_adapters("layout", root, "seed", adapters)

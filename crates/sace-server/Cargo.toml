@@ -1,6 +1,6 @@
 [package]
 name = "sace-server"
-description = "Multi-repo HTTPS/mTLS network server, MCP Streamable HTTP gateway, and VM delta bundler for SACE"
+description = "Multi-repo HTTPS/mTLS network server, direct HTTP SGP gateway, and VM delta bundler for SACE"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -44,7 +44,7 @@ sace-adapter-sfc.workspace = true
 sace-adapter-stdio.workspace = true
 sace-adapter-ts.workspace = true
 sace-git.workspace = true
-sace-mcp.workspace = true
+sace-sgp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

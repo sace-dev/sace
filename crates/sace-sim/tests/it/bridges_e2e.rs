@@ -3,7 +3,7 @@
 //! `.sace/bridges.toml` events across Rust, Python, TypeScript, SQL and config symbols, at import
 //! AND incrementally on commit, so `callers` on a provider finds every consumer language.
 //!
-//! One `SqliteStore` (real closure slices) + one in-process `McpServer` + a `RouterAdapter` over
+//! One `SqliteStore` (real closure slices) + one in-process `SgpServer` + a `RouterAdapter` over
 //! stand-in children. The Rust / Python / SQL / config stand-ins emit exactly the boundary lines
 //! the real adapters append to their contract surfaces (pinned by each adapter's unit tests:
 //! `consumes env:<NAME>`, `consumes sql:table:<t>`, `provides http:<VERB>:<path>`,
@@ -12,11 +12,11 @@
 
 use sace_engine::cross_lang;
 use sace_engine::{CompatClass, LanguageAdapter, RouterAdapter, SoundnessMode};
-use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{
     Container, ContainerId, Contract, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer,
     Snapshot, SymbolId, SymbolVersion,
 };
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -160,7 +160,7 @@ impl LanguageAdapter for StandIn {
 }
 
 struct Mcp<'a> {
-    server: McpServer,
+    server: SgpServer,
     store: SqliteStore,
     adapter: &'a RouterAdapter,
 }
@@ -413,7 +413,7 @@ fn boundary_keys_link_sql_http_env_and_custom_events_across_languages_through_mc
     let mut store = SqliteStore::open_in_memory(0).unwrap(); // no LRU: real closure slices
     store.ensure_root(root, "main").unwrap();
     let mut mcp = Mcp {
-        server: McpServer::new(2, 10),
+        server: SgpServer::new(2, 10),
         store,
         adapter: &router,
     };

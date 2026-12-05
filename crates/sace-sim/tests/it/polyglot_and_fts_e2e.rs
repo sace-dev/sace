@@ -1,6 +1,6 @@
 //! Polyglot router + cross-language contracts + instant body grep, end to end:
 //!
-//! 1. ONE `SqliteStore` + ONE in-process `McpServer` + ONE `RouterAdapter` over the REAL Rust
+//! 1. ONE `SqliteStore` + ONE in-process `SgpServer` + ONE `RouterAdapter` over the REAL Rust
 //!    (`adapters/rs`, real `rustc`), TypeScript (`adapters/ts`, real `tsgo`) and Python
 //!    (`adapters/py`, real `python3`) sidecars, managing a Rust backend, a TS frontend and a
 //!    Python analytics script bound by `@sace-contract QuoteResponse`.
@@ -15,11 +15,11 @@ use sace_engine::{
     CommitEngine, CommitError, CompatClass, LanguageAdapter, MemoryStore, ObjectStore,
     RouterAdapter, SoundnessMode,
 };
-use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{
     Container, ContainerId, Contract, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer,
     Snapshot, SymbolId, SymbolVersion,
 };
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_sim::SplitMix64;
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
@@ -179,7 +179,7 @@ fn contract_edge_targets(sv: &SymbolVersion) -> BTreeSet<SymbolId> {
 }
 
 struct Mcp<'a> {
-    server: McpServer,
+    server: SgpServer,
     store: SqliteStore,
     adapter: &'a RouterAdapter,
 }
@@ -263,7 +263,7 @@ fn polyglot_rust_ts_python_contracts_in_one_db_and_one_mcp_server() {
     let mut store = SqliteStore::open(&db, 16).unwrap();
     store.ensure_root(snap, "main").unwrap();
     let mut mcp = Mcp {
-        server: McpServer::new(2, 10).with_repo_root(&repo),
+        server: SgpServer::new(2, 10).with_repo_root(&repo),
         store,
         adapter: &router,
     };
@@ -1366,7 +1366,7 @@ fn body_fts_grep_benchmark_on_5000_symbols() {
     );
 
     // End to end through the MCP `grep_graph` tool (JSON + matching-line extraction included).
-    let mut server = McpServer::new(2, 10);
+    let mut server = SgpServer::new(2, 10);
     for pattern in ["unique_needle_3", "AMOUNT1"] {
         let req = ToolRequest {
             session_id: "bench".into(),

@@ -17,7 +17,7 @@ pub(super) struct SgpSession {
     pub(super) repo_id: String,
     agent_id: String,
     pub(super) branches: BTreeMap<String, bool>,
-    sgp_state: Arc<Mutex<sace_mcp::sgp_session::SgpSessionState>>,
+    sgp_state: Arc<Mutex<sace_sgp::sgp_session::SgpSessionState>>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,7 +77,7 @@ impl SgpSessionTable {
         scoped_session_id: &str,
         repo_id: &str,
         agent_id: &str,
-    ) -> Arc<Mutex<sace_mcp::sgp_session::SgpSessionState>> {
+    ) -> Arc<Mutex<sace_sgp::sgp_session::SgpSessionState>> {
         let mut t = self.lock();
         if let Some(existing) = t.sessions.get(scoped_session_id)
             && existing.repo_id == repo_id
@@ -91,7 +91,7 @@ impl SgpSessionTable {
             };
             t.sessions.remove(&oldest);
         }
-        let state = Arc::new(Mutex::new(sace_mcp::sgp_session::SgpSessionState::default()));
+        let state = Arc::new(Mutex::new(sace_sgp::sgp_session::SgpSessionState::default()));
         t.sessions.insert(
             scoped_session_id.to_owned(),
             SgpSession {

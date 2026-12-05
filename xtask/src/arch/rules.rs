@@ -243,7 +243,7 @@ pub(super) fn shell_words(line: &str) -> Vec<String> {
     words
 }
 
-/// Rule E (#313): `crates/sace-mcp/src/sgp.rs` production code must wire deferred staging
+/// Rule E (#313): `crates/sace-sgp/src/sgp.rs` production code must wire deferred staging
 /// (`begin_deferred` and `StageMode::Deferred`) so SGP pipelines never regress back to running
 /// per-step compiler validation.
 pub(crate) fn sgp_deferred_staging(src: &RustSource) -> Vec<Finding> {
@@ -725,4 +725,139 @@ fn for_loop_body(chars: &[char], mut cursor: usize) -> Option<usize> {
         cursor += 1;
     }
     None
+}
+
+/// Core crate names permitted under `crates/` outside `sace-adapter-*` and `sace-store-*`.
+const CORE_CRATE_NAMES: [&str; 7] = [
+    "sace-model",
+    "sace-engine",
+    "sace-sgp",
+    "sace-server",
+    "sace-git",
+    "sace-host",
+    "sace-sim",
+];
+
+/// Retired MCP crate/type names that must not return in production code.
+const LEGACY_MCP_IDENTIFIERS: [&str; 2] = ["sace_mcp", "McpServer"];
+const LEGACY_MCP_STRINGS: [&str; 2] = ["sace-mcp", "sace_mcp"];
+
+fn is_valid_crate_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_valid_workspace_crate_name(name: &str) -> bool {
+    CORE_CRATE_NAMES.contains(&name)
+        || name
+            .strip_prefix("sace-adapter-")
+            .is_some_and(is_valid_crate_slug)
+        || name
+            .strip_prefix("sace-store-")
+            .is_some_and(is_valid_crate_slug)
+}
+
+fn package_name_from_manifest(toml: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in toml.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if let Some(table) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_package = table.trim() == "package";
+        } else if in_package
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "name"
+        {
+            let name = value.trim().strip_prefix('"')?.strip_suffix('"')?;
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// Rule M: every crate directory under `crates/` must follow the registered workspace crate
+/// taxonomy (`CORE_CRATE_NAMES`, `sace-adapter-*`, `sace-store-*`) and match its `Cargo.toml`
+/// `[package] name`.
+pub(super) fn workspace_crate_taxonomy(root: &Path) -> Result<Vec<String>> {
+    let crates = root.join("crates");
+    let entries =
+        fs::read_dir(&crates).map_err(|e| format!("cannot read {}: {e}", crates.display()))?;
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .filter(|name| crates.join(name).join("Cargo.toml").is_file())
+        .collect();
+    names.sort();
+    let mut errors = Vec::new();
+    for dir_name in names {
+        if !is_valid_workspace_crate_name(&dir_name) {
+            errors.push(format!(
+                "crates/{dir_name}/Cargo.toml:1: [M] crate `{dir_name}` is outside the registered \
+                 taxonomy (core: {}, `sace-adapter-*`, `sace-store-*`); rename or register it in \
+                 xtask/src/arch/rules.rs",
+                CORE_CRATE_NAMES.join(", ")
+            ));
+        }
+        let manifest_path = crates.join(&dir_name).join("Cargo.toml");
+        let manifest = fs::read_to_string(&manifest_path)
+            .map_err(|e| format!("cannot read {}: {e}", manifest_path.display()))?;
+        match package_name_from_manifest(&manifest) {
+            Some(pkg) if pkg == dir_name => {}
+            Some(pkg) => errors.push(format!(
+                "crates/{dir_name}/Cargo.toml:1: [M] package name `{pkg}` does not match \
+                 directory `crates/{dir_name}`"
+            )),
+            None => errors.push(format!(
+                "crates/{dir_name}/Cargo.toml:1: [M] missing `[package] name`"
+            )),
+        }
+    }
+    Ok(errors)
+}
+
+/// Rule M: retired MCP crate and server names (`sace-mcp`, `sace_mcp`, `McpServer`) must not
+/// reappear in production Rust code or strings.
+pub(super) fn legacy_mcp_identifiers(src: &RustSource) -> Vec<Finding> {
+    if src.path == "xtask/src/arch/rules.rs" {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (idx, line) in src.views.code.lines().enumerate() {
+        let line_no = idx + 1;
+        if src.is_test_line(line_no) {
+            continue;
+        }
+        for ident in LEGACY_MCP_IDENTIFIERS {
+            if !word_positions(line, ident).is_empty() {
+                out.push(Finding::new(
+                    line_no,
+                    ident,
+                    format!(
+                        "retired identifier `{ident}` in production code; use `sace_sgp` / `SgpServer`"
+                    ),
+                ));
+            }
+        }
+    }
+    for (idx, line) in src.views.strings.lines().enumerate() {
+        let line_no = idx + 1;
+        if src.is_test_line(line_no) {
+            continue;
+        }
+        for needle in LEGACY_MCP_STRINGS {
+            if line.contains(needle) {
+                out.push(Finding::new(
+                    line_no,
+                    needle,
+                    format!(
+                        "retired crate name \"{needle}\" in production string; use \"sace-sgp\""
+                    ),
+                ));
+            }
+        }
+    }
+    out.sort_by_key(|f| f.line);
+    out
 }

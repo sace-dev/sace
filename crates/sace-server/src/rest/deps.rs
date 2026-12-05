@@ -14,7 +14,7 @@ use axum::body::Bytes;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use sace_mcp::deps::{
+use sace_sgp::deps::{
     DEFAULT_DEPS_TIMEOUT, DepsContext, InstallPackagesRequest, ProcessRunner, default_work_dir,
     parse_install_packages_params, prepare_install, program_on_path, validate_request,
 };

@@ -22,7 +22,7 @@ const REPO_FILES: [&str; 35] = [
     "fuzz/Cargo.toml",
     "crates/sace-model/Cargo.toml",
     "crates/sace-engine/Cargo.toml",
-    "crates/sace-mcp/Cargo.toml",
+    "crates/sace-sgp/Cargo.toml",
     "crates/sace-server/Cargo.toml",
     "crates/sace-adapter-config/Cargo.toml",
     "crates/sace-engine/clippy.toml",

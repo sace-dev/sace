@@ -5,7 +5,7 @@
 use super::Result;
 use super::client::{LocalDaemonClient, REMOTE_VALUES, Remote};
 use super::options::Options;
-use sace_mcp::deps::{
+use sace_sgp::deps::{
     DepsAction, InstallPackagesRequest, MAX_PACKAGES, PackageManager, validate_request,
 };
 use serde_json::Value;

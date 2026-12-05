@@ -2,9 +2,9 @@ use crate::promote::AdapterSpec;
 use crate::repo_layout::RepoLayout;
 use sace_adapter_stdio::StdioAdapter;
 use sace_engine::{LanguageAdapter, RouterAdapter};
-use sace_mcp::adapter_catalog::{self, Wiring};
-use sace_mcp::repo_config::CONFIG_PATH;
 use sace_model::{Contract, Snapshot};
+use sace_sgp::adapter_catalog::{self, Wiring};
+use sace_sgp::repo_config::CONFIG_PATH;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -70,7 +70,7 @@ pub(super) fn check_imported_config(
     } else {
         Err(RegistryError::Adapter(format!(
             "{CONFIG_PATH} names paths the imported snapshot does not hold:\n{}",
-            sace_mcp::repo_config::render_issues(CONFIG_PATH, &dangling)
+            sace_sgp::repo_config::render_issues(CONFIG_PATH, &dangling)
         )))
     }
 }
@@ -318,7 +318,7 @@ pub(super) fn spawn_adapters_with_env(
                     })?;
             }
             router.register_fallback(language.clone(), Box::new(text));
-            router.set_import_path_discovery(language, sace_mcp::text_import_candidates);
+            router.set_import_path_discovery(language, sace_sgp::text_import_candidates);
             continue;
         }
         if program.starts_with("builtin:") {
@@ -430,7 +430,7 @@ pub(super) fn spawn_adapters_with_env(
     }
     for (language, command) in adapters {
         if command.as_slice() == ["builtin"] && language != sace_adapter_text::LANGUAGE {
-            router.set_import_path_discovery(language, sace_mcp::git_import_candidates);
+            router.set_import_path_discovery(language, sace_sgp::git_import_candidates);
         }
     }
     if enable_markdown {

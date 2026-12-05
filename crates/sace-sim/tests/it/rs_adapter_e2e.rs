@@ -1,7 +1,7 @@
 //! End-to-end tests for Adapter #3: the real Rust `LanguageAdapter` sidecar
 //! (`adapters/rs`, a standalone `syn`-based binary whose `validate_scoped` runs real
 //! `cargo check --message-format=json`) driven by the UNCHANGED `sace-engine` and the
-//! UNCHANGED in-process `sace-mcp` `McpServer`, including dogfooding on `crates/sace-engine` itself.
+//! UNCHANGED in-process `sace-sgp` `SgpServer`, including dogfooding on `crates/sace-engine` itself.
 //!
 //! Plus the validation engines (`SACE_RS_ENGINE`): differential direct-`rustc` vs `cargo check`
 //! parity, the warm `rust-analyzer` daemon (stale-diagnostic, crash, budget and orphan checks),
@@ -9,10 +9,10 @@
 
 use sace_adapter_stdio::StdioAdapter;
 use sace_engine::{CommitEngine, CommitError, CompatClass, LanguageAdapter, SoundnessMode};
-use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{
     Container, Contract, DependencyEdge, EdgeKind, Snapshot, SymbolId, SymbolVersion,
 };
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1019,7 +1019,7 @@ fn tree_digest(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 struct Mcp<'a> {
-    server: McpServer,
+    server: SgpServer,
     store: SqliteStore,
     adapter: &'a dyn LanguageAdapter,
 }
@@ -1074,7 +1074,7 @@ fn rust_dogfood_sace_on_sace_engine_itself() {
     let mut store = SqliteStore::open(&db_path, 8).unwrap();
     store.ensure_root(snap.clone(), "main").unwrap();
     let mut mcp = Mcp {
-        server: McpServer::new(3, 64),
+        server: SgpServer::new(3, 64),
         store,
         adapter: &adapter,
     };
@@ -1153,7 +1153,7 @@ fn rust_dogfood_sace_on_sace_engine_itself() {
         EdgeKind::Implements
     ));
 
-    // A real edit staged through `sace-mcp` validates cleanly with real `cargo check` on a
+    // A real edit staged through `sace-sgp` validates cleanly with real `cargo check` on a
     // scratch mirror of sace-engine (zero C deps, fast incremental check).
     let overlay_id = ids["apply_overlay"].clone();
     let tx = mcp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
@@ -2465,7 +2465,7 @@ fn rust_cfg_test_modules_are_resolved_and_type_checked_by_default() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// Through the unchanged `McpServer`: `rename_symbol foo -> bar` rewrites the inline test modules
+/// Through the unchanged `SgpServer`: `rename_symbol foo -> bar` rewrites the inline test modules
 /// too, and a later signature change that leaves them stale is rejected at commit (edge ->
 /// impacted -> `to_check` -> test targets checked).
 #[test]
@@ -2488,7 +2488,7 @@ fn rust_rename_updates_cfg_test_modules_and_stale_tests_reject_commit() {
     let mut store = SqliteStore::open(tmp.join("cfg.sace.db"), 8).unwrap();
     store.ensure_root(snap.clone(), "main").unwrap();
     let mut mcp = Mcp {
-        server: McpServer::new(3, 64),
+        server: SgpServer::new(3, 64),
         store,
         adapter: &adapter,
     };
@@ -2543,7 +2543,7 @@ fn rust_rename_updates_cfg_test_modules_and_stale_tests_reject_commit() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// `sace-mcp` killed while the adapter is busy: the adapter (reparented, never seeing stdin EOF
+/// `sace-sgp` killed while the adapter is busy: the adapter (reparented, never seeing stdin EOF
 /// because the pipe is still open) must exit within a second and take its children with it.
 #[cfg(unix)]
 #[test]
@@ -2643,7 +2643,7 @@ fn rust_adapter_exits_and_kills_children_when_parent_dies_mid_request() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// A signal to the whole process group (Ctrl-C on a foreground `sace-mcp`, a supervisor killing
+/// A signal to the whole process group (Ctrl-C on a foreground `sace-sgp`, a supervisor killing
 /// the group) must still reach the adapter's `cargo` child: children are not moved out of the
 /// adapter's group.
 #[cfg(unix)]
@@ -2873,7 +2873,7 @@ fn rust_sibling_crate_changes_not_on_disk_are_projected_for_a_fresh_adapter() {
         let mut store = SqliteStore::open(&db, 8).unwrap();
         store.ensure_root(snap.clone(), "main").unwrap();
         let mut a = Mcp {
-            server: McpServer::new(3, 64),
+            server: SgpServer::new(3, 64),
             store,
             adapter: &adapter_a,
         };
@@ -2946,7 +2946,7 @@ fn rust_sibling_crate_changes_not_on_disk_are_projected_for_a_fresh_adapter() {
     )
     .expect("spawn fresh Rust adapter for agent B");
     let mut b = Mcp {
-        server: McpServer::new(3, 64),
+        server: SgpServer::new(3, 64),
         store: SqliteStore::open(&db, 8).unwrap(),
         adapter: &adapter_b,
     };
@@ -3073,7 +3073,7 @@ fn rust_sibling_crate_drift_survives_git_sync_standalone_snapshot() {
     store.cas_ref("main", Some(&root_cid), sync_cid).unwrap();
 
     let mut mcp = Mcp {
-        server: McpServer::new(3, 64),
+        server: SgpServer::new(3, 64),
         store,
         adapter: &adapter,
     };
@@ -3161,7 +3161,7 @@ fn rust_workspace_callers_and_impacted_tests_follow_crate_edges() {
     let mut store = SqliteStore::open(tmp.join("impact.sace.db"), 8).unwrap();
     store.ensure_root(snapshot, "main").unwrap();
     let mut mcp = Mcp {
-        server: McpServer::new(3, 64),
+        server: SgpServer::new(3, 64),
         store,
         adapter: &adapter,
     };
@@ -3354,7 +3354,7 @@ fn rust_cross_crate_impact_soundness_matrix() {
         let mut store = SqliteStore::open(repo.join("impact.sace.db"), 8).unwrap();
         store.ensure_root(snapshot, "main").unwrap();
         let mut mcp = Mcp {
-            server: McpServer::new(3, 64),
+            server: SgpServer::new(3, 64),
             store,
             adapter: &adapter,
         };
@@ -3426,7 +3426,7 @@ fn rust_commits_validate_a_new_workspace_crate_and_manifests_from_the_graph() {
     let mut store = SqliteStore::open(tmp.join("repo.db"), 8).unwrap();
     store.ensure_root(snapshot, "main").unwrap();
     let mut mcp = Mcp {
-        server: McpServer::new(3, 64),
+        server: SgpServer::new(3, 64),
         store,
         adapter: &router,
     };
@@ -3637,7 +3637,7 @@ fn rust_impl_associated_call_rename_preserves_method_identity() {
     let mut store = SqliteStore::open_in_memory(2).unwrap();
     store.ensure_root(base.clone(), "main").unwrap();
     let mut mcp = Mcp {
-        server: McpServer::new(2, 10),
+        server: SgpServer::new(2, 10),
         store,
         adapter: &adapter,
     };
@@ -3689,7 +3689,7 @@ impl<F> MapIntoResponse<F> {
 }
 ";
 
-/// Issue #278 through the real Rust sidecar and the unchanged `McpServer`: the two `new` methods
+/// Issue #278 through the real Rust sidecar and the unchanged `SgpServer`: the two `new` methods
 /// share container, namespace and name but not their `impl` parent, so editing either commits
 /// (it failed with a false `scope collision` before #278), while a second `fn new` created inside
 /// the SAME `impl PercentDecodedStr` is still refused as a `ScopeCollision`.
@@ -3740,7 +3740,7 @@ fn rust_same_named_methods_of_sibling_impls_commit_but_same_impl_duplicate_colli
     let mut store = SqliteStore::open(tmp.join("util.sace.db"), 8).unwrap();
     store.ensure_root(snap.clone(), "main").unwrap();
     let mut mcp = Mcp {
-        server: McpServer::new(3, 64),
+        server: SgpServer::new(3, 64),
         store,
         adapter: &adapter,
     };

@@ -1,6 +1,6 @@
 //! End-to-end tests for the Quint (`.qnt`) `LanguageAdapter` sidecar (`adapters/quint`, a Node
 //! package wrapping `@informalsystems/quint`) driven by the UNCHANGED `sace-engine` commit engine,
-//! `SqliteStore` and in-process `sace-mcp` server (issue #9):
+//! `SqliteStore` and in-process `sace-sgp` server (issue #9):
 //!
 //! 1. Import of every `models/*.qnt` specification: 0 diagnostics, a byte-identical projection
 //!    that the real `quint typecheck` accepts.
@@ -16,8 +16,8 @@
 
 use sace_adapter_stdio::StdioAdapter;
 use sace_engine::{LanguageAdapter, ObjectStore, SoundnessMode};
-use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{Snapshot, SymbolId, SymbolVersion};
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -265,9 +265,9 @@ fn project_all(
     files
 }
 
-/// In-process `sace-mcp` server over a persistent `SqliteStore`, called as named agents.
+/// In-process `sace-sgp` server over a persistent `SqliteStore`, called as named agents.
 struct Mcp<'a> {
-    server: McpServer,
+    server: SgpServer,
     store: SqliteStore,
     adapter: &'a StdioAdapter,
 }
@@ -277,7 +277,7 @@ impl<'a> Mcp<'a> {
         let mut store = SqliteStore::open(db_dir.join("sace.db"), 8).expect("open sqlite store");
         let root_commit = store.ensure_root(root, "main").unwrap();
         let mcp = Self {
-            server: McpServer::new(3, 64),
+            server: SgpServer::new(3, 64),
             store,
             adapter,
         };

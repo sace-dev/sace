@@ -1,6 +1,6 @@
 //! End-to-end tests for the full authoring surface and the sandboxed test runner:
 //! `create_container`, `delete_container`, `update_container_imports`, `create_symbol` and
-//! `run_tests`, driven through the in-process `sace-mcp` `McpServer` with the REAL TypeScript
+//! `run_tests`, driven through the in-process `sace-sgp` `SgpServer` with the REAL TypeScript
 //! (`tsgo`), Python and Rust adapters, on BOTH `MemoryStore` and `SqliteStore`.
 //!
 //! 1. Full lifecycle per language: create a file + symbols, wire imports, call the new symbol
@@ -18,8 +18,8 @@ use sace_engine::{
     CommitEngine, CommitError, LanguageAdapter, MemoryStore, MergeConflict, MergeEngine,
     MergeOutcome, ObjectStore, SoundnessMode,
 };
-use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{Container, ContainerId, Snapshot, SymbolId, SymbolVersion};
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_sim::{MockAdapter, MockBody, SplitMix64, make_symbol};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
@@ -232,9 +232,9 @@ fn open_store(kind: StoreKind, root: Snapshot, dir: &Path) -> Box<dyn ObjectStor
     }
 }
 
-/// In-process `sace-mcp` server + store + adapter, called as named agents (sessions).
+/// In-process `sace-sgp` server + store + adapter, called as named agents (sessions).
 struct Mcp<'a> {
-    server: McpServer,
+    server: SgpServer,
     store: Box<dyn ObjectStore>,
     adapter: &'a dyn LanguageAdapter,
 }
@@ -245,7 +245,7 @@ impl<'a> Mcp<'a> {
         adapter: &'a dyn LanguageAdapter,
         repo: Option<&Path>,
     ) -> Self {
-        let mut server = McpServer::new(3, 64);
+        let mut server = SgpServer::new(3, 64);
         if let Some(r) = repo {
             server = server.with_repo_root(r);
         }
@@ -854,7 +854,7 @@ fn lifecycle_rust_cargo_test_on_staged_tx() {
     run_lifecycle(&case, &adapter, &repo, StoreKind::Memory);
     // `run_tests` keeps a persistent per-repo CARGO_TARGET_DIR for incremental builds; this
     // repo is throwaway, so remove its target dir too.
-    let _ = fs::remove_dir_all(sace_mcp::test_runner::per_process_target_dir(
+    let _ = fs::remove_dir_all(sace_sgp::test_runner::per_process_target_dir(
         Some(Path::new(&repo)),
         std::process::id(),
     ));
@@ -1283,7 +1283,7 @@ fn mock_root() -> Snapshot {
 }
 
 // POSIX `echo` / `sh` / `sleep` semantics (Git for Windows' `echo.exe` expands `*` itself);
-// the Windows process-tree kill is covered by `sace-mcp`'s `windows_kill_tests`.
+// the Windows process-tree kill is covered by `sace-sgp`'s `windows_kill_tests`.
 #[cfg(unix)]
 #[test]
 fn run_tests_timeout_truncation_no_shell_scaffolding_and_cleanup() {
@@ -1304,9 +1304,9 @@ fn run_tests_timeout_truncation_no_shell_scaffolding_and_cleanup() {
     let ad = MockAdapter::sound();
     let mut store = SqliteStore::open_in_memory(8).unwrap();
     store.ensure_root(mock_root(), "main").unwrap();
-    let mut server = McpServer::new(3, 16).with_repo_root(&repo);
+    let mut server = SgpServer::new(3, 16).with_repo_root(&repo);
     let mut workspaces: Vec<String> = Vec::new();
-    let mut call = |server: &mut McpServer, store: &mut SqliteStore, tool: &str, params: Value| {
+    let mut call = |server: &mut SgpServer, store: &mut SqliteStore, tool: &str, params: Value| {
         let r = server.handle(
             store,
             &ad,
@@ -2487,7 +2487,7 @@ fn create_symbol_placement_before_tests_module_passes_clippy() {
     let adapter = rs_adapter(&scratch);
     placement_suite(StoreKind::Sqlite, &adapter, &repo);
     placement_suite(StoreKind::Memory, &adapter, &repo);
-    let _ = fs::remove_dir_all(sace_mcp::test_runner::per_process_target_dir(
+    let _ = fs::remove_dir_all(sace_sgp::test_runner::per_process_target_dir(
         Some(Path::new(&repo)),
         std::process::id(),
     ));
@@ -2560,7 +2560,7 @@ fn create_symbol_placement_rejects_bad_anchors_without_stray_writes() {
         "rejected create leaked"
     );
 
-    let schema = McpServer::tool_schemas();
+    let schema = SgpServer::tool_schemas();
     let create = schema
         .as_array()
         .unwrap()
@@ -2793,7 +2793,7 @@ fn impacted_only_run_tests_selects_only_reverse_reachable_rust_tests() {
     let adapter = rs_adapter(&scratch);
     impact_suite(StoreKind::Sqlite, &adapter, &repo);
     impact_suite(StoreKind::Memory, &adapter, &repo);
-    let _ = fs::remove_dir_all(sace_mcp::test_runner::per_process_target_dir(
+    let _ = fs::remove_dir_all(sace_sgp::test_runner::per_process_target_dir(
         Some(Path::new(&repo)),
         std::process::id(),
     ));
@@ -2802,8 +2802,8 @@ fn impacted_only_run_tests_selects_only_reverse_reachable_rust_tests() {
 }
 
 /// A `run_tests` spec for the impact runner unit tests.
-fn runner_spec(cmd: &str, args: &[&str]) -> sace_mcp::test_runner::TestRunSpec {
-    sace_mcp::test_runner::TestRunSpec::new(
+fn runner_spec(cmd: &str, args: &[&str]) -> sace_sgp::test_runner::TestRunSpec {
+    sace_sgp::test_runner::TestRunSpec::new(
         cmd,
         args.iter().map(ToString::to_string).collect(),
         None,
@@ -2812,13 +2812,13 @@ fn runner_spec(cmd: &str, args: &[&str]) -> sace_mcp::test_runner::TestRunSpec {
 }
 
 /// A one-test impact plan for `runner` selecting `names`.
-fn single_test_plan(runner: &str, names: &[&str]) -> sace_mcp::runner_impact::ImpactTestPlan {
-    let mut p = sace_mcp::runner_impact::ImpactTestPlan {
+fn single_test_plan(runner: &str, names: &[&str]) -> sace_sgp::runner_impact::ImpactTestPlan {
+    let mut p = sace_sgp::runner_impact::ImpactTestPlan {
         visited_symbols: 3,
-        ..sace_mcp::runner_impact::ImpactTestPlan::default()
+        ..sace_sgp::runner_impact::ImpactTestPlan::default()
     };
     let names: Vec<String> = names.iter().map(ToString::to_string).collect();
-    p.tests.push(sace_mcp::runner_impact::ImpactedTest {
+    p.tests.push(sace_sgp::runner_impact::ImpactedTest {
         symbol_id: "t".into(),
         name: "t".into(),
         kind: "function".into(),
@@ -2832,7 +2832,7 @@ fn single_test_plan(runner: &str, names: &[&str]) -> sace_mcp::runner_impact::Im
     let set = names.into_iter().collect();
     p.suggested_filters.insert(
         runner.to_string(),
-        sace_mcp::runner_impact::runner_filter_args(runner, &set),
+        sace_sgp::runner_impact::runner_filter_args(runner, &set),
     );
     p
 }
@@ -2840,74 +2840,74 @@ fn single_test_plan(runner: &str, names: &[&str]) -> sace_mcp::runner_impact::Im
 #[test]
 fn impact_runner_recognizes_test_runners() {
     assert_eq!(
-        sace_mcp::test_runner::test_runner_kind(&runner_spec("cargo", &["test", "-q"])),
+        sace_sgp::test_runner::test_runner_kind(&runner_spec("cargo", &["test", "-q"])),
         Some("cargo")
     );
     assert_eq!(
-        sace_mcp::test_runner::test_runner_kind(&runner_spec("/x/cargo", &["+nightly", "test"])),
+        sace_sgp::test_runner::test_runner_kind(&runner_spec("/x/cargo", &["+nightly", "test"])),
         Some("cargo")
     );
     assert_eq!(
-        sace_mcp::test_runner::test_runner_kind(&runner_spec("cargo", &["clippy"])),
+        sace_sgp::test_runner::test_runner_kind(&runner_spec("cargo", &["clippy"])),
         None
     );
     assert_eq!(
-        sace_mcp::test_runner::test_runner_kind(&runner_spec("python3", &["-m", "pytest", "-q"])),
+        sace_sgp::test_runner::test_runner_kind(&runner_spec("python3", &["-m", "pytest", "-q"])),
         Some("pytest")
     );
     assert_eq!(
-        sace_mcp::test_runner::test_runner_kind(&runner_spec("pytest", &[])),
+        sace_sgp::test_runner::test_runner_kind(&runner_spec("pytest", &[])),
         Some("pytest")
     );
     assert_eq!(
-        sace_mcp::test_runner::test_runner_kind(&runner_spec("node", &["--test", "dist/"])),
+        sace_sgp::test_runner::test_runner_kind(&runner_spec("node", &["--test", "dist/"])),
         Some("node")
     );
     assert_eq!(
-        sace_mcp::test_runner::test_runner_kind(&runner_spec("node", &["main.js"])),
+        sace_sgp::test_runner::test_runner_kind(&runner_spec("node", &["main.js"])),
         None
     );
     assert_eq!(
-        sace_mcp::test_runner::test_runner_kind(&runner_spec("vendor/bin/phpunit", &[])),
+        sace_sgp::test_runner::test_runner_kind(&runner_spec("vendor/bin/phpunit", &[])),
         Some("phpunit")
     );
     assert_eq!(
-        sace_mcp::test_runner::test_runner_kind(&runner_spec("php", &["vendor/bin/phpunit"])),
+        sace_sgp::test_runner::test_runner_kind(&runner_spec("php", &["vendor/bin/phpunit"])),
         Some("phpunit")
     );
     assert_eq!(
-        sace_mcp::test_runner::test_runner_kind(&runner_spec("sh", &["-c", "cargo test"])),
+        sace_sgp::test_runner::test_runner_kind(&runner_spec("sh", &["-c", "cargo test"])),
         None
     );
 }
 
 #[test]
 fn impact_runner_appends_filters_or_runs_full_with_a_note() {
-    let (s, run) = sace_mcp::test_runner::apply_impact_plan(
+    let (s, run) = sace_sgp::test_runner::apply_impact_plan(
         runner_spec("cargo", &["test"]),
         &single_test_plan("cargo", &["test_a"]),
     );
     assert_eq!(s.args, ["test", "--", "test_a"]);
     assert_eq!(run.tests.as_deref(), Some(&["test_a".to_string()][..]));
-    let (s, _) = sace_mcp::test_runner::apply_impact_plan(
+    let (s, _) = sace_sgp::test_runner::apply_impact_plan(
         runner_spec("cargo", &["test", "--", "--nocapture"]),
         &single_test_plan("cargo", &["a", "b"]),
     );
     assert_eq!(s.args, ["test", "--", "--nocapture", "a", "b"]);
-    let (s, _) = sace_mcp::test_runner::apply_impact_plan(
+    let (s, _) = sace_sgp::test_runner::apply_impact_plan(
         runner_spec("pytest", &["-q"]),
         &single_test_plan("pytest", &["test_x"]),
     );
     assert_eq!(s.args, ["-q", "-k", "test_x"]);
 
     // Wrong runner, unknown command, fallback: the full command, and the note says why.
-    let (s, run) = sace_mcp::test_runner::apply_impact_plan(
+    let (s, run) = sace_sgp::test_runner::apply_impact_plan(
         runner_spec("pytest", &[]),
         &single_test_plan("cargo", &["a"]),
     );
     assert!(s.args.is_empty() && run.tests.is_none());
     assert!(run.note.unwrap().contains("no impacted `pytest` tests"));
-    let (s, run) = sace_mcp::test_runner::apply_impact_plan(
+    let (s, run) = sace_sgp::test_runner::apply_impact_plan(
         runner_spec("make", &["test"]),
         &single_test_plan("cargo", &["a"]),
     );
@@ -2916,7 +2916,7 @@ fn impact_runner_appends_filters_or_runs_full_with_a_note() {
     let mut fb = single_test_plan("cargo", &["a"]);
     fb.fallback_to_full = true;
     fb.fallback_reason = Some("touched `Cargo.toml`".into());
-    let (s, run) = sace_mcp::test_runner::apply_impact_plan(runner_spec("cargo", &["test"]), &fb);
+    let (s, run) = sace_sgp::test_runner::apply_impact_plan(runner_spec("cargo", &["test"]), &fb);
     assert_eq!(s.args, ["test"]);
     assert!(run.tests.is_none() && run.note.unwrap().contains("Cargo.toml"));
 }
@@ -2924,19 +2924,19 @@ fn impact_runner_appends_filters_or_runs_full_with_a_note() {
 #[test]
 fn run_tests_fast_rust_flags_are_opt_in_and_allow_listed() {
     assert_eq!(
-        sace_mcp::test_runner::fast_rust_flags(None, None, Some("-Dwarnings")),
+        sace_sgp::test_runner::fast_rust_flags(None, None, Some("-Dwarnings")),
         None
     );
     assert_eq!(
-        sace_mcp::test_runner::fast_rust_flags(Some("bogus; rm -rf"), Some("llvm"), None),
+        sace_sgp::test_runner::fast_rust_flags(Some("bogus; rm -rf"), Some("llvm"), None),
         None
     );
     assert_eq!(
-        sace_mcp::test_runner::fast_rust_flags(Some("lld"), None, None).as_deref(),
+        sace_sgp::test_runner::fast_rust_flags(Some("lld"), None, None).as_deref(),
         Some("-C link-arg=-fuse-ld=lld")
     );
     assert_eq!(
-        sace_mcp::test_runner::fast_rust_flags(
+        sace_sgp::test_runner::fast_rust_flags(
             Some("wild"),
             Some("cranelift"),
             Some(" -Dwarnings ")
@@ -2945,7 +2945,7 @@ fn run_tests_fast_rust_flags_are_opt_in_and_allow_listed() {
         Some("-Dwarnings -C link-arg=--ld-path=wild -Zcodegen-backend=cranelift")
     );
     assert_eq!(
-        sace_mcp::test_runner::fast_rust_flags(Some("mold"), None, Some("")).as_deref(),
+        sace_sgp::test_runner::fast_rust_flags(Some("mold"), None, Some("")).as_deref(),
         Some("-C link-arg=-fuse-ld=mold")
     );
 }

@@ -326,7 +326,7 @@ pub enum Phase2Outcome {
 #[derive(Debug)]
 pub struct CommitEngine {
     /// Caller-supplied namespace that makes GC pin keys unique ACROSS processes sharing one
-    /// store (e.g. `sace-mcp` passes its pid). The engine never reads OS state itself.
+    /// store (e.g. `sace-sgp` passes its pid). The engine never reads OS state itself.
     pin_namespace: String,
     instance_id: u64,
     /// Optional deterministic pin prefix (`tx:<prefix>:<tx_id>`) for hosts whose `tx_id`

@@ -2,8 +2,8 @@ use sace_engine::{
     Clock, LanguageAdapter, MergeConflict, MergeEngine, MergeOutcome, MergeResolution, ObjectStore,
     PolicyContext, StoreError,
 };
-use sace_mcp::SystemClock;
 use sace_model::{CommitId, SymbolId};
+use sace_sgp::SystemClock;
 use sace_store_sqlite::SqliteStore;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

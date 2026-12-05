@@ -2,8 +2,8 @@
 
 use crate::compiler_pool::{CommitPreconditions, PreconditionFailed};
 use sace_engine::{ObjectStore, TxHandle};
-use sace_mcp::cargo_manifest::CargoManifest;
 use sace_model::{Container, EdgeKind, Snapshot, SymbolVersion};
+use sace_sgp::cargo_manifest::CargoManifest;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 

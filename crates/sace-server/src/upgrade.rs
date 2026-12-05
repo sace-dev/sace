@@ -182,9 +182,9 @@ pub fn utc_stamp(unix_ms: u64) -> String {
     )
 }
 
-/// Wall-clock Unix time in ms through the codebase's injectable clock (`sace_mcp::SystemClock`).
+/// Wall-clock Unix time in ms through the codebase's injectable clock (`sace_sgp::SystemClock`).
 pub fn wall_clock_ms() -> u64 {
-    sace_engine::Clock::now_ms(&sace_mcp::SystemClock)
+    sace_engine::Clock::now_ms(&sace_sgp::SystemClock)
 }
 
 /// How the server is started again (a server run by `sace service` is always restarted through

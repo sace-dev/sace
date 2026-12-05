@@ -15,15 +15,15 @@ read [`ARCHITECTURE.md`](./ARCHITECTURE.md). For the formal models read
   sace-store-sqlite  sace-adapter-stdio  sace-git      sace-sim
   (rusqlite, zstd)   (spawns adapters)   (spawns git)  (DST runner, MockAdapter)
           └─────────────┼──────────────┘
-                     sace-mcp             composition root: MCP server lib + `sace-mcp` binary
+                     sace-sgp             composition root: MCP server lib + `sace-sgp` binary
 
   xtask                                   std-only automation, depends on nothing
 ```
 
 Edges point downward. The graph is acyclic and flat: every I/O crate depends only on
-`sace-model` and `sace-engine`, never on another I/O crate. `sace-mcp` is the only crate that
+`sace-model` and `sace-engine`, never on another I/O crate. `sace-sgp` is the only crate that
 wires concrete implementations together. `sace-host` is a std-only leaf with no SACE
-dependencies, shared by the adapters, `sace-mcp` and `sace-server` for host OS quirks.
+dependencies, shared by the adapters, `sace-sgp` and `sace-server` for host OS quirks.
 
 | Crate | Owns | May NOT |
 |---|---|---|
@@ -33,7 +33,7 @@ dependencies, shared by the adapters, `sace-mcp` and `sace-server` for host OS q
 | `sace-adapter-stdio` | `StdioAdapter`: JSON-RPC stdio client for any language sidecar | know any language's semantics |
 | `sace-git` | `export_surgical`, `export_full`, `materialize_slices_{git,dir}`, `sync_from_git` | contain logic that does not need `git` or the filesystem (that goes in `sace_engine::slice`) |
 | `sace-host` | `plain_path`, `canonical_plain`, `link_any`, `resolve_program` / `find_program`, `spawn_bounded` / `wait_bounded` / `kill_tree`: `PATHEXT` `.cmd` shims, verbatim `\\?\` paths, symlink privilege and process-tree kill handled once | be depended on by `sace-model` or `sace-engine`; hold logic that never touches the host |
-| `sace-mcp` | MCP JSON-RPC 2.0 dispatcher (`McpServer`) + `sace-mcp` binary + the sandboxed `run_tests` runner (`test_runner`: scratch workspace, no-shell test subprocess, timeout + process-group kill, bounded output, RAII cleanup and GC pin) | hold protocol logic (it only routes tools to engine calls; `CommitEngine::tx_overlay_snapshot` builds what a staged tx would commit) |
+| `sace-sgp` | MCP JSON-RPC 2.0 dispatcher (`SgpServer`) + `sace-sgp` binary + the sandboxed `run_tests` runner (`test_runner`: scratch workspace, no-shell test subprocess, timeout + process-group kill, bounded output, RAII cleanup and GC pin) | hold protocol logic (it only routes tools to engine calls; `CommitEngine::tx_overlay_snapshot` builds what a staged tx would commit) |
 | `sace-sim` | `SplitMix64`, `MockAdapter`, `SimConfig`/`SimSummary`/`run_seeded_dst`, and the one integration-test binary `tests/it/` | be depended on by production crates |
 
 ## Invariants and what enforces them
@@ -47,7 +47,7 @@ dependencies, shared by the adapters, `sace-mcp` and `sace-server` for host OS q
      Clippy does not merge config files, so `cargo xtask check-clippy-config` checks that
      each per-crate file still contains every root rule.
    - The engine never reads OS state. Cross-process uniqueness for GC pin keys is injected
-     with `CommitEngine::with_pin_namespace` (`sace-mcp` passes its pid).
+     with `CommitEngine::with_pin_namespace` (`sace-sgp` passes its pid).
 2. **Content addressing is byte-stable.** Every container, snapshot and commit id is
    `sace_model::content_hash` over the exact `serde_json` encoding. Changing that encoding
    re-addresses every stored object and breaks
@@ -56,7 +56,7 @@ dependencies, shared by the adapters, `sace-mcp` and `sace-server` for host OS q
    - SQLite and zstd: `sace-store-sqlite`.
    - Adapter subprocesses: `sace-adapter-stdio`.
    - `git` and working trees: `sace-git`.
-   - Test-command subprocesses and their scratch workspaces: `sace-mcp::test_runner`.
+   - Test-command subprocesses and their scratch workspaces: `sace-sgp::test_runner`.
    - The crate graph enforces this, since the engine cannot name these crates. `deny.toml`
      also bans `rusqlite`/`zstd` as a direct dependency anywhere else. The one exception is
      `sace-sim`, which uses `rusqlite` dev-only to assert on-disk schema invariants.
