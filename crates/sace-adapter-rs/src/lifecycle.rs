@@ -575,7 +575,7 @@ mod tests {
         );
         assert_eq!(parse_tasklist_image(row, 81), None);
         assert_eq!(
-            parse_tasklist_pid_alive(row, 812, Some("SACE-MCP.EXE")),
+            parse_tasklist_pid_alive(row, 812, Some("SACE-SGP.EXE")),
             Some(true)
         );
         let reused = "\"notepad.exe\",\"812\",\"Console\",\"1\",\"9,000 K\"\r\n";
