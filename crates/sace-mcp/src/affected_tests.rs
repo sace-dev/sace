@@ -338,7 +338,7 @@ impl McpServer {
 }
 
 #[cfg(test)]
-#[allow(clippy::panic, clippy::unwrap_used)]
+#[allow(clippy::panic, clippy::unwrap_used, reason = "unit test suite")]
 mod tests {
     use super::compute;
     use crate::{McpServer, ToolRequest, ToolResponse};

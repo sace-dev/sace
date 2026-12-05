@@ -1,6 +1,6 @@
 //! HTTP integration tests for the dashboard's repository workflows.
 
-#![allow(clippy::expect_used)]
+#![allow(clippy::expect_used, reason = "integration test helper")]
 
 use axum::Router;
 use axum::body::Body;

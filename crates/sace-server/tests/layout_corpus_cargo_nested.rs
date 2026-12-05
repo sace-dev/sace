@@ -1,6 +1,6 @@
 //! Round-trip coverage for independent Cargo workspaces with a parent path dependency.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, reason = "integration test helper")]
 
 use sace_mcp::{McpServer, ToolRequest, ToolResponse};
 use sace_server::registry::{RepoHandle, RepoRegistry};

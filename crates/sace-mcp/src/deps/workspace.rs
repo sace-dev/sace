@@ -408,7 +408,7 @@ pub(super) fn apply_workspace_targeting(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, reason = "unit test suite")]
 mod tests {
     use super::super::{
         DepsAction, DepsErrorCode, InstallPackagesRequest, PackageManager,

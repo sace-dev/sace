@@ -229,7 +229,10 @@ fn canonical_request(
 /// value (port included when not the scheme default), `path` the raw (unencoded) absolute path and
 /// `query` the raw query pairs; send them as [`canonical_uri`] / [`canonical_query_string`].
 /// Signed headers are `host;x-amz-content-sha256;x-amz-date`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "AWS SigV4 canonical request signing requires distinct request and credential inputs"
+)]
 pub fn sign_request(
     method: &str,
     host: &str,
@@ -257,7 +260,10 @@ pub fn sign_request(
 
 /// [`sign_request`] at an explicit `x-amz-date` (`YYYYMMDDTHHMMSSZ`); lets a verifier (the mock S3
 /// server in tests) recompute the signature of a received request.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "AWS SigV4 signing at explicit amz_date requires distinct request and credential inputs"
+)]
 pub(super) fn sign_request_at(
     method: &str,
     host: &str,
@@ -301,7 +307,10 @@ pub(super) fn sign_request_at(
 
 /// Mint a `SigV4` query-string presigned URL (`X-Amz-SignedHeaders=host`, `UNSIGNED-PAYLOAD`).
 /// `endpoint` is `http(s)://host[:port][/base]`; `path` (raw, absolute) is appended to its base.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "AWS SigV4 presigning requires distinct endpoint, path, query, credential, and TTL inputs"
+)]
 pub fn presign_url(
     method: &str,
     endpoint: &str,

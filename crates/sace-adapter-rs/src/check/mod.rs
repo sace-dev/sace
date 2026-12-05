@@ -41,7 +41,7 @@ pub(crate) const CRATE_SYM: &str = "__crate__";
 
 /// The one place this sidecar reads a clock: timeouts and reported latencies only (never
 /// snapshot, hash or verdict state).
-#[allow(
+#[expect(
     clippy::disallowed_methods,
     reason = "sidecar timeouts and latency reporting; no deterministic engine state"
 )]
@@ -49,7 +49,7 @@ pub(crate) fn monotonic_now() -> Instant {
     Instant::now()
 }
 
-#[allow(
+#[expect(
     clippy::disallowed_methods,
     reason = "mtime bump that forces cargo to re-run rustc for a capture"
 )]

@@ -668,6 +668,25 @@ fn strip_lean_comments_and_strings(src: &str) -> String {
                 out.push(' ');
                 i += 1;
             }
+        } else if c == '\''
+            && !i
+                .checked_sub(1)
+                .and_then(|prev| chars.get(prev))
+                .is_some_and(|p| p.is_alphanumeric() || *p == '_' || *p == '\'')
+        {
+            // Lean character literal (`'"'`, `'\''`, `'a'`), avoiding prime identifiers like `x'`.
+            if next == Some('\\') && chars.get(i + 3) == Some(&'\'') {
+                out.push_str("    ");
+                i += 4;
+            } else if next.is_some_and(|n| n != '\n' && n != '\'')
+                && chars.get(i + 2) == Some(&'\'')
+            {
+                out.push_str("   ");
+                i += 3;
+            } else {
+                out.push(c);
+                i += 1;
+            }
         } else if c == '"' {
             in_string = true;
             out.push(' ');

@@ -8,7 +8,12 @@
 //! - Scale: on a 5,000-symbol repo parallel two-phase commits write `O(k)` bytes of WAL each
 //!   (never a full snapshot) and Phase 2 lands in well under 10 ms.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test helper"
+)]
 
 use sace_engine::commit::{
     CheckedDeltaTx, Phase2DeltaOutcome, Phase2Outcome, phase1_check_delta, phase2_cas,

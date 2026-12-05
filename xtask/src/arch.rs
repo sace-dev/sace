@@ -139,10 +139,10 @@ pub(crate) fn check_architecture(root: &Path) -> Result<usize> {
         );
     }
     let server = rust_sources(root, &["crates/sace-server/src"])?;
-    for src in server
-        .iter()
-        .filter(|s| s.path == "crates/sace-server/src/sgp_http.rs")
-    {
+    for src in server.iter().filter(|s| {
+        s.path == "crates/sace-server/src/sgp_http.rs"
+            || s.path.starts_with("crates/sace-server/src/sgp_http/")
+    }) {
         report.add('B', src, blocking_sleeps(src), &[]);
     }
     let mut global_dirs = vec!["crates/sace-mcp/src".to_string()];
@@ -521,7 +521,7 @@ pub(crate) fn global_statics(src: &RustSource) -> Vec<Finding> {
 /// Rule D uses the same Lean scanner as `cargo xtask check-sorry`.
 fn lean_soundness_errors(root: &Path) -> Result<Vec<String>> {
     let mut files = Vec::new();
-    collect_files(&root.join("proofs/SACE"), "lean", &mut files)?;
+    collect_files(&root.join("proofs"), "lean", &mut files)?;
     let mut errors = Vec::new();
     for file in files {
         let source = fs::read_to_string(&file)
@@ -1549,6 +1549,7 @@ fn leak() -> &'static str { "import ." }"#;
             "/- sorry /- axiom inner : Prop -/ admit\n",
             "   axiom outer : Prop -/\n",
             "def message := \"sorry\"\n",
+            "def quote : Char := '\"'\n",
         );
         std::fs::write(&file, clean).unwrap();
         assert!(
@@ -1564,15 +1565,21 @@ fn leak() -> &'static str { "import ." }"#;
             ),
         )
         .unwrap();
+        std::fs::write(
+            repo.path().join("proofs/SACE.lean"),
+            "axiom rootHole : Prop\n",
+        )
+        .unwrap();
         let errors = super::lean_soundness_errors(repo.path()).unwrap();
-        assert_eq!(errors.len(), 3);
-        for (error, (line, token)) in errors
-            .iter()
-            .zip([(5, "sorry"), (6, "admit"), (7, "axiom")])
-        {
-            assert!(error.ends_with(&format!(
-                "Proof.lean:{line}: [D] forbidden Lean token `{token}`"
-            )));
+        assert_eq!(errors.len(), 4);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.ends_with("SACE.lean:1: [D] forbidden Lean token `axiom`"))
+        );
+        for (line, token) in [(6, "sorry"), (7, "admit"), (8, "axiom")] {
+            let suffix = format!("Proof.lean:{line}: [D] forbidden Lean token `{token}`");
+            assert!(errors.iter().any(|e| e.ends_with(&suffix)), "{errors:?}");
         }
     }
 

@@ -3,7 +3,12 @@
 //! the `install_packages` MCP tool commit manifest + lockfile changes made by an offline fake
 //! package manager (`SACE_DEPS_COMMAND_OVERRIDE`) onto the repo's SACE `main`.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test helper"
+)]
 
 use sace_server::auth;
 use serde_json::{Value, json};
@@ -32,7 +37,7 @@ fn free_port() -> u16 {
 /// One buffered HTTP/1.1 response.
 struct Reply {
     status: u16,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "integration test helper")]
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
@@ -46,7 +51,7 @@ impl Reply {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "integration test helper")]
     fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()

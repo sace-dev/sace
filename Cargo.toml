@@ -82,6 +82,7 @@ todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
 wildcard_imports = "deny"
+allow_attributes_without_reason = "deny"
 # Documented pedantic opt-outs (each is noise for this codebase, not a hidden defect):
 # - module_name_repetitions: `sqlite_store::SqliteStore`-style names are intentional and grep-able.
 module_name_repetitions = "allow"

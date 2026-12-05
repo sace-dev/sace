@@ -78,7 +78,7 @@ pub(super) fn threshold_checks(
 /// Bytes per MiB.
 pub(super) const MIB: u64 = 1024 * 1024;
 
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "report sizes are approximate by design"
 )]

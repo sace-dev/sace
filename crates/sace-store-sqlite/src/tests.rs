@@ -1,10 +1,11 @@
 //! Unit and concurrency test suites for `sace-store-sqlite`.
 
-#![allow(clippy::wildcard_imports)]
+#![allow(clippy::wildcard_imports, reason = "unit test suite")]
 
 use crate::codec::OVERLAY_MIN_MATERIALIZE_ROWS;
 use crate::snapshot_cache::estimate_snapshot_bytes;
 use crate::*;
+use rusqlite::params;
 use sace_engine::{CommitPins, DeltaCommit, GitSyncLanding, ObjectStore};
 use sace_model::{EdgeKind, ScopeKey};
 use std::sync::{Mutex, PoisonError};

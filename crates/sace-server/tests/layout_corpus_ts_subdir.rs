@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, reason = "integration test helper")]
 
 mod corpus {
     use std::fs;

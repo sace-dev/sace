@@ -1,4 +1,4 @@
-#![allow(clippy::expect_used)]
+#![allow(clippy::expect_used, reason = "integration test helper")]
 
 use std::collections::BTreeSet;
 use std::path::Path;

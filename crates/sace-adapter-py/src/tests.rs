@@ -1,4 +1,4 @@
-#![allow(clippy::expect_used)]
+#![allow(clippy::expect_used, reason = "unit test suite")]
 
 use crate::{LANGUAGE, PyAdapter, extract, resolve};
 use sace_engine::{CompatClass, LanguageAdapter};

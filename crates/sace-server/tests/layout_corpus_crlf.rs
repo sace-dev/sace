@@ -24,7 +24,7 @@ impl Drop for Fixture {
     }
 }
 
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, reason = "integration test helper")]
 fn git(root: &Path, args: &[&str]) -> Vec<u8> {
     let output = sace_host::command("git")
         .args(["-c", "color.ui=false", "-c", "core.hooksPath=/dev/null"])
@@ -40,7 +40,7 @@ fn git(root: &Path, args: &[&str]) -> Vec<u8> {
     output.stdout
 }
 
-#[allow(clippy::panic, clippy::unwrap_used)]
+#[allow(clippy::panic, clippy::unwrap_used, reason = "integration test helper")]
 fn mcp(repo: &RepoHandle, name: &str, arguments: Value) -> Value {
     let mut request = json!({
         "jsonrpc": "2.0",
@@ -63,7 +63,7 @@ fn mcp(repo: &RepoHandle, name: &str, arguments: Value) -> Value {
     envelope["result"].clone()
 }
 
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, reason = "integration test helper")]
 fn init_crlf_checkout(checkout: &Path, files: &[(&str, &[u8])]) -> PathBuf {
     fs::create_dir_all(checkout).unwrap();
     let checkout = sace_host::canonical_plain(checkout).unwrap();
@@ -88,7 +88,7 @@ fn init_crlf_checkout(checkout: &Path, files: &[(&str, &[u8])]) -> PathBuf {
     checkout
 }
 
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, reason = "integration test helper")]
 fn assert_diff_hunk(checkout: &Path, path: &str, expected_hunk: &[u8]) {
     let diff = git(
         checkout,
@@ -115,7 +115,7 @@ fn assert_diff_hunk(checkout: &Path, path: &str, expected_hunk: &[u8]) {
     assert_eq!(&diff.as_bytes()[offset..], expected_hunk);
 }
 
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, reason = "integration test helper")]
 fn assert_comment_only_probe_clean(repo: &RepoHandle, symbol_id: &Value, old: &str, new: &str) {
     let tx = mcp(repo, "begin_tx", json!({}))["tx_id"].clone();
     mcp(

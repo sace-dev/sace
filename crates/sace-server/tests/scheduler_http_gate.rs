@@ -1,5 +1,10 @@
 //! Full HTTP -> `sgp_http` -> `RepoHandle` -> `LaneScheduler` admission gate test (issue #101).
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test helper"
+)]
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};

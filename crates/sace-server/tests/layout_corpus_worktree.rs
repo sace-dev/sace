@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::panic, reason = "integration test helper")]
 
 use sace_server::registry::{self, RegistryConfig, RepoHandle, RepoRegistry};
 use sace_server::sgp_http::SgpBackend as _;
