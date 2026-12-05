@@ -102,50 +102,9 @@ const ALLOW_BLOCKING_MARK: &str = "sace-arch:allow-blocking";
 /// Rule F fallback when `sace.toml` does not set `policy.max_container_lines`.
 pub(crate) const PRODUCTION_FILE_MAX_LINES: usize = 2_500;
 
-/// Rule F shrinking allowlist for pre-existing production files above [`PRODUCTION_FILE_MAX_LINES`].
-/// Never add new entries here; split oversized modules instead (Issue #310).
-const LARGE_FILE_ALLOWLIST: &[Allow] = &[
-    (
-        "crates/sace-engine/src/commit.rs",
-        "max_lines",
-        "legacy pre-#310 oversized file; split when next touched",
-    ),
-    (
-        "crates/sace-engine/src/cross_lang.rs",
-        "max_lines",
-        "legacy pre-#310 oversized file; split when next touched",
-    ),
-    (
-        "crates/sace-engine/src/merge.rs",
-        "max_lines",
-        "legacy pre-#310 oversized file; split when next touched",
-    ),
-    (
-        "crates/sace-engine/src/slice.rs",
-        "max_lines",
-        "legacy pre-#310 oversized file; split when next touched",
-    ),
-    (
-        "crates/sace-mcp/src/deps.rs",
-        "max_lines",
-        "legacy pre-#310 oversized file; split when next touched",
-    ),
-    (
-        "crates/sace-mcp/src/lib.rs",
-        "max_lines",
-        "legacy pre-#310 oversized file; split when next touched",
-    ),
-    (
-        "crates/sace-mcp/src/runner_impact.rs",
-        "max_lines",
-        "legacy pre-#310 oversized file; split when next touched",
-    ),
-    (
-        "crates/sace-mcp/src/sgp.rs",
-        "max_lines",
-        "legacy pre-#310 oversized file; split when next touched",
-    ),
-];
+/// Rule F shrinking allowlist for pre-existing production files above the cap (now empty — zero
+/// legacy god-files remain!). Never add new entries here; split oversized modules instead.
+const LARGE_FILE_ALLOWLIST: &[Allow] = &[];
 
 /// One rule violation inside a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
