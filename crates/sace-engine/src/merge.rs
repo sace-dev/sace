@@ -105,6 +105,13 @@ impl From<&str> for MergeResolution {
     }
 }
 
+/// A landed merge and the advisory warnings emitted by its target policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeReport {
+    pub commit: Commit,
+    pub adapter_advisory_warnings: Vec<sace_model::AdapterAdvisory>,
+}
+
 /// Symbols the pure merge synthesized (new versions that no parent holds), so that
 /// [`MergeEngine::merge_into_ref_with_resolutions`] stamps their provenance with the merge commit.
 #[derive(Debug, Default)]
@@ -113,6 +120,7 @@ struct Synthesized {
     versions: BTreeSet<SymbolId>,
     /// Also stamped `body_commit`: bodies written by the merge itself (`diff3` line merges).
     bodies: BTreeSet<SymbolId>,
+    checked_set: BTreeSet<SymbolId>,
 }
 
 /// A symbol merged by value against one merge base ([`three_way_symbol`]).
@@ -250,7 +258,7 @@ impl MergeEngine {
     fn scoped_check_set(
         adapter: &dyn LanguageAdapter,
         merged: &Snapshot,
-        parents: &BTreeMap<CommitId, Snapshot>,
+        parents: &[&Snapshot],
     ) -> BTreeSet<SymbolId> {
         let mut to_check: BTreeSet<SymbolId> = BTreeSet::new();
         let mut face_changed: Vec<&SymbolId> = Vec::new();
@@ -258,7 +266,7 @@ impl MergeEngine {
         for (sid, sv) in &merged.symbols {
             let mut changed = false;
             let mut face = false;
-            for p in parents.values() {
+            for p in parents {
                 let prev = p.symbols.get(sid);
                 if prev.is_none_or(|old| old.version_hash != sv.version_hash) {
                     changed = true;
@@ -276,7 +284,7 @@ impl MergeEngine {
             to_check.extend(adapter.impacted(merged, sid));
         }
         for (cid, ctr) in &merged.containers {
-            let touched = parents.values().any(|p| {
+            let touched = parents.iter().any(|p| {
                 p.containers.get(cid).is_none_or(|old| {
                     old.order_ver != ctr.order_ver
                         || old.members != ctr.members
@@ -826,7 +834,8 @@ impl MergeEngine {
                 MergeConflict::SemanticConflict(diags),
             ]));
         }
-        let mut to_check = Self::scoped_check_set(adapter, &merged_snap, &snaps);
+        let mut to_check =
+            Self::scoped_check_set(adapter, &merged_snap, &snaps.values().collect::<Vec<_>>());
         // A resolved or line-merged body is new in the merge: always check it and every
         // dependent of its face.
         for sid in to_analyse {
@@ -839,6 +848,7 @@ impl MergeEngine {
             ]));
         }
 
+        synthesized.checked_set = to_check;
         Ok(MergeOutcome::Merged(merged_snap))
     }
 
@@ -891,6 +901,31 @@ impl MergeEngine {
         resolutions: &BTreeMap<SymbolId, MergeResolution>,
         policy: &PolicyContext<'_>,
     ) -> Result<Result<Commit, Vec<MergeConflict>>, StoreError> {
+        Self::merge_into_ref_with_warnings(
+            store,
+            adapter,
+            branch_commits,
+            target_ref,
+            agent_id,
+            resolutions,
+            policy,
+        )
+        .map(|outcome| outcome.map(|report| report.commit))
+    }
+
+    /// Perform a resolving merge and return warnings emitted under the target's policy.
+    ///
+    /// # Errors
+    /// Returns a store error if the merge inputs or result cannot be read or persisted.
+    pub fn merge_into_ref_with_warnings(
+        store: &mut dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        branch_commits: &[CommitId],
+        target_ref: &str,
+        agent_id: impl Into<AgentId>,
+        resolutions: &BTreeMap<SymbolId, MergeResolution>,
+        policy: &PolicyContext<'_>,
+    ) -> Result<Result<MergeReport, Vec<MergeConflict>>, StoreError> {
         let target_head = store.get_ref(target_ref)?;
         let target_commit = store.get_commit(&target_head)?;
         let parents_vec = target_first_parents(&target_head, branch_commits);
@@ -931,13 +966,42 @@ impl MergeEngine {
                 }
                 if !reapply.is_empty() {
                     match reapply_undone(adapter, &snap, &reapply, &undone_branch_versions) {
-                        Ok(next) => snap = next,
+                        Ok((next, checked_set)) => {
+                            snap = next;
+                            synthesized.checked_set.extend(checked_set);
+                        }
                         Err(diags) => return Ok(Err(vec![MergeConflict::SemanticConflict(diags)])),
                     }
                 }
                 if let Err(violation) = policy.check_change(&target_snap, &snap) {
                     return Ok(Err(vec![MergeConflict::PolicyDenied(violation)]));
                 }
+                let adapter_advisory_warnings = if let PolicyContext::Caller { policy, .. } = policy
+                    && !policy.adapter_rules.is_empty()
+                {
+                    let target_checks = Self::scoped_check_set(adapter, &snap, &[&target_snap]);
+                    let needs_validation =
+                        !reapply.is_empty() || !target_checks.is_subset(&synthesized.checked_set);
+                    synthesized.checked_set.extend(target_checks);
+                    if needs_validation
+                        && let Err(diags) = adapter.validate_scoped(&snap, &synthesized.checked_set)
+                    {
+                        return Ok(Err(vec![MergeConflict::SemanticConflict(diags)]));
+                    }
+                    match crate::policy::check_adapter_advisories(
+                        policy,
+                        adapter,
+                        &snap,
+                        &synthesized.checked_set,
+                    ) {
+                        Ok(warnings) => warnings,
+                        Err(violation) => {
+                            return Ok(Err(vec![MergeConflict::PolicyDenied(violation)]));
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
                 let mut max_seq = target_commit.seq;
                 for p in &parents_vec {
                     max_seq = max_seq.max(store.get_commit(p)?.seq);
@@ -989,7 +1053,10 @@ impl MergeEngine {
                     snap,
                     provisional_id,
                 )?;
-                Ok(Ok(final_commit))
+                Ok(Ok(MergeReport {
+                    commit: final_commit,
+                    adapter_advisory_warnings,
+                }))
             }
         }
     }
@@ -1624,7 +1691,7 @@ fn reapply_undone(
     snap: &Snapshot,
     reapply: &BTreeMap<SymbolId, MergeResolution>,
     branch_versions: &BTreeMap<SymbolId, SymbolVersion>,
-) -> Result<Snapshot, Vec<Diagnostic>> {
+) -> Result<(Snapshot, BTreeSet<SymbolId>), Vec<Diagnostic>> {
     let mut next = snap.clone();
     let mut diags = Vec::new();
     let mut resurrected: Vec<SymbolVersion> = Vec::new();
@@ -1756,7 +1823,7 @@ fn reapply_undone(
         return Err(diags);
     }
     adapter.validate_scoped(&next, &to_check)?;
-    Ok(next)
+    Ok((next, to_check))
 }
 
 /// Classify merging `commit` into a target whose HEAD is `target_head` ([`FastForward`]).

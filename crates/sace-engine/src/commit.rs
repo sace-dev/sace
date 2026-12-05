@@ -16,8 +16,8 @@ use crate::adapter::{LanguageAdapter, ValidationHints};
 use crate::graph_audit::{UnresolvedRatchet, check_unresolved_ratchet};
 use crate::store::{CommitPins, DeltaCommit, ObjectStore, StoreError};
 use sace_model::{
-    AgentId, Commit, CommitId, Container, ContainerId, Contract, Diagnostic, RefName, ScopeKey,
-    Snapshot, SymbolId, SymbolVersion,
+    AdapterAdvisory, AgentId, Commit, CommitId, Container, ContainerId, Contract, Diagnostic,
+    RefName, ScopeKey, Snapshot, SymbolId, SymbolVersion,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,6 +114,8 @@ pub struct RebaseReport {
     pub conflicting_symbols: Vec<SymbolId>,
     /// Advisory diagnostics for all staged writes checked against the new base snapshot.
     pub advisory_diagnostics: Vec<Diagnostic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adapter_advisory_warnings: Vec<AdapterAdvisory>,
     /// Containers this tx creates / edits / deletes whose metadata (or existence) changed on
     /// `HEAD` in a way the rebase could NOT reconcile (kept staged; `commit` rejects them with
     /// `ContainerConflict` until the agent re-stages or aborts).
@@ -212,6 +214,21 @@ pub struct CheckedTx {
     pub derived_writes: BTreeMap<SymbolId, SymbolVersion>,
     pub checked_set: BTreeSet<SymbolId>,
     pub overlay: Snapshot,
+}
+
+impl CheckedTx {
+    /// Evaluate advisories on the same overlay and check set as hard validation.
+    ///
+    /// # Errors
+    /// Returns a policy denial for a blocking advisory.
+    pub fn check_adapter_advisories(
+        &self,
+        policy: &sace_model::RepoPolicy,
+        adapter: &dyn LanguageAdapter,
+    ) -> Result<Vec<AdapterAdvisory>, CommitError> {
+        crate::policy::check_adapter_advisories(policy, adapter, &self.overlay, &self.checked_set)
+            .map_err(CommitError::PolicyDenied)
+    }
 }
 
 /// Apply `writes ∪ derived_writes` and bump `order_ver` on `order_touched` containers.
@@ -2584,15 +2601,6 @@ impl CommitEngine {
                 return Err(error);
             }
         }
-        if let Some(t) = self.txs.get_mut(&tx_id) {
-            t.base_commit.clone_from(&head_cid);
-            t.base_snapshot_id.clone_from(&head_snap_id);
-            t.writes.clone_from(&staged_writes);
-            t.container_writes.clone_from(&tx.container_writes);
-            t.container_bases.clone_from(&tx.container_bases);
-        }
-        store.narrow_pin(&pin, head_snap_id.clone())?;
-
         let overlay = Self::overlay(
             &head_slice,
             &staged_writes,
@@ -2608,6 +2616,31 @@ impl CommitEngine {
                 check_set.insert(sid.clone());
             }
         }
+        let adapter_advisory_warnings = if self.policy.adapter_rules.is_empty() {
+            Vec::new()
+        } else {
+            match crate::policy::check_adapter_advisories(
+                &self.policy,
+                adapter,
+                &overlay,
+                &check_set,
+            ) {
+                Ok(warnings) => warnings,
+                Err(violation) => {
+                    store.narrow_pin(&pin, tx.base_snapshot_id.clone())?;
+                    return Err(CommitError::PolicyDenied(violation));
+                }
+            }
+        };
+        if let Some(t) = self.txs.get_mut(&tx_id) {
+            t.base_commit.clone_from(&head_cid);
+            t.base_snapshot_id.clone_from(&head_snap_id);
+            t.writes.clone_from(&staged_writes);
+            t.container_writes.clone_from(&tx.container_writes);
+            t.container_bases.clone_from(&tx.container_bases);
+        }
+        store.narrow_pin(&pin, head_snap_id.clone())?;
+
         let advisory_diagnostics = match adapter.validate_scoped_with_hints(
             &overlay,
             &check_set,
@@ -2623,6 +2656,7 @@ impl CommitEngine {
             new_base_snapshot: head_snap_id,
             conflicting_symbols,
             advisory_diagnostics,
+            adapter_advisory_warnings,
             conflicting_containers,
             merged_containers,
         })
@@ -3020,6 +3054,21 @@ impl CommitEngine {
         tx_id: TxId,
         meta: &CommitMeta,
     ) -> Result<Commit, CommitError> {
+        self.commit_with_meta_and_warnings(store, adapter, tx_id, meta)
+            .map(|(commit, _)| commit)
+    }
+
+    /// Commit and return advisory warnings from the policy in effect at publication.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::commit_with_meta`].
+    pub fn commit_with_meta_and_warnings(
+        &mut self,
+        store: &mut dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx_id: TxId,
+        meta: &CommitMeta,
+    ) -> Result<(Commit, Vec<AdapterAdvisory>), CommitError> {
         let empty = {
             let tx = self.tx(tx_id)?;
             tx.staged_len() == 0 && tx.order_touched.is_empty()
@@ -3108,7 +3157,10 @@ impl CommitEngine {
             container_guards(&tx, &FullView(&base_snapshot), &FullView(&head_snap))?;
 
             // Guard 3: Staleness check (all Lean 4 guards)
-            if Self::is_stale(adapter, &head_snap, &tx, &checked) {
+            if (!self.policy.adapter_rules.is_empty()
+                && check_snapshot.snapshot_id != head_snap.snapshot_id)
+                || Self::is_stale(adapter, &head_snap, &tx, &checked)
+            {
                 if retries >= self.max_retries {
                     let err = CommitError::RetriesExhausted { retries };
                     return Err(err);
@@ -3128,6 +3180,8 @@ impl CommitEngine {
                 self.test_classifier,
                 Some(adapter),
             )?;
+
+            let warnings = checked.check_adapter_advisories(&self.policy, adapter)?;
 
             // Commit! Stamp new seq, build new snapshot & commit, CAS ref, release pin.
             let next_seq = head_commit.seq + 1;
@@ -3185,7 +3239,7 @@ impl CommitEngine {
 
             self.txs.remove(&tx_id);
             store.unpin(&self.pin_key(tx_id));
-            return Ok(final_commit);
+            return Ok((final_commit, warnings));
         }
     }
 
@@ -3201,7 +3255,7 @@ impl CommitEngine {
         adapter: &dyn LanguageAdapter,
         tx_id: TxId,
         meta: &CommitMeta,
-    ) -> Result<Commit, CommitError> {
+    ) -> Result<(Commit, Vec<AdapterAdvisory>), CommitError> {
         // Final re-extraction of every staged body against `base + ALL staged writes`, over the
         // closure slice of the written containers and their current dependencies.
         let tx = reanalyze_tx_delta(store, adapter, self.tx(tx_id)?)?;
@@ -3214,7 +3268,7 @@ impl CommitEngine {
             // Phase 1 (O(k) closure slice, outside write lock)
             let checked = phase1_check_delta(store, adapter, &tx, &check_snap_id)?;
             // Phase 2: O(k) atomic validation against current HEAD + O(k) delta commit
-            match phase2_cas_delta_with_policy(
+            match phase2_cas_delta_with_advisories(
                 store,
                 adapter,
                 &tx,
@@ -3224,14 +3278,17 @@ impl CommitEngine {
                 CommitPins::releasing(&own_pin),
                 |_, _, _| Ok((self.policy.clone(), self.test_classifier)),
             ) {
-                Ok(Phase2DeltaOutcome::Landed { commit, .. }) => {
+                Ok((Phase2DeltaOutcome::Landed { commit, .. }, warnings)) => {
                     self.txs.remove(&tx_id);
                     store.unpin(&self.pin_key(tx_id));
-                    return Ok(commit);
+                    return Ok((commit, warnings));
                 }
-                Ok(Phase2DeltaOutcome::Stale {
-                    head_snapshot_id, ..
-                }) => {
+                Ok((
+                    Phase2DeltaOutcome::Stale {
+                        head_snapshot_id, ..
+                    },
+                    _,
+                )) => {
                     if retries >= self.max_retries {
                         return Err(CommitError::RetriesExhausted { retries });
                     }
@@ -4194,6 +4251,44 @@ pub fn phase2_cas_delta_with_policy(
         CommitError,
     >,
 ) -> Result<Phase2DeltaOutcome, CommitError> {
+    phase2_cas_delta_with_advisories(
+        store,
+        adapter,
+        tx,
+        checked_delta,
+        meta,
+        caller,
+        pins,
+        load_policy,
+    )
+    .map(|(outcome, _)| outcome)
+}
+
+/// Land a split commit and return warnings from the policy at the CAS parent.
+///
+/// # Errors
+/// Returns the same errors as [`phase2_cas_delta_with_policy`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the phase-2 inputs plus the committing tx's own pins; a struct would only rename them"
+)]
+pub fn phase2_cas_delta_with_advisories(
+    store: &mut dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    tx: &TxHandle,
+    checked_delta: &CheckedDeltaTx,
+    meta: &CommitMeta,
+    caller: &sace_model::CallerPolicyScope,
+    pins: CommitPins<'_>,
+    load_policy: impl FnOnce(
+        &dyn ObjectStore,
+        &str,
+        &CommitId,
+    ) -> Result<
+        (sace_model::RepoPolicy, crate::policy::TestClassifier),
+        CommitError,
+    >,
+) -> Result<(Phase2DeltaOutcome, Vec<AdapterAdvisory>), CommitError> {
     let checked = &checked_delta.checked;
     let ops = tx.container_ops();
     let write_ids: BTreeSet<SymbolId> = tx.writes.keys().cloned().collect();
@@ -4275,10 +4370,13 @@ pub fn phase2_cas_delta_with_policy(
             &all_written,
         )?
     {
-        return Ok(Phase2DeltaOutcome::Stale {
-            head_commit: head_cid,
-            head_snapshot_id: head_snap_id,
-        });
+        return Ok((
+            Phase2DeltaOutcome::Stale {
+                head_commit: head_cid,
+                head_snapshot_id: head_snap_id,
+            },
+            Vec::new(),
+        ));
     }
 
     let (policy, classify) = load_policy(store, &head_snap_id, &head_cid)?;
@@ -4292,6 +4390,17 @@ pub fn phase2_cas_delta_with_policy(
         classify,
         Some(adapter),
     )?;
+
+    if !policy.adapter_rules.is_empty() && checked_delta.check_snap_id != head_snap_id {
+        return Ok((
+            Phase2DeltaOutcome::Stale {
+                head_commit: head_cid,
+                head_snapshot_id: head_snap_id,
+            },
+            Vec::new(),
+        ));
+    }
+    let warnings = checked.check_adapter_advisories(&policy, adapter)?;
 
     // O(k) Atomic Delta Commit! Build ONLY the `k` modified symbols & containers.
     let next_seq = head_commit.seq + 1;
@@ -4417,10 +4526,13 @@ pub fn phase2_cas_delta_with_policy(
         deleted_containers: ops.deleted,
         pins,
     })?;
-    Ok(Phase2DeltaOutcome::Landed {
-        commit: final_commit,
-        fast_forward,
-    })
+    Ok((
+        Phase2DeltaOutcome::Landed {
+            commit: final_commit,
+            fast_forward,
+        },
+        warnings,
+    ))
 }
 
 /// RAII guard for a [`StageMode::Deferred`] staging unit opened via

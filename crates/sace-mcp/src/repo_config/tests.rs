@@ -1049,3 +1049,51 @@ orphan_symbols = true
     let neg = issues("[policy]\nmax_container_lines = -5\n");
     assert!(neg[0].contains("line 2"), "{neg:?}");
 }
+
+#[test]
+fn policy_parses_adapter_rule_tables_and_validates_fields() {
+    use sace_model::policy::AdapterRuleEnforcement;
+
+    let config = r#"
+[[policy.adapter_rule]]
+id = "lint"
+paths = ["src/**"]
+exclude = ["src/generated/**"]
+rules = ["example/*", "another/check"]
+enforcement = "error"
+"#;
+    let parsed = RepoConfig::parse(config).unwrap();
+    let rule = &parsed.policy.adapter_rules[0];
+    assert_eq!(rule.enforcement, AdapterRuleEnforcement::Error);
+    assert_eq!(rule.exclude, ["src/generated/**"]);
+    assert_eq!(rule.rules, ["example/*", "another/check"]);
+
+    for (old, new, key, message) in [
+        (r#""lint""#, r#""""#, "id", "non-empty"),
+        (r#"["src/**"]"#, "[]", "paths", "at least one entry"),
+        (
+            r#"["src/**"]"#,
+            r#"["src/../other"]"#,
+            "paths[0]",
+            "segments",
+        ),
+        (
+            r#"["example/*", "another/check"]"#,
+            "[]",
+            "rules",
+            "at least one entry",
+        ),
+        (
+            r#"["example/*", "another/check"]"#,
+            r#"[""]"#,
+            "rules[0]",
+            "non-empty",
+        ),
+    ] {
+        assert_issue(
+            &config.replace(old, new),
+            &format!("policy.adapter_rules[0].{key}"),
+            message,
+        );
+    }
+}

@@ -152,9 +152,11 @@ impl CompilerPool {
         runtime: &tokio::runtime::Handle,
         store: &dyn ObjectStore,
         tx: &TxHandle,
+        repo_root: Option<&std::path::Path>,
+        caller: &sace_model::policy::CallerPolicyScope,
     ) -> Result<serde_json::Value, CompilerPoolError> {
         self.with_worker_blocking(runtime, |adapter| {
-            sace_mcp::tx_preview::preview_tx_report(store, adapter, tx)
+            sace_mcp::tx_preview::preview_tx_with_context(store, adapter, tx, repo_root, caller)
         })
     }
 
@@ -555,6 +557,8 @@ pub enum CommitOutcome {
         path: Phase2Path,
         /// Phase 1 validations run (1 + auto-rebases).
         phase1_runs: u32,
+        /// Non-blocking adapter advisories surfaced by `[[policy.adapter_rule]]` (`enforcement = "warn"`).
+        adapter_advisory_warnings: Vec<sace_model::AdapterAdvisory>,
     },
     /// `HEAD` overlaps this tx beyond what auto-rebase may resolve: `rebase_tx` and retry.
     NeedsRebase {
@@ -599,6 +603,7 @@ enum Landing {
     Landed {
         commit: Commit,
         fast_forward: bool,
+        adapter_advisory_warnings: Vec<sace_model::AdapterAdvisory>,
     },
     /// Re-run Phase 1 against `next` (`HEAD`).
     Stale {
@@ -846,7 +851,7 @@ impl RepoCommitter {
         let adapter = self.guard_adapter.as_ref();
         let phase2_delta = |store: &mut dyn ObjectStore, checked: &CheckedDeltaTx| {
             if let Some((caller, repo_root)) = policy {
-                sace_engine::phase2_cas_delta_with_policy(
+                sace_engine::commit::phase2_cas_delta_with_advisories(
                     store,
                     adapter,
                     tx,
@@ -880,14 +885,25 @@ impl RepoCommitter {
                 )
             } else {
                 phase2_cas_delta(store, adapter, tx, checked, meta, pins)
+                    .map(|outcome| (outcome, Vec::new()))
             }
         };
+        let mut full_advisory_warnings = Vec::new();
         if let (Some((caller, repo_root)), Checked::Full(checked)) = (policy, checked) {
             let head = store.get_ref(&tx.target_ref)?;
             let snapshot_id = store.get_commit(&head)?.snapshot_id;
             let repo_policy =
                 sace_mcp::McpServer::load_repo_policy_at_snapshot(store, &snapshot_id, repo_root)
                     .map_err(CommitError::PolicyUnavailable)?;
+            if !repo_policy.adapter_rules.is_empty()
+                && checked.check_snapshot.snapshot_id != snapshot_id
+            {
+                let head_snapshot = store.get_snapshot(&snapshot_id)?;
+                return Ok(Landing::Stale {
+                    head_commit: head,
+                    next: CheckTarget::Full(Arc::new(head_snapshot)),
+                });
+            }
             CommitEngine::check_commit_policy_with_adapter(
                 store,
                 tx,
@@ -898,6 +914,7 @@ impl RepoCommitter {
                 sace_mcp::runner_impact::is_test,
                 Some(adapter),
             )?;
+            full_advisory_warnings = checked.check_adapter_advisories(&repo_policy, adapter)?;
         }
         Ok(match checked {
             Checked::Full(checked) => match phase2_cas(store, adapter, tx, base, checked, meta)? {
@@ -907,6 +924,7 @@ impl RepoCommitter {
                 } => Landing::Landed {
                     commit,
                     fast_forward,
+                    adapter_advisory_warnings: full_advisory_warnings,
                 },
                 Phase2Outcome::Stale {
                     head_commit,
@@ -916,22 +934,26 @@ impl RepoCommitter {
                     next: CheckTarget::Full(Arc::new(head_snapshot)),
                 },
             },
-            Checked::Delta(checked) => match phase2_delta(store, checked)? {
-                Phase2DeltaOutcome::Landed {
-                    commit,
-                    fast_forward,
-                } => Landing::Landed {
-                    commit,
-                    fast_forward,
-                },
-                Phase2DeltaOutcome::Stale {
-                    head_commit,
-                    head_snapshot_id,
-                } => Landing::Stale {
-                    head_commit,
-                    next: CheckTarget::Delta(head_snapshot_id),
-                },
-            },
+            Checked::Delta(checked) => {
+                let (outcome, adapter_advisory_warnings) = phase2_delta(store, checked)?;
+                match outcome {
+                    Phase2DeltaOutcome::Landed {
+                        commit,
+                        fast_forward,
+                    } => Landing::Landed {
+                        commit,
+                        fast_forward,
+                        adapter_advisory_warnings,
+                    },
+                    Phase2DeltaOutcome::Stale {
+                        head_commit,
+                        head_snapshot_id,
+                    } => Landing::Stale {
+                        head_commit,
+                        next: CheckTarget::Delta(head_snapshot_id),
+                    },
+                }
+            }
         })
     }
 
@@ -1139,6 +1161,7 @@ impl RepoCommitter {
                 Ok(Landing::Landed {
                     commit,
                     fast_forward,
+                    adapter_advisory_warnings,
                 }) => {
                     let path = if rebases > 0 {
                         Phase2Path::Revalidated
@@ -1151,6 +1174,7 @@ impl RepoCommitter {
                         commit,
                         path,
                         phase1_runs,
+                        adapter_advisory_warnings,
                     });
                 }
                 Ok(Landing::Stale { head_commit, next }) => {

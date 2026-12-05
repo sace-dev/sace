@@ -223,8 +223,11 @@ impl<'a> Index<'a> {
         // Same-document ids.
         let siblings = self.members_with(cid, Some(symbol));
         let mut defined: BTreeMap<String, SymbolId> = BTreeMap::new();
+        let mut locals = BTreeSet::new();
         for sv in &siblings {
-            for (id, _) in self.facts_of(sv).ids {
+            let sibling_facts = self.facts_of(sv);
+            locals.extend(sibling_facts.ng_locals);
+            for (id, _) in sibling_facts.ids {
                 defined.entry(id).or_insert_with(|| sv.symbol_id.clone());
             }
         }
@@ -306,13 +309,17 @@ impl<'a> Index<'a> {
         }
         // Angular: `ng-member:<template path>:<name>` / `ng-selector:<tag>`, resolved to the
         // `@Component` classes by the engine's cross-language Angular bridge.
-        for m in &facts.ng_members {
+        for m in facts.ng_members.difference(&locals) {
             refs.insert(unresolved(
                 crate::facts::angular::MEMBER_PREFIX,
                 &format!("{path}:{m}"),
             ));
         }
-        for tag in &facts.ng_selectors {
+        for tag in facts
+            .ng_selectors
+            .iter()
+            .chain(&facts.ng_directives_and_pipes)
+        {
             refs.insert(unresolved(crate::facts::angular::SELECTOR_PREFIX, tag));
         }
         (refs, contract, facts.doc)

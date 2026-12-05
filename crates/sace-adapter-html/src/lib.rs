@@ -35,12 +35,15 @@ use sace_model::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+mod advisories;
+mod angular;
 pub mod blade;
 pub mod check;
 pub mod dialect;
 pub mod discover;
 pub mod facts;
 pub mod lexer;
+pub mod mdn_data;
 pub mod partition;
 pub mod resolve;
 
@@ -349,29 +352,57 @@ impl LanguageAdapter for HtmlAdapter {
         SoundnessMode::DynamicPartial
     }
 
-    /// Symbols whose stored edges point at a symbol this tx deletes are re-analysed (the edge
-    /// becomes an `Unresolved` key instead of dangling).
+    /// Re-link callers of deleted symbols and siblings whose document declarations changed.
     fn compute_derived_writes(
         &self,
         snapshot: &Snapshot,
         writes: &BTreeMap<SymbolId, SymbolVersion>,
     ) -> BTreeMap<SymbolId, SymbolVersion> {
-        let dead: BTreeSet<&SymbolId> = writes
+        let dead: BTreeSet<_> = writes
             .iter()
-            .filter(|(_, sv)| !sv.alive)
-            .map(|(id, _)| id)
+            .filter_map(|(id, sv)| (!sv.alive).then_some(id))
             .collect();
-        if dead.is_empty() {
+        let index = Index::new(snapshot);
+        let changed_documents: BTreeSet<_> = writes
+            .values()
+            .filter(|symbol| symbol.language == LANGUAGE)
+            .filter_map(|next| {
+                let old = snapshot
+                    .symbols
+                    .get(&next.symbol_id)
+                    .filter(|old| old.alive)
+                    .map_or_else(Facts::default, |old| index.facts_of(old));
+                let new = if next.alive {
+                    index.facts_of(next)
+                } else {
+                    Facts::default()
+                };
+                let id_names = |facts: Facts| {
+                    (
+                        facts
+                            .ids
+                            .into_iter()
+                            .map(|(id, _)| id)
+                            .collect::<BTreeSet<_>>(),
+                        facts.ng_locals,
+                    )
+                };
+                (id_names(old) != id_names(new)).then_some(&next.container_id)
+            })
+            .collect();
+        if dead.is_empty() && changed_documents.is_empty() {
             return BTreeMap::new();
         }
-        let affected: Vec<&SymbolVersion> = snapshot
+        let affected: Vec<_> = snapshot
             .live_symbols()
             .map(|(_, sv)| sv)
             .filter(|sv| sv.language == LANGUAGE && !writes.contains_key(&sv.symbol_id))
             .filter(|sv| {
-                sv.refs
-                    .iter()
-                    .any(|e| e.kind != EdgeKind::Unresolved && dead.contains(&e.to))
+                changed_documents.contains(&sv.container_id)
+                    || sv
+                        .refs
+                        .iter()
+                        .any(|e| e.kind != EdgeKind::Unresolved && dead.contains(&e.to))
             })
             .collect();
         if affected.is_empty() {
@@ -381,12 +412,13 @@ impl LanguageAdapter for HtmlAdapter {
         for (sid, sv) in writes {
             overlay.symbols.insert(sid.clone(), sv.clone());
         }
+        let index = Index::new(&overlay);
         let mut out = BTreeMap::new();
         for sv in affected {
-            let analysis = Self::analyze(&overlay, sv);
-            if analysis.refs != sv.refs {
+            let (refs, _, _) = index.analyze(sv);
+            if refs != sv.refs {
                 let mut next = sv.clone();
-                next.refs = analysis.refs;
+                next.refs = refs;
                 next.rehash();
                 out.insert(next.symbol_id.clone(), next);
             }
@@ -438,6 +470,14 @@ impl LanguageAdapter for HtmlAdapter {
             diags.extend(Self::validate_container(overlay_snapshot, cid, to_check));
         }
         if diags.is_empty() { Ok(()) } else { Err(diags) }
+    }
+
+    fn advisories_scoped(
+        &self,
+        overlay_snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+    ) -> Vec<sace_model::AdapterAdvisory> {
+        advisories::scoped(overlay_snapshot, to_check)
     }
 
     fn project_container(
@@ -692,3 +732,6 @@ mod import_tests {
         assert_eq!(run("1"), run("4"));
     }
 }
+
+#[cfg(test)]
+mod web_tests;

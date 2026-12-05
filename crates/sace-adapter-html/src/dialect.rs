@@ -176,31 +176,16 @@ impl Dialect {
 
     /// HTML5 void element (never has content or an end tag). Always `false` for SVG.
     pub fn is_void(self, name: &str) -> bool {
-        !self.is_xml()
-            && matches!(
-                name,
-                "area"
-                    | "base"
-                    | "br"
-                    | "col"
-                    | "embed"
-                    | "hr"
-                    | "img"
-                    | "input"
-                    | "keygen"
-                    | "link"
-                    | "meta"
-                    | "param"
-                    | "source"
-                    | "track"
-                    | "wbr"
-            )
+        !self.is_xml() && crate::mdn_data::VOID_ELEMENTS.binary_search(&name).is_ok()
     }
 
     /// Element whose content is raw text up to its own end tag (no markup inside).
     pub fn is_raw_text(self, name: &str) -> bool {
         matches!(name, "script" | "style")
-            || (!self.is_xml() && matches!(name, "textarea" | "title"))
+            || (!self.is_xml()
+                && crate::mdn_data::RAW_TEXT_ELEMENTS
+                    .binary_search(&name)
+                    .is_ok())
     }
 
     /// HTML5 element whose end tag may be omitted (`<p>`, `<li>`, table rows / cells, ...): it
@@ -298,6 +283,17 @@ impl Dialect {
 }
 
 /// Whether repo-relative `path` is a file this adapter imports (`.html`, `.htm`, `.svg`,
+/// The nearest namespace root or HTML integration point determines child element rules.
+pub(crate) fn in_foreign<'a>(mut ancestors: impl Iterator<Item = &'a str>) -> bool {
+    ancestors
+        .find_map(|name| match name {
+            "svg" | "math" => Some(true),
+            "foreignobject" | "annotation-xml" | "mi" | "mo" | "mn" | "ms" | "mtext" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
 /// `.blade.php`; a plain `.php` file is not markup).
 pub fn is_html_path(path: &str) -> bool {
     Dialect::from_path(path).is_some()

@@ -167,15 +167,36 @@ impl<'a> Index<'a> {
         name.split('.').next().unwrap_or(name).to_string()
     }
 
+    fn composition_container(&self, from: &str, target: &str) -> Option<&'a str> {
+        if target.starts_with('/') {
+            return None;
+        }
+        let dir = from.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let path = normalize_path(&format!("{dir}/{target}"))?;
+        self.paths.get(path.as_str()).copied()
+    }
+
+    fn namespace_target(&self, from: &str, imports: &[&Import], ns: &str) -> Option<&'a str> {
+        let module = imports
+            .iter()
+            .find(|imp| imp.alias.as_deref() == Some(ns))
+            .or_else(|| {
+                imports
+                    .iter()
+                    .find(|imp| imp.alias.is_none() && Self::default_alias(&imp.target) == ns)
+            })?;
+        self.resolve_path(from, &module.target)
+    }
+
     /// Dependency edges of `sv` whose current body has `facts`.
     pub(crate) fn edges(&self, sv: &SymbolVersion, facts: &Facts) -> BTreeSet<DependencyEdge> {
         let cid = sv.container_id.as_str();
         let from = self.path_of(cid);
         let mut out = BTreeSet::new();
-        let mut edge = |to: &SymbolId| {
-            if *to != sv.symbol_id {
+        let mut edge = |to: &str| {
+            if to != sv.symbol_id {
                 out.insert(DependencyEdge {
-                    to: to.clone(),
+                    to: to.to_string(),
                     kind: EdgeKind::References,
                 });
             }
@@ -203,6 +224,18 @@ impl<'a> Index<'a> {
                 edge(first);
             }
         }
+        for (class, target) in &facts.compositions {
+            let scope = target
+                .as_deref()
+                .map_or(Some(cid), |path| self.composition_container(from, path));
+            if let Some(definers) = self.defs.get(&(Cat::Class, class.clone())) {
+                for (container, symbol) in definers {
+                    if Some(*container) == scope {
+                        edge(symbol);
+                    }
+                }
+            }
+        }
         let mut closure: Option<BTreeSet<&str>> = None;
         for (cat, name) in &facts.uses {
             let (ns, bare) = match name.rsplit_once('.') {
@@ -214,28 +247,28 @@ impl<'a> Index<'a> {
                 }
                 _ => (None, name.as_str()),
             };
-            let Some(definers) = self.defs.get(&(*cat, bare.to_string())) else {
-                continue;
-            };
+            let definers = self.defs.get(&(*cat, bare.to_string()));
             let others: Vec<&(&str, &str)> = definers
-                .iter()
+                .into_iter()
+                .flatten()
                 .filter(|(_, s)| *s != sv.symbol_id)
                 .collect();
-            if others.is_empty() {
-                continue;
-            }
             let mut pick: Vec<&str> = Vec::new();
-            if let Some(ns) = ns {
-                let module = file_imports.iter().find(|imp| {
-                    imp.alias.as_deref() == Some(ns) || Self::default_alias(&imp.target) == ns
-                });
-                if let Some(t) = module.and_then(|imp| self.resolve_path(from, &imp.target)) {
-                    let scope = self.closure(&[t]);
-                    pick = others
-                        .iter()
-                        .filter(|(c, _)| scope.contains(c))
-                        .map(|(_, s)| *s)
-                        .collect();
+            if let Some(target) = ns.and_then(|ns| self.namespace_target(from, &file_imports, ns)) {
+                pick.extend(others.iter().filter(|(c, _)| *c == target).map(|(_, s)| *s));
+                if pick.is_empty() {
+                    let scope = self.closure(&[target]);
+                    pick.extend(
+                        others
+                            .iter()
+                            .filter(|(c, _)| scope.contains(c))
+                            .map(|(_, s)| *s),
+                    );
+                }
+                if pick.is_empty()
+                    && let Some(first) = self.first_member(target)
+                {
+                    edge(first);
                 }
             }
             if pick.is_empty() {
@@ -257,7 +290,7 @@ impl<'a> Index<'a> {
                 pick = others.iter().map(|(_, s)| *s).collect();
             }
             for s in pick.into_iter().take(MAX_DEFINERS) {
-                edge(&s.to_string());
+                edge(s);
             }
         }
         out

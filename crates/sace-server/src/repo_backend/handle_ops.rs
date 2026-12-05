@@ -437,6 +437,7 @@ impl RepoHandle {
                 commit,
                 path,
                 phase1_runs,
+                adapter_advisory_warnings,
             }) => {
                 // Close the engine tx (drops it, releases its GC pin) through `McpServer`; its
                 // reply carries this session's piggybacked stale-contract warnings.
@@ -459,6 +460,12 @@ impl RepoHandle {
                         "two_phase".into(),
                         json!({ "path": phase2_path_name(path), "phase1_runs": phase1_runs }),
                     );
+                    if !adapter_advisory_warnings.is_empty() {
+                        obj.insert(
+                            "adapter_advisory_warnings".into(),
+                            json!(adapter_advisory_warnings),
+                        );
+                    }
                 }
                 tool_reply(id, true, warnings, result)
             }
@@ -635,17 +642,24 @@ impl RepoHandle {
             return self.locked_tx_call(session_key, msg, call, tx_id);
         };
         let store: &dyn sace_engine::ObjectStore = self.store().as_ref();
+        let caller = call.policy_scope();
+        let entry = self.entry();
+        let repo_root = entry.repo_root.as_deref();
         let report = match tokio::runtime::Handle::try_current() {
             Ok(runtime) => match self
                 .compiler_pool()
-                .run_preview_blocking(&runtime, store, &tx)
+                .run_preview_blocking(&runtime, store, &tx, repo_root, &caller)
             {
                 Ok(report) => report,
                 Err(e) => return Some(pool_error_reply(call.id.clone(), tx_id, &e)),
             },
-            Err(_) => {
-                sace_mcp::tx_preview::preview_tx_report(store, self.admitted_guard_adapter(), &tx)
-            }
+            Err(_) => sace_mcp::tx_preview::preview_tx_with_context(
+                store,
+                self.admitted_guard_adapter(),
+                &tx,
+                repo_root,
+                &caller,
+            ),
         };
         Some(tool_reply(call.id.clone(), true, no_warnings(), report))
     }

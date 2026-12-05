@@ -514,6 +514,24 @@ pub struct Diagnostic {
     pub suggestion: Option<String>,
 }
 
+/// Non-fatal spec/lint advisory emitted by a language adapter and governed by
+/// `[[policy.adapter_rule]]` (#337). Hard syntax, type, and structural errors stay in
+/// `LanguageAdapter::validate_scoped` (`Result<(), Vec<Diagnostic>>`) so `enforcement = "off"`
+/// can never silence a hard error by construction (`proofs/SACE/PolicyGate.lean`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AdapterAdvisory {
+    /// Stable rule identifier (e.g. `"css/unknown-property"`, `"html/dangling-id-ref"`).
+    pub code: String,
+    pub symbol_id: SymbolId,
+    /// Repo-relative container path used for `[[policy.adapter_rule]]` glob matching.
+    pub container_path: String,
+    /// 1-based line number within the symbol body.
+    pub line: u32,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+}
+
 /// One-way projected file + symbol source map (§6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SymbolMapEntry {

@@ -38,6 +38,8 @@ pub struct Facts {
     pub ng_members: BTreeSet<String>,
     /// Angular child-component tags the body renders (`<app-asset-card>`), HTML dialect only.
     pub ng_selectors: BTreeSet<String>,
+    pub(crate) ng_directives_and_pipes: BTreeSet<String>,
+    pub(crate) ng_locals: BTreeSet<String>,
 }
 
 impl Facts {
@@ -153,7 +155,9 @@ impl Facts {
             .find(|s| !s.is_empty())
             .unwrap_or_default();
         f.doc = doc.chars().take(Self::DOC_CAP).collect();
-        if let Some(ng) = ng {
+        if let Some(mut ng) = ng {
+            f.ng_directives_and_pipes = std::mem::take(&mut ng.directives_and_pipes);
+            f.ng_locals.clone_from(&ng.locals);
             (f.ng_members, f.ng_selectors) = ng.finish();
         }
         f
@@ -222,6 +226,9 @@ impl Facts {
             if dialect.has_blade() {
                 self.helpers(value);
             }
+            for id in crate::mdn_data::id_targets(name, a) {
+                self.id_refs.push((id.to_string(), a.start, false));
+            }
             match attr.as_str() {
                 "href" | "xlink:href" | "src" | "action" | "poster" | "data" | "formaction" => {
                     if let Some(id) = value.trim().strip_prefix('#') {
@@ -236,20 +243,6 @@ impl Facts {
                         if let Some(u) = candidate.split_whitespace().next() {
                             self.url(u);
                         }
-                    }
-                }
-                "for"
-                | "form"
-                | "list"
-                | "popovertarget"
-                | "commandfor"
-                | "aria-activedescendant" => {
-                    self.id_ref(value.trim(), a.start, false);
-                }
-                "headers" | "aria-labelledby" | "aria-describedby" | "aria-controls"
-                | "aria-owns" | "aria-details" | "aria-errormessage" | "aria-flowto" => {
-                    for id in value.split_whitespace() {
-                        self.id_ref(id, a.start, false);
                     }
                 }
                 "usemap" => {
@@ -493,7 +486,8 @@ pub mod angular {
     pub struct Uses {
         members: BTreeSet<String>,
         selectors: BTreeSet<String>,
-        locals: BTreeSet<String>,
+        pub(super) directives_and_pipes: BTreeSet<String>,
+        pub(super) locals: BTreeSet<String>,
     }
 
     /// Whether `tag` (already lowercased by the HTML dialect) names a custom element that can
@@ -526,63 +520,38 @@ pub mod angular {
 
     /// Split `s` at top-level `sep` bytes (quotes and `()[]{}` nesting respected).
     fn split_top(s: &str, sep: u8) -> Vec<&str> {
-        let b = s.as_bytes();
-        let (mut out, mut depth, mut quote, mut start) = (Vec::new(), 0usize, None, 0);
-        let mut i = 0;
-        while i < b.len() {
-            let c = b[i];
-            if let Some(q) = quote {
-                if c == b'\\' {
-                    i += 1;
-                } else if c == q {
-                    quote = None;
-                }
-            } else {
-                match c {
-                    b'\'' | b'"' | b'`' => quote = Some(c),
-                    b'(' | b'[' | b'{' => depth += 1,
-                    b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-                    _ if c == sep && depth == 0 => {
-                        out.push(&s[start..i]);
-                        start = i + 1;
-                    }
-                    _ => {}
-                }
-            }
-            i += 1;
+        let sep = char::from(sep).to_string();
+        let mut out = Vec::new();
+        let mut rest = s;
+        while let Some(end) = crate::angular::delimiter(rest, 0, &sep) {
+            out.push(&rest[..end]);
+            rest = &rest[end + 1..];
         }
-        out.push(&s[start..]);
+        out.push(rest);
         out
     }
 
-    /// Length of `s` up to the `)` closing an already-open `(` (quotes and nesting respected).
-    fn close_paren(s: &str) -> Option<usize> {
-        let b = s.as_bytes();
-        let (mut depth, mut quote, mut i) = (1usize, None, 0);
-        while i < b.len() {
-            let c = b[i];
-            if let Some(q) = quote {
-                if c == b'\\' {
-                    i += 1;
-                } else if c == q {
-                    quote = None;
-                }
-            } else {
-                match c {
-                    b'\'' | b'"' | b'`' => quote = Some(c),
-                    b'(' => depth += 1,
-                    b')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some(i);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            i += 1;
-        }
-        None
+    fn arrow_locals(expr: &str, at: usize) -> Option<(std::ops::Range<usize>, BTreeSet<&str>)> {
+        let lhs = expr[..at].trim_end();
+        let (start, params) = if let Some(inner) = lhs.strip_suffix(')') {
+            let open = inner.rfind('(')?;
+            (open, &inner[open + 1..])
+        } else {
+            let start = lhs
+                .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'))
+                .len();
+            (start, &lhs[start..])
+        };
+        let names = params
+            .split(',')
+            .filter_map(|p| leading_ident(p.trim().trim_start_matches("...")).map(|(name, _)| name))
+            .collect();
+        let end = [",", ")", "]", "}", ";"]
+            .iter()
+            .filter_map(|stop| crate::angular::delimiter(expr, at + 2, stop))
+            .min()
+            .unwrap_or(expr.len());
+        Some((start..end, names))
     }
 
     /// Root identifiers of an Angular expression: names not reached through `.` / `?.` / `!.`,
@@ -591,10 +560,20 @@ pub mod angular {
     /// name is kept too, including members reached through a path (`ctrl.onSave($event)`
     /// yields `ctrl` and `onSave`), which is how event-binding handlers are written.
     pub fn expression_names(expr: &str, calls: bool) -> BTreeSet<String> {
+        scan_expression(expr, calls, &mut BTreeSet::new(), 0)
+    }
+
+    fn scan_expression(
+        expr: &str,
+        calls: bool,
+        pipes: &mut BTreeSet<String>,
+        depth: usize,
+    ) -> BTreeSet<String> {
         let b = expr.as_bytes();
+        let mut locals = Vec::new();
         let mut out = BTreeSet::new();
         let (mut i, mut prev, mut braces) = (0usize, 0u8, 0usize);
-        let (mut after_pipe, mut this_dot) = (false, false);
+        let (mut after_pipe, mut this_dot, mut literal_receiver) = (false, false, false);
         while i < b.len() {
             let c = b[i];
             if c.is_ascii_whitespace() {
@@ -602,19 +581,56 @@ pub mod angular {
                 continue;
             }
             if matches!(c, b'\'' | b'"' | b'`') {
-                i += 1;
-                while i < b.len() && b[i] != c {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
+                let end = crate::angular::quote_end(expr, i);
+                if c == b'`' && depth < 64 {
+                    let mut at = i + 1;
+                    while at < end {
+                        if b[at] == b'\\' {
+                            at += 2;
+                        } else if b[at..].starts_with(b"${") {
+                            let Some(close) = crate::angular::delimiter(expr, at + 2, "}") else {
+                                break;
+                            };
+                            for name in
+                                scan_expression(&expr[at + 2..close], calls, pipes, depth + 1)
+                            {
+                                out.insert((name, at));
+                            }
+                            at = close + 1;
+                        } else {
+                            at += 1;
+                        }
+                    }
                 }
-                i += 1;
+                i = end;
                 prev = c;
+                literal_receiver = true;
                 continue;
+            }
+            if c == b'/'
+                && crate::angular::can_start_regex(prev)
+                && let Some(end) = crate::angular::regex_end(expr, i)
+            {
+                i = end;
+                prev = b'a';
+                literal_receiver = true;
+                continue;
+            }
+            if b[i..].starts_with(b"...") {
+                i += 3;
+                prev = 0;
+                literal_receiver = false;
+                continue;
+            }
+            if b[i..].starts_with(b"=>") {
+                locals.extend(arrow_locals(expr, i));
             }
             if c.is_ascii_digit() {
                 while i < b.len() && (is_ident(b[i]) || b[i] == b'.') {
                     i += 1;
                 }
                 prev = b'0';
+                literal_receiver = true;
                 continue;
             }
             if is_ident_start(c) {
@@ -627,6 +643,7 @@ pub mod angular {
                 let accessed = prev == b'.';
                 let key = braces > 0 && next == Some(b':') && matches!(prev, b'{' | b',');
                 if after_pipe {
+                    pipes.insert(name.to_string());
                     after_pipe = false;
                 } else if !key && (!accessed || this_dot) {
                     if name == "this" && next == Some(b'.') {
@@ -635,13 +652,20 @@ pub mod angular {
                         continue;
                     }
                     if !KEYWORDS.contains(&name) && !name.starts_with('$') {
-                        out.insert(name.to_string());
+                        out.insert((name.to_string(), start));
                     }
-                } else if calls && accessed && next == Some(b'(') {
-                    out.insert(name.to_string());
+                } else if calls && accessed && !literal_receiver && next == Some(b'(') {
+                    out.insert((name.to_string(), start));
                 }
                 this_dot = false;
-                prev = b'a';
+                if !accessed {
+                    literal_receiver = false;
+                }
+                prev = if !accessed && matches!(name, "typeof" | "void" | "in" | "instanceof") {
+                    0
+                } else {
+                    b'a'
+                };
                 continue;
             }
             match c {
@@ -653,10 +677,20 @@ pub mod angular {
                 b'}' => braces = braces.saturating_sub(1),
                 _ => {}
             }
+            if c != b'.' && !(c == b'?' && b.get(i + 1) == Some(&b'.')) {
+                literal_receiver = false;
+            }
             prev = c;
             i += 1;
         }
-        out
+        out.into_iter()
+            .filter(|(name, at)| {
+                !locals
+                    .iter()
+                    .any(|(range, params)| range.contains(at) && params.contains(name.as_str()))
+            })
+            .map(|(name, _)| name)
+            .collect()
     }
 
     impl Uses {
@@ -667,8 +701,14 @@ pub mod angular {
         }
 
         fn expression(&mut self, expr: &str, calls: bool) {
-            for n in expression_names(expr, calls) {
-                self.member(&n);
+            let mut pipes = BTreeSet::new();
+            for name in scan_expression(expr, calls, &mut pipes, 0) {
+                self.member(&name);
+            }
+            for pipe in pipes {
+                if self.directives_and_pipes.len() < CAP {
+                    self.directives_and_pipes.insert(format!("|{pipe}"));
+                }
             }
         }
 
@@ -697,7 +737,7 @@ pub mod angular {
             let mut rest = text;
             while let Some(open) = rest.find("{{") {
                 let after = &rest[open + 2..];
-                let Some(close) = after.find("}}") else {
+                let Some(close) = crate::angular::delimiter(after, 0, "}}") else {
                     break;
                 };
                 self.expression(&after[..close], false);
@@ -748,6 +788,14 @@ pub mod angular {
             for a in attrs {
                 let name = a.name.as_str();
                 let value = a.value.as_deref().unwrap_or("");
+                let selector = name.trim_matches(['[', ']', '(', ')', '*']);
+                if self.directives_and_pipes.len() < CAP
+                    && !selector.is_empty()
+                    && selector.bytes().all(|byte| is_ident(byte) || byte == b'-')
+                {
+                    self.directives_and_pipes
+                        .insert(format!("[{}]", selector.to_ascii_lowercase()));
+                }
                 if let Some(r) = name.strip_prefix('#').or_else(|| name.strip_prefix("ref-")) {
                     self.local(r);
                 } else if let Some(l) = name.strip_prefix("let-") {
@@ -794,7 +842,7 @@ pub mod angular {
                     };
                     self.local(name);
                     if let Some(expr) = after.trim_start().strip_prefix('=') {
-                        let end = expr.find(';').unwrap_or(expr.len());
+                        let end = crate::angular::delimiter(expr, 0, ";").unwrap_or(expr.len());
                         self.expression(&expr[..end], false);
                     }
                     continue;
@@ -807,7 +855,7 @@ pub mod angular {
                     continue;
                 }
                 let params_at = rest_at + (rest.len() - tail.len()) + 1;
-                let Some(len) = close_paren(&text[params_at..]) else {
+                let Some(len) = crate::angular::delimiter(&text[params_at..], 0, ")") else {
                     continue;
                 };
                 let params = &text[params_at..params_at + len];

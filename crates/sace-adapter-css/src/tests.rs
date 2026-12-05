@@ -995,3 +995,220 @@ fn import_is_identical_across_worker_counts() {
     };
     assert_eq!(run("1"), run("4"));
 }
+
+#[test]
+fn css_modules_composition_is_scoped_to_its_source_file() {
+    let source = ":global(.reset) { margin: 0; }\n:local { .local { color: red; } }\n:local(.state):hover { color: blue; }\n.button { composes: local; composes: foo bar from './base.module.css'; }\n";
+    let snap = import(&[
+        ("button.module.css", source),
+        ("base.module.css", ".first {} .foo {} .bar {}"),
+        ("other.module.css", ".foo {} .local {}"),
+    ]);
+    assert_eq!(projected(&snap, "button.module.css"), source);
+    assert_eq!(
+        CssAdapter.validate_scoped(&snap, &snap.symbols.keys().cloned().collect()),
+        Ok(())
+    );
+    let button = sym(&snap, "button.module.css", ".button");
+    assert_eq!(
+        button
+            .refs
+            .iter()
+            .map(|edge| (edge.kind.clone(), edge.to.as_str()))
+            .collect::<BTreeSet<_>>(),
+        [
+            sym(&snap, "button.module.css", ":local"),
+            sym(&snap, "base.module.css", ".foo"),
+            sym(&snap, "base.module.css", ".bar")
+        ]
+        .into_iter()
+        .map(|target| (EdgeKind::References, target.symbol_id.as_str()))
+        .collect()
+    );
+}
+
+#[test]
+fn modern_css_and_tailwind_round_trip_without_diagnostics() {
+    let source = r#"@theme { --color-primary: red; }
+@utility content-auto { content-visibility: auto; }
+@variant dark { .panel { color: white; } }
+@custom-variant dark (&:where(.dark, .dark *));
+@custom-variant wide { @media (width > 80rem) { @slot; } }
+@source "./src";
+@reference "./base.css";
+@plugin "@tailwindcss/typography";
+@config "./tailwind.config.js";
+.parent {
+  @apply p-2;
+  & .child { margin-inline-start: 1rem; field-sizing: content; }
+  &:hover { text-wrap: balance; }
+  .child {
+    position-anchor: --target;
+    animation-timeline: scroll();
+    view-transition-name: child;
+    scrollbar-width: thin;
+    interpolate-size: allow-keywords;
+    overlay: auto;
+  }
+  @media (width > 40rem) { padding: 2rem; }
+  @supports (display: grid) { display: grid; }
+  @container (width > 10rem) { color: red; }
+  @scope (.title) { & { color: green; } }
+  @starting-style { opacity: 0; }
+}
+[popover]:popover-open { opacity: 1; }
+svg { fill: red; stroke: blue; stop-color: red; vector-effect: non-scaling-stroke; }
+"#;
+    assert_stylesheet_clean("modern.css", source);
+}
+
+fn assert_stylesheet_clean(path: &str, source: &str) {
+    let snap = import(&[(path, source)]);
+    let ids = snap.symbols.keys().cloned().collect();
+    assert_eq!(projected(&snap, path), source);
+    assert_eq!(CssAdapter.validate_scoped(&snap, &ids), Ok(()));
+    assert_eq!(CssAdapter.advisories_scoped(&snap, &ids), []);
+}
+
+#[test]
+fn sass_namespaces_link_to_the_exported_members_in_both_dialects() {
+    let partial = "$first: 1;\n$ink: black;\n@mixin button-variant($ink) { color: $ink; }\n@function rem($n) { @return $n * 1rem; }\n@function min($n) { @return $n; }\n";
+    for (path, source) in [
+        (
+            "app.scss",
+            "@use 'tokens' as local_tokens;\n.button { $ink: red; color: local_tokens.$ink; @include local_tokens.button-variant(blue); width: local_tokens.rem(2); height: local_tokens.min(1px); }\n",
+        ),
+        (
+            "app.sass",
+            "@use 'tokens'\n.button\n  $ink: red\n  color: tokens.$ink\n  @include tokens.button-variant(blue)\n  width: tokens.rem(2)\n  height: tokens.min(1px)\n",
+        ),
+    ] {
+        let snap = import(&[
+            (path, source),
+            ("_tokens.scss", partial),
+            ("other.scss", partial),
+        ]);
+        assert_eq!(projected(&snap, path), source);
+        let ids = snap.symbols.keys().cloned().collect();
+        assert_eq!(CssAdapter.validate_scoped(&snap, &ids), Ok(()));
+        assert_eq!(CssAdapter.advisories_scoped(&snap, &ids), []);
+        let button = sym(&snap, path, ".button");
+        let targets = [
+            "$ink",
+            "@mixin button-variant",
+            "@function rem",
+            "@function min",
+        ];
+        let expected = targets.map(|name| sym(&snap, "_tokens.scss", name).symbol_id.as_str());
+        assert_eq!(
+            button
+                .refs
+                .iter()
+                .map(|edge| edge.to.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(expected)
+        );
+    }
+    let snap = import(&[
+        (
+            "app.scss",
+            "@use 'tokens' as t; .button { color: t.$missing; }",
+        ),
+        ("_tokens.scss", partial),
+    ]);
+    assert_eq!(
+        refs_to(&snap, sym(&snap, "app.scss", ".button")),
+        BTreeSet::from(["$first"])
+    );
+}
+
+#[test]
+fn mdn_advisories_are_scoped_nonfatal_and_located() {
+    let snap = import(&[(
+        "mixed.css",
+        "/* header */\n.ok { image-orientation: from-image; word-wrap: break-word; }\n         .warn {\n backgroud-color: red;\n clip: auto;\n @unknown-demo;\n }\n         .outside { another-typo: 0; }",
+    )]);
+    let warning = sym(&snap, "mixed.css", ".warn");
+    let ids = BTreeSet::from([warning.symbol_id.clone()]);
+    assert_eq!(CssAdapter.validate_scoped(&snap, &ids), Ok(()));
+    let findings = CssAdapter.advisories_scoped(&snap, &ids);
+    assert_eq!(findings.len(), 3, "{findings:?}");
+    assert_eq!(
+        findings
+            .iter()
+            .map(|item| (item.code.as_str(), item.suggestion.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            ("css/unknown-property", Some("background-color")),
+            ("css/deprecated-property", None),
+            ("css/unknown-at-rule", None)
+        ]
+    );
+    for (finding, needle) in findings
+        .iter()
+        .zip(["backgroud-color", "clip", "@unknown-demo"])
+    {
+        assert_eq!(finding.symbol_id, warning.symbol_id);
+        assert_eq!(finding.container_path, "mixed.css");
+        assert_eq!(
+            finding.line,
+            scan::line_of(&warning.body, warning.body.find(needle).unwrap())
+        );
+    }
+    assert_eq!(
+        CssAdapter.advisories_scoped(
+            &snap,
+            &BTreeSet::from([sym(&snap, "mixed.css", ".ok").symbol_id.clone()])
+        ),
+        []
+    );
+}
+
+#[test]
+fn mdn_advisories_accept_descriptors_and_dialect_extensions() {
+    assert_stylesheet_clean(
+        "dialect.module.css",
+        r#"
+@FONT-FACE { font-family: test; src: url("test.woff2"); font-display: swap;
+  unicode-range: U+000-5FF; font-stretch: 20% 80%; }
+@property --angle { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+@counter-style test { system: cyclic; symbols: x; suffix: "."; prefix: "("; fallback: decimal;
+  pad: 1 "0"; range: 0 1; speak-as: auto; additive-symbols: 1 x; negative: "-"; }
+@page { size: A4; marks: crop; @top-center { content: "Title"; } }
+@position-try --right { left: anchor(right); }
+@view-transition { navigation: auto; }
+@font-feature-values test { @styleset { custom-name: 1; } }
+@-webkit-keyframes spin { to { transform: rotate(1turn); } }
+@-moz-document url-prefix() { :global(.reset) { color: red; } }
+:local(.parent) { composes: foo from global; --custom-prop: 0; -webkit-mask-image: none; }
+"#,
+    );
+    assert_stylesheet_clean(
+        "dialect.scss",
+        "$name: color;\n.x { #{$name}: red; font: { size: 1rem; } }\n@#{$name} { .x { color: red; } }\n",
+    );
+    assert_stylesheet_clean(
+        "dialect.less",
+        "@name: color;\n.x { @{name}: red; border-@{name}: red; }\n@{name} { color: red; }\n",
+    );
+    assert_stylesheet_clean(
+        "dialect.sass",
+        "$name: color\n.x\n  #{$name}: red\n  &:hover\n    background-color: blue\n",
+    );
+}
+
+#[test]
+fn malformed_dialects_round_trip_and_keep_errors_in_validation() {
+    for (path, source) in [
+        ("bad.css", ".x { backgroud-color: red; color: 'oops"),
+        ("bad.scss", ".x { border-#{foo: 1;"),
+        ("bad.sass", ".x\n  color:\n  /* unclosed"),
+        ("bad.less", ".x { @{name}: ;"),
+    ] {
+        let snap = import(&[(path, source)]);
+        let ids = snap.symbols.keys().cloned().collect();
+        assert_eq!(projected(&snap, path), source);
+        assert!(CssAdapter.validate_scoped(&snap, &ids).is_err(), "{path}");
+        assert_eq!(CssAdapter.advisories_scoped(&snap, &ids), [], "{path}");
+    }
+}

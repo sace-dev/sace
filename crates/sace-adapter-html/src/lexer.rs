@@ -225,7 +225,7 @@ impl Lexed {
             } else if bytes[i] == b'<' {
                 self.markup_at(text, i)
             } else if self.dialect == Dialect::Html && matches!(bytes[i], b'{' | b'@') {
-                Self::angular_text_at(text, i).map(|end| (end, Vec::new()))
+                crate::angular::text_end(text, i).map(|end| (end, Vec::new()))
             } else {
                 None
             };
@@ -264,55 +264,6 @@ impl Lexed {
                 "`@verbatim` is never closed with `@endverbatim`".to_string(),
             );
         }
-    }
-
-    /// End of an Angular template construct at `i` whose bytes are expression text, never
-    /// markup: a closed `{{ ... }}` interpolation, the `(...)` parameters of a built-in block
-    /// (`@if (a < b) {`, `@else if (...)`, `@for (...)`, `@switch`, `@case`, `@defer`, ...) or a
-    /// `@let name = expr;` declaration. Angular's own lexer reads these as text, so a `<` inside
-    /// them must not open a tag. `None` when `i` starts no such (closed) construct, or when the
-    /// would-be expression crosses markup no expression can hold (`</`, `<!`, a nested `{{`):
-    /// then it is plain text (e.g. a highlighted code sample `<span>{{</span>`) and the HTML
-    /// rules apply unchanged.
-    fn angular_text_at(text: &str, i: usize) -> Option<usize> {
-        let bytes = text.as_bytes();
-        let expression = |from: usize, end: usize| {
-            text.get(from..end)
-                .filter(|e| !e.contains("</") && !e.contains("<!") && !e.contains("{{"))
-                .map(|_| end)
-        };
-        if Self::starts(bytes, i, b"{{") {
-            let close = Self::find(text, i + 2, "}}")?;
-            return expression(i + 2, close).map(|k| k + 2);
-        }
-        if bytes.get(i) != Some(&b'@') || (i > 0 && Self::is_word(bytes[i - 1])) {
-            return None;
-        }
-        let n = Self::ident_len(bytes, i + 1);
-        let name = text.get(i + 1..i + 1 + n)?;
-        let skip_ws = |mut k: usize| {
-            while bytes.get(k).is_some_and(u8::is_ascii_whitespace) {
-                k += 1;
-            }
-            k
-        };
-        let mut k = skip_ws(i + 1 + n);
-        match name {
-            "let" => return expression(k, Self::find(text, k, ";")?).map(|e| e + 1),
-            "else"
-                if Self::starts(bytes, k, b"if")
-                    && !bytes.get(k + 2).is_some_and(|c| Self::is_word(*c)) =>
-            {
-                k = skip_ws(k + 2);
-            }
-            "if" | "for" | "switch" | "case" | "defer" | "placeholder" | "loading" | "error"
-            | "else" => {}
-            _ => return None,
-        }
-        if bytes.get(k) != Some(&b'(') {
-            return None;
-        }
-        expression(k, Self::paren_end(bytes, k)?).map(|e| e + 1)
     }
 
     /// Walk from `from` to the next `pat` (ASCII case-insensitive when `ci`), collecting the
@@ -664,7 +615,15 @@ impl Lexed {
                     nested.append(&mut inner);
                 } else {
                     let vs = k;
-                    while k < len && !bytes[k].is_ascii_whitespace() && bytes[k] != b'>' {
+                    while k < len && !bytes[k].is_ascii_whitespace() {
+                        if bytes[k] == b'>'
+                            && !(self.dialect == Dialect::Html
+                                && a_name.starts_with(['[', '('])
+                                && k > vs
+                                && bytes[k - 1] == b'=')
+                        {
+                            break;
+                        }
                         if self.dialect.has_blade()
                             && matches!(bytes[k], b'{' | b'@')
                             && let Some((next, toks)) = self.blade_at(text, k, true)
@@ -699,6 +658,14 @@ impl Lexed {
         toks.append(&mut nested);
         if !raw_text {
             return (end, toks);
+        }
+        if name == "plaintext" {
+            toks.push(Token {
+                kind: Kind::RawText,
+                start: end,
+                end: len,
+            });
+            return (len, toks);
         }
         let pat = format!("</{name}");
         let mut inner = Vec::new();

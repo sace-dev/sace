@@ -81,6 +81,7 @@ pub(crate) struct Facts {
     pub(crate) defines: BTreeSet<(Cat, String)>,
     pub(crate) uses: BTreeSet<(Cat, String)>,
     pub(crate) imports: BTreeSet<Import>,
+    pub(crate) compositions: BTreeSet<(String, Option<String>)>,
 }
 
 impl Facts {
@@ -100,6 +101,7 @@ impl Facts {
             defines: BTreeSet::new(),
             uses: BTreeSet::new(),
             imports: BTreeSet::new(),
+            compositions: BTreeSet::new(),
             locals: BTreeSet::new(),
             signatures: BTreeMap::new(),
         };
@@ -135,6 +137,7 @@ impl Facts {
             defines: w.defines,
             uses: w.uses,
             imports: w.imports,
+            compositions: w.compositions,
         }
     }
 
@@ -227,7 +230,7 @@ fn sass_name(s: &str) -> String {
 }
 
 /// Lowercased at-keyword of a prelude starting with `@` (`media`, `-webkit-keyframes`).
-fn at_name(p: &str) -> String {
+pub(crate) fn at_name(p: &str) -> String {
     ident(p.get(1..).unwrap_or_default()).to_ascii_lowercase()
 }
 
@@ -530,6 +533,7 @@ struct Walker {
     defines: BTreeSet<(Cat, String)>,
     uses: BTreeSet<(Cat, String)>,
     imports: BTreeSet<Import>,
+    compositions: BTreeSet<(String, Option<String>)>,
     /// Block-local variables (`$x:` in a block, mixin / function / loop parameters).
     locals: BTreeSet<String>,
     signatures: BTreeMap<(Cat, String), String>,
@@ -751,7 +755,11 @@ impl Walker {
             .unwrap_or_default()
             .trim();
         if !name.is_empty() {
-            self.uses.insert((Cat::Mixin, sass_name(name)));
+            let name = name.split_once('.').map_or_else(
+                || sass_name(name),
+                |(namespace, member)| format!("{namespace}.{}", sass_name(member)),
+            );
+            self.uses.insert((Cat::Mixin, name));
         }
         if let Some(open) = call.find('(') {
             self.value_uses(call.get(open..).unwrap_or_default());
@@ -839,7 +847,9 @@ impl Walker {
             }
             return;
         }
-        if let Some(arg) = p.split_once(":extend(").map(|(_, a)| a) {
+        if self.d == Dialect::Less
+            && let Some((_, arg)) = p.split_once(":extend(")
+        {
             let mut names = BTreeSet::new();
             selector_names(arg.trim_end_matches(')'), &mut names);
             self.uses.extend(names);
@@ -854,6 +864,9 @@ impl Walker {
                 .insert((Cat::CustomProperty, ident(prop).to_string()));
         }
         let lower = prop.to_ascii_lowercase();
+        if lower == "composes" {
+            return self.compose(value);
+        }
         if unprefixed(&lower) == "animation" || unprefixed(&lower) == "animation-name" {
             for token in value.split([' ', ',', '\t']) {
                 let t = token.trim();
@@ -879,6 +892,33 @@ impl Walker {
         }
         self.interpolation_uses(prop);
         self.value_uses(value);
+    }
+
+    fn compose(&mut self, value: &str) {
+        let mut rest = value.trim();
+        let mut names = Vec::new();
+        let mut target = None;
+        while !rest.is_empty() {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let word = &rest[..end];
+            rest = rest[end..].trim_start();
+            if word == "from" && rest == "global" {
+                return;
+            }
+            if word == "from" && rest.starts_with(['"', '\'']) {
+                let Some(source) = strings(rest).into_iter().next() else {
+                    return;
+                };
+                target = Some(source);
+                break;
+            }
+            if ident(word) != word {
+                return;
+            }
+            names.push(format!(".{word}"));
+        }
+        self.compositions
+            .extend(names.into_iter().map(|name| (name, target.clone())));
     }
 
     fn import(&mut self, target: &str, alias: Option<String>) {
@@ -912,10 +952,16 @@ impl Walker {
     }
 
     fn use_var(&mut self, name: &str) {
-        let name = self.var_name(name);
-        let bare = name.rsplit('.').next().unwrap_or(&name).to_string();
-        if !self.locals.contains(&bare) {
-            self.uses.insert((Cat::Variable, name));
+        if let Some((namespace, member)) = name.split_once('.') {
+            self.uses.insert((
+                Cat::Variable,
+                format!("{namespace}.{}", self.var_name(member)),
+            ));
+        } else {
+            let name = self.var_name(name);
+            if !self.locals.contains(&name) {
+                self.uses.insert((Cat::Variable, name));
+            }
         }
     }
 
@@ -979,14 +1025,16 @@ impl Walker {
                 let after = rest.get(name.len()..).unwrap_or_default();
                 let lower = name.to_ascii_lowercase();
                 if after.starts_with('(') {
-                    if lower == "var" {
+                    let ns = namespace_before(v, i);
+                    if lower == "var" && ns.is_empty() {
                         let arg = after.get(1..).unwrap_or_default().trim_start();
                         if arg.starts_with("--") {
                             self.uses
                                 .insert((Cat::CustomProperty, ident(arg).to_string()));
                         }
-                    } else if self.d.is_sassy() && !BUILTIN_FUNCTIONS.contains(&lower.as_str()) {
-                        let ns = namespace_before(v, i);
+                    } else if self.d.is_sassy()
+                        && (!ns.is_empty() || !BUILTIN_FUNCTIONS.contains(&lower.as_str()))
+                    {
                         self.uses
                             .insert((Cat::Function, format!("{ns}{}", sass_name(name))));
                     }

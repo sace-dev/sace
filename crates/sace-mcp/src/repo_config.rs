@@ -1331,6 +1331,13 @@ mod policy_parser {
             check_required_policy_strings(&key, "patterns", &rule.patterns, false, issues);
             check_policy_strings(&format!("{key}.exclude"), &rule.exclude, true, issues);
         }
+        for (index, rule) in policy.adapter_rules.iter().enumerate() {
+            let key = format!("policy.adapter_rules[{index}]");
+            check_policy_id(&key, &rule.id, &mut ids, issues);
+            check_required_policy_strings(&key, "paths", &rule.paths, true, issues);
+            check_required_policy_strings(&key, "rules", &rule.rules, false, issues);
+            check_policy_strings(&format!("{key}.exclude"), &rule.exclude, true, issues);
+        }
         if policy.max_container_lines == Some(0) {
             issues.push(ConfigIssue::new(
                 "policy.max_container_lines",

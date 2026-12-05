@@ -175,8 +175,15 @@ impl Partition {
                 match &token.kind {
                     Kind::StartTag {
                         name, self_closing, ..
-                    } if !*self_closing && !dialect.is_void(name) => {
-                        while stack.len() > o.elem_depth
+                    } if !*self_closing && name != "plaintext" => {
+                        let foreign =
+                            crate::dialect::in_foreign(stack.iter().rev().map(String::as_str));
+                        if !foreign && dialect.is_void(name) {
+                            open = Some(o);
+                            continue;
+                        }
+                        while !foreign
+                            && stack.len() > o.elem_depth
                             && stack
                                 .last()
                                 .is_some_and(|top| dialect.closes_on_start(top, name))

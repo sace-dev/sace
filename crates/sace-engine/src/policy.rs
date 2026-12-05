@@ -3,7 +3,70 @@
 pub(crate) use evaluation::{check_path, check_tx, is_active};
 pub use evaluation::{normalize_policy_path, policy_glob_matches};
 
-use sace_model::{CallerPolicyScope, PolicyViolation, RepoPolicy, Snapshot};
+use sace_model::policy::AdapterRuleEnforcement;
+use sace_model::{
+    AdapterAdvisory, CallerPolicyScope, PolicyViolation, RepoPolicy, Snapshot, SymbolId,
+};
+use std::collections::BTreeSet;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AdapterAdvisoryOutcome {
+    pub violations: Vec<PolicyViolation>,
+    pub warnings: Vec<AdapterAdvisory>,
+}
+
+/// Apply the strictest rule matching each advisory's path and code.
+#[must_use]
+pub fn evaluate_adapter_advisories(
+    policy: &RepoPolicy,
+    advisories: &[AdapterAdvisory],
+) -> AdapterAdvisoryOutcome {
+    let mut outcome = AdapterAdvisoryOutcome::default();
+    for advisory in advisories.iter().collect::<BTreeSet<_>>() {
+        let Some(rule) = policy
+            .adapter_rules
+            .iter()
+            .filter(|rule| evaluation::adapter_rule_matches(rule, advisory))
+            .max_by_key(|rule| (rule.enforcement, std::cmp::Reverse(&rule.id)))
+        else {
+            continue;
+        };
+        match rule.enforcement {
+            AdapterRuleEnforcement::Off => {}
+            AdapterRuleEnforcement::Warn => outcome.warnings.push(advisory.clone()),
+            AdapterRuleEnforcement::Error => outcome.violations.push(PolicyViolation {
+                rule_id: rule.id.clone(),
+                code: advisory.code.clone(),
+                path: advisory.container_path.clone(),
+                symbol_id: Some(advisory.symbol_id.clone()),
+                reason: format!("line {}: {}", advisory.line, advisory.message),
+                fix_hint: advisory.suggestion.clone().unwrap_or_default(),
+            }),
+        }
+    }
+    outcome
+}
+
+/// Collect policy-governed advisories after hard validation has succeeded.
+///
+/// # Errors
+/// Returns the first blocking advisory as a policy denial.
+pub fn check_adapter_advisories(
+    policy: &RepoPolicy,
+    adapter: &dyn crate::LanguageAdapter,
+    overlay: &Snapshot,
+    to_check: &BTreeSet<SymbolId>,
+) -> Result<Vec<AdapterAdvisory>, Box<PolicyViolation>> {
+    if policy.adapter_rules.is_empty() {
+        return Ok(Vec::new());
+    }
+    let outcome =
+        evaluate_adapter_advisories(policy, &adapter.advisories_scoped(overlay, to_check));
+    match outcome.violations.into_iter().next() {
+        Some(violation) => Err(Box::new(violation)),
+        None => Ok(outcome.warnings),
+    }
+}
 
 /// Test recognition supplied by the application that owns runner conventions.
 pub type TestClassifier = fn(&sace_model::SymbolVersion, &str) -> bool;
@@ -260,6 +323,18 @@ mod evaluation {
             .any(|pattern| policy_glob_matches(pattern, path))
     }
 
+    pub(super) fn adapter_rule_matches(
+        rule: &sace_model::policy::AdapterRulePolicy,
+        advisory: &sace_model::AdapterAdvisory,
+    ) -> bool {
+        any_glob(&rule.paths, &advisory.container_path)
+            && !any_glob(&rule.exclude, &advisory.container_path)
+            && rule
+                .rules
+                .iter()
+                .any(|pattern| component_matches(pattern, &advisory.code))
+    }
+
     /// A before/after view of one path or symbol touched by a transaction.
     pub(crate) struct PolicyEdit<'a> {
         pub(crate) classify: super::TestClassifier,
@@ -344,12 +419,12 @@ mod evaluation {
                 "Ask a repository administrator or a caller with protected-path permission to make the edit.",
             ));
         }
-        if path == "sace.toml" && !caller.is_admin && policy != &RepoPolicy::default() {
+        if path == "sace.toml" && !caller.is_admin {
             return Err(violation(
                 edit,
                 "policy_config",
                 "policy_config_protected",
-                "only an administrator may edit the active policy configuration",
+                "only an administrator may edit the repository policy configuration",
                 "Ask a repository administrator to update sace.toml.",
             ));
         }
@@ -494,7 +569,8 @@ mod evaluation {
 
     /// Whether a stage or commit has constraints to enforce.
     pub(crate) fn is_active(policy: &RepoPolicy, caller: &CallerPolicyScope) -> bool {
-        !policy.protected_paths.is_empty()
+        !caller.is_admin
+            || !policy.protected_paths.is_empty()
             || !policy.deny_delete_symbol_kinds.is_empty()
             || policy.deny_test_weakening
             || !policy.forbid_imports.is_empty()
@@ -759,7 +835,7 @@ mod evaluation {
     ) -> Result<(), Box<PolicyViolation>> {
         use std::collections::BTreeSet;
 
-        // An inactive policy is the default one, so not even the `sace.toml` guard applies.
+        // Unrestricted administrators with no write rules need no snapshot diff.
         if !is_active(policy, caller) {
             return Ok(());
         }
@@ -793,7 +869,17 @@ mod evaluation {
             if old.is_none() && !new.alive {
                 continue;
             }
-            if old.is_some_and(|old| same_content(old, new)) {
+            if old.is_some_and(|old| {
+                same_content(old, new)
+                    && (old.order_rank == new.order_rank
+                        || !before
+                            .containers
+                            .get(&old.container_id)
+                            .is_some_and(|container| {
+                                normalize_policy_path(&container.path_meta).as_deref()
+                                    == Ok("sace.toml")
+                            }))
+            }) {
                 continue;
             }
             let Some(next) = container_after(&new.container_id) else {
@@ -874,7 +960,11 @@ mod evaluation {
         for id in containers {
             let old = before.containers.get(id);
             let new = after.containers.get(id);
-            if crate::commit::same_container_meta(old, new) {
+            let reordered_policy = old.zip(new).is_some_and(|(old, new)| {
+                old.members != new.members
+                    && normalize_policy_path(&old.path_meta).as_deref() == Ok("sace.toml")
+            });
+            if crate::commit::same_container_meta(old, new) && !reordered_policy {
                 continue;
             }
             if let Some(old) = old.filter(|old| new.is_none_or(|n| n.path_meta != old.path_meta)) {
@@ -1284,5 +1374,58 @@ mod evaluation {
                 source_line: None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod adapter_advisory_tests {
+    use super::evaluate_adapter_advisories;
+    use sace_model::policy::{AdapterRuleEnforcement, AdapterRulePolicy};
+    use sace_model::{AdapterAdvisory, RepoPolicy};
+
+    #[test]
+    fn strictest_rule_wins_and_excludes_apply_per_rule() {
+        let advisory = AdapterAdvisory {
+            code: "example/check".into(),
+            symbol_id: "example".into(),
+            container_path: "src/sample".into(),
+            line: 2,
+            message: "sample advisory".into(),
+            suggestion: Some("change the example".into()),
+        };
+        let broad = AdapterRulePolicy {
+            id: "broad".into(),
+            paths: vec!["**".into()],
+            exclude: Vec::new(),
+            rules: vec!["*".into()],
+            enforcement: AdapterRuleEnforcement::Warn,
+        };
+        let narrow = AdapterRulePolicy {
+            id: "strict".into(),
+            paths: vec!["src/**".into()],
+            exclude: vec!["src/generated/**".into()],
+            rules: vec!["example/*".into()],
+            enforcement: AdapterRuleEnforcement::Error,
+        };
+        let mut policy = RepoPolicy {
+            adapter_rules: vec![broad, narrow],
+            ..RepoPolicy::default()
+        };
+        let first = evaluate_adapter_advisories(&policy, std::slice::from_ref(&advisory));
+        assert_eq!(first.violations[0].rule_id, "strict");
+        assert!(first.warnings.is_empty());
+        policy.adapter_rules.reverse();
+        assert_eq!(
+            first,
+            evaluate_adapter_advisories(&policy, std::slice::from_ref(&advisory))
+        );
+
+        let excluded = AdapterAdvisory {
+            container_path: "src/generated/sample".into(),
+            ..advisory
+        };
+        let outcome = evaluate_adapter_advisories(&policy, std::slice::from_ref(&excluded));
+        assert!(outcome.violations.is_empty());
+        assert_eq!(outcome.warnings, [excluded]);
     }
 }

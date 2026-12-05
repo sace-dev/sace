@@ -137,6 +137,13 @@ id = "engine-production-patterns"
 paths = ["crates/sace-engine/src/**"]
 exclude = ["**/tests/**", "**/tests.rs"]
 patterns = [".unwrap()", "todo!()"]
+
+[[policy.adapter_rule]]
+id = "accessibility"
+paths = ["web/**"]
+exclude = ["web/generated/**"]
+rules = ["html/missing-img-alt"]
+enforcement = "warn"
 ~~~
 
 - Policy globs match the whole repository-relative path. `*` and `?` stay within a component.
@@ -146,7 +153,7 @@ patterns = [".unwrap()", "todo!()"]
   the source and destination.
 - Protected paths require an administrator or a token explicitly granted protected-path access.
   Deleting a protected symbol kind requires both privileges. Kind matching ignores ASCII case.
-  Changing an active policy in `sace.toml` requires administrator access.
+  Editing, moving, or deleting the root `sace.toml` requires administrator access.
 - `deny_test_weakening` guards existing tests against being disabled. It denies edits that add
   skip or expected-failure markers or empty the executable body.
 - A symbol diff can include a `test_assertion_advisory` with `before_count` and `after_count`
@@ -155,6 +162,15 @@ patterns = [".unwrap()", "todo!()"]
 - Import rules match forbidden prefixes in container imports and dependency references.
   Pattern rules match literal text in live staged bodies. Each rule ID must be non-empty and
   unique within the policy.
+- Adapter rules select advisories by container path and diagnostic code. Each rule requires a
+  unique `id`, at least one `paths` glob, at least one `rules` entry and an `enforcement` level.
+  `exclude` is optional. Code patterns match the entire code, with `*` matching any sequence
+  (including `/`) and `?` matching one character. Use `"*"` to match every code.
+- The strictest matching level wins in any order. `error` blocks publication, `warn` reports
+  the advisory in `adapter_advisory_warnings`, and `off` suppresses it.
+  Unmatched advisories are suppressed. Hard validation errors always block publication. The target
+  HEAD supplies the policy for commits, previews, rebases, and merges, including when the
+  candidate edits `sace.toml`.
 - A denial identifies the rule, path, optional symbol, and a fix hint. A denied commit leaves
   the transaction open for correction. A denied operation in a staging batch rolls back the batch.
 

@@ -77,6 +77,9 @@ impl Checker {
             c.token(text, token);
         }
         c.finish(text);
+        if dialect == Dialect::Html {
+            c.issues.extend(crate::angular::check_blocks(text, &lexed));
+        }
         c.issues.into_iter().collect()
     }
 
@@ -159,6 +162,11 @@ impl Checker {
         }
     }
 
+    fn in_foreign(&self) -> bool {
+        self.dialect.is_xml()
+            || crate::dialect::in_foreign(self.stack.iter().rev().map(|(name, _)| name.as_str()))
+    }
+
     fn start_tag(&mut self, token: &Token, name: &str, attrs: &[Attr], self_closing: bool) {
         let xml = self.dialect.is_xml();
         if xml {
@@ -236,11 +244,30 @@ impl Checker {
                 self.ids.insert(id.to_string(), at);
             }
         }
-        if self_closing || self.dialect.is_void(name) {
+        let foreign = self.in_foreign() || matches!(name, "svg" | "math");
+        if self_closing
+            && !foreign
+            && !self.dialect.is_void(name)
+            && !crate::facts::angular::is_component_tag(name)
+            && !self.dialect.has_blade()
+            && !matches!(name, "ng-container" | "ng-template" | "ng-content")
+        {
+            self.issue(
+                token.start,
+                format!("HTML element `<{name}>` cannot be self-closing"),
+                "use an explicit end tag",
+                false,
+            );
+        }
+        if self_closing
+            || (!foreign && self.dialect.is_void(name))
+            || (!foreign && name == "plaintext")
+        {
             return;
         }
         let base = self.frame_base();
-        while self.stack.len() > base
+        while !foreign
+            && self.stack.len() > base
             && self
                 .stack
                 .last()
@@ -252,7 +279,7 @@ impl Checker {
     }
 
     fn end_tag(&mut self, token: &Token, name: &str) {
-        if self.dialect.is_void(name) {
+        if !self.in_foreign() && self.dialect.is_void(name) {
             self.issue(
                 token.start,
                 format!("void element `<{name}>` cannot have an end tag `</{name}>`"),
@@ -273,7 +300,7 @@ impl Checker {
             Some(k) if k >= base => {
                 let closed: Vec<(String, usize)> = self.stack.drain(k + 1..).collect();
                 for (depth, (n, at)) in closed.iter().enumerate() {
-                    if !self.dialect.has_optional_end(n) && !self.lenient {
+                    if (!self.dialect.has_optional_end(n) || self.in_foreign()) && !self.lenient {
                         let global = self.is_wrapper(n, k + 1 + depth);
                         self.issue(
                             *at,
@@ -448,7 +475,12 @@ impl Checker {
         }
         let open = std::mem::take(&mut self.stack);
         for (depth, (n, at)) in open.iter().enumerate() {
-            if !self.dialect.has_optional_end(n) && !self.lenient {
+            if (!self.dialect.has_optional_end(n)
+                || crate::dialect::in_foreign(
+                    open[..depth].iter().rev().map(|(name, _)| name.as_str()),
+                ))
+                && !self.lenient
+            {
                 let global = self.is_wrapper(n, depth);
                 self.issue(
                     *at,

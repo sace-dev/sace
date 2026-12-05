@@ -30,8 +30,8 @@ use sace_engine::{
     SplicePolicy, SymbolAnalysis,
 };
 use sace_model::{
-    ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
-    SymbolVersion,
+    AdapterAdvisory, ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer,
+    Snapshot, SymbolId, SymbolVersion,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -445,6 +445,13 @@ impl LanguageAdapter for RemoteCompilerAdapter {
         _hints: sace_engine::ValidationHints,
     ) -> Result<(), Vec<Diagnostic>> {
         self.validate_scoped(overlay_snapshot, to_check)
+    }
+    fn advisories_scoped(
+        &self,
+        overlay_snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+    ) -> Vec<AdapterAdvisory> {
+        self.local.advisories_scoped(overlay_snapshot, to_check)
     }
     fn project_container(
         &self,

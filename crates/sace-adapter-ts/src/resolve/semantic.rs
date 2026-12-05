@@ -1,4 +1,5 @@
 mod commonjs;
+mod dynamic;
 mod receivers;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -218,6 +219,9 @@ fn reference_use(
     };
     for parent in semantic.nodes().ancestor_kinds(node) {
         match parent {
+            AstKind::AwaitExpression(expr) if expr.argument.span() == span => {
+                span = expr.span;
+            }
             AstKind::ParenthesizedExpression(expr) if expr.expression.span() == span => {
                 span = expr.span;
             }
@@ -319,6 +323,10 @@ pub(super) fn analyze_module(
     );
     let mut receivers = receivers::Receivers::default();
     for node in semantic.nodes().iter() {
+        if let AstKind::ImportExpression(import) = node.kind() {
+            dynamic::record(semantic, node, import, &maps, &bindings, &mut module);
+            continue;
+        }
         let span = match node.kind() {
             AstKind::IdentifierReference(_) | AstKind::ThisExpression(_) | AstKind::Super(_) => {
                 node.kind().span()

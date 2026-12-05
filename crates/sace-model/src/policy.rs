@@ -14,6 +14,8 @@ pub struct RepoPolicy {
     pub forbid_imports: Vec<ForbidImportRule>,
     #[serde(alias = "forbid_pattern")]
     pub forbid_patterns: Vec<ForbidPatternRule>,
+    #[serde(default, alias = "adapter_rule", skip_serializing_if = "Vec::is_empty")]
+    pub adapter_rules: Vec<AdapterRulePolicy>,
     /// Enforcement mode for bloat guardrails (`"warn"` | `"error"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enforcement: Option<PolicyEnforcement>,
@@ -49,6 +51,27 @@ pub struct ForbidPatternRule {
     #[serde(default)]
     pub exclude: Vec<String>,
     pub patterns: Vec<String>,
+}
+
+/// Selects adapter advisory codes in matching repository-relative paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterRulePolicy {
+    pub id: String,
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    pub rules: Vec<String>,
+    pub enforcement: AdapterRuleEnforcement,
+}
+
+/// Disposition of a matching advisory, ordered from least to most strict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdapterRuleEnforcement {
+    Off,
+    Warn,
+    Error,
 }
 
 /// Trusted, server-supplied scope of the caller for one write request.

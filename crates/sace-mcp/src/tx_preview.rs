@@ -15,24 +15,9 @@ use sace_engine::{
     CommitError, LanguageAdapter, ObjectStore, TxHandle, phase1_check_delta, reanalyze_tx_delta,
     same_container_meta,
 };
-use sace_model::{Diagnostic, SymbolId, SymbolVersion};
+use sace_model::{CallerPolicyScope, Diagnostic, SymbolId, SymbolVersion};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Phase 1 of `commit` for (already re-extracted) `tx` at snapshot `snap_id`: the diagnostics
-/// it would refuse with (empty = passes), or `Err` for a non-validation failure.
-fn phase1_dry_run(
-    store: &dyn ObjectStore,
-    adapter: &dyn LanguageAdapter,
-    tx: &TxHandle,
-    snap_id: &str,
-) -> Result<Vec<Diagnostic>, String> {
-    match phase1_check_delta(store, adapter, tx, snap_id) {
-        Ok(_) => Ok(Vec::new()),
-        Err(CommitError::ValidationFailed(diags)) => Ok(diags),
-        Err(e) => Err(e.to_string()),
-    }
-}
 
 /// Every staged live write whose scope key `(container, parent, namespace, name)` is also held by
 /// another live symbol at `snap_id` (not written by the tx) or by another staged write.
@@ -82,6 +67,24 @@ pub fn preview_tx_report(
     store: &dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
     tx: &TxHandle,
+) -> Value {
+    preview_tx_with_context(
+        store,
+        adapter,
+        tx,
+        None,
+        &CallerPolicyScope::unrestricted_admin(),
+    )
+}
+
+/// [`preview_tx_report`] with the caller's repository checkout root and policy scope so `sace.toml`
+/// fallback loading and non-admin policy enforcement match `commit` identically.
+pub fn preview_tx_with_context(
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    tx: &TxHandle,
+    repo_root: Option<&std::path::Path>,
+    caller: &CallerPolicyScope,
 ) -> Value {
     let mut blockers: Vec<String> = Vec::new();
     let mut fail = |what: &str, e: &dyn std::fmt::Display| blockers.push(format!("{what}: {e}"));
@@ -215,18 +218,69 @@ pub fn preview_tx_report(
     // conflict-free, at HEAD (what `commit` retries on).
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut head_diagnostics: Option<Vec<Diagnostic>> = None;
+    let mut adapter_advisory_warnings = Vec::new();
+    let mut policy_violation = None;
     if !empty {
         match reanalyze_tx_delta(store, adapter, tx) {
             Ok(rt) => {
-                match phase1_dry_run(store, adapter, &rt, &tx.base_snapshot_id) {
-                    Ok(d) => diagnostics = d,
-                    Err(e) => fail("phase 1 at the tx base failed", &e),
-                }
+                let base_checked =
+                    match phase1_check_delta(store, adapter, &rt, &tx.base_snapshot_id) {
+                        Ok(checked) => Some(checked),
+                        Err(CommitError::ValidationFailed(diags)) => {
+                            diagnostics = diags;
+                            None
+                        }
+                        Err(e) => {
+                            fail("phase 1 at the tx base failed", &e);
+                            None
+                        }
+                    };
                 let conflict_free = write_conflicts.is_empty() && container_conflicts.is_empty();
-                if let Some(head) = head.as_ref().filter(|_| base_stale && conflict_free) {
-                    match phase1_dry_run(store, adapter, &rt, &head.snapshot_id) {
-                        Ok(d) => head_diagnostics = Some(d),
-                        Err(e) => fail("phase 1 at HEAD failed", &e),
+                let checked =
+                    if let Some(head) = head.as_ref().filter(|_| base_stale && conflict_free) {
+                        match phase1_check_delta(store, adapter, &rt, &head.snapshot_id) {
+                            Ok(checked) => {
+                                head_diagnostics = Some(Vec::new());
+                                Some(checked)
+                            }
+                            Err(CommitError::ValidationFailed(diags)) => {
+                                head_diagnostics = Some(diags);
+                                None
+                            }
+                            Err(e) => {
+                                fail("phase 1 at HEAD failed", &e);
+                                None
+                            }
+                        }
+                    } else {
+                        base_checked.filter(|_| !base_stale)
+                    };
+                if let (Some(head), Some(checked)) = (&head, checked) {
+                    let result = McpServer::load_repo_policy_at_snapshot(
+                        store,
+                        &head.snapshot_id,
+                        repo_root,
+                    )
+                    .map_err(CommitError::PolicyUnavailable)
+                    .and_then(|policy| {
+                        sace_engine::CommitEngine::check_commit_policy_with_adapter(
+                            store,
+                            &rt,
+                            &head.snapshot_id,
+                            &checked.checked.derived_writes,
+                            &policy,
+                            caller,
+                            crate::runner_impact::is_test,
+                            Some(adapter),
+                        )?;
+                        checked.checked.check_adapter_advisories(&policy, adapter)
+                    });
+                    match result {
+                        Ok(warnings) => adapter_advisory_warnings = warnings,
+                        Err(CommitError::PolicyDenied(violation)) => {
+                            policy_violation = Some(violation);
+                        }
+                        Err(e) => fail("checking policy at HEAD failed", &e),
                     }
                 }
             }
@@ -250,6 +304,7 @@ pub fn preview_tx_report(
         };
     let needs_rebase = !write_conflicts.is_empty() || !container_conflicts.is_empty();
     let would_commit = blockers.is_empty()
+        && policy_violation.is_none()
         && diagnostics.is_empty()
         && head_diagnostics.as_ref().is_none_or(Vec::is_empty)
         && !needs_rebase
@@ -264,6 +319,8 @@ pub fn preview_tx_report(
         "head_commit": head_commit,
         "diagnostics": diagnostics,
         "head_diagnostics": head_diagnostics,
+        "adapter_advisory_warnings": adapter_advisory_warnings,
+        "policy_violation": policy_violation,
         "scope_collisions": collisions,
         "write_conflicts": write_conflicts,
         "container_conflicts": container_conflicts,
@@ -312,6 +369,12 @@ impl McpServer {
             .commit_engine
             .active_tx(tx_id)
             .ok_or_else(|| format!("tx not found: {tx_id}"))?;
-        Ok(preview_tx_report(store, adapter, tx))
+        Ok(preview_tx_with_context(
+            store,
+            adapter,
+            tx,
+            self.repo_root.as_deref(),
+            self.commit_engine.caller_policy_scope(),
+        ))
     }
 }
