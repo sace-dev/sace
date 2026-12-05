@@ -2,7 +2,12 @@
 //! fresh real `sace-server proxy`, and its exit code and `--json` report are the contract agents
 //! gate on.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test helper"
+)]
 
 use sace_server::{AppState, ServerConfig, auth, build_router, metrics, registry, tls};
 use serde_json::Value;

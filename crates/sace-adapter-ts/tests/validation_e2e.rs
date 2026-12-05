@@ -18,7 +18,7 @@ mod parity {
         }
     }
 
-    #[allow(clippy::unwrap_used)]
+    #[allow(clippy::unwrap_used, reason = "integration test helper")]
     fn checked_symbol(snapshot: &Snapshot, name: &str) -> SymbolId {
         snapshot
             .live_symbols()
@@ -187,7 +187,7 @@ mod parity {
     /// A fixture checkout holding `fixture.ts` and, in `node_modules/.bin`, one fake compiler
     /// per `(tool, code)` that reports `error TS<code>` on line 2 of `fixture.ts`.
     #[cfg(unix)]
-    #[allow(clippy::unwrap_used)]
+    #[allow(clippy::unwrap_used, reason = "integration test helper")]
     fn pinned_compilers(label: &str, tools: &[(&str, &str)]) -> Fixture {
         use std::os::unix::fs::PermissionsExt as _;
         let fixture =
@@ -215,7 +215,7 @@ mod parity {
     }
 
     /// The single diagnostic `adapter` reports for `checked()` in a [`pinned_compilers`] fixture.
-    #[allow(clippy::unwrap_used)]
+    #[allow(clippy::unwrap_used, reason = "integration test helper")]
     fn pinned_verdict(adapter: &TsAdapter, fixture: &Fixture) -> String {
         let snapshot = adapter
             .import_files(&fixture.0.to_string_lossy(), &["fixture.ts".to_owned()])
@@ -523,7 +523,7 @@ mod parity {
     /// from the hoisted `frontend/node_modules/@types/react`, and the package's tsconfig names
     /// them in `compilerOptions.types` (resolved from the tsconfig's own directory).
     #[cfg(unix)]
-    #[allow(clippy::unwrap_used)]
+    #[allow(clippy::unwrap_used, reason = "integration test helper")]
     fn write_bun_isolated_react_workspace(root: &std::path::Path) -> &'static str {
         let frontend = root.join("frontend");
         let react = frontend.join("node_modules/.bun/react@19.2.5/node_modules/react");
@@ -666,7 +666,7 @@ mod parity {
 
     /// A fixture checkout of `files`, imported (only `tracked`) through a TypeScript + config
     /// router whose TypeScript adapter is rooted at the checkout.
-    #[allow(clippy::unwrap_used)]
+    #[allow(clippy::unwrap_used, reason = "integration test helper")]
     fn workspace(
         label: &str,
         files: &[(&str, &str)],
@@ -693,7 +693,7 @@ mod parity {
         (fixture, adapter, snapshot)
     }
 
-    #[allow(clippy::unwrap_used)]
+    #[allow(clippy::unwrap_used, reason = "integration test helper")]
     fn edit(snapshot: &mut Snapshot, symbol: &SymbolId, old: &str, new: &str) {
         let body = &mut snapshot.symbols.get_mut(symbol).unwrap().body;
         assert!(body.contains(old), "{body}");
@@ -854,7 +854,7 @@ export function read(): number {
 
     /// The snapshot wins over a divergent checkout: a stale tracked file on disk is overridden
     /// by its snapshot bytes, and a file deleted in the snapshot but still on disk is gone.
-    #[allow(clippy::unwrap_used)]
+    #[allow(clippy::unwrap_used, reason = "integration test helper")]
     #[test]
     fn snapshot_bytes_win_over_a_divergent_checkout() {
         if available_checker().is_none() {

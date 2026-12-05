@@ -2,7 +2,12 @@
 //! data dir while a proxy runs from it, and the upgrade runs FROM that same installed copy, so on
 //! Windows every step works against executables that are running (and therefore locked).
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test helper"
+)]
 
 use sace_server::{auth, registry, upgrade};
 use serde_json::Value;

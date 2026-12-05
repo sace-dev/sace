@@ -20,7 +20,10 @@ use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors independent boolean SGP transaction flags"
+)]
 pub(super) struct TxOptions {
     #[serde(rename = "ref")]
     pub(super) ref_name: Option<String>,

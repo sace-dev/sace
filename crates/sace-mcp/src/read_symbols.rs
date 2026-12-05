@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Opt-in context-pack flags shared by `read_symbol` and `read_symbols`.
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "mirrors the four independent boolean MCP parameters"
 )]

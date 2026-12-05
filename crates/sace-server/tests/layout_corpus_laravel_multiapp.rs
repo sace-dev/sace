@@ -5,7 +5,7 @@
 //! distinct domain namespaces (`Billing\` vs `Admin\`), Blade templates, and an identically named
 //! `App\Http\Controllers\ProjectController` (#40), plus git-ignored Laravel cache outputs.
 
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::panic, reason = "integration test helper")]
 
 use axum::{Router, body::Body};
 use http::{Request, StatusCode};

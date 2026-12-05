@@ -1,0 +1,586 @@
+use super::*;
+use sace_model::EdgeKind;
+use sace_model::{Container, Contract, DependencyEdge};
+
+fn make_container(id: &str, path: &str, members: &[&str]) -> Container {
+    let mut c = Container::new(id, "generic", "module", path, false);
+    c.members = members.iter().map(|s| (*s).to_owned()).collect();
+    c.rehash();
+    c
+}
+
+fn make_symbol(
+    id: &str,
+    container_id: &str,
+    kind: &str,
+    display_name: &str,
+    visibility: &str,
+    body: &str,
+    refs: &[(&str, EdgeKind)],
+) -> SymbolVersion {
+    let mut sv = SymbolVersion {
+        symbol_id: id.into(),
+        alive: true,
+        language: "generic".into(),
+        kind: kind.into(),
+        display_name: display_name.into(),
+        namespace: "value".into(),
+        container_id: container_id.into(),
+        parent_id: None,
+        visibility: visibility.into(),
+        body: body.into(),
+        doc: String::new(),
+        contract: Contract::new("generic", display_name),
+        refs: refs
+            .iter()
+            .map(|(to, kind)| DependencyEdge {
+                to: (*to).into(),
+                kind: kind.clone(),
+            })
+            .collect(),
+        order_rank: 0,
+        body_hash: String::new(),
+        version_hash: String::new(),
+        body_commit: String::new(),
+        meta_commit: String::new(),
+        last_commit: String::new(),
+        sym_ver: 0,
+        source_line: None,
+    };
+    sv.rehash();
+    sv
+}
+
+fn snapshot_from(containers: Vec<Container>, symbols: Vec<SymbolVersion>) -> Snapshot {
+    let cmap = containers
+        .into_iter()
+        .map(|c| (c.container_id.clone(), c))
+        .collect();
+    let smap = symbols
+        .into_iter()
+        .map(|s| (s.symbol_id.clone(), s))
+        .collect();
+    Snapshot::from_maps(smap, cmap)
+}
+
+#[test]
+fn duplicate_helper_detects_normalized_match_across_containers() {
+    let existing = make_symbol(
+        "sym_scratch_struct",
+        "ctr_host",
+        "fn",
+        "sace_host::ScratchDir",
+        "public",
+        "fn ScratchDir() { return resolve_temp_path(config, prefix); }",
+        &[],
+    );
+    let before = snapshot_from(
+        vec![make_container(
+            "ctr_host",
+            "crates/sace-host/src/scratch",
+            &["sym_scratch_struct"],
+        )],
+        vec![existing.clone()],
+    );
+
+    let new_exact = make_symbol(
+        "sym_scratch_fn",
+        "ctr_util",
+        "fn",
+        "scratch_dir",
+        "private",
+        "fn scratch_dir() { return resolve_temp_path(config, prefix); }",
+        &[],
+    );
+    let new_prefixed = make_symbol(
+        "sym_make_scratch_fn",
+        "ctr_other",
+        "fn",
+        "make_scratch_dir",
+        "private",
+        "fn make_scratch_dir() { return resolve_temp_path(config, prefix); }",
+        &[],
+    );
+    let after = snapshot_from(
+        vec![
+            make_container(
+                "ctr_host",
+                "crates/sace-host/src/scratch",
+                &["sym_scratch_struct"],
+            ),
+            make_container("ctr_util", "crates/app/src/util", &["sym_scratch_fn"]),
+            make_container(
+                "ctr_other",
+                "crates/app/src/other",
+                &["sym_make_scratch_fn"],
+            ),
+        ],
+        vec![existing, new_exact, new_prefixed],
+    );
+
+    let options = BloatPolicyOptions {
+        enforcement: PolicyEnforcement::Warn,
+        duplicate_helpers: true,
+        ..BloatPolicyOptions::default()
+    };
+    let report = analyze_snapshots(&before, &after, None, &options);
+    assert!(!report.blocked);
+    assert_eq!(report.counts.duplicate_helpers, 2);
+    assert!(report.signals.iter().all(|s| {
+        s.kind == BloatSignalKind::DuplicateHelper
+            && s.severity == BloatSeverity::Warn
+            && s.related_symbol_ids.contains(&"sym_scratch_struct".into())
+            && s.summary.contains("sace_host::ScratchDir")
+    }));
+}
+
+#[test]
+fn same_name_with_unrelated_body_and_contract_is_not_a_duplicate() {
+    let mut acme = make_symbol(
+        "acme",
+        "certificates",
+        "method",
+        "openOrder",
+        "public",
+        "openOrder(account, identifiers) { return acme.createCertificateOrder(account, identifiers); }",
+        &[],
+    );
+    acme.contract = Contract::new("generic", "Account, Identifiers -> CertificateOrder");
+    let mut sales = make_symbol(
+        "sales",
+        "orders",
+        "function",
+        "OpenOrder",
+        "public",
+        "OpenOrder(cart, customer) { return sales.submitPurchase(cart, customer); }",
+        &[],
+    );
+    sales.contract = Contract::new("generic", "Cart, Customer -> SalesOrder");
+    let before = snapshot_from(vec![], vec![acme.clone()]);
+    let after = snapshot_from(vec![], vec![acme, sales]);
+    let options = BloatPolicyOptions {
+        duplicate_helpers: true,
+        ..BloatPolicyOptions::default()
+    };
+    assert!(
+        analyze_snapshots(&before, &after, None, &options)
+            .signals
+            .is_empty()
+    );
+}
+
+#[test]
+fn report_includes_total_before_signal_cap() {
+    let symbols = (0..MAX_BLOAT_SIGNALS + 5)
+        .map(|index| {
+            make_symbol(
+                &format!("symbol-{index}"),
+                "app",
+                "function",
+                "helper",
+                "private",
+                "first line\nsecond line",
+                &[],
+            )
+        })
+        .collect();
+    let after = snapshot_from(vec![], symbols);
+    let options = BloatPolicyOptions {
+        max_symbol_lines: Some(1),
+        ..BloatPolicyOptions::default()
+    };
+    let report = analyze_snapshots(&Snapshot::default(), &after, None, &options);
+    assert_eq!(report.signals.len(), MAX_BLOAT_SIGNALS);
+    assert_eq!(report.total_signals, MAX_BLOAT_SIGNALS + 5);
+    assert_eq!(report.counts.total, report.total_signals);
+    assert!(report.truncated);
+}
+
+#[test]
+fn orphan_detection_flags_newly_orphaned_and_ignores_preexisting_or_deleted() {
+    let caller = make_symbol(
+        "sym_entry",
+        "ctr_app",
+        "fn",
+        "main",
+        "public",
+        "fn main() { helper_a(); }",
+        &[("sym_helper_a", EdgeKind::Calls)],
+    );
+    let helper_a = make_symbol(
+        "sym_helper_a",
+        "ctr_app",
+        "fn",
+        "helper_a",
+        "private",
+        "fn helper_a() {}",
+        &[],
+    );
+    let legacy_dead = make_symbol(
+        "sym_legacy_dead",
+        "ctr_app",
+        "fn",
+        "legacy_dead",
+        "private",
+        "fn legacy_dead() {}",
+        &[],
+    );
+    let before = snapshot_from(
+        vec![make_container(
+            "ctr_app",
+            "src/app",
+            &["sym_entry", "sym_helper_a", "sym_legacy_dead"],
+        )],
+        vec![caller, helper_a.clone(), legacy_dead.clone()],
+    );
+
+    // Refactor removes the call to helper_a (newly orphaned!), adds unreferenced new_dead,
+    // adds exported_api (public, not flagged unless include_exported_orphans), and leaves
+    // legacy_dead untouched (must NOT false-positive).
+    let updated_caller = make_symbol(
+        "sym_entry",
+        "ctr_app",
+        "fn",
+        "main",
+        "public",
+        "fn main() {}",
+        &[],
+    );
+    let new_dead = make_symbol(
+        "sym_new_dead",
+        "ctr_app",
+        "fn",
+        "unused_helper",
+        "private",
+        "fn unused_helper() {}",
+        &[],
+    );
+    let exported_api = make_symbol(
+        "sym_exported",
+        "ctr_app",
+        "fn",
+        "public_api",
+        "public",
+        "pub fn public_api() {}",
+        &[],
+    );
+    let after = snapshot_from(
+        vec![make_container(
+            "ctr_app",
+            "src/app",
+            &[
+                "sym_entry",
+                "sym_helper_a",
+                "sym_legacy_dead",
+                "sym_new_dead",
+                "sym_exported",
+            ],
+        )],
+        vec![
+            updated_caller,
+            helper_a,
+            legacy_dead,
+            new_dead,
+            exported_api,
+        ],
+    );
+
+    let options = BloatPolicyOptions {
+        enforcement: PolicyEnforcement::Warn,
+        orphan_symbols: true,
+        ..BloatPolicyOptions::default()
+    };
+    let report = analyze_snapshots(&before, &after, None, &options);
+    let flagged: BTreeSet<&str> = report
+        .signals
+        .iter()
+        .flat_map(|s| s.symbol_ids.iter().map(String::as_str))
+        .collect();
+    assert_eq!(flagged, BTreeSet::from(["sym_helper_a", "sym_new_dead"]));
+
+    // Deleting helper_a & legacy_dead in a cleanup commit produces zero orphan signals.
+    let cleaned = snapshot_from(
+        vec![make_container("ctr_app", "src/app", &["sym_entry"])],
+        vec![make_symbol(
+            "sym_entry",
+            "ctr_app",
+            "fn",
+            "main",
+            "public",
+            "fn main() {}",
+            &[],
+        )],
+    );
+    let cleanup_report = analyze_snapshots(&before, &cleaned, None, &options);
+    assert!(cleanup_report.signals.is_empty(), "{cleanup_report:?}");
+}
+
+#[test]
+fn growth_guardrails_ratchet_allows_shrinking_and_flags_growing() {
+    let big_body = (0..12)
+        .map(|i| format!("let x{i} = {i};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let bigger_body = (0..15)
+        .map(|i| format!("let x{i} = {i};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let smaller_body = (0..10)
+        .map(|i| format!("let x{i} = {i};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let before = snapshot_from(
+        vec![make_container("ctr_big", "src/monolith", &["sym_big"])],
+        vec![make_symbol(
+            "sym_big",
+            "ctr_big",
+            "fn",
+            "process_all",
+            "public",
+            &big_body,
+            &[],
+        )],
+    );
+    let grown = snapshot_from(
+        vec![make_container("ctr_big", "src/monolith", &["sym_big"])],
+        vec![make_symbol(
+            "sym_big",
+            "ctr_big",
+            "fn",
+            "process_all",
+            "public",
+            &bigger_body,
+            &[],
+        )],
+    );
+    let shrunk = snapshot_from(
+        vec![make_container("ctr_big", "src/monolith", &["sym_big"])],
+        vec![make_symbol(
+            "sym_big",
+            "ctr_big",
+            "fn",
+            "process_all",
+            "public",
+            &smaller_body,
+            &[],
+        )],
+    );
+
+    let options = BloatPolicyOptions {
+        enforcement: PolicyEnforcement::Error,
+        max_container_lines: Some(8),
+        max_symbol_lines: Some(8),
+        ..BloatPolicyOptions::default()
+    };
+
+    let grown_report = analyze_snapshots(&before, &grown, None, &options);
+    assert!(grown_report.blocked);
+    assert_eq!(grown_report.counts.container_growth, 1);
+    assert_eq!(grown_report.counts.symbol_growth, 1);
+    assert!(
+        grown_report
+            .signals
+            .iter()
+            .all(|s| s.severity == BloatSeverity::Error)
+    );
+
+    // Even though shrunk is still 10 > 8 lines, shrinking strictly below 12 lines passes!
+    let shrunk_report = analyze_snapshots(&before, &shrunk, None, &options);
+    assert!(!shrunk_report.blocked);
+    assert!(shrunk_report.signals.is_empty(), "{shrunk_report:?}");
+}
+
+#[test]
+fn growth_warning_thresholds_remain_advisory_in_error_mode() {
+    let snapshot = |lines| {
+        snapshot_from(
+            vec![make_container("ctr", "src/module", &["sym"])],
+            vec![make_symbol(
+                "sym",
+                "ctr",
+                "fn",
+                "process",
+                "public",
+                &"statement\n".repeat(lines),
+                &[],
+            )],
+        )
+    };
+    let policy = RepoPolicy {
+        enforcement: Some(PolicyEnforcement::Error),
+        duplicate_helpers: Some(false),
+        orphan_symbols: Some(false),
+        warn_container_lines: Some(3),
+        warn_symbol_lines: Some(3),
+        ..RepoPolicy::default()
+    };
+    let before = snapshot(3);
+    let warning_only = BloatPolicyOptions::from_repo_policy(&policy);
+    assert!(warning_only.any_enabled());
+    let report = analyze_snapshots(&before, &snapshot(6), None, &warning_only);
+    assert!(!report.blocked);
+    assert_eq!(report.counts.container_growth, 1);
+    assert_eq!(report.counts.symbol_growth, 1);
+    assert!(
+        report
+            .signals
+            .iter()
+            .all(|s| s.severity == BloatSeverity::Warn)
+    );
+
+    let dual = BloatPolicyOptions {
+        max_container_lines: Some(10),
+        max_symbol_lines: Some(6),
+        ..warning_only
+    };
+    assert!(
+        analyze_snapshots(&snapshot(2), &before, None, &dual)
+            .signals
+            .is_empty()
+    );
+    let at_cap = analyze_snapshots(&before, &snapshot(6), None, &dual);
+    assert!(!at_cap.blocked);
+    assert_eq!(at_cap.signals.len(), 2);
+    assert!(
+        at_cap
+            .signals
+            .iter()
+            .all(|s| s.severity == BloatSeverity::Warn)
+    );
+
+    let mixed = analyze_snapshots(&before, &snapshot(7), None, &dual);
+    assert!(mixed.blocked);
+    assert_eq!(mixed.signals.len(), 2);
+    assert_eq!(mixed.signals[0].severity, BloatSeverity::Warn);
+    assert_eq!(mixed.signals[1].severity, BloatSeverity::Error);
+}
+
+#[test]
+fn is_test_path_matches_extension_agnostic_test_paths() {
+    for test_path in [
+        "src/foo_test.ts",
+        "pkg/test_bar.py",
+        "app/baz_spec.rb",
+        "crates/app/src/qux_test.rs",
+        "pkg/handler_test.go",
+        "ui/button.test.tsx",
+        "ui/button.spec.js",
+        "src/tests/helpers.rs",
+        "src/test/Util.java",
+        "web/__tests__/store.ts",
+        "ruby/spec/model.rb",
+        "ruby/specs/model.rb",
+        "pkg\\windows_test.go",
+        "src/foo_test",
+    ] {
+        assert!(
+            is_test_path(test_path),
+            "expected `{test_path}` to be classified as a test path"
+        );
+    }
+
+    for non_test_path in [
+        "src/foo.rs",
+        "src/contest.rs",
+        "src/latest.go",
+        "src/testing_helpers.py",
+        "src/inspector.ts",
+        "src/spec_builder.rb",
+        "src/protest_handler.ts",
+        "",
+    ] {
+        assert!(
+            !is_test_path(non_test_path),
+            "expected `{non_test_path}` NOT to be classified as a test path"
+        );
+    }
+}
+
+#[test]
+fn growth_guardrails_scales_linearly_across_many_containers_and_symbols() {
+    let container_count = 500usize;
+    let symbols_per_container = 4usize;
+    let small_body = "let a = 1;\nlet b = 2;";
+    let oversized_before_body =
+        "let x = 1;\nlet x = 2;\nlet x = 3;\nlet x = 4;\nlet x = 5;\nlet x = 6;";
+    let shrunk_after_body = "let x = 1;\nlet x = 2;\nlet x = 3;\nlet x = 4;\nlet x = 5;";
+    let grown_after_body =
+        "let x = 1;\nlet x = 2;\nlet x = 3;\nlet x = 4;\nlet x = 5;\nlet x = 6;\nlet x = 7;";
+
+    let mut before_containers = Vec::with_capacity(container_count);
+    let mut after_containers = Vec::with_capacity(container_count);
+    let mut before_symbols = Vec::with_capacity(container_count * symbols_per_container);
+    let mut after_symbols = Vec::with_capacity(container_count * symbols_per_container);
+
+    for c_idx in 0..container_count {
+        let cid = format!("ctr_{c_idx:04}");
+        let path = format!("src/mod_{c_idx:04}");
+        let mut member_ids = Vec::with_capacity(symbols_per_container);
+
+        for s_idx in 0..symbols_per_container {
+            let sid = format!("sym_{c_idx:04}_{s_idx}");
+            let (before_body, after_body) = match c_idx {
+                0 => (oversized_before_body, shrunk_after_body),
+                1 => (oversized_before_body, grown_after_body),
+                _ => (small_body, small_body),
+            };
+            before_symbols.push(make_symbol(
+                &sid,
+                &cid,
+                "fn",
+                &format!("fn_{c_idx}_{s_idx}"),
+                "private",
+                before_body,
+                &[],
+            ));
+            after_symbols.push(make_symbol(
+                &sid,
+                &cid,
+                "fn",
+                &format!("fn_{c_idx}_{s_idx}"),
+                "private",
+                after_body,
+                &[],
+            ));
+            member_ids.push(sid);
+        }
+
+        let member_refs: Vec<&str> = member_ids.iter().map(String::as_str).collect();
+        let mut before_c = make_container(&cid, &path, &member_refs);
+        let mut after_c = make_container(&cid, &path, &member_refs);
+        if c_idx == 1 {
+            before_c.external_imports = vec!["dep_a".into(), "dep_b".into()];
+            before_c.rehash();
+            after_c.external_imports = vec!["dep_a".into(), "dep_b".into()];
+            after_c.rehash();
+        }
+        before_containers.push(before_c);
+        after_containers.push(after_c);
+    }
+
+    let before = snapshot_from(before_containers, before_symbols);
+    let after = snapshot_from(after_containers, after_symbols);
+
+    assert_eq!(container_line_count(&before, "ctr_0001"), 26);
+    assert_eq!(container_line_count(&after, "ctr_0001"), 30);
+
+    let options = BloatPolicyOptions {
+        enforcement: PolicyEnforcement::Error,
+        max_container_lines: Some(16),
+        ..BloatPolicyOptions::default()
+    };
+
+    let report = analyze_snapshots(&before, &after, None, &options);
+    assert!(report.blocked);
+    assert_eq!(report.counts.container_growth, 1);
+    assert_eq!(report.signals.len(), 1);
+    let signal = &report.signals[0];
+    assert_eq!(signal.kind, BloatSignalKind::ContainerGrowth);
+    assert_eq!(signal.container_paths, vec!["src/mod_0001".to_owned()]);
+    assert!(
+        signal.summary.contains("from 26 to 30 lines"),
+        "{}",
+        signal.summary
+    );
+}

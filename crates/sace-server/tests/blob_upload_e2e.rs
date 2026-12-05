@@ -1,7 +1,7 @@
 //! HTTP end-to-end tests for raw binary streaming uploads and the blob store (#177): the exact
 //! requests the dashboard's **Upload Local Folder** tab sends, through `build_router`.
 
-#![allow(clippy::expect_used)]
+#![allow(clippy::expect_used, reason = "integration test helper")]
 
 use axum::Router;
 use axum::body::Body;

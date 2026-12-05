@@ -28,11 +28,13 @@ match = ["adapters/quint/**", "models/**/*.qnt"]
 protected_paths = [".github/workflows/**", "deny.toml", "sace.toml"]
 deny_delete_symbol_kinds = ["test"]
 deny_test_weakening = true
-enforcement = "warn"
+enforcement = "error"
 duplicate_helpers = true
 orphan_symbols = true
-max_container_lines = 2500
-max_symbol_lines = 200
+warn_container_lines = 750
+max_container_lines = 1000
+warn_symbol_lines = 80
+max_symbol_lines = 150
 
 [[policy.forbid_import]]
 id = "engine-storage-boundary"

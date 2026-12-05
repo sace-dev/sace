@@ -1,6 +1,6 @@
 //! Multi-app repository round-trip corpus.
 
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::panic, reason = "integration test helper")]
 
 use axum::{Router, body::Body};
 use http::{Request, StatusCode};

@@ -90,7 +90,7 @@ pub(super) fn percentile(sorted: &[u64], pct: usize) -> u64 {
     sorted.get(index).copied().unwrap_or(0)
 }
 
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "report latencies are approximate by design"
 )]
@@ -98,7 +98,7 @@ pub(super) fn micros_to_ms(micros: u64) -> f64 {
     micros as f64 / 1000.0
 }
 
-#[allow(
+#[expect(
     clippy::cast_precision_loss,
     reason = "report rates are approximate by design"
 )]

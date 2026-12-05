@@ -1,6 +1,11 @@
 //! End-to-end HTTPS + multi-repo + 50-agent concurrent swarm stress tests for `sace-server`.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test helper"
+)]
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, StatusCode};

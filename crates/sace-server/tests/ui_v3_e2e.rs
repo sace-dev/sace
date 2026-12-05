@@ -1,6 +1,6 @@
 //! HTTP integration tests for the v3 dashboard and commit impact.
 
-#![allow(clippy::expect_used)]
+#![allow(clippy::expect_used, reason = "integration test helper")]
 
 use axum::Router;
 use axum::body::Body;
