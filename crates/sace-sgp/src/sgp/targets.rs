@@ -34,6 +34,7 @@ pub(super) fn normalize_targets<D: FnMut(&str, Value) -> ToolResponse>(
         }
         let (field, value) = match tool {
             "read_container"
+            | "suggest_split"
             | "create_container"
             | "create_symbol"
             | "delete_container"
@@ -73,12 +74,14 @@ pub(super) fn normalize_targets<D: FnMut(&str, Value) -> ToolResponse>(
             return Err(Failure::input(format!("use targets or {field}")));
         }
     }
-    if matches!(op, Op::Create | Op::Delete | Op::Imports | Op::Read)
-        && ["path", "paths", "container_id", "container_ids"]
-            .into_iter()
-            .filter(|key| args.contains_key(*key))
-            .count()
-            > 1
+    if matches!(
+        op,
+        Op::Create | Op::Delete | Op::Imports | Op::Read | Op::Split
+    ) && ["path", "paths", "container_id", "container_ids"]
+        .into_iter()
+        .filter(|key| args.contains_key(*key))
+        .count()
+        > 1
     {
         return Err(Failure::input("specify one container selector"));
     }

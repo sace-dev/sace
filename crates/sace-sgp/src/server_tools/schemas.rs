@@ -2,7 +2,7 @@
 
 use crate::{
     REF_PARAM_DESC, SgpServer, ToolRequest, bloat_audit, dep_index, deps, read_neighborhood,
-    read_symbols, write_file,
+    read_symbols, split_suggest, write_file,
 };
 use sace_engine::{LanguageAdapter, ObjectStore};
 use serde_json::{Value, json};
@@ -151,6 +151,7 @@ impl SgpServer {
         if let Value::Array(all) = &mut tools {
             all.push(read_symbols::read_symbols_tool_schema());
             all.push(read_neighborhood::read_neighborhood_tool_schema());
+            all.push(split_suggest::suggest_split_tool_schema());
             all.push(Self::stage_batch_tool_schema());
             all.push(write_file::write_file_tool_schema());
             all.push(json!({

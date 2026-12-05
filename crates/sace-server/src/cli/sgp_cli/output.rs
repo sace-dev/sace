@@ -64,6 +64,162 @@ fn render_callers(result: &Value, out: &mut String) {
     }
 }
 
+fn render_split(result: &Value, out: &mut String) {
+    let path = result["path"]
+        .as_str()
+        .or_else(|| result["container_id"].as_str())
+        .unwrap_or("?");
+    let total_lines = result["total_lines"].as_u64().unwrap_or_default();
+    let _ = writeln!(out, "{path} ({total_lines} lines)");
+
+    if let Some(tests) = result.get("test_cluster").filter(|v| v.is_object()) {
+        let lines = tests["line_count"].as_u64().unwrap_or_default();
+        let names: Vec<&str> = tests["symbols"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let _ = writeln!(
+            out,
+            "tests ({lines} lines, {} symbols): {}",
+            names.len(),
+            names.join(", ")
+        );
+    }
+
+    let clusters = result["clusters"].as_array();
+    if let Some(clusters) = clusters.filter(|c| !c.is_empty()) {
+        let _ = writeln!(out, "clusters ({}):", clusters.len());
+        for cluster in clusters {
+            let name = text(cluster, "suggested_name");
+            let lines = cluster["line_count"].as_u64().unwrap_or_default();
+            let internal_edges = cluster["internal_edges"].as_u64().unwrap_or_default();
+            let external_callers = cluster["external_callers"].as_array().map_or(0, Vec::len);
+            let names: Vec<&str> = cluster["symbols"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let _ = writeln!(
+                out,
+                "  {name} ({lines} lines, {} symbols, {internal_edges} internal edges, {external_callers} external callers): {}",
+                names.len(),
+                names.join(", ")
+            );
+        }
+    } else if result.get("test_cluster").is_none_or(Value::is_null) {
+        let _ = writeln!(out, "no live symbols");
+    }
+
+    if let Some(exports) = result["cross_cluster_exports"]
+        .as_array()
+        .filter(|e| !e.is_empty())
+    {
+        let _ = writeln!(
+            out,
+            "cross-cluster visibility boundaries ({}):",
+            exports.len()
+        );
+        for export in exports {
+            let name = text(export, "name");
+            let from = text(export, "from_cluster");
+            let refs: Vec<&str> = export["referenced_by_clusters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let _ = writeln!(
+                out,
+                "  {name} (from {from} -> referenced by {})",
+                refs.join(", ")
+            );
+        }
+    }
+}
+
+fn render_rename(last: &Value, result: &Value, out: &mut String, err: &mut String) {
+    let metadata_only = last["update_references"] == false;
+    let suffix = if metadata_only {
+        " (metadata-only)"
+    } else {
+        ""
+    };
+    if let (Some(old), Some(new)) = (last["old_name"].as_str(), last["new_name"].as_str()) {
+        let _ = writeln!(out, "renamed {old} -> {new}{suffix}");
+    } else {
+        let sym = last["renamed_symbol"].as_str().unwrap_or("symbol");
+        let _ = writeln!(out, "renamed {sym}{suffix}");
+    }
+    if !metadata_only {
+        if let Some(n) = last["definition_occurrences"].as_u64() {
+            let _ = writeln!(out, "  definition: {n} occurrence(s)");
+        }
+        let callers: Vec<&Value> = last["updated_callers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .collect();
+        if callers.is_empty() {
+            let _ = writeln!(out, "  updated callers: 0");
+        } else {
+            let _ = writeln!(out, "  updated callers ({}):", callers.len());
+            for caller in callers {
+                let name = caller["name"]
+                    .as_str()
+                    .or_else(|| caller["symbol_id"].as_str())
+                    .unwrap_or("?");
+                let n = caller["occurrences"].as_u64().unwrap_or_default();
+                let _ = writeln!(out, "    {name} ({n} occurrence(s))");
+            }
+        }
+        let imports: Vec<&Value> = last["updated_imports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .collect();
+        if imports.is_empty() {
+            let _ = writeln!(out, "  updated imports: 0");
+        } else {
+            let _ = writeln!(out, "  updated imports ({}):", imports.len());
+            for imp in imports {
+                let path = imp["path"]
+                    .as_str()
+                    .or_else(|| imp["container_id"].as_str())
+                    .unwrap_or("?");
+                let _ = writeln!(out, "    {path}");
+            }
+        }
+        let unchanged: Vec<&Value> = last["unchanged_callers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .collect();
+        if !unchanged.is_empty() {
+            let _ = writeln!(out, "  unchanged callers ({}):", unchanged.len());
+            for caller in unchanged {
+                let name = caller["name"]
+                    .as_str()
+                    .or_else(|| caller["symbol_id"].as_str())
+                    .unwrap_or("?");
+                let reason = caller["reason"].as_str().unwrap_or("unchanged");
+                let _ = writeln!(out, "    {name}: {reason}");
+            }
+        }
+    }
+    render_diagnostics(last, err);
+    match result["tx_id"].as_u64() {
+        Some(id) if result["tx_alive"] == true => {
+            let _ = writeln!(out, "tx {id} open");
+        }
+        _ => {
+            let _ = writeln!(out, "ok");
+        }
+    }
+}
+
 fn render_list(result: &Value, out: &mut String) {
     for item in result["containers"].as_array().into_iter().flatten() {
         if let Some(path) = item.as_str() {
@@ -349,8 +505,10 @@ pub(super) fn render(command: &str, body: &Value, passed: bool, json_output: boo
         "grep" => render_grep(last, out),
         "search" => render_search(last, out),
         "callers" => render_callers(last, out),
+        "split" => render_split(last, out),
         "list" => render_list(last, out),
         "read" => render_read(last, out),
+        "rename" => render_rename(last, result, out, &mut rendered.stderr),
         "diff" => {
             if !render_diff(last, out) {
                 rendered.stderr.push_str("no changes\n");

@@ -570,6 +570,9 @@ impl SgpServer {
             "audit_bloat" => {
                 bloat_audit::audit_bloat_tool(self, store, adapter, &req.params, ref_name)
             }
+            "suggest_split" => {
+                split_suggest::suggest_split_tool(self, store, &req.params, ref_name)
+            }
             "diff_tx" => self.diff_tx(store, adapter, &req.params),
             "preview_tx" => self.preview_tx(store, adapter, &req.params),
 
@@ -766,3 +769,4 @@ pub fn text_import_candidates(root: &str) -> Result<Option<Vec<String>>, String>
 }
 
 pub mod bloat_audit;
+mod split_suggest;

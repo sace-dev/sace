@@ -409,7 +409,7 @@ pub(super) fn tx_block(global: &Global, state: &SessionState, ref_override: Opti
 /// Commands that do not depend on a discarded transaction and can safely retry on a fresh session.
 pub(super) fn can_retry_after_tx_loss(parsed: &Parsed) -> bool {
     match parsed.command {
-        "list" | "grep" | "search" | "callers" | "export-git" => true,
+        "list" | "grep" | "search" | "callers" | "split" | "export-git" => true,
         "read" => parsed.positional.iter().all(|arg| !arg.starts_with('@')),
         "diff" => !parsed.positional.is_empty(),
         _ => false,

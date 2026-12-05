@@ -651,6 +651,7 @@ mod read_pool_tests {
             ("graph_health", json!({})),
             ("graph_health", json!({ "top": 1, "ref": "no-such-ref" })),
             ("audit_bloat", json!({})),
+            ("suggest_split", json!({ "path": "src/a.test" })),
             ("list_unresolved", json!({})),
             (
                 "list_unresolved",
