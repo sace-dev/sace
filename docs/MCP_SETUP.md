@@ -349,8 +349,10 @@ Send the printed `sace join "sace://…"` command privately to the teammate who 
 `sgp` runs SGP verbs as plain shell commands. Code goes in and comes out as raw text, not JSON-escaped tool arguments, so an agent can work in a SACE repository from any terminal, subagent or SSH session without MCP wired up.
 
 ```bash
-sgp grep 'fn parse_config'               # also: search, list, callers
+sgp grep 'fn parse_config'               # also: search, list, callers, split
 sgp read crates/app/src/config.rs::parse_config
+sgp split crates/app/src/config.rs       # plan cohesive module split + visibility boundaries
+sgp rename crates/app/src/config.rs::parse_config parse_app_config [--metadata-only]
 sgp edit crates/app/src/config.rs::parse_config <<'EOF'
 pub fn parse_config(text: &str) -> Result<Config, Error> {
     toml::from_str(text).map_err(Error::from)
@@ -362,7 +364,7 @@ sgp commit -m "Parse config with toml"
 sgp pr                                   # or: sgp export-git --out /tmp/out [--branch <b>] [--surgical]
 ```
 
-- **Sticky transaction:** the first write opens a transaction, and later `edit`, `write-file`, `move`, `test`, `diff` and `commit` calls from the same session attach to it automatically. Pass `--tx <id>` to pin a specific transaction (or `--no-tx` to bypass it), and `--session <key>` / `SACE_SGP_SESSION` / `CLAUDE_SESSION_ID` to isolate parallel sessions. Session state lives in `~/.sace/sgp-sessions/` (or `$SACE_HOME/sgp-sessions/`).
+- **Sticky transaction:** the first write opens a transaction, and later `edit`, `write-file`, `rename`, `move`, `test`, `diff` and `commit` calls from the same session attach to it automatically. Pass `--tx <id>` to pin a specific transaction (or `--no-tx` to bypass it), and `--session <key>` / `SACE_SGP_SESSION` / `CLAUDE_SESSION_ID` to isolate parallel sessions. Session state lives in `~/.sace/sgp-sessions/` (or `$SACE_HOME/sgp-sessions/`).
 - **Pipelines:** `sgp run` takes a multi-step SGP pipeline on stdin (see [SGP](./SGP.md)) and runs it atomically in one shell call. Add `--json` to a verb for machine-readable output in scripts.
 - **Transport:** against the local daemon, `sgp` uses plain loopback HTTP on `127.0.0.1` with the `0600` admin token under `~/.sace/`, so there is no TLS overhead. For remote servers, pass `--server <url>` with `--token`, `--token-file`, or `$SACE_TOKEN` (and `$SACE_CA_PEM` for a custom CA). If the local daemon is not running, `sgp` starts it.
 ### Optional: `sgp hook-guard` for Claude Code

@@ -959,3 +959,192 @@ async fn heartbeats_emit_for_slow_calls_and_stay_silent_for_fast_calls() {
         "expected server progress notification in heartbeats: {slow_lines:?}"
     );
 }
+
+#[test]
+fn sgp_rename_and_split_parse_plan_and_usage() -> TestResult {
+    // Help text advertises both commands under the right sections.
+    assert!(super::args::USAGE.contains("split <file>"));
+    assert!(super::args::USAGE.contains("rename <target> <new-name> [--metadata-only]"));
+
+    // Parsing + planning: rename (default updates references) and --metadata-only.
+    assert_eq!(
+        plan_of(&["rename", "src/lib.rs::old_fn", "new_fn"], false)?,
+        json!([{
+            "op": "rename",
+            "target": "src/lib.rs::old_fn",
+            "new_name": "new_fn",
+            "update_references": true
+        }])
+    );
+    assert_eq!(
+        plan_of(&["rename", "@s1", "new_fn", "--metadata-only"], true)?,
+        json!([{
+            "op": "rename",
+            "target": "@s1",
+            "new_name": "new_fn",
+            "update_references": false
+        }])
+    );
+    assert_eq!(
+        plan_of(&["rename", "@s1", "new_fn", "--validate"], true)?,
+        json!([{
+            "op": "rename",
+            "target": "@s1",
+            "new_name": "new_fn",
+            "update_references": true,
+            "validate": true
+        }])
+    );
+
+    // Parsing + planning: split <file>.
+    assert_eq!(
+        plan_of(&["split", "crates/sace-engine/src/commit.rs"], false)?,
+        json!([{
+            "op": "split",
+            "target": "crates/sace-engine/src/commit.rs"
+        }])
+    );
+
+    // Arity validation: reject missing or extra positional args.
+    for bad in [
+        &["rename"][..],
+        &["rename", "@s1"],
+        &["rename", "@s1", "a", "b"],
+        &["split"],
+        &["split", "a.rs", "b.rs"],
+    ] {
+        let error = parse(&argv(bad)).err();
+        assert!(
+            error.as_ref().is_some_and(|e| e.is::<UsageError>()),
+            "{bad:?}: {error:?}"
+        );
+    }
+
+    // Retry policy: `split` is read-only (safe to retry on expired tx), `rename` is not.
+    assert!(can_retry_after_tx_loss(&parsed(&["split", "src/lib.rs"])?));
+    assert!(!can_retry_after_tx_loss(&parsed(&[
+        "rename",
+        "src/lib.rs::a",
+        "b"
+    ])?));
+    Ok(())
+}
+
+#[test]
+fn sgp_rename_and_split_render_human_readable_output() {
+    let rename_body = reply(
+        &[json!({
+            "staged": true,
+            "renamed_symbol": "sym_old",
+            "old_name": "old_fn",
+            "new_name": "new_fn",
+            "update_references": true,
+            "definition_occurrences": 2,
+            "updated_callers": [
+                { "symbol_id": "sym_c1", "name": "caller_one", "container_id": "ctr_b", "occurrences": 3 }
+            ],
+            "unchanged_callers": [
+                { "symbol_id": "sym_c2", "name": "aliased_caller", "reason": "aliased import" }
+            ],
+            "updated_imports": [
+                { "container_id": "ctr_b", "path": "src/b.rs", "external_imports": ["use crate::a::new_fn;"] }
+            ],
+            "advisory_diagnostics": [
+                { "severity": "warning", "path": "src/b.rs", "line": 10, "message": "unused import" }
+            ]
+        })],
+        true,
+    );
+    let rendered = render("rename", &rename_body, true, false);
+    assert!(rendered.ok);
+    assert_eq!(
+        rendered.stdout,
+        concat!(
+            "renamed old_fn -> new_fn\n",
+            "  definition: 2 occurrence(s)\n",
+            "  updated callers (1):\n",
+            "    caller_one (3 occurrence(s))\n",
+            "  updated imports (1):\n",
+            "    src/b.rs\n",
+            "  unchanged callers (1):\n",
+            "    aliased_caller: aliased import\n",
+            "tx 5 open\n",
+        )
+    );
+    assert_eq!(rendered.stderr, "warning: src/b.rs:10: unused import\n");
+
+    let meta_only = reply(
+        &[json!({
+            "staged": true,
+            "renamed_symbol": "sym_old",
+            "old_name": "old_fn",
+            "new_name": "new_fn",
+            "update_references": false,
+            "advisory_diagnostics": []
+        })],
+        true,
+    );
+    let rendered_meta = render("rename", &meta_only, true, false);
+    assert!(rendered_meta.ok);
+    assert_eq!(
+        rendered_meta.stdout,
+        "renamed old_fn -> new_fn (metadata-only)\ntx 5 open\n"
+    );
+
+    let split_body = reply(
+        &[json!({
+            "container_id": "ctr_big",
+            "path": "src/big.rs",
+            "total_lines": 180,
+            "test_cluster": {
+                "suggested_name": "tests",
+                "line_count": 40,
+                "symbol_ids": ["sym_t1"],
+                "symbols": ["test_parse"],
+                "internal_edges": 0,
+                "external_callers": []
+            },
+            "clusters": [
+                {
+                    "suggested_name": "parse",
+                    "line_count": 90,
+                    "symbol_ids": ["sym_p1", "sym_p2"],
+                    "symbols": ["parse", "parse_helper"],
+                    "internal_edges": 1,
+                    "external_callers": ["sym_main"]
+                },
+                {
+                    "suggested_name": "render",
+                    "line_count": 50,
+                    "symbol_ids": ["sym_r1"],
+                    "symbols": ["render"],
+                    "internal_edges": 0,
+                    "external_callers": []
+                }
+            ],
+            "cross_cluster_exports": [
+                {
+                    "symbol_id": "sym_p1",
+                    "name": "parse",
+                    "from_cluster": "parse",
+                    "referenced_by_clusters": ["tests"]
+                }
+            ]
+        })],
+        false,
+    );
+    let rendered_split = render("split", &split_body, true, false);
+    assert!(rendered_split.ok);
+    assert_eq!(
+        rendered_split.stdout,
+        concat!(
+            "src/big.rs (180 lines)\n",
+            "tests (40 lines, 1 symbols): test_parse\n",
+            "clusters (2):\n",
+            "  parse (90 lines, 2 symbols, 1 internal edges, 1 external callers): parse, parse_helper\n",
+            "  render (50 lines, 1 symbols, 0 internal edges, 0 external callers): render\n",
+            "cross-cluster visibility boundaries (1):\n",
+            "  parse (from parse -> referenced by tests)\n",
+        )
+    );
+}

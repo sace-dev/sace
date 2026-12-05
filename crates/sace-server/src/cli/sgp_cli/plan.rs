@@ -103,6 +103,10 @@ pub(super) fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Re
             put("op", json!("callers"));
             put("target", json!(pos(0)));
         }
+        "split" => {
+            put("op", json!("split"));
+            put("target", json!(pos(0)));
+        }
         "read" => {
             let targets: Vec<&String> = parsed
                 .positional
@@ -179,6 +183,15 @@ pub(super) fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Re
             if parsed.flag("overwrite") {
                 put("overwrite", json!(true));
             }
+            if parsed.flag("validate") {
+                put("validate", json!(true));
+            }
+        }
+        "rename" => {
+            put("op", json!("rename"));
+            put("target", json!(pos(0)));
+            put("new_name", json!(pos(1)));
+            put("update_references", json!(!parsed.flag("metadata-only")));
             if parsed.flag("validate") {
                 put("validate", json!(true));
             }

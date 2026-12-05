@@ -18,9 +18,11 @@ Read:
   list [--prefix <p>] [--paths-only] [--limit <n>]  List files (containers)
   callers <target>                                  Who references a symbol
   read <target>... [--no-bodies] [--scope file|symbol]
+  split <file>                                      Plan a cohesive module split
 Write (staged in the sticky transaction on `main` by default):
   edit <target> [--old <s> --new <s> | --body <s> | --file <p> | stdin]
   write-file <path> [--file <p> | stdin] [--overwrite]
+  rename <target> <new-name> [--metadata-only]      Rename a symbol and update callers/imports
   move <from> <to> [--dry-run]
 Review and land:
   diff [<from>..<to> | <commit>] [--seam-signals] [--prefix <p>]
@@ -158,6 +160,7 @@ const WRITE_FILE_OPTS: &[Opt] = &[
 ];
 
 const MOVE_OPTS: &[Opt] = &[Opt::flag("dry-run")];
+const RENAME_OPTS: &[Opt] = &[Opt::flag("metadata-only"), Opt::flag("validate")];
 const DIFF_OPTS: &[Opt] = &[Opt::flag("seam-signals"), PREFIX];
 const TEST_OPTS: &[Opt] = &[Opt::value("suite"), Opt::flag("impacted-only")];
 const COMMIT_OPTS: &[Opt] = &[Opt::value("message").short('m')];
@@ -187,8 +190,10 @@ const COMMANDS: &[Command] = &[
     command("list", LIST_OPTS, 0, 0),
     command("callers", NO_OPTS, 1, 1),
     command("read", READ_OPTS, 0, usize::MAX),
+    command("split", NO_OPTS, 1, 1),
     command("edit", EDIT_OPTS, 1, 1),
     command("write-file", WRITE_FILE_OPTS, 1, 1),
+    command("rename", RENAME_OPTS, 2, 2),
     command("move", MOVE_OPTS, 2, 2),
     command("diff", DIFF_OPTS, 0, 1),
     command("preview", NO_OPTS, 0, 0),

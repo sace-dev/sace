@@ -99,10 +99,11 @@ pub(crate) enum Op {
     Impacted,
     ExportGit,
     AuditBloat,
+    Split,
 }
 
 impl Op {
-    pub(crate) const NAMES: [&str; 27] = [
+    pub(crate) const NAMES: [&str; 28] = [
         "list",
         "head",
         "branch",
@@ -130,6 +131,7 @@ impl Op {
         "impacted",
         "export_git",
         "audit_bloat",
+        "split",
     ];
 
     pub(super) fn needs_tx(self) -> bool {
@@ -203,6 +205,7 @@ impl Op {
             Self::Impacted => "find_impacted_tests",
             Self::ExportGit => "export_git",
             Self::AuditBloat => "audit_bloat",
+            Self::Split => "suggest_split",
         }
     }
 }

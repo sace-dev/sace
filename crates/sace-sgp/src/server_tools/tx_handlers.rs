@@ -198,15 +198,18 @@ impl SgpServer {
                                     .map_err(|e| e.to_string())?
                                     .ok_or_else(|| format!("symbol not found: {sid}"))?,
                             };
-                            Ok(sv.renamed(new_name.as_str()))
+                            let old_name = sv.display_name.clone();
+                            Ok((old_name, sv.renamed(new_name.as_str())))
                         })
-                        .and_then(|sv| {
+                        .and_then(|(old_name, sv)| {
                             self.commit_engine
                                 .stage_write(store, adapter, tx_id, sv, BTreeSet::new())
                                 .map(|diags| {
                                     json!({
                                         "staged": true,
                                         "renamed_symbol": sid,
+                                        "old_name": old_name,
+                                        "new_name": new_name,
                                         "update_references": false,
                                         "advisory_diagnostics": diags,
                                     })

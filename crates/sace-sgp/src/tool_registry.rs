@@ -162,6 +162,7 @@ mcp_tools! {
     GraphHealth => "graph_health",
     ListUnresolved => "list_unresolved",
     AuditBloat => "audit_bloat",
+    SuggestSplit => "suggest_split",
     ListBranches => "list_branches",
     BeginTx => "begin_tx",
     WriteSymbol => "write_symbol",
@@ -226,6 +227,7 @@ impl McpTool {
                 | Self::GraphHealth
                 | Self::ListUnresolved
                 | Self::AuditBloat
+                | Self::SuggestSplit
                 | Self::ListBranches => (Read, FastAst, false, PooledOrTxDetached, false),
                 Self::DiffRefs => (Read, FastAst, false, PooledRead, false),
                 // A plan is a pure dry run over a detached tx copy (#281): never under the

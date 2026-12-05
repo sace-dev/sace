@@ -51,6 +51,7 @@ pub use rename::rename_identifier_in_code;
 pub use router::{PathFilter, RouterAdapter, scope_snapshot};
 pub use search::{ScoredSymbol, SearchFilter};
 pub use slice::{MemberIndex, PrSlice, SliceError, SlicePlan};
+pub use split_suggest::{SplitBoundarySymbol, SplitCluster, SplitSuggestion, suggest_split};
 pub use store::{
     CommitPins, DeltaCommit, ExportProvenance, GitSyncLanding, MemoryStore, ObjectStore,
     StoreError, normalized_git_sha,
@@ -74,5 +75,6 @@ pub mod rename;
 pub mod router;
 pub mod search;
 pub mod slice;
+pub mod split_suggest;
 pub mod store;
 pub mod warnings;
