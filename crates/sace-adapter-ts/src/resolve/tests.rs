@@ -462,3 +462,85 @@ export function unknown() {
     assert!(incoming("OrdersDatabaseReader", Some(EdgeKind::References))?.contains(&"localStatic"));
     Ok(())
 }
+
+#[test]
+fn react_lazy_dynamic_imports_and_wrappers_link_through_jsx() -> Result<(), String> {
+    let mut fixture = Fixture::default();
+    fixture.add(
+        "src/Page.tsx",
+        "",
+        &[
+            ("Page", "export default function Page() { return <div />; }"),
+            ("Hidden", "export function Hidden() { return null; }"),
+        ],
+    );
+    fixture.add(
+        "src/Modal.jsx",
+        "",
+        &[("Modal", "export function Modal() { return <dialog />; }")],
+    );
+    fixture.add(
+        "src/ui.tsx",
+        "import React, { lazy, memo, forwardRef } from 'react';",
+        &[
+            ("loadModule", "export const loadModule = () => import('./Modal');"),
+            ("Inner", "function Inner() { return <div />; }"),
+            ("Wrapped", "export const Wrapped = memo(Inner);"),
+            (
+                "Forwarded",
+                "export const Forwarded = React.forwardRef(Inner);",
+            ),
+            (
+                "OtherForward",
+                "export const OtherForward = forwardRef(Inner);",
+            ),
+            ("OtherMemo", "export const OtherMemo = React.memo(Inner);"),
+            (
+                "LazyPage",
+                "export const LazyPage = React.lazy(() => import('./Page'));",
+            ),
+            (
+                "BareLazy",
+                "export const BareLazy = lazy(() => import('./Page'));",
+            ),
+            ("NamedLazy", "export const NamedLazy = lazy(() => import('./Modal').then(m => ({default: m.Modal})));"),
+            (
+                "loadModal",
+                "export async function loadModal() { return (await import('./Modal')).Modal; }",
+            ),
+        ],
+    );
+    fixture.add(
+        "src/use.jsx",
+        "import { Wrapped, Forwarded } from './ui';",
+        &[
+            (
+                "view",
+                "export function view() { return <><Wrapped /><Forwarded /></>; }",
+            ),
+            (
+                "callWrapper",
+                "export function callWrapper() { return Wrapped(); }",
+            ),
+        ],
+    );
+    fixture.link()?;
+    for wrapper in ["Wrapped", "Forwarded", "OtherForward", "OtherMemo"] {
+        fixture.assert_edges(wrapper, &[("Inner", EdgeKind::References)]);
+    }
+    for lazy in ["LazyPage", "BareLazy"] {
+        fixture.assert_edges(lazy, &[("Page", EdgeKind::References)]);
+    }
+    fixture.assert_edges("loadModal", &[("Modal", EdgeKind::References)]);
+    fixture.assert_edges("loadModule", &[("Modal", EdgeKind::References)]);
+    fixture.assert_edges("NamedLazy", &[("Modal", EdgeKind::References)]);
+    fixture.assert_edges(
+        "view",
+        &[
+            ("Wrapped", EdgeKind::References),
+            ("Forwarded", EdgeKind::References),
+        ],
+    );
+    fixture.assert_edges("callWrapper", &[("Wrapped", EdgeKind::Calls)]);
+    Ok(())
+}

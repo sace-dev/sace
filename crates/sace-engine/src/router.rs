@@ -677,6 +677,33 @@ impl LanguageAdapter for RouterAdapter {
         out
     }
 
+    fn advisories_scoped(
+        &self,
+        overlay_snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+    ) -> Vec<sace_model::AdapterAdvisory> {
+        let mut groups: BTreeMap<&str, BTreeSet<SymbolId>> = BTreeMap::new();
+        for id in to_check {
+            if let Some(symbol) = overlay_snapshot.symbols.get(id) {
+                groups
+                    .entry(&symbol.language)
+                    .or_default()
+                    .insert(id.clone());
+            }
+        }
+        let mut advisories = Vec::new();
+        for (language, ids) in groups {
+            if let Some(route) = self.routes.get(language) {
+                let auxiliary = route.adapter.validation_auxiliary_files();
+                let slice = validation_view(overlay_snapshot, language, &auxiliary);
+                advisories.extend(route.adapter.advisories_scoped(&slice, &ids));
+            }
+        }
+        advisories.sort_unstable();
+        advisories.dedup();
+        advisories
+    }
+
     fn validate_scoped(
         &self,
         overlay_snapshot: &Snapshot,
@@ -1335,6 +1362,28 @@ mod tests {
         ) -> Result<(), Vec<Diagnostic>> {
             Ok(())
         }
+        fn advisories_scoped(
+            &self,
+            snapshot: &Snapshot,
+            to_check: &BTreeSet<SymbolId>,
+        ) -> Vec<sace_model::AdapterAdvisory> {
+            assert!(snapshot.symbols.values().all(|sv| sv.language == self.0));
+            let mut advisories = Vec::new();
+            for id in to_check {
+                let symbol = &snapshot.symbols[id];
+                let advisory = sace_model::AdapterAdvisory {
+                    code: "example/rule".into(),
+                    symbol_id: id.clone(),
+                    container_path: snapshot.containers[&symbol.container_id].path_meta.clone(),
+                    line: 1,
+                    message: "example advisory".into(),
+                    suggestion: None,
+                };
+                advisories.extend([advisory.clone(), advisory]);
+            }
+            advisories
+        }
+
         fn project_container(
             &self,
             _: &Snapshot,
@@ -1741,6 +1790,35 @@ mod tests {
         assert_eq!(router.language_for_path(template).as_deref(), Some("text"));
         router.register("html", Box::new(Named("html")));
         assert_eq!(router.language_for_path(template).as_deref(), Some("html"));
+    }
+
+    #[test]
+    fn advisories_partition_routes_and_deduplicate_results() {
+        let router = RouterAdapter::new()
+            .with("first", Box::new(Named("first")))
+            .with("second", Box::new(Named("second")))
+            .with("unchecked", Box::new(Named("unchecked")));
+        let mut snap = ctr_snapshot(&[
+            ("src/one", "first"),
+            ("src/two", "second"),
+            ("src/three", "unchecked"),
+        ]);
+        for (id, language, container) in [
+            ("z", "first", "ctr_0"),
+            ("a", "second", "ctr_1"),
+            ("u", "unchecked", "ctr_2"),
+        ] {
+            snap.symbols
+                .insert(id.into(), symbol(id, language, container));
+        }
+        let advisories = router.advisories_scoped(&snap, &BTreeSet::from(["z".into(), "a".into()]));
+        assert_eq!(
+            advisories
+                .iter()
+                .map(|item| item.symbol_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "z"]
+        );
     }
 
     #[test]

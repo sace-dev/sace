@@ -14,8 +14,8 @@ use sace_engine::{
     SoundnessMode, SplicePolicy, SymbolAnalysis, scope_snapshot,
 };
 use sace_model::{
-    ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
-    SymbolVersion,
+    AdapterAdvisory, ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer,
+    Snapshot, SymbolId, SymbolVersion,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -302,6 +302,30 @@ impl LanguageAdapter for MarkdownOverlay {
             }
         }
         if diags.is_empty() { Ok(()) } else { Err(diags) }
+    }
+
+    fn advisories_scoped(
+        &self,
+        overlay_snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+    ) -> Vec<AdapterAdvisory> {
+        let (md, code): (BTreeSet<SymbolId>, BTreeSet<SymbolId>) = to_check
+            .iter()
+            .cloned()
+            .partition(|sid| Self::is_md_symbol(overlay_snapshot, sid));
+        let mut advisories = Vec::new();
+        if !md.is_empty() {
+            advisories.extend(self.md.advisories_scoped(overlay_snapshot, &md));
+        }
+        if !code.is_empty()
+            && let Some(inner) = self.inner.as_deref()
+        {
+            let view = Self::code_view(overlay_snapshot);
+            advisories.extend(inner.advisories_scoped(&view, &code));
+        }
+        advisories.sort();
+        advisories.dedup();
+        advisories
     }
 
     fn project_container(

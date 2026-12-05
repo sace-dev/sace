@@ -34,8 +34,10 @@ pub use scan::Dialect;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+mod advisory;
 mod check;
 mod discover;
+mod mdn_data;
 mod model;
 mod resolve;
 pub mod scan;
@@ -569,6 +571,24 @@ impl LanguageAdapter for CssAdapter {
         if diags.is_empty() { Ok(()) } else { Err(diags) }
     }
 
+    fn advisories_scoped(
+        &self,
+        overlay_snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+    ) -> Vec<sace_model::AdapterAdvisory> {
+        to_check
+            .iter()
+            .filter_map(|id| overlay_snapshot.symbols.get(id))
+            .filter(|symbol| symbol.alive && symbol.language == LANGUAGE)
+            .filter_map(|symbol| {
+                let container = overlay_snapshot.containers.get(&symbol.container_id)?;
+                let dialect = Dialect::from_path(&container.path_meta)?;
+                Some(advisory::collect(symbol, &container.path_meta, dialect))
+            })
+            .flatten()
+            .collect()
+    }
+
     fn project_container(
         &self,
         snapshot: &Snapshot,
@@ -696,6 +716,12 @@ impl LanguageAdapter for CssAdapter {
             if out.len() >= MAX_PATTERNS {
                 break;
             }
+        }
+        for (class, _) in &facts.compositions {
+            if out.len() >= MAX_PATTERNS {
+                break;
+            }
+            out.insert(class.clone());
         }
         out.into_iter().collect()
     }

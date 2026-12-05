@@ -60,6 +60,10 @@ fn keyword(p: &str) -> String {
     at
 }
 
+fn dynamic_at_rule(prelude: &str, dialect: Dialect) -> bool {
+    dialect.is_sassy() && prelude.starts_with("@#{")
+}
+
 fn argument(p: &str) -> &str {
     let rest = p.get(1..).unwrap_or_default();
     let end = rest
@@ -69,7 +73,7 @@ fn argument(p: &str) -> &str {
 }
 
 /// Byte offset of the first `:` outside strings, brackets and interpolations.
-fn colon(p: &str) -> Option<usize> {
+pub(crate) fn colon(p: &str) -> Option<usize> {
     let mut depth = 0usize;
     let mut quote: Option<char> = None;
     let mut prev = ' ';
@@ -94,7 +98,7 @@ fn colon(p: &str) -> Option<usize> {
 
 /// A property name: optional `*` / `_` hack, then identifier characters and `#{}` / `@{}`
 /// interpolations, or a `--custom-property`.
-fn valid_property(prop: &str) -> bool {
+pub(crate) fn valid_property(prop: &str) -> bool {
     let p = prop.strip_prefix('*').unwrap_or(prop);
     if p.is_empty() {
         return false;
@@ -201,7 +205,10 @@ fn block(node: &Node, place: Place, d: Dialect, out: &mut Vec<ScanError>) -> Pla
         }
         return Place::Block;
     }
-    if p.starts_with('@') && !(d == Dialect::Less && is_less_var(p)) {
+    if p.starts_with('@')
+        && !dynamic_at_rule(p, d)
+        && !(d == Dialect::Less && (p.starts_with("@{") || is_less_var(p)))
+    {
         let kw = keyword(p);
         let arg = argument(p);
         if kw.is_empty() {
@@ -249,7 +256,10 @@ fn statement(node: &Node, place: Place, d: Dialect, out: &mut Vec<ScanError>) {
     if d == Dialect::Sass && (p.starts_with('+') || p.starts_with('=')) {
         return;
     }
-    if p.starts_with('@') {
+    if dynamic_at_rule(p, d) {
+        return;
+    }
+    if p.starts_with('@') && !(d == Dialect::Less && p.starts_with("@{")) {
         if d == Dialect::Less && is_less_var(p) {
             let value = p.split_once(':').map_or("", |(_, v)| v.trim());
             if value.is_empty() {

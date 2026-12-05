@@ -2141,9 +2141,9 @@ impl McpServer {
                 } else {
                     match self
                         .commit_engine
-                        .commit_with_meta(store, adapter, tx_id, &meta)
+                        .commit_with_meta_and_warnings(store, adapter, tx_id, &meta)
                     {
-                        Ok(c) => {
+                        Ok((c, warnings)) => {
                             let advisory = bloat_audit::commit_bloat_advisory(
                                 store,
                                 adapter,
@@ -2153,6 +2153,9 @@ impl McpServer {
                             to_json(c).map(|mut out| {
                                 if let (Some(bloat), Value::Object(obj)) = (advisory, &mut out) {
                                     obj.insert("bloat_signals".into(), bloat);
+                                }
+                                if !warnings.is_empty() {
+                                    out["adapter_advisory_warnings"] = json!(warnings);
                                 }
                                 out
                             })
@@ -2237,7 +2240,7 @@ impl McpServer {
                         let context = sace_engine::PolicyContext::caller(&policy, &caller)
                             .with_test_classifier(self.commit_engine.test_classifier())
                             .with_adapter(adapter);
-                        match MergeEngine::merge_into_ref_with_resolutions(
+                        match MergeEngine::merge_into_ref_with_warnings(
                             store,
                             adapter,
                             &ids,
@@ -2246,7 +2249,13 @@ impl McpServer {
                             &resolutions,
                             &context,
                         ) {
-                            Ok(Ok(commit)) => to_json(commit),
+                            Ok(Ok(report)) => to_json(report.commit).map(|mut out| {
+                                if !report.adapter_advisory_warnings.is_empty() {
+                                    out["adapter_advisory_warnings"] =
+                                        json!(report.adapter_advisory_warnings);
+                                }
+                                out
+                            }),
                             Ok(Err(conflicts)) => {
                                 if let Some(violation) = conflicts.iter().find_map(|c| match c {
                                     sace_engine::MergeConflict::PolicyDenied(v) => Some(v),

@@ -437,6 +437,7 @@ impl RepoHandle {
                 commit,
                 path,
                 phase1_runs,
+                adapter_advisory_warnings,
             }) => {
                 // Close the engine tx (drops it, releases its GC pin) through `McpServer`; its
                 // reply carries this session's piggybacked stale-contract warnings.
@@ -459,6 +460,12 @@ impl RepoHandle {
                         "two_phase".into(),
                         json!({ "path": phase2_path_name(path), "phase1_runs": phase1_runs }),
                     );
+                    if !adapter_advisory_warnings.is_empty() {
+                        obj.insert(
+                            "adapter_advisory_warnings".into(),
+                            json!(adapter_advisory_warnings),
+                        );
+                    }
                 }
                 tool_reply(id, true, warnings, result)
             }

@@ -36,6 +36,7 @@ mod merge_resolutions_e2e;
 mod offlock_tx_e2e;
 
 mod pinned_overlays_dst;
+mod policy_adapter_rule_dst;
 mod policy_gate_dst;
 mod polyglot_and_fts_e2e;
 mod pull_mirror_sync_e2e;
