@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+mod bulk_import;
 mod codec;
 pub mod dep_index;
 pub mod durable_tx;
@@ -1004,13 +1005,19 @@ impl SqliteStore {
             .optional()
             .map_err(backend)?;
         match existing {
-            Some(bytes) if decode_blob::<SymbolVersion>(&bytes)? != *sv => Ok(format!(
-                "{}~{}",
-                sv.version_hash,
-                &sace_model::content_hash(sv)[..16]
-            )),
+            Some(bytes) if decode_blob::<SymbolVersion>(&bytes)? != *sv => {
+                Ok(Self::colliding_symbol_blob_key(sv))
+            }
             _ => Ok(sv.version_hash.clone()),
         }
+    }
+
+    pub(crate) fn colliding_symbol_blob_key(sv: &SymbolVersion) -> String {
+        format!(
+            "{}~{}",
+            sv.version_hash,
+            &sace_model::content_hash(sv)[..16]
+        )
     }
 
     pub(crate) fn load_ctr_blob(conn: &Connection, ch: &str) -> Result<Container, StoreError> {

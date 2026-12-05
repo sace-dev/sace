@@ -7,7 +7,6 @@ use crate::resolve::CrateIndex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) const LANGUAGE: &str = "rust";
 
@@ -361,56 +360,15 @@ fn parse_file(src: &str) -> ParsedFile {
     ParsedFile { raw, items }
 }
 
-/// Parse workers never exceed this many threads.
-const MAX_PARSE_WORKERS: usize = 16;
-/// A worker is only worth starting for at least this many files.
-const FILES_PER_PARSE_WORKER: usize = 8;
 /// Deeply nested items recurse deeply in `syn`: give workers more stack than a default thread.
 const PARSE_WORKER_STACK: usize = 64 << 20;
 
-/// [`parse_file`] of every file, in order. Parsing is pure and dominates an import, so it runs on
-/// scoped worker threads; a file a worker did not deliver (spawn failure, panic) is parsed on the
-/// calling thread, so the result never depends on the thread count.
+/// Parse without touching the shared ID and resolution state. If a worker fails, retry on
+/// the calling thread, as the previous Rust-specific worker pool did.
 fn parse_files(files: &[(String, String)]) -> Vec<ParsedFile> {
-    let workers = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(MAX_PARSE_WORKERS)
-        .min(files.len() / FILES_PER_PARSE_WORKER);
-    let mut parsed: Vec<Option<ParsedFile>> = Vec::new();
-    parsed.resize_with(files.len(), || None);
-    if workers > 1 {
-        // Largest first, so one big file never starts last and leaves the other workers idle.
-        let mut order: Vec<usize> = (0..files.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(files[i].1.len()));
-        let next = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .filter_map(|n| {
-                    std::thread::Builder::new()
-                        .name(format!("sace-rs-parse-{n}"))
-                        .stack_size(PARSE_WORKER_STACK)
-                        .spawn_scoped(scope, || {
-                            let mut out = Vec::new();
-                            while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
-                                out.push((i, parse_file(&files[i].1)));
-                            }
-                            out
-                        })
-                        .ok()
-                })
-                .collect();
-            for handle in handles {
-                for (i, file) in handle.join().unwrap_or_default() {
-                    parsed[i] = Some(file);
-                }
-            }
-        });
-    }
-    parsed
-        .into_iter()
-        .zip(files)
-        .map(|(file, (_, src))| file.unwrap_or_else(|| parse_file(src)))
-        .collect()
+    let parse = |(_, src): &(String, String)| parse_file(src);
+    sace_host::parallel_map_with_stack(files, PARSE_WORKER_STACK, parse)
+        .unwrap_or_else(|_| files.iter().map(parse).collect())
 }
 
 /// [`build_snapshot`] with the import root, whose `Cargo.toml`s name the library crates that
@@ -598,6 +556,45 @@ fn build_snapshot_scoped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_is_identical_across_worker_counts() {
+        // Give each test process its own environment.
+        const CHILD: &str = "SACE_IMPORT_DETERMINISM_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let root = scratch("worker-determinism");
+            write_cross_crate_workspace(&root);
+            let snapshot = import_repo(&root).unwrap();
+            fs::remove_dir_all(root).unwrap();
+            assert_eq!(snapshot.containers.len(), 9);
+            println!("snapshot: {snapshot:?}");
+            return;
+        }
+        let run = |jobs: &str| {
+            let output = sace_host::command(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "import::tests::import_is_identical_across_worker_counts",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("SACE_IMPORT_JOBS", jobs)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .find(|line| line.starts_with("snapshot: "))
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(run("1"), run("4"));
+    }
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("sace-rs-walk-{name}-{}", std::process::id()));

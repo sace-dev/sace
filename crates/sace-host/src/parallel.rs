@@ -37,7 +37,28 @@ where
     R: Send,
     F: Fn(&T) -> R + Sync,
 {
-    parallel_try_map(items, |item| Ok::<R, String>(f(item)))
+    parallel_try_map_impl(items, None, |item| Ok::<R, String>(f(item)))
+}
+
+/// Apply `f` to every element of `items` in parallel using worker threads configured with
+/// `stack_size` bytes of stack, returning results in exact input order.
+///
+/// Use this for recursive parsers (such as `syn` in Rust) that need a larger stack than the OS
+/// default. Falls back to sequential execution when `items.len() < 8` or `worker_count() <= 1`.
+///
+/// # Errors
+/// Returns an error string if a worker thread cannot be spawned or panics.
+pub fn parallel_map_with_stack<T, R, F>(
+    items: &[T],
+    stack_size: usize,
+    f: F,
+) -> Result<Vec<R>, String>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    parallel_try_map_impl(items, Some(stack_size), |item| Ok::<R, String>(f(item)))
 }
 
 /// Apply fallible `f` to every element of `items` in parallel, returning results in exact input
@@ -49,6 +70,41 @@ where
 /// Returns the first error produced by `f` (in deterministic input order), or an error if a
 /// worker thread cannot be spawned or panics.
 pub fn parallel_try_map<T, R, E, F>(items: &[T], f: F) -> Result<Vec<R>, E>
+where
+    T: Sync,
+    R: Send,
+    E: Send + From<String>,
+    F: Fn(&T) -> Result<R, E> + Sync,
+{
+    parallel_try_map_impl(items, None, f)
+}
+
+/// Apply fallible `f` to every element of `items` in parallel using worker threads configured
+/// with `stack_size` bytes of stack, returning results in exact input order or the first error in
+/// input order.
+///
+/// # Errors
+/// Returns the first error produced by `f` (in deterministic input order), or an error if a
+/// worker thread cannot be spawned or panics.
+pub fn parallel_try_map_with_stack<T, R, E, F>(
+    items: &[T],
+    stack_size: usize,
+    f: F,
+) -> Result<Vec<R>, E>
+where
+    T: Sync,
+    R: Send,
+    E: Send + From<String>,
+    F: Fn(&T) -> Result<R, E> + Sync,
+{
+    parallel_try_map_impl(items, Some(stack_size), f)
+}
+
+fn parallel_try_map_impl<T, R, E, F>(
+    items: &[T],
+    stack_size: Option<usize>,
+    f: F,
+) -> Result<Vec<R>, E>
 where
     T: Sync,
     R: Send,
@@ -67,7 +123,11 @@ where
         let mut handles = Vec::with_capacity(workers);
         let f_ref = &f;
         for chunk in items.chunks(chunk_size) {
-            let handle = thread::Builder::new()
+            let mut builder = thread::Builder::new();
+            if let Some(bytes) = stack_size {
+                builder = builder.stack_size(bytes);
+            }
+            let handle = builder
                 .spawn_scoped(scope, move || {
                     chunk.iter().map(f_ref).collect::<Result<Vec<R>, E>>()
                 })

@@ -5,7 +5,7 @@ use sace_engine::{CompatClass, LanguageAdapter};
 use sace_model::{DependencyEdge, EdgeKind, Snapshot, SymbolVersion};
 
 fn fixture(files: &[(&str, &str)]) -> Snapshot {
-    let mut snapshot = extract::import_texts(files.iter().copied());
+    let mut snapshot = extract::import_texts(files.iter().copied()).unwrap();
     resolve::link(None, &mut snapshot, &std::collections::BTreeSet::new());
     snapshot
 }
@@ -1103,4 +1103,51 @@ fn links_class_receivers_and_super_method_calls() {
             .iter()
             .any(|edge| { edge.to == symbol(&snapshot, "base.py", "run").symbol_id })
     );
+}
+
+#[test]
+fn import_is_identical_across_worker_counts() {
+    // Give each test process its own environment.
+    const CHILD: &str = "SACE_IMPORT_DETERMINISM_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let content = "from base import value\n\ndef twin():\n    return value()\n";
+        let mut sources = vec![
+            ("base.py".to_owned(), "def value(): return 1\n"),
+            ("a-b.py".to_owned(), content),
+            ("a_b.py".to_owned(), content),
+        ];
+        sources.extend((0..9).map(|i| (format!("module_{i}.py"), content)));
+        let borrowed: Vec<_> = sources
+            .iter()
+            .map(|(path, text)| (path.as_str(), *text))
+            .collect();
+        let snapshot = fixture(&borrowed);
+        assert_eq!(snapshot.containers.len(), 12);
+        println!("snapshot: {snapshot:?}");
+        return;
+    }
+    let run = |jobs: &str| {
+        let output = sace_host::command(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::import_is_identical_across_worker_counts",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("SACE_IMPORT_JOBS", jobs)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("snapshot: "))
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(run("1"), run("4"));
 }

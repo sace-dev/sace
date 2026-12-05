@@ -757,3 +757,55 @@ fn standalone_import_files_honours_git_excludes_like_import_repo() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn import_is_identical_across_worker_counts() {
+    // Give each test process its own environment.
+    const CHILD: &str = "SACE_IMPORT_DETERMINISM_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let mut files: Vec<_> = (0..11)
+            .map(|i| {
+                (
+                    format!("settings-{i:02}.toml"),
+                    "[tool]\nenabled = true\n".into(),
+                )
+            })
+            .collect();
+        files.insert(0, (
+            ".github/workflows/ci.yml".into(),
+            "jobs:\n  build:\n    runs-on: ubuntu-latest\n  test:\n    needs: build\n    runs-on: ubuntu-latest\n".into(),
+        ));
+        let loaded = sace_host::Loaded {
+            files,
+            ..Default::default()
+        };
+        let snapshot = ConfigAdapter::import_loaded(&loaded).unwrap();
+        assert_eq!(snapshot.containers.len(), 12);
+        println!("snapshot: {snapshot:?}");
+        return;
+    }
+    let run = |jobs: &str| {
+        let output = sace_host::command(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::import_is_identical_across_worker_counts",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("SACE_IMPORT_JOBS", jobs)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("snapshot: "))
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(run("1"), run("4"));
+}

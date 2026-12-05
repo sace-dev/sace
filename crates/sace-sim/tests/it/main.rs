@@ -18,6 +18,7 @@
 mod adapter_promotion_e2e;
 mod authoring_and_tests_e2e;
 mod bridges_e2e;
+mod bulk_initial_import_dst;
 mod dst_and_proptest;
 mod durable_tx_restart_dst;
 mod escape_fidelity_e2e;

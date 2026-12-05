@@ -921,11 +921,12 @@ impl LanguageAdapter for RouterAdapter {
             .map(|discover| discover(repo_root))
             .transpose()?
             .flatten();
-        let mut parts = Vec::new();
-        for (lang, r) in &self.routes {
-            if Some(lang.as_str()) == fallback {
-                continue;
-            }
+        let routes: Vec<_> = self
+            .routes
+            .iter()
+            .filter(|(lang, _)| Some(lang.as_str()) != fallback)
+            .collect();
+        let import = |(lang, r): (&String, &Routed)| {
             let imported = if let Some(paths) = candidates
                 .as_deref()
                 .filter(|_| r.discover_import_paths.is_some())
@@ -940,8 +941,41 @@ impl LanguageAdapter for RouterAdapter {
                 r.adapter.import_repo(repo_root)
             };
             let part = imported.map_err(|e| format!("`{lang}` import_repo failed: {e}"))?;
-            parts.push((lang.clone(), self.scoped_part(lang, part)));
-        }
+            Ok((lang.clone(), self.scoped_part(lang, part)))
+        };
+        let mut parts = if routes.len() <= 1 {
+            routes
+                .into_iter()
+                .map(import)
+                .collect::<Result<Vec<_>, String>>()?
+        } else {
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = routes
+                    .into_iter()
+                    .map(|(lang, route)| {
+                        // A child can parse deeply nested source on this thread for small imports.
+                        let worker = std::thread::Builder::new()
+                            .stack_size(64 << 20)
+                            .spawn_scoped(scope, move || import((lang, route)))
+                            .map_err(|err| {
+                                format!("`{lang}` import_repo worker could not start: {err}")
+                            });
+                        (lang, worker)
+                    })
+                    .collect();
+                // Join every worker, then return the first failure in route order.
+                workers
+                    .into_iter()
+                    .map(|(lang, worker)| {
+                        worker?
+                            .join()
+                            .map_err(|_| format!("`{lang}` import_repo worker panicked"))?
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .collect::<Result<Vec<_>, String>>()
+            })?
+        };
         if let Some((lang, r)) = fallback.and_then(|f| self.routes.get_key_value(f)) {
             let claimed: BTreeSet<String> = parts
                 .iter()
@@ -1554,6 +1588,60 @@ mod tests {
     const TEXT_EXTS: &[&str] = &[
         "rs", "toml", "md", "sql", "txt", "nix", "lean", "json", "tf",
     ];
+
+    #[test]
+    fn concurrent_import_matches_sequential_merge_with_fallback() {
+        let config = Greedy {
+            lang: "config",
+            exts: &["toml"],
+            paths: &["Cargo.toml", "claimed.txt"],
+        };
+        let rust = Greedy {
+            lang: "rust",
+            exts: &["rs"],
+            paths: &["src/lib.rs"],
+        };
+        let hcl = Greedy {
+            lang: "zz_hcl",
+            exts: &["tf"],
+            paths: &[],
+        };
+        let text = Greedy {
+            lang: "text",
+            exts: &["txt"],
+            paths: &[],
+        };
+
+        let expected = RouterAdapter::merge_language_snapshots(vec![
+            ("config".into(), config.import_repo("/repo").unwrap()),
+            ("rust".into(), rust.import_repo("/repo").unwrap()),
+            ("zz_hcl".into(), hcl.snapshot(&["infra/main.tf"])),
+            ("text".into(), text.snapshot(&["notes.txt"])),
+        ])
+        .unwrap();
+
+        let mut router = RouterAdapter::new()
+            .with("zz_hcl", Box::new(hcl))
+            .with_fallback("text", Box::new(text))
+            .with("rust", Box::new(rust))
+            .with("config", Box::new(config));
+        router.set_import_path_discovery("zz_hcl", |_| {
+            Ok(Some(
+                [
+                    "Cargo.toml",
+                    "claimed.txt",
+                    "infra/main.tf",
+                    "notes.txt",
+                    "src/lib.rs",
+                ]
+                .map(String::from)
+                .to_vec(),
+            ))
+        });
+        let actual = router.import_repo("/repo").unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.snapshot_id, expected.snapshot_id);
+    }
 
     #[test]
     fn fallback_never_outranks_a_registered_specific_route() {

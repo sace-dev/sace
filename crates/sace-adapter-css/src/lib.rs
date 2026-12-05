@@ -212,9 +212,13 @@ impl CssAdapter {
     /// Import in-memory `(relative path, text)` files (sorted by path) into a linked snapshot.
     pub fn import_texts(self, files: &[(String, String)]) -> Snapshot {
         let mut snap = Snapshot::default();
-        for (rel, text) in files {
+        let build = |(rel, text): &(String, String)| {
             let path_slug = sace_model::sha256_hex(rel.as_bytes());
-            let (ctr, syms) = Self::build_file(rel, text, &path_slug);
+            Self::build_file(rel, text, &path_slug)
+        };
+        let extracted = sace_host::parallel_map(files, build)
+            .unwrap_or_else(|_| files.iter().map(build).collect());
+        for (ctr, syms) in extracted {
             for sv in syms {
                 snap.symbols.insert(sv.symbol_id.clone(), sv);
             }

@@ -52,7 +52,10 @@ pub use link::{junction, link_any};
 pub use member_slots::{
     Cut, MemberLayout, SLOT_RANK_FLAG, cut_children, is_slot_rank, place_children, slot_separator,
 };
-pub use parallel::{parallel_map, parallel_try_map, worker_count};
+pub use parallel::{
+    parallel_map, parallel_map_with_stack, parallel_try_map, parallel_try_map_with_stack,
+    worker_count,
+};
 pub use path::{
     canonical_plain, home_dir, home_dir_from, path_text_to_uri, path_to_uri, plain_path,
     strip_verbatim_drive,

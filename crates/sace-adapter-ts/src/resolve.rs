@@ -3,13 +3,14 @@ mod semantic;
 #[cfg(test)]
 mod tests;
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use oxc_resolver::ResolverGeneric;
 use sace_engine::CompatClass;
+use sace_host::parallel_try_map;
 use sace_model::{
     ContainerId, Contract, DependencyEdge, EdgeKind, ProjectedContainer, Snapshot, SymbolId,
     SymbolVersion,
@@ -18,7 +19,8 @@ use sace_model::{
 use self::files::{GraphFiles, module_resolver};
 use self::semantic::{MemberAccess, Module, Request, Target, Usage, analyze_module};
 
-type Projection<'a> = dyn Fn(&Snapshot, &ContainerId) -> Result<ProjectedContainer, String> + 'a;
+type Projection<'a> =
+    dyn Fn(&Snapshot, &ContainerId) -> Result<ProjectedContainer, String> + Sync + 'a;
 
 type ClassMembers<'a> = BTreeMap<&'a str, BTreeMap<&'a str, Vec<&'a SymbolVersion>>>;
 
@@ -64,12 +66,22 @@ fn class_members<'a>(snapshot: &'a Snapshot, container: &str) -> ClassMembers<'a
     members
 }
 
+enum Lookup<'a> {
+    Lazy {
+        project: &'a Projection<'a>,
+        members: Mutex<BTreeMap<&'a str, ClassMembers<'a>>>,
+        modules: Mutex<BTreeMap<PathBuf, Arc<Module>>>,
+    },
+    Prepared {
+        members: BTreeMap<&'a str, ClassMembers<'a>>,
+        modules: BTreeMap<PathBuf, Arc<Module>>,
+    },
+}
+
 struct Index<'a> {
     snapshot: &'a Snapshot,
-    project: &'a Projection<'a>,
     paths: BTreeMap<PathBuf, &'a ContainerId>,
-    members: RefCell<BTreeMap<&'a str, ClassMembers<'a>>>,
-    modules: RefCell<BTreeMap<PathBuf, Rc<Module>>>,
+    lookup: Lookup<'a>,
     value_resolver: ResolverGeneric<GraphFiles>,
     type_resolver: ResolverGeneric<GraphFiles>,
     root: PathBuf,
@@ -141,35 +153,66 @@ impl<'a> Index<'a> {
         let (value_resolver, type_resolver) = module_resolver(files, configured_project);
         Ok(Self {
             snapshot,
-            project,
             paths,
-            members: RefCell::default(),
-            modules: RefCell::default(),
+            lookup: Lookup::Lazy {
+                project,
+                members: Mutex::default(),
+                modules: Mutex::default(),
+            },
             value_resolver,
             type_resolver,
             root,
         })
     }
 
-    fn module(&self, path: &Path) -> Result<Option<Rc<Module>>, String> {
-        if let Some(module) = self.modules.borrow().get(path) {
-            return Ok(Some(Rc::clone(module)));
-        }
-        let Some(id) = self.paths.get(path) else {
-            return Ok(None);
-        };
-        let path_meta = &self.snapshot.containers[*id].path_meta;
-        let mut projected = (self.project)(self.snapshot, id)?;
+    fn analyze(&self, id: &ContainerId, project: &Projection<'_>) -> Result<Module, String> {
+        let path_meta = &self.snapshot.containers[id].path_meta;
+        let mut projected = project(self.snapshot, id)?;
         let source = projected
             .files
             .remove(path_meta)
             .ok_or_else(|| format!("TypeScript projection is missing {path_meta}"))?;
         let maps = projected.maps.remove(path_meta).unwrap_or_default();
-        let module = Rc::new(analyze_module(path_meta, &source, maps)?);
-        self.modules
-            .borrow_mut()
-            .insert(path.to_path_buf(), Rc::clone(&module));
-        Ok(Some(module))
+        analyze_module(path_meta, &source, maps)
+    }
+
+    fn prepare(&mut self, project: &Projection<'_>) -> Result<(), String> {
+        let paths: Vec<_> = self.paths.iter().collect();
+        let analyzed = parallel_try_map(&paths, |&(path, id)| {
+            let module = Arc::new(self.analyze(id, project)?);
+            let members = class_members(self.snapshot, id);
+            Ok::<_, String>((path.clone(), module, id.as_str(), members))
+        })?;
+        let mut members = BTreeMap::new();
+        let mut modules = BTreeMap::new();
+        for (path, module, id, class_members) in analyzed {
+            modules.insert(path, module);
+            if !class_members.is_empty() {
+                members.insert(id, class_members);
+            }
+        }
+        self.lookup = Lookup::Prepared { members, modules };
+        Ok(())
+    }
+
+    fn module(&self, path: &Path) -> Result<Option<Arc<Module>>, String> {
+        match &self.lookup {
+            Lookup::Prepared { modules, .. } => Ok(modules.get(path).cloned()),
+            Lookup::Lazy {
+                project, modules, ..
+            } => {
+                let mut modules = modules.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(module) = modules.get(path) {
+                    return Ok(Some(Arc::clone(module)));
+                }
+                let Some(id) = self.paths.get(path) else {
+                    return Ok(None);
+                };
+                let module = Arc::new(self.analyze(id, *project)?);
+                modules.insert(path.to_path_buf(), Arc::clone(&module));
+                Ok(Some(module))
+            }
+        }
     }
 
     fn module_path(&self, from: &Path, specifier: &str, is_type: bool) -> ResolvedModule {
@@ -272,13 +315,33 @@ impl<'a> Index<'a> {
         let Some(parent) = self.snapshot.symbols.get(symbol) else {
             return;
         };
-        let mut modules = self.members.borrow_mut();
-        let members = modules
-            .entry(&parent.container_id)
-            .or_insert_with(|| class_members(self.snapshot, &parent.container_id));
+        match &self.lookup {
+            Lookup::Prepared { members, .. } => {
+                if let Some(members) = members.get(parent.container_id.as_str()) {
+                    Self::member_targets(members, symbol, name, rest.is_empty(), access, targets);
+                }
+            }
+            Lookup::Lazy { members, .. } => {
+                let mut members = members.lock().unwrap_or_else(PoisonError::into_inner);
+                let members = members
+                    .entry(&parent.container_id)
+                    .or_insert_with(|| class_members(self.snapshot, &parent.container_id));
+                Self::member_targets(members, symbol, name, rest.is_empty(), access, targets);
+            }
+        }
+    }
+
+    fn member_targets(
+        members: &ClassMembers<'_>,
+        symbol: &SymbolId,
+        name: &str,
+        direct: bool,
+        access: MemberAccess,
+        targets: &mut BTreeSet<(SymbolId, bool)>,
+    ) {
         let Some(children) = members
             .get(symbol.as_str())
-            .and_then(|members| members.get(name.as_str()))
+            .and_then(|members| members.get(name))
         else {
             return;
         };
@@ -288,7 +351,7 @@ impl<'a> Index<'a> {
             if child.kind != "method"
                 || child.contract.surface.starts_with("method static ") == is_static
             {
-                targets.insert((child.symbol_id.clone(), rest.is_empty()));
+                targets.insert((child.symbol_id.clone(), direct));
             }
         }
     }
@@ -365,6 +428,55 @@ pub(crate) fn link_snapshot(
     let edges = import_edges(&index, snapshot)?;
     apply_import_edges(snapshot, edges);
     Ok(())
+}
+
+/// Prepare canonical projections and their semantic indexes once, then link across the graph.
+#[expect(clippy::disallowed_methods, reason = "opt-in import benchmark timings")]
+pub(crate) fn link_import(
+    snapshot: &mut Snapshot,
+    root: &Path,
+    configured_project: Option<&Path>,
+    timings: bool,
+) -> Result<(Duration, Duration), String> {
+    let analyze_start = timings.then(Instant::now);
+    let project = &crate::project::project;
+    let mut index = Index::new(snapshot, Some(root), configured_project, project)?;
+    index.prepare(project)?;
+    let analyze = analyze_start.map_or(Duration::ZERO, |start| start.elapsed());
+
+    let link_start = timings.then(Instant::now);
+    let Lookup::Prepared { modules, .. } = &index.lookup else {
+        return Err("TypeScript import index was not prepared".into());
+    };
+    let modules: Vec<_> = modules.iter().collect();
+    let batches = parallel_try_map(&modules, |&(path, module)| {
+        let mut linked = Vec::new();
+        // Freshly extracted symbols start with empty refs. Only analyzed owners can gain edges.
+        for (owner, uses) in &module.uses {
+            let Some(symbol) = snapshot.symbols.get(owner) else {
+                continue;
+            };
+            if !symbol.alive
+                || symbol.language != crate::LANGUAGE
+                || index.paths.get(path) != Some(&&symbol.container_id)
+            {
+                continue;
+            }
+            let mut edges = BTreeSet::new();
+            for usage in uses {
+                index.use_edges(owner, path, usage, &mut edges)?;
+            }
+            if !edges.is_empty() {
+                linked.push((owner.clone(), edges));
+            }
+        }
+        Ok::<_, String>(linked)
+    })?;
+    apply_import_edges(snapshot, batches.into_iter().flatten().collect());
+    Ok((
+        analyze,
+        link_start.map_or(Duration::ZERO, |start| start.elapsed()),
+    ))
 }
 
 pub(crate) fn link_partial(

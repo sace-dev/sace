@@ -92,9 +92,9 @@ pub(crate) fn normalize(path: &str) -> String {
 
 pub(crate) fn read_snapshot(root: &Path, paths: &[String]) -> Result<Snapshot, String> {
     let files = read(root, paths)?;
-    Ok(extract::import_texts(
+    extract::import_texts(
         files
             .iter()
             .map(|(path, source)| (path.as_str(), source.as_str())),
-    ))
+    )
 }

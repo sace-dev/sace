@@ -271,9 +271,10 @@ pub(crate) fn import_paths<'a>(
         .map_err(|error| format!("cannot open `{}`: {error}", root.display()))?;
     let mut symbols = BTreeMap::new();
     let mut containers = BTreeMap::new();
-    for path in paths.collect::<BTreeSet<_>>() {
+    let paths: Vec<_> = paths.collect::<BTreeSet<_>>().into_iter().collect();
+    let extracted = sace_host::parallel_try_map(&paths, |&path| {
         let Some(dialect) = SfcDialect::from_path(path) else {
-            continue;
+            return Ok(None);
         };
         if !Path::new(path)
             .components()
@@ -283,14 +284,16 @@ pub(crate) fn import_paths<'a>(
         }
         let absolute = root.join(path);
         if !absolute.is_file() {
-            continue;
+            return Ok(None);
         }
         if !sace_host::canonical_plain(&absolute).is_ok_and(|file| file.starts_with(&root)) {
             return Err(format!("SFC import path escapes root: `{path}`"));
         }
         let source = fs::read_to_string(&absolute)
             .map_err(|error| format!("cannot read `{path}`: {error}"))?;
-        let (container, members) = build_file(path, &source, dialect);
+        Ok(Some(build_file(path, &source, dialect)))
+    })?;
+    for (container, members) in extracted.into_iter().flatten() {
         symbols.extend(
             members
                 .into_iter()

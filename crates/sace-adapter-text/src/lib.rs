@@ -366,22 +366,22 @@ impl TextAdapter {
 
     /// Import the files [`Self::discovery`] loaded: binary or non-UTF-8 content cannot
     /// round-trip through a `String` body, so it stays out.
-    fn import_loaded(&self, loaded: &sace_host::Loaded) -> Snapshot {
+    fn import_loaded(&self, loaded: &sace_host::Loaded) -> Result<Snapshot, String> {
         loaded.report("sace-adapter-text");
         let mut snap = Snapshot::default();
-        for (rel, text) in &loaded.files {
-            if self.check_bytes(text.as_bytes()).is_err() {
-                continue;
-            }
+        let extracted = sace_host::parallel_map(&loaded.files, |(rel, text)| {
+            self.check_bytes(text.as_bytes()).ok()?;
             let path_slug = sace_model::sha256_hex(rel.as_bytes());
-            let (ctr, syms) = Self::build_file(rel, text, &path_slug);
+            Some(Self::build_file(rel, text, &path_slug))
+        })?;
+        for (ctr, syms) in extracted.into_iter().flatten() {
             for sv in syms {
                 snap.symbols.insert(sv.symbol_id.clone(), sv);
             }
             snap.containers.insert(ctr.container_id.clone(), ctr);
         }
         snap.compute_id();
-        snap
+        Ok(snap)
     }
 
     /// Live members of container `cid` in projection order `(order_rank, symbol_id)`.
@@ -635,12 +635,12 @@ impl LanguageAdapter for TextAdapter {
 
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
         let loaded = self.discovery(Path::new(repo_root)).load_repo()?;
-        Ok(self.import_loaded(&loaded))
+        self.import_loaded(&loaded)
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
         let loaded = self.discovery(Path::new(repo_root)).load(rel_paths)?;
-        Ok(self.import_loaded(&loaded))
+        self.import_loaded(&loaded)
     }
 
     /// [`Self::import_files`] of a root holding only `content` at `path`, without touching disk:
@@ -651,7 +651,7 @@ impl LanguageAdapter for TextAdapter {
         content: &str,
     ) -> Result<Snapshot, sace_engine::InMemoryParseError> {
         let loaded = self.discovery(Path::new("")).load_in_memory(path, content);
-        Ok(self.import_loaded(&loaded))
+        Ok(self.import_loaded(&loaded)?)
     }
 
     fn is_public(&self, symbol: &SymbolVersion) -> bool {
