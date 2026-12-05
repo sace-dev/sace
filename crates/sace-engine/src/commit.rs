@@ -2601,22 +2601,34 @@ impl CommitEngine {
                 return Err(error);
             }
         }
+        let overlay = Self::overlay(
+            &head_slice,
+            &staged_writes,
+            &derived,
+            ops,
+            &tx.order_touched,
+            0,
+            None,
+        );
+        let mut check_set: BTreeSet<SymbolId> = staged_writes.keys().cloned().collect();
+        for (sid, sv) in overlay.live_symbols() {
+            if ops.writes.contains_key(&sv.container_id) {
+                check_set.insert(sid.clone());
+            }
+        }
         let adapter_advisory_warnings = if self.policy.adapter_rules.is_empty() {
             Vec::new()
         } else {
-            let mut next = tx.clone();
-            next.writes.clone_from(&staged_writes);
-            let result =
-                phase1_check_delta(store, adapter, &next, &head_snap_id).and_then(|checked| {
-                    checked
-                        .checked
-                        .check_adapter_advisories(&self.policy, adapter)
-                });
-            match result {
+            match crate::policy::check_adapter_advisories(
+                &self.policy,
+                adapter,
+                &overlay,
+                &check_set,
+            ) {
                 Ok(warnings) => warnings,
-                Err(error) => {
+                Err(violation) => {
                     store.narrow_pin(&pin, tx.base_snapshot_id.clone())?;
-                    return Err(error);
+                    return Err(CommitError::PolicyDenied(violation));
                 }
             }
         };
@@ -2629,32 +2641,13 @@ impl CommitEngine {
         }
         store.narrow_pin(&pin, head_snap_id.clone())?;
 
-        let advisory_diagnostics = if self.policy.adapter_rules.is_empty() {
-            let overlay = Self::overlay(
-                &head_slice,
-                &staged_writes,
-                &derived,
-                ops,
-                &tx.order_touched,
-                0,
-                None,
-            );
-            let mut check_set: BTreeSet<SymbolId> = staged_writes.keys().cloned().collect();
-            for (sid, sv) in overlay.live_symbols() {
-                if ops.writes.contains_key(&sv.container_id) {
-                    check_set.insert(sid.clone());
-                }
-            }
-            match adapter.validate_scoped_with_hints(
-                &overlay,
-                &check_set,
-                ValidationHints::ADVISORY,
-            ) {
-                Ok(()) => Vec::new(),
-                Err(d) => d,
-            }
-        } else {
-            Vec::new()
+        let advisory_diagnostics = match adapter.validate_scoped_with_hints(
+            &overlay,
+            &check_set,
+            ValidationHints::ADVISORY,
+        ) {
+            Ok(()) => Vec::new(),
+            Err(d) => d,
         };
 
         Ok(RebaseReport {

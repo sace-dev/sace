@@ -18,6 +18,10 @@ fn snapshot(path: &str, text: &str) -> Snapshot {
     snapshot
 }
 
+fn all_ids(snapshot: &Snapshot) -> BTreeSet<String> {
+    snapshot.symbols.keys().cloned().collect()
+}
+
 #[test]
 fn id_reference_edges_and_advisories_are_scoped() {
     let text = concat!(
@@ -237,5 +241,41 @@ fn renaming_an_id_relinks_its_callers_and_resolves_new_references() {
             .refs
             .iter()
             .any(|edge| edge.kind == EdgeKind::References && edge.to == target.symbol_id)
+    );
+}
+
+#[test]
+fn angular_case_fallthrough_into_default_is_valid_but_default_never_is_rejected() {
+    let direct = "@switch (status) { @case ('pending') @default { <p>Other</p> } }";
+    let direct_snap = snapshot("app.component.html", direct);
+    assert_eq!(
+        HtmlAdapter.validate_scoped(&direct_snap, &all_ids(&direct_snap)),
+        Ok(())
+    );
+
+    let commented =
+        "@switch (status) { @case ('pending') <!-- fallback --> @default { <p>Other</p> } }";
+    let commented_snap = snapshot("app.component.html", commented);
+    assert_eq!(
+        HtmlAdapter.validate_scoped(&commented_snap, &all_ids(&commented_snap)),
+        Ok(())
+    );
+
+    let invalid = "@switch (status) { @case ('pending') @defaultNever; }";
+    let invalid_snap = snapshot("app.component.html", invalid);
+    assert!(
+        HtmlAdapter
+            .validate_scoped(&invalid_snap, &all_ids(&invalid_snap))
+            .is_err(),
+        "fallthrough into @defaultNever; must remain a hard validation error"
+    );
+
+    let invalid_commented = "@switch (status) { @case ('pending') <!-- bad --> @default never; }";
+    let invalid_commented_snap = snapshot("app.component.html", invalid_commented);
+    assert!(
+        HtmlAdapter
+            .validate_scoped(&invalid_commented_snap, &all_ids(&invalid_commented_snap))
+            .is_err(),
+        "commented fallthrough into @default never; must remain a hard validation error"
     );
 }

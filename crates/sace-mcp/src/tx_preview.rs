@@ -77,7 +77,9 @@ pub fn preview_tx_report(
     )
 }
 
-fn preview_tx_with_context(
+/// [`preview_tx_report`] with the caller's repository checkout root and policy scope so `sace.toml`
+/// fallback loading and non-admin policy enforcement match `commit` identically.
+pub fn preview_tx_with_context(
     store: &dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
     tx: &TxHandle,

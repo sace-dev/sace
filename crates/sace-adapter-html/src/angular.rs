@@ -205,11 +205,23 @@ fn header(tail: &str) -> Option<Header> {
     let offset = tail.len() - body.len() + 1;
     if body.starts_with('{') {
         Some(Header::Open(block, offset + 1))
-    } else if block == Block::Case && (body.starts_with("@case") || body.is_empty()) {
+    } else if block == Block::Case
+        && (body.starts_with("@case") || is_default_block_start(body) || body.is_empty())
+    {
         Some(Header::CaseLabel(offset))
     } else {
         Some(Header::Invalid)
     }
+}
+
+fn is_default_block_start(body: &str) -> bool {
+    let Some(after) = body.strip_prefix("@default") else {
+        return false;
+    };
+    if after.bytes().next().is_some_and(ident) {
+        return false;
+    }
+    after.trim_start().starts_with('{')
 }
 
 /// Mask expressions from the HTML lexer, including comparison operators and regex literals.
@@ -255,7 +267,7 @@ impl Balance {
     }
 
     fn open(&mut self, block: Block, offset: usize) {
-        if block == Block::Case {
+        if matches!(block, Block::Case | Block::Default) {
             self.pending_case = None;
         } else {
             self.interrupt_case();

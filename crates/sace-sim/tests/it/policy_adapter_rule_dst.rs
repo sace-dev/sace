@@ -409,3 +409,61 @@ fn warning_is_reported_when_rebase_and_merge_succeed() {
         assert_eq!(store.get_ref("main").unwrap(), report.commit.commit_id);
     });
 }
+
+#[test]
+fn rebase_advances_and_returns_advisory_diagnostics_on_hard_error_with_adapter_rules() {
+    for_each_store(&narrow("warn", "example/*"), |store| {
+        let adapter = adapter();
+        let policy = McpServer::load_repo_policy(store, "main").unwrap();
+        let mut engine = CommitEngine::new(3).with_policy(policy);
+        let tx = engine.begin_tx(store, "agent-a", "main").unwrap();
+        // Stage a hard validation error alongside an advisory warning.
+        stage(
+            &mut engine,
+            store,
+            &adapter,
+            tx,
+            "example",
+            "hard_error\nadvisory_marker\n",
+        )
+        .unwrap();
+
+        // Another commit advances HEAD while tx is open.
+        let other = engine.begin_tx(store, "admin", "main").unwrap();
+        let updated_config = format!("{}\n# bumped\n", narrow("warn", "example/*"));
+        stage(
+            &mut engine,
+            store,
+            &adapter,
+            other,
+            "config",
+            &updated_config,
+        )
+        .unwrap();
+        let head = engine.commit(store, &adapter, other).unwrap();
+
+        // Rebasing MUST advance `new_base_commit` to `head` and surface `advisory_diagnostics`
+        // rather than failing with `ValidationFailed` just because `adapter_rules` is non-empty.
+        let report = engine.rebase_tx(store, &adapter, tx).unwrap();
+        assert_eq!(report.new_base_commit, head.commit_id);
+        assert!(
+            !report.advisory_diagnostics.is_empty(),
+            "hard validation diagnostics must surface non-fatally in RebaseReport"
+        );
+        assert_eq!(report.adapter_advisory_warnings[0].code, "example/check");
+
+        // Preview with non-admin context must reject policy tampering consistently with commit.
+        let tamper = engine.begin_tx(store, "non-admin", "main").unwrap();
+        stage(&mut engine, store, &adapter, tamper, "config", BROAD_OFF).unwrap();
+        let tx_copy = engine.active_tx(tamper).unwrap().clone();
+        let preview = sace_mcp::tx_preview::preview_tx_with_context(
+            store,
+            &adapter,
+            &tx_copy,
+            None,
+            &CallerPolicyScope::default(),
+        );
+        assert_eq!(preview["would_commit"], serde_json::Value::Bool(false));
+        assert!(preview["policy_violation"].is_object());
+    });
+}

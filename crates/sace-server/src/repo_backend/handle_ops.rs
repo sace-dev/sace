@@ -642,17 +642,24 @@ impl RepoHandle {
             return self.locked_tx_call(session_key, msg, call, tx_id);
         };
         let store: &dyn sace_engine::ObjectStore = self.store().as_ref();
+        let caller = call.policy_scope();
+        let entry = self.entry();
+        let repo_root = entry.repo_root.as_deref();
         let report = match tokio::runtime::Handle::try_current() {
             Ok(runtime) => match self
                 .compiler_pool()
-                .run_preview_blocking(&runtime, store, &tx)
+                .run_preview_blocking(&runtime, store, &tx, repo_root, &caller)
             {
                 Ok(report) => report,
                 Err(e) => return Some(pool_error_reply(call.id.clone(), tx_id, &e)),
             },
-            Err(_) => {
-                sace_mcp::tx_preview::preview_tx_report(store, self.admitted_guard_adapter(), &tx)
-            }
+            Err(_) => sace_mcp::tx_preview::preview_tx_with_context(
+                store,
+                self.admitted_guard_adapter(),
+                &tx,
+                repo_root,
+                &caller,
+            ),
         };
         Some(tool_reply(call.id.clone(), true, no_warnings(), report))
     }

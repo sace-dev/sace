@@ -152,9 +152,11 @@ impl CompilerPool {
         runtime: &tokio::runtime::Handle,
         store: &dyn ObjectStore,
         tx: &TxHandle,
+        repo_root: Option<&std::path::Path>,
+        caller: &sace_model::policy::CallerPolicyScope,
     ) -> Result<serde_json::Value, CompilerPoolError> {
         self.with_worker_blocking(runtime, |adapter| {
-            sace_mcp::tx_preview::preview_tx_report(store, adapter, tx)
+            sace_mcp::tx_preview::preview_tx_with_context(store, adapter, tx, repo_root, caller)
         })
     }
 
