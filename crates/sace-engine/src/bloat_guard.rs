@@ -210,7 +210,7 @@ impl BloatSignalKind {
     }
 }
 
-/// Severity of a [`BloatSignal`], determined by [`PolicyEnforcement`].
+/// Severity of a [`BloatSignal`]. Advisory thresholds always use [`BloatSeverity::Warn`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BloatSeverity {
@@ -272,6 +272,8 @@ pub struct BloatPolicyOptions {
     pub include_exported_orphans: bool,
     pub max_container_lines: Option<usize>,
     pub max_symbol_lines: Option<usize>,
+    pub warn_container_lines: Option<usize>,
+    pub warn_symbol_lines: Option<usize>,
     pub path_prefix: String,
 }
 
@@ -287,6 +289,8 @@ impl BloatPolicyOptions {
             include_exported_orphans: false,
             max_container_lines: policy.max_container_lines,
             max_symbol_lines: policy.max_symbol_lines,
+            warn_container_lines: policy.warn_container_lines,
+            warn_symbol_lines: policy.warn_symbol_lines,
             path_prefix: String::new(),
         }
     }
@@ -302,10 +306,7 @@ impl BloatPolicyOptions {
                 enforcement: PolicyEnforcement::Warn,
                 duplicate_helpers: true,
                 orphan_symbols: true,
-                include_exported_orphans: false,
-                max_container_lines: None,
-                max_symbol_lines: None,
-                path_prefix: String::new(),
+                ..Self::default()
             }
         }
     }
@@ -317,6 +318,8 @@ impl BloatPolicyOptions {
             || self.orphan_symbols
             || self.max_container_lines.is_some()
             || self.max_symbol_lines.is_some()
+            || self.warn_container_lines.is_some()
+            || self.warn_symbol_lines.is_some()
     }
 }
 
@@ -420,9 +423,7 @@ fn analyze_with_candidates(
             store, before, after, adapter, options, severity,
         ));
     }
-    if options.max_container_lines.is_some() || options.max_symbol_lines.is_some() {
-        signals.extend(detect_growth_guardrails(before, after, options, severity));
-    }
+    signals.extend(detect_growth_guardrails(before, after, options, severity));
 
     signals.sort_by(|a, b| {
         (a.kind, &a.container_paths, &a.symbol_ids, &a.summary).cmp(&(
@@ -443,11 +444,14 @@ fn analyze_with_candidates(
     }
     let total_signals = signals.len();
     counts.total = total_signals;
+    let blocked = signals
+        .iter()
+        .any(|signal| signal.severity == BloatSeverity::Error);
     signals.truncate(MAX_BLOAT_SIGNALS);
 
     BloatReport {
         enforcement: options.enforcement,
-        blocked: options.enforcement == PolicyEnforcement::Error && !signals.is_empty(),
+        blocked,
         counts,
         total_signals,
         truncated: total_signals > signals.len(),
@@ -477,6 +481,14 @@ pub fn check_tx_bloat_policy(
     {
         return Ok(());
     }
+    let options = BloatPolicyOptions {
+        warn_container_lines: None,
+        warn_symbol_lines: None,
+        ..BloatPolicyOptions::from_repo_policy(policy)
+    };
+    if !options.any_enabled() {
+        return Ok(());
+    }
     let before = store.get_snapshot(head_snapshot_id)?;
     let after = apply_overlay_full(
         &before,
@@ -487,7 +499,6 @@ pub fn check_tx_bloat_policy(
         0,
         None,
     );
-    let options = BloatPolicyOptions::from_repo_policy(policy);
     let report = analyze_snapshots_with_store(Some(store), &before, &after, adapter, &options);
     if !report.blocked {
         return Ok(());
@@ -948,6 +959,20 @@ fn detect_orphan_symbols(
     signals
 }
 
+fn growth_threshold(
+    lines: usize,
+    max_lines: Option<usize>,
+    warn_lines: Option<usize>,
+    enforcement_severity: BloatSeverity,
+) -> Option<(usize, BloatSeverity)> {
+    if let Some(limit) = max_lines.filter(|limit| lines > *limit) {
+        return Some((limit, enforcement_severity));
+    }
+    warn_lines
+        .filter(|limit| lines > *limit)
+        .map(|limit| (limit, BloatSeverity::Warn))
+}
+
 /// Detector 3: Container and symbol line-count growth ratchets (`O(C + S)`).
 ///
 /// Growing a container/symbol above its configured limit fires; leaving it unchanged or shrinking
@@ -971,7 +996,7 @@ fn detect_growth_guardrails(
 
     let mut signals = Vec::new();
 
-    if let Some(limit) = options.max_container_lines {
+    if options.max_container_lines.is_some() || options.warn_container_lines.is_some() {
         let after_body_lines = container_body_lines(after);
         let mut before_body_lines: Option<BTreeMap<&str, usize>> = None;
 
@@ -984,9 +1009,14 @@ fn detect_growth_guardrails(
                 .external_imports
                 .len()
                 .saturating_add(after_body_lines.get(cid.as_str()).copied().unwrap_or(0));
-            if after_lines <= limit {
+            let Some((limit, severity)) = growth_threshold(
+                after_lines,
+                options.max_container_lines,
+                options.warn_container_lines,
+                severity,
+            ) else {
                 continue;
-            }
+            };
             let before_lines = if let Some(before_container) = before.containers.get(cid) {
                 let before_map =
                     before_body_lines.get_or_insert_with(|| container_body_lines(before));
@@ -1015,16 +1045,21 @@ fn detect_growth_guardrails(
         }
     }
 
-    if let Some(limit) = options.max_symbol_lines {
+    if options.max_symbol_lines.is_some() || options.warn_symbol_lines.is_some() {
         for (sid, sv) in after.live_symbols() {
             let path = container_path(after, &sv.container_id);
             if !matches_prefix(path, &options.path_prefix) {
                 continue;
             }
             let after_lines = line_count(&sv.body);
-            if after_lines <= limit {
+            let Some((limit, severity)) = growth_threshold(
+                after_lines,
+                options.max_symbol_lines,
+                options.warn_symbol_lines,
+                severity,
+            ) else {
                 continue;
-            }
+            };
             let before_lines = before
                 .symbols
                 .get(sid)
@@ -1445,6 +1480,71 @@ mod tests {
         let shrunk_report = analyze_snapshots(&before, &shrunk, None, &options);
         assert!(!shrunk_report.blocked);
         assert!(shrunk_report.signals.is_empty(), "{shrunk_report:?}");
+    }
+
+    #[test]
+    fn growth_warning_thresholds_remain_advisory_in_error_mode() {
+        let snapshot = |lines| {
+            snapshot_from(
+                vec![make_container("ctr", "src/module", &["sym"])],
+                vec![make_symbol(
+                    "sym",
+                    "ctr",
+                    "fn",
+                    "process",
+                    "public",
+                    &"statement\n".repeat(lines),
+                    &[],
+                )],
+            )
+        };
+        let policy = RepoPolicy {
+            enforcement: Some(PolicyEnforcement::Error),
+            duplicate_helpers: Some(false),
+            orphan_symbols: Some(false),
+            warn_container_lines: Some(3),
+            warn_symbol_lines: Some(3),
+            ..RepoPolicy::default()
+        };
+        let before = snapshot(3);
+        let warning_only = BloatPolicyOptions::from_repo_policy(&policy);
+        assert!(warning_only.any_enabled());
+        let report = analyze_snapshots(&before, &snapshot(6), None, &warning_only);
+        assert!(!report.blocked);
+        assert_eq!(report.counts.container_growth, 1);
+        assert_eq!(report.counts.symbol_growth, 1);
+        assert!(
+            report
+                .signals
+                .iter()
+                .all(|s| s.severity == BloatSeverity::Warn)
+        );
+
+        let dual = BloatPolicyOptions {
+            max_container_lines: Some(10),
+            max_symbol_lines: Some(6),
+            ..warning_only
+        };
+        assert!(
+            analyze_snapshots(&snapshot(2), &before, None, &dual)
+                .signals
+                .is_empty()
+        );
+        let at_cap = analyze_snapshots(&before, &snapshot(6), None, &dual);
+        assert!(!at_cap.blocked);
+        assert_eq!(at_cap.signals.len(), 2);
+        assert!(
+            at_cap
+                .signals
+                .iter()
+                .all(|s| s.severity == BloatSeverity::Warn)
+        );
+
+        let mixed = analyze_snapshots(&before, &snapshot(7), None, &dual);
+        assert!(mixed.blocked);
+        assert_eq!(mixed.signals.len(), 2);
+        assert_eq!(mixed.signals[0].severity, BloatSeverity::Warn);
+        assert_eq!(mixed.signals[1].severity, BloatSeverity::Error);
     }
 
     #[test]

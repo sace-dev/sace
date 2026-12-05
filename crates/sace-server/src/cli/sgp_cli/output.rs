@@ -1,0 +1,478 @@
+use super::session::SessionState;
+use serde_json::Value;
+use std::fmt::Write as _;
+
+/// Lines of test output shown after a pass/fail verdict.
+const TEST_TAIL_LINES: usize = 40;
+
+/// What a command prints and whether it succeeded.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Rendered {
+    pub(super) stdout: String,
+    pub(super) stderr: String,
+    pub(super) ok: bool,
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or_default()
+}
+
+/// Collapse runs of whitespace (multi-line contracts) onto one line.
+pub(super) fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `path:line  @sN  name  detail`.
+fn row(out: &mut String, item: &Value, line: Option<u64>, detail: &str) {
+    let path = item["path"].as_str().unwrap_or("?");
+    let handle = item["handle"].as_str().unwrap_or("-");
+    let name = item["name"]
+        .as_str()
+        .or_else(|| item["display_name"].as_str())
+        .unwrap_or_default();
+    let line = line
+        .or_else(|| item["source_line"].as_u64())
+        .map_or_else(String::new, |line| format!(":{line}"));
+    let _ = writeln!(out, "{path}{line}  {handle}  {name}  {}", one_line(detail));
+}
+
+fn render_grep(result: &Value, out: &mut String) {
+    for hit in result["hits"].as_array().into_iter().flatten() {
+        let lines: Vec<&Value> = hit["lines"].as_array().into_iter().flatten().collect();
+        if lines.is_empty() {
+            row(out, hit, None, "");
+        }
+        for line in lines {
+            row(out, hit, line["file_line"].as_u64(), text(line, "text"));
+        }
+    }
+}
+
+fn render_search(result: &Value, out: &mut String) {
+    for item in result["matches"].as_array().into_iter().flatten() {
+        row(out, item, None, text(item, "contract"));
+    }
+}
+
+fn render_callers(result: &Value, out: &mut String) {
+    for item in result["callers"].as_array().into_iter().flatten() {
+        let site = &item["call_site"];
+        let detail = site["text"]
+            .as_str()
+            .unwrap_or_else(|| text(item, "contract"));
+        row(out, item, site["file_line"].as_u64(), detail);
+    }
+}
+
+fn render_list(result: &Value, out: &mut String) {
+    for item in result["containers"].as_array().into_iter().flatten() {
+        if let Some(path) = item.as_str() {
+            let _ = writeln!(out, "{path}");
+        } else {
+            let path = text(item, "path");
+            let language = text(item, "language");
+            if let (Some(declarations), Some(synthetic)) =
+                (item["declarations"].as_u64(), item["synthetic"].as_u64())
+            {
+                let _ = write!(
+                    out,
+                    "{path}  {language}  {declarations} declarations, {synthetic} synthetic"
+                );
+                if let Some(lines) = item["physical_lines"].as_u64() {
+                    let _ = write!(out, ", {lines} lines");
+                }
+                out.push('\n');
+            } else {
+                let members = item["member_count"].as_u64().unwrap_or_default();
+                let _ = writeln!(out, "{path}  {language}  {members} entries");
+            }
+        }
+    }
+}
+
+fn render_outline(container: &Value, out: &mut String) {
+    if let Some(files) = container["files"].as_object() {
+        for source in files.values().filter_map(Value::as_str) {
+            out.push_str(source);
+            if !source.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        return;
+    }
+    let path = text(container, "path");
+    let _ = writeln!(out, "// {path}");
+    let _ = writeln!(
+        out,
+        "// Body: sgp read '{path}::Symbol' | Full source: sgp read '{path}' --scope file"
+    );
+    for import in container["external_imports"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let _ = writeln!(out, "{}", import.as_str().unwrap_or_default());
+    }
+    for item in container["outline"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            out,
+            "{}  {}  {}",
+            item["handle"].as_str().unwrap_or("-"),
+            text(item, "name"),
+            one_line(text(item, "contract"))
+        );
+    }
+}
+
+fn render_read(result: &Value, out: &mut String) {
+    if result.get("outline").is_some() || result.get("files").is_some() {
+        render_outline(result, out);
+        return;
+    }
+    if let Some(containers) = result["containers"].as_array() {
+        for container in containers {
+            render_outline(container, out);
+        }
+        return;
+    }
+    for (index, entry) in result["symbols"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let symbol = &entry["symbol"];
+        if index > 0 {
+            out.push('\n');
+        }
+        let _ = writeln!(
+            out,
+            "// {}:{}  {}  {}",
+            text(entry, "path"),
+            entry["source_line"].as_u64().unwrap_or_default(),
+            symbol["handle"].as_str().unwrap_or("-"),
+            text(symbol, "display_name")
+        );
+        if let Some(body) = symbol["body"].as_str() {
+            out.push_str(body);
+            if !body.ends_with('\n') {
+                out.push('\n');
+            }
+        } else {
+            let surface = symbol
+                .pointer("/contract/surface")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let _ = writeln!(out, "{}", one_line(surface));
+        }
+    }
+}
+
+/// The unified diff of a `diff_tx` / `diff_refs` result; `None` when nothing changed.
+fn render_diff(result: &Value, out: &mut String) -> bool {
+    let start = out.len();
+    if let Some(unified) = result["unified_diff"]
+        .as_str()
+        .filter(|diff| !diff.is_empty())
+    {
+        out.push_str(unified);
+    } else {
+        for key in ["symbols", "imports", "files"] {
+            for entry in result[key].as_array().into_iter().flatten() {
+                if let Some(diff) = entry["diff"].as_str().filter(|diff| !diff.is_empty()) {
+                    out.push_str(diff);
+                    if !diff.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+    }
+    if let Some(signals) = result
+        .get("seam_signals")
+        .or_else(|| result.pointer("/value/seam_signals"))
+        .filter(|signals| !signals.is_null())
+    {
+        let _ = writeln!(
+            out,
+            "# seam signals\n{}",
+            serde_json::to_string_pretty(signals).unwrap_or_default()
+        );
+    }
+    out.len() > start
+}
+
+fn render_diagnostics(result: &Value, err: &mut String) {
+    for key in ["diagnostics", "head_diagnostics", "advisory_diagnostics"] {
+        for item in result[key].as_array().into_iter().flatten() {
+            let message = item["message"]
+                .as_str()
+                .map_or_else(|| item.to_string(), str::to_string);
+            let severity = item["severity"].as_str().unwrap_or("diagnostic");
+            let place = match (item["path"].as_str(), item["line"].as_u64()) {
+                (Some(path), Some(line)) => format!("{path}:{line}: "),
+                (Some(path), None) => format!("{path}: "),
+                _ => String::new(),
+            };
+            let _ = writeln!(err, "{severity}: {place}{message}");
+        }
+    }
+}
+
+/// The last `lines` lines of `text`.
+pub(super) fn tail(text: &str, lines: usize) -> &str {
+    let body = text.trim_end_matches('\n');
+    match body.rmatch_indices('\n').nth(lines.saturating_sub(1)) {
+        Some((index, _)) => &text[index + 1..],
+        None => text,
+    }
+}
+
+/// `test passed` / `test failed` and the tail of each command's output.
+fn render_test(result: &Value, out: &mut String) -> bool {
+    if matches!(result["status"].as_str(), Some("queued" | "running")) {
+        let _ = writeln!(
+            out,
+            "test {}: job {}",
+            text(result, "status"),
+            result["job_id"].as_str().unwrap_or("?")
+        );
+        return true;
+    }
+    let passed = result["passed"] == true;
+    let commands: Vec<&Value> = match result["commands"].as_array() {
+        Some(commands) => commands.iter().collect(),
+        None => vec![result],
+    };
+    for command in commands {
+        if let Some(argv) = command["argv"]
+            .as_array()
+            .or_else(|| command["command"].as_array())
+        {
+            let words: Vec<&str> = argv.iter().filter_map(Value::as_str).collect();
+            let _ = writeln!(out, "$ {}", words.join(" "));
+        }
+        for stream in ["stdout", "stderr"] {
+            let output = text(command, stream);
+            if !output.trim().is_empty() {
+                out.push_str(tail(output, TEST_TAIL_LINES));
+                if !output.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    let _ = writeln!(out, "test {}", if passed { "passed" } else { "failed" });
+    passed
+}
+
+/// The commit id a `commit` result names.
+fn commit_id(result: &Value) -> Option<&str> {
+    ["commit_id", "commit", "head", "new_head"]
+        .iter()
+        .find_map(|key| result[*key].as_str())
+}
+
+fn render_warnings(body: &Value, err: &mut String) {
+    let warnings = &body["warnings"];
+    for key in [
+        "shown",
+        "sibling_additions",
+        "branch_additions",
+        "in_flight_overlap",
+    ] {
+        for item in warnings[key].as_array().into_iter().flatten() {
+            let _ = writeln!(
+                err,
+                "warning: {}",
+                item.as_str()
+                    .map_or_else(|| item.to_string(), str::to_string)
+            );
+        }
+    }
+    if let Some(more) = warnings["overflow_count"].as_u64().filter(|more| *more > 0) {
+        let _ = writeln!(err, "warning: {more} more not shown");
+    }
+}
+
+/// Render one pipeline reply for `command`.
+pub(super) fn render(command: &str, body: &Value, passed: bool, json_output: bool) -> Rendered {
+    let mut rendered = Rendered {
+        ok: passed,
+        ..Rendered::default()
+    };
+    render_warnings(body, &mut rendered.stderr);
+    if json_output {
+        let mut owned = None;
+        if command == "diff"
+            && body.is_object()
+            && body.get("seam_signals").is_none()
+            && let Some(signals) = body
+                .pointer("/result/steps")
+                .and_then(Value::as_array)
+                .and_then(|steps| {
+                    steps.iter().rev().find_map(|step| {
+                        let res = &step["result"];
+                        res.get("seam_signals")
+                            .or_else(|| res.pointer("/value/seam_signals"))
+                            .filter(|signals| !signals.is_null())
+                    })
+                })
+        {
+            let mut top = body.clone();
+            if let Some(map) = top.as_object_mut() {
+                map.insert("seam_signals".into(), signals.clone());
+            }
+            owned = Some(top);
+        }
+        let printed = owned.as_ref().unwrap_or(body);
+        rendered.stdout = format!("{printed}\n");
+        if !passed {
+            render_error(command, &body["result"], &mut rendered);
+        }
+        return rendered;
+    }
+    let result = &body["result"];
+    if !passed {
+        render_error(command, result, &mut rendered);
+        return rendered;
+    }
+    let steps: Vec<&Value> = result["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|step| &step["result"])
+        .collect();
+    let last = steps.last().copied().unwrap_or(&Value::Null);
+    let out = &mut rendered.stdout;
+    match command {
+        "grep" => render_grep(last, out),
+        "search" => render_search(last, out),
+        "callers" => render_callers(last, out),
+        "list" => render_list(last, out),
+        "read" => render_read(last, out),
+        "diff" => {
+            if !render_diff(last, out) {
+                rendered.stderr.push_str("no changes\n");
+            }
+        }
+        "preview" => {
+            if let Some(diff) = steps.first().filter(|_| steps.len() > 1) {
+                render_diff(diff, out);
+            }
+            render_diagnostics(last, &mut rendered.stderr);
+            let would_commit = last["would_commit"] == true;
+            let _ = writeln!(out, "would_commit: {would_commit}");
+            if last["base_stale"] == true {
+                let _ = writeln!(out, "base_stale: true (sgp tx rebase)");
+            }
+            rendered.ok = would_commit;
+        }
+        "test" => rendered.ok = render_test(last, out),
+        "commit" => {
+            let _ = writeln!(out, "{}", commit_id(last).unwrap_or("committed"));
+        }
+        "edit" | "write-file" | "move" | "tx" => {
+            if command == "move" {
+                // The move plan (new paths, rewritten callers, advisory warnings) is the review.
+                let plan = serde_json::to_string_pretty(last).unwrap_or_default();
+                let _ = writeln!(out, "{plan}");
+            }
+            render_diagnostics(last, &mut rendered.stderr);
+            if let Some(handle) = last["handle"].as_str() {
+                let _ = writeln!(out, "{handle}");
+            }
+            match result["tx_id"].as_u64() {
+                Some(id) if result["tx_alive"] == true => {
+                    let _ = writeln!(out, "tx {id} open");
+                }
+                _ => {
+                    let _ = writeln!(out, "ok");
+                }
+            }
+        }
+        _ => {
+            let _ = writeln!(
+                out,
+                "{}",
+                serde_json::to_string_pretty(last).unwrap_or_default()
+            );
+        }
+    }
+    if matches!(command, "list" | "search" | "grep")
+        && last["truncated"] == true
+        && let (Some(returned), Some(total)) = (last["returned"].as_u64(), last["total"].as_u64())
+    {
+        let capped = last["total_capped"] == true;
+        let plus = if capped { "+" } else { "" };
+        let _ = write!(out, "... showing {returned} of {total}{plus} total");
+        if last.get("continuation_hint").is_some() {
+            let _ = writeln!(out, " (response budget; narrow with --prefix <dir>)");
+        } else if capped {
+            let _ = writeln!(out, " (narrow with --prefix <dir>)");
+        } else {
+            let _ = writeln!(out, " (pass --limit {total} or narrow with --prefix <dir>)");
+        }
+    }
+    rendered
+}
+
+/// `sgp: <op> failed (<code>): <reason>` + hint; a failed test also shows its output tail.
+fn render_error(command: &str, result: &Value, rendered: &mut Rendered) {
+    let error = &result["error"];
+    let err = &mut rendered.stderr;
+    if command == "test" && error["code"] == "test_failed" {
+        let mut out = String::new();
+        render_test(&error["detail"], &mut out);
+        err.push_str(&out);
+    }
+    let _ = writeln!(
+        err,
+        "sgp: {} failed ({}): {}",
+        error["op"].as_str().unwrap_or(command),
+        error["code"].as_str().unwrap_or("error"),
+        error["reason"].as_str().unwrap_or("the pipeline failed")
+    );
+    if let Some(retry_ms) = error["retry_after_ms"].as_u64() {
+        let _ = writeln!(
+            err,
+            "retryable: wait {retry_ms}ms and retry (retry_after_ms={retry_ms})"
+        );
+    }
+    if let Some(hint) = error["fix_hint"].as_str() {
+        let _ = writeln!(err, "hint: {hint}");
+    }
+    if error["code"] == "conflict" {
+        let detail = error["detail"].to_string();
+        let shown: String = detail.chars().take(2000).collect();
+        let _ = writeln!(err, "detail: {shown}");
+    }
+    if let Some(id) = result["tx_id"]
+        .as_u64()
+        .filter(|_| result["tx_alive"] == true)
+    {
+        let _ = writeln!(err, "tx {id} is still open (sgp tx abort discards it)");
+    }
+}
+
+pub(super) fn render_tx_status(state: Option<&SessionState>, key: &str) -> String {
+    let Some(state) = state else {
+        return format!("session {key}: not started\nno open transaction\n");
+    };
+    let mut out = format!(
+        "session {key}: {} on {} ({})\n",
+        state.session_id.as_deref().unwrap_or("-"),
+        state.repo_id,
+        state.origin
+    );
+    match state.tx_id {
+        Some(id) => {
+            let _ = writeln!(out, "tx {id} open");
+        }
+        None => out.push_str("no open transaction\n"),
+    }
+    if let Some(ref_name) = &state.ref_name {
+        let _ = writeln!(out, "ref {ref_name}");
+    }
+    out
+}

@@ -14,6 +14,7 @@
 //! `cargo check` (same verdict, no replay fast path).
 
 mod bridges;
+pub mod cargo_layout;
 mod check;
 mod extract;
 mod import;

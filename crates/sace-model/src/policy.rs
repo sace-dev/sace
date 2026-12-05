@@ -31,6 +31,12 @@ pub struct RepoPolicy {
     /// Optional symbol line-count growth ratchet (growing above limit flags; shrinking passes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_symbol_lines: Option<usize>,
+    /// Advisory threshold for container growth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warn_container_lines: Option<usize>,
+    /// Advisory threshold for symbol growth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warn_symbol_lines: Option<usize>,
 }
 
 /// Prohibits dependency prefixes in matching repository-relative paths.
@@ -137,6 +143,8 @@ impl RepoPolicy {
             || self.orphan_symbols.is_some()
             || self.max_container_lines.is_some()
             || self.max_symbol_lines.is_some()
+            || self.warn_container_lines.is_some()
+            || self.warn_symbol_lines.is_some()
     }
 
     /// Effective enforcement mode for bloat guardrails (`Warn` unless configured as `Error`).
@@ -173,5 +181,7 @@ impl RepoPolicy {
             || self.orphan_symbols_enabled()
             || self.max_container_lines.is_some()
             || self.max_symbol_lines.is_some()
+            || self.warn_container_lines.is_some()
+            || self.warn_symbol_lines.is_some()
     }
 }

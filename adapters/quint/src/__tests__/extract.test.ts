@@ -146,7 +146,7 @@ test("commit.qnt: module docs, namespaces, kinds, trailing comments and instance
   const { x } = model("commit.qnt");
   assert.equal(x.preamble, "// -*- mode: Bluespec; -*-\n\n");
   const commit = sym(x, "module/commit");
-  assert.equal(commit.source_line, 14);
+  assert.equal(commit.source_line, 16);
   assert.equal(commit.body_line, 3);
   assert.match(commit.doc, /^SACE Model 1 \(v2\): Language-Agnostic Core Commit Protocol/);
   assert.ok(commit.body.startsWith("/// SACE Model 1"));
@@ -154,7 +154,7 @@ test("commit.qnt: module docs, namespaces, kinds, trailing comments and instance
 
   const agents = sym(x, "commit::value/AGENTS");
   assert.equal(agents.kind, "const");
-  assert.equal(agents.source_line, 18);
+  assert.equal(agents.source_line, 20);
   assert.equal(agents.type_annotation, "Set[str]");
   // The section-header comment above it is owned by the first member.
   assert.ok(agents.body.startsWith("// ── Configuration"));
@@ -170,7 +170,7 @@ test("commit.qnt: module docs, namespaces, kinds, trailing comments and instance
   assert.equal(phase.kind, "type");
   assert.equal(phase.signature, "type Phase = Idle | NeedsCheck | Checked");
   const entry = sym(x, "commit::type/Entry");
-  assert.equal(entry.source_line, 35);
+  assert.equal(entry.source_line, 37);
   assert.ok(entry.end_line > entry.source_line + 10, "multi-line record type");
   const gone = sym(x, "commit::value/gone");
   assert.equal(gone.kind, "pure_def");
@@ -190,9 +190,9 @@ test("commit.qnt: module docs, namespaces, kinds, trailing comments and instance
   const bug = sym(x, "module/bugBlindReorder");
   assert.equal(bug.body, "module bugBlindReorder      { }");
   const bugImport = sym(x, "bugBlindReorder::import/commit.*");
-  assert.equal(bugImport.source_line, 603);
+  assert.equal(bugImport.source_line, 664);
   assert.equal(bugImport.indent, "");
-  assert.equal(x.modules.length, 17);
+  assert.equal(x.modules.length, 20);
   assert.equal(x.trailer, "\n");
 });
 
@@ -219,15 +219,22 @@ test("network_tx_server.qnt: nested let bindings stay inside their member", () =
   assert.ok(owner.body.includes("val lapsed = x.lapsed or now >= x.lease"));
 });
 
-test("delta_and_readpool.qnt / authoring.qnt: multi-line instance imports and preambles", () => {
+test("instance imports retain their line spans and preambles", () => {
   for (const file of ["delta_and_readpool.qnt", "authoring.qnt", "fidelity_and_fast_slice.qnt"]) {
     const { x } = model(file);
     const insts = x.symbols.filter((s) => s.kind === "instance");
     assert.ok(insts.length >= 4, `${file}: instances`);
     for (const s of insts) {
-      assert.ok(s.end_line > s.source_line, `${file}: ${s.key} spans lines`);
       assert.ok(s.body.endsWith(").*"));
-      assert.ok((s.import_target?.args.length ?? 0) > 1);
+      if (file === "fidelity_and_fast_slice.qnt" && s.import_target?.module === "delta_validation_core") {
+        assert.equal(s.end_line, s.source_line, `${file}: ${s.key} is a single-line import`);
+        assert.deepEqual(s.import_target.args, [
+          s.module === "delta_validation_real" ? "BUG_TRUST_DIRTY = false" : "BUG_TRUST_DIRTY = true",
+        ]);
+      } else {
+        assert.ok(s.end_line > s.source_line, `${file}: ${s.key} spans lines`);
+        assert.ok((s.import_target?.args.length ?? 0) > 1);
+      }
     }
     // The long `//` file header (separated from the first module by a blank line) is preamble.
     assert.ok(x.preamble.startsWith("// -*- mode: Bluespec; -*-"), file);

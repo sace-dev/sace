@@ -171,6 +171,18 @@ enforcement = "warn"
   Unmatched advisories are suppressed. Hard validation errors always block publication. The target
   HEAD supplies the policy for commits, previews, rebases, and merges, including when the
   candidate edits `sace.toml`.
+- `warn_container_lines` and `warn_symbol_lines` are optional early warnings for
+  growing containers and symbols. Each must be a positive integer and may be used
+  on its own or set at or below its corresponding `max_*` limit. For example, set
+  `warn_container_lines = 750` and `warn_symbol_lines = 80` for early warnings with
+  `max_container_lines = 1_000` and `max_symbol_lines = 150`.
+- Growth past a warning threshold emits an advisory even with `enforcement = "error"`.
+  Growth past a maximum emits the configured severity (`"warn"` by default) and
+  blocks the commit in error mode. Each check emits one finding per growing item,
+  using the maximum when exceeded. Unchanged or shrinking items pass these checks.
+- SACE's Rule F in `cargo xtask check-architecture` uses its repository's
+  `max_container_lines` as the production Rust file cap, defaulting to 2,500 when
+  the setting is absent.
 - A denial identifies the rule, path, optional symbol, and a fix hint. A denied commit leaves
   the transaction open for correction. A denied operation in a staging batch rolls back the batch.
 

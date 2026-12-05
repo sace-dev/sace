@@ -18,6 +18,7 @@ sace-host.workspace = true
 sace-store-sqlite.workspace = true
 sace-adapter-stdio.workspace = true
 sace-adapter-md.workspace = true
+sace-adapter-rs.workspace = true
 sace-adapter-css.workspace = true
 sace-adapter-html.workspace = true
 sace-adapter-config.workspace = true

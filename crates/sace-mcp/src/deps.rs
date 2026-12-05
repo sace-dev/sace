@@ -14,6 +14,7 @@
 
 use crate::McpServer;
 use crate::test_runner::FULL_PROJECTION_MAX_CONTAINERS;
+use sace_adapter_rs::cargo_layout::CARGO_PACKAGE_ENTRY_POINTS;
 use sace_engine::slice::{MemberIndex, container_meta_eq, same_record, strip_banner};
 use sace_engine::store::commit_snapshot_onto;
 use sace_engine::{
@@ -965,7 +966,7 @@ fn project_files(
             .values()
             .filter_map(|c| c.path_meta.strip_suffix("Cargo.toml"))
             .filter(|dir| dir.is_empty() || dir.ends_with('/'))
-            .flat_map(|dir| ["src/lib.rs", "src/main.rs", "build.rs"].map(|f| format!("{dir}{f}")))
+            .flat_map(|dir| CARGO_PACKAGE_ENTRY_POINTS.map(|entry| format!("{dir}{entry}")))
             .collect()
     };
     let index = MemberIndex::new(snap);

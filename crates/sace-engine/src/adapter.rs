@@ -159,6 +159,12 @@ macro_rules! __language_adapter_methods {
                 ) -> Result<ProjectedContainer, String>;
             }
             provided {
+                /// Whether this language's import line may bind names it does not spell out.
+                /// The engine handles generic asterisk patterns separately.
+                fn is_wildcard_import_line(&self, _language: &str, _line: &str) -> bool {
+                    false
+                }
+
                 /// Repo-relative file names or path suffixes read as auxiliary validation inputs.
                 /// An empty list preserves the normal language-only validation view.
                 fn validation_auxiliary_files(&self) -> Vec<String> {

@@ -1109,6 +1109,14 @@ impl StdioAdapter {
 }
 
 impl LanguageAdapter for StdioAdapter {
+    fn is_wildcard_import_line(&self, language: &str, line: &str) -> bool {
+        // The Go sidecar projects dot imports as individual import lines.
+        let line = line.trim_start();
+        self.language == "go"
+            && language == "go"
+            && (line.starts_with("import . ") || line.starts_with("import .\""))
+    }
+
     fn language(&self) -> &str {
         &self.language
     }
@@ -1518,6 +1526,24 @@ mod tests {
     use sace_model::{Container, Contract, Snapshot, SymbolVersion};
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn go_dot_imports_are_wildcards_through_the_router() {
+        let go = StdioAdapter::lazy_with_env(
+            "go",
+            SoundnessMode::StaticSound,
+            "unused-sidecar",
+            &[],
+            &[],
+        );
+        let mut router = sace_engine::RouterAdapter::new();
+        router.register("go", Box::new(go));
+
+        assert!(router.is_wildcard_import_line("go", "  import . \"example.com/lib\""));
+        assert!(router.is_wildcard_import_line("go", "import .\"example.com/lib\""));
+        assert!(!router.is_wildcard_import_line("go", "import lib \"example.com/lib\""));
+        assert!(!router.is_wildcard_import_line("rust", "import . \"example.com/lib\""));
+    }
 
     /// One single-symbol file `ctr_{i}` / `sym_{i}` (never drifted: `sym_ver = 0`).
     fn file(snap: &mut Snapshot, i: usize, path: &str, language: &str) {

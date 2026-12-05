@@ -2237,6 +2237,7 @@ dependencies = [
  "sace-adapter-hcl",
  "sace-adapter-html",
  "sace-adapter-md",
+ "sace-adapter-rs",
  "sace-adapter-sql",
  "sace-adapter-stdio",
  "sace-adapter-text",

@@ -396,6 +396,10 @@ impl fmt::Debug for RemoteCompilerAdapter {
 }
 
 impl LanguageAdapter for RemoteCompilerAdapter {
+    fn is_wildcard_import_line(&self, language: &str, line: &str) -> bool {
+        self.local.is_wildcard_import_line(language, line)
+    }
+
     fn language(&self) -> &str {
         self.local.language()
     }

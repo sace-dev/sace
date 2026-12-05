@@ -152,6 +152,16 @@ impl MarkdownOverlay {
 }
 
 impl LanguageAdapter for MarkdownOverlay {
+    fn is_wildcard_import_line(&self, language: &str, line: &str) -> bool {
+        if language == LANGUAGE {
+            self.md.is_wildcard_import_line(language, line)
+        } else {
+            self.inner
+                .as_deref()
+                .is_some_and(|adapter| adapter.is_wildcard_import_line(language, line))
+        }
+    }
+
     fn language(&self) -> &str {
         self.inner
             .as_deref()

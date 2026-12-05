@@ -10,11 +10,12 @@
 //! - **C, no unchecked process-global state:** every `static` holding a `OnceLock` or an `Atomic*`
 //!   in `sace-adapter-*` / `sace-mcp` must be listed in [`GLOBAL_STATIC_ALLOWLIST`].
 //! - **D, proof honesty:** `models/check.sh` has no 1-sample, 1-step `sim ... 1 1` check, which
-//!   only evaluates the initial state.
+//!   only evaluates the initial state. Lean proofs under `proofs/SACE/` contain no proof holes
+//!   or custom axioms.
 //! - **E, deferred SGP staging (#313):** `sace-mcp/src/sgp.rs` keeps deferred multi-step staging.
 //! - **F, production file-size cap (#310):** production `.rs` files under `crates/*/src` stay at
-//!   or below [`PRODUCTION_FILE_MAX_LINES`] (2,500 lines), with a shrinking allowlist for legacy
-//!   files.
+//!   or below `sace.toml`'s `policy.max_container_lines` (default 2,500), with a shrinking
+//!   allowlist for legacy files.
 //! - **G, single `ScratchDir` (#310):** no custom `ScratchDir`/`ScratchDirectory` or
 //!   `impl Drop for Scratch*` in production code outside `crates/sace-host/src/scratch.rs`.
 //! - **H, single `http_client` (#310):** no ad-hoc `ClientConfig::builder*` or `http1::handshake`
@@ -30,7 +31,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::{Result, collect_files};
+use crate::{Result, collect_files, forbidden_tokens, strip_lean_comments_and_strings};
 
 /// A documented exception: `(repo-relative path, matched key, why it is allowed)`.
 type Allow = (&'static str, &'static str, &'static str);
@@ -43,38 +44,7 @@ const LANGUAGE_IDENTIFIERS: [&str; 1] = ["squeeze_blank_lines"];
 
 /// Rule A exceptions, keyed by needle. Pre-existing heuristics that predate the rule, each
 /// tracked debt to move behind `LanguageAdapter`; do not add new ones.
-const LANGUAGE_HEURISTIC_ALLOWLIST: &[Allow] = &[
-    (
-        "crates/sace-engine/src/commit.rs",
-        "import .",
-        "Go dot-import counts as a wildcard import when checking import-line bindings",
-    ),
-    (
-        "crates/sace-mcp/src/deps.rs",
-        "src/lib.rs",
-        "`deps sync` projects each Cargo crate root so Cargo can infer targets",
-    ),
-    (
-        "crates/sace-mcp/src/cargo_manifest.rs",
-        "src/lib.rs",
-        "Cargo manifest parser resolves default [lib] root path",
-    ),
-    (
-        "crates/sace-mcp/src/runner_impact.rs",
-        "#[proc_macro",
-        "Cargo test impact treats proc-macro bodies as opaque expansions",
-    ),
-    (
-        "crates/sace-mcp/src/rust_cross_crate.rs",
-        "src/lib.rs",
-        "Cargo cross-crate impact checks default library target presence",
-    ),
-    (
-        "crates/sace-mcp/src/rust_cross_crate.rs",
-        "#[proc_macro",
-        "Cargo cross-crate impact treats proc-macro bodies as opaque expansions",
-    ),
-];
+const LANGUAGE_HEURISTIC_ALLOWLIST: &[Allow] = &[];
 
 /// Rule C exceptions, keyed by static name: per-process counters and process-lifetime facts
 /// whose value is the same for every repository, session and scratch slot in the process.
@@ -129,22 +99,12 @@ const GLOBAL_STATIC_ALLOWLIST: &[Allow] = &[
 /// Comment that marks a reviewed blocking sleep inside a `spawn_blocking` closure (rule B).
 const ALLOW_BLOCKING_MARK: &str = "sace-arch:allow-blocking";
 
-/// Rule F: maximum line count for non-allowlisted production `.rs` files under `crates/*/src`.
+/// Rule F fallback when `sace.toml` does not set `policy.max_container_lines`.
 pub(crate) const PRODUCTION_FILE_MAX_LINES: usize = 2_500;
 
 /// Rule F shrinking allowlist for pre-existing production files above [`PRODUCTION_FILE_MAX_LINES`].
 /// Never add new entries here; split oversized modules instead (Issue #310).
 const LARGE_FILE_ALLOWLIST: &[Allow] = &[
-    (
-        "crates/sace-adapter-hcl/src/check.rs",
-        "max_lines",
-        "legacy pre-#310 oversized file; split when next touched",
-    ),
-    (
-        "crates/sace-adapter-rs/src/check.rs",
-        "max_lines",
-        "legacy pre-#310 oversized file; split when next touched",
-    ),
     (
         "crates/sace-engine/src/commit.rs",
         "max_lines",
@@ -182,41 +142,6 @@ const LARGE_FILE_ALLOWLIST: &[Allow] = &[
     ),
     (
         "crates/sace-mcp/src/sgp.rs",
-        "max_lines",
-        "legacy pre-#310 oversized file; split when next touched",
-    ),
-    (
-        "crates/sace-server/src/blob_store/s3.rs",
-        "max_lines",
-        "legacy pre-#310 oversized file; split when next touched",
-    ),
-    (
-        "crates/sace-server/src/cli/sgp_cli.rs",
-        "max_lines",
-        "legacy pre-#310 oversized file; split when next touched",
-    ),
-    (
-        "crates/sace-server/src/commit_impact.rs",
-        "max_lines",
-        "legacy pre-#310 oversized file; split when next touched",
-    ),
-    (
-        "crates/sace-server/src/hammer.rs",
-        "max_lines",
-        "legacy pre-#310 oversized file; split when next touched",
-    ),
-    (
-        "crates/sace-server/src/registry.rs",
-        "max_lines",
-        "legacy pre-#310 oversized file; split when next touched",
-    ),
-    (
-        "crates/sace-server/src/rest.rs",
-        "max_lines",
-        "legacy pre-#310 oversized file; split when next touched",
-    ),
-    (
-        "crates/sace-server/src/status_ui.rs",
         "max_lines",
         "legacy pre-#310 oversized file; split when next touched",
     ),
@@ -279,6 +204,7 @@ pub(crate) fn check_architecture(root: &Path) -> Result<usize> {
             .errors
             .push(format!("models/check.sh:{}: [D] {}", f.line, f.message));
     }
+    report.errors.extend(lean_soundness_errors(root)?);
     let mut saw_sgp = false;
     for src in core
         .iter()
@@ -298,10 +224,16 @@ pub(crate) fn check_architecture(root: &Path) -> Result<usize> {
     let all_refs: Vec<&str> = all_dirs.iter().map(String::as_str).collect();
     let mut sources = load_rust_sources(root, &all_refs)?;
     let test_modules = test_module_paths(&sources);
+    let line_cap = production_file_line_cap(root)?;
     let mut production_count = 0;
     for src in sources.iter().filter(|src| !in_modules(src, &test_modules)) {
         production_count += 1;
-        report.add('F', src, production_file_size(src), LARGE_FILE_ALLOWLIST);
+        report.add(
+            'F',
+            src,
+            production_file_size(src, line_cap),
+            LARGE_FILE_ALLOWLIST,
+        );
         report.add('G', src, single_scratch_dir(src), &[]);
         report.add('H', src, single_http_client(src), &[]);
         report.add('I', src, hardcoded_python(src), &[]);
@@ -625,6 +557,25 @@ pub(crate) fn global_statics(src: &RustSource) -> Vec<Finding> {
         ));
     }
     out
+}
+
+/// Rule D uses the same Lean scanner as `cargo xtask check-sorry`.
+fn lean_soundness_errors(root: &Path) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    collect_files(&root.join("proofs/SACE"), "lean", &mut files)?;
+    let mut errors = Vec::new();
+    for file in files {
+        let source = fs::read_to_string(&file)
+            .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        let path = file.strip_prefix(root).unwrap_or(&file);
+        for (line, token) in forbidden_tokens(&strip_lean_comments_and_strings(&source)) {
+            errors.push(format!(
+                "{}:{line}: [D] forbidden Lean token `{token}`",
+                path.display()
+            ));
+        }
+    }
+    Ok(errors)
 }
 
 /// Rule D: `sim <file> <label> <module> <inv> <samples> <steps> <expected>` with at most one
@@ -1014,17 +965,61 @@ pub(crate) fn sgp_deferred_staging(src: &RustSource) -> Vec<Finding> {
     out
 }
 
-/// Rule F over one production file: cap file size at [`PRODUCTION_FILE_MAX_LINES`] lines so new
-/// god-files cannot grow silently (Issue #310). Out-of-line `#[cfg(test)] mod ...;` files are
-/// already excluded by [`rust_sources`].
-pub(crate) fn production_file_size(src: &RustSource) -> Vec<Finding> {
+/// Read the decimal line cap from the repository's `[policy]` table.
+fn production_file_line_cap(root: &Path) -> Result<usize> {
+    let path = root.join("sace.toml");
+    let config = match fs::read_to_string(&path) {
+        Ok(config) => config,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PRODUCTION_FILE_MAX_LINES);
+        }
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    let mut in_policy = false;
+    let mut cap = None;
+    for (index, line) in config.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if let Some(table) = line
+            .strip_prefix('[')
+            .and_then(|line| line.strip_suffix(']'))
+        {
+            in_policy = matches!(table.trim(), "policy" | "\"policy\"" | "'policy'");
+        } else if in_policy
+            && let Some((key, value)) = line.split_once('=')
+            && matches!(
+                key.trim(),
+                "max_container_lines" | "\"max_container_lines\"" | "'max_container_lines'"
+            )
+        {
+            let parsed = value.trim().replace('_', "").parse::<usize>();
+            let Ok(lines) = parsed else {
+                return Err(format!(
+                    "{}:{}: policy.max_container_lines must be a positive integer",
+                    path.display(),
+                    index + 1
+                ));
+            };
+            if lines == 0 || cap.replace(lines).is_some() {
+                return Err(format!(
+                    "{}:{}: policy.max_container_lines must be positive and specified only once",
+                    path.display(),
+                    index + 1
+                ));
+            }
+        }
+    }
+    Ok(cap.unwrap_or(PRODUCTION_FILE_MAX_LINES))
+}
+
+/// Rule F caps production file size. Out-of-line test modules are excluded by the caller.
+pub(crate) fn production_file_size(src: &RustSource, cap: usize) -> Vec<Finding> {
     let total = src.views.code.lines().count();
-    if total > PRODUCTION_FILE_MAX_LINES {
+    if total > cap {
         vec![Finding::new(
-            PRODUCTION_FILE_MAX_LINES + 1,
+            cap + 1,
             "max_lines",
             format!(
-                "production file has {total} lines (cap: {PRODUCTION_FILE_MAX_LINES}); split into cohesive submodules or extract out-of-line `#[cfg(test)] mod tests;` (#310)"
+                "production file has {total} lines (cap: {cap}); split into cohesive submodules or extract out-of-line `#[cfg(test)] mod tests;` (#310)"
             ),
         )]
     } else {
@@ -1585,6 +1580,44 @@ fn leak() -> &'static str { "import ." }"#;
     }
 
     #[test]
+    fn rule_d_scans_nested_lean_files_and_ignores_comments() {
+        let repo = sace_host::ScratchDir::new("sace-rule-d").unwrap();
+        let proof_dir = repo.path().join("proofs/SACE/Nested");
+        std::fs::create_dir_all(&proof_dir).unwrap();
+        let file = proof_dir.join("Proof.lean");
+        let clean = concat!(
+            "-- sorry admit axiom\n",
+            "/- sorry /- axiom inner : Prop -/ admit\n",
+            "   axiom outer : Prop -/\n",
+            "def message := \"sorry\"\n",
+        );
+        std::fs::write(&file, clean).unwrap();
+        assert!(
+            super::lean_soundness_errors(repo.path())
+                .unwrap()
+                .is_empty()
+        );
+
+        std::fs::write(
+            &file,
+            format!(
+                "{clean}example : True := by sorry\nexample : True := by admit\naxiom foo : Prop\n"
+            ),
+        )
+        .unwrap();
+        let errors = super::lean_soundness_errors(repo.path()).unwrap();
+        assert_eq!(errors.len(), 3);
+        for (error, (line, token)) in errors
+            .iter()
+            .zip([(5, "sorry"), (6, "admit"), (7, "axiom")])
+        {
+            assert!(error.ends_with(&format!(
+                "Proof.lean:{line}: [D] forbidden Lean token `{token}`"
+            )));
+        }
+    }
+
+    #[test]
     fn rule_e_requires_deferred_staging_in_sgp_production_code() {
         let wired = "fn stage(e: &mut Engine, tx: u64) {\n    let _s = e.begin_deferred(tx);\n    debug_assert_eq!(e.stage_mode(), StageMode::Deferred);\n}\n";
         assert!(
@@ -1625,14 +1658,50 @@ fn leak() -> &'static str { "import ." }"#;
         let ok = "fn a() {}
 "
         .repeat(PRODUCTION_FILE_MAX_LINES);
-        assert!(production_file_size(&RustSource::parse("crates/x/src/a.rs", &ok)).is_empty());
+        assert!(
+            production_file_size(
+                &RustSource::parse("crates/x/src/a.rs", &ok),
+                PRODUCTION_FILE_MAX_LINES
+            )
+            .is_empty()
+        );
 
         let too_big = "fn a() {}
 "
         .repeat(PRODUCTION_FILE_MAX_LINES + 1);
-        let found = production_file_size(&RustSource::parse("crates/x/src/a.rs", &too_big));
+        let found = production_file_size(
+            &RustSource::parse("crates/x/src/a.rs", &too_big),
+            PRODUCTION_FILE_MAX_LINES,
+        );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].key, "max_lines");
+    }
+
+    #[test]
+    fn rule_f_reads_the_cap_from_sace_toml_policy() {
+        let repo = sace_host::ScratchDir::new("sace-rule-f").unwrap();
+        let config = repo.path().join("sace.toml");
+        assert_eq!(
+            super::production_file_line_cap(repo.path()).unwrap(),
+            PRODUCTION_FILE_MAX_LINES
+        );
+        std::fs::write(&config, "[repo]\nmax_container_lines = 1\n").unwrap();
+        assert_eq!(
+            super::production_file_line_cap(repo.path()).unwrap(),
+            PRODUCTION_FILE_MAX_LINES
+        );
+
+        std::fs::write(
+            &config,
+            "[policy] # comment\r\nmax_container_lines = +2 # cap\r\n[other]\r\nmax_container_lines = 1\r\n",
+        )
+        .unwrap();
+        let cap = super::production_file_line_cap(repo.path()).unwrap();
+        assert_eq!(cap, 2);
+        let source = RustSource::parse("crates/x/src/a.rs", "fn a() {}\nfn b() {}\nfn c() {}\n");
+        let findings = production_file_size(&source, cap);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].line, 3);
     }
 
     #[test]

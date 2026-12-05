@@ -483,12 +483,15 @@ fn identifier_tokens(text: &str) -> BTreeSet<&str> {
 }
 
 /// Every identifier an import / header line may bind, and whether any line is a wildcard or
-/// glob import (`*`, Go dot-import) that may bind names it does not spell out.
-fn import_line_names(lines: &[String]) -> (BTreeSet<&str>, bool) {
-    let wildcard = lines.iter().any(|l| {
-        let t = l.trim_start();
-        l.contains('*') || t.starts_with("import . ") || t.starts_with("import .\"")
-    });
+/// glob import that may bind names it does not spell out.
+fn import_line_names<'a>(
+    adapter: &dyn LanguageAdapter,
+    language: &str,
+    lines: &'a [String],
+) -> (BTreeSet<&'a str>, bool) {
+    let wildcard = lines
+        .iter()
+        .any(|line| line.contains('*') || adapter.is_wildcard_import_line(language, line));
     let names = lines.iter().flat_map(|l| identifier_tokens(l)).collect();
     (names, wildcard)
 }
@@ -2352,7 +2355,7 @@ impl CommitEngine {
         }
         .container(&container_id)?;
         let live = Self::staged_live_members(store, tx, &container_id)?;
-        let (names, wildcard) = import_line_names(&changed_lines);
+        let (names, wildcard) = import_line_names(adapter, &next.language, &changed_lines);
         let mut seeds = Self::tx_seed_containers(tx, &[container_id.as_str()]);
         // The closure follows only EXISTING edges and `dep_order`, so a target an added line
         // newly binds is not in it yet: seed it explicitly, or re-analysis cannot bind to it.

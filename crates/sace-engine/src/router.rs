@@ -534,6 +534,11 @@ fn router_diag(symbol_id: &str, message: String) -> Diagnostic {
 }
 
 impl LanguageAdapter for RouterAdapter {
+    fn is_wildcard_import_line(&self, language: &str, line: &str) -> bool {
+        self.adapter_for(language)
+            .is_some_and(|adapter| adapter.is_wildcard_import_line(language, line))
+    }
+
     fn language(&self) -> &str {
         match self.routes.keys().next() {
             Some(only) if self.routes.len() == 1 => only,

@@ -1,6 +1,7 @@
 //! Runner-owned test discovery and impact reporting.
 
 pub use crate::runner_port::{discover_test_suites, suite_program_available};
+use sace_adapter_rs::cargo_layout::is_proc_macro_body;
 use sace_engine::impact::{self, ImpactPolicy};
 use sace_engine::{LanguageAdapter, ObjectStore, StoreError, TxHandle};
 use sace_model::{ContainerId, SymbolId, SymbolVersion};
@@ -686,9 +687,7 @@ impl ImpactPolicy for SuitePolicy<'_> {
     }
 
     fn opaque_expansion(&self, sv: &SymbolVersion, is_test: bool) -> bool {
-        sv.kind == "macro"
-            || sv.body.contains("#[proc_macro")
-            || (sv.kind == "macro_call" && !is_test)
+        sv.kind == "macro" || is_proc_macro_body(&sv.body) || (sv.kind == "macro_call" && !is_test)
     }
 
     fn global_input(&self, path: &str) -> bool {
