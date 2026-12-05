@@ -37,6 +37,7 @@
 
 use crate::cargo_manifest::{CargoManifest, CargoManifests};
 use crate::runner_impact::impl_type_names;
+use sace_adapter_rs::cargo_layout::{DEFAULT_CARGO_LIB_PATH, is_proc_macro_body};
 use sace_engine::{ObjectStore, StoreError};
 use sace_model::{Container, EdgeKind, Snapshot, SymbolId, SymbolVersion};
 use std::collections::{BTreeMap, BTreeSet};
@@ -269,7 +270,10 @@ impl<'a> Workspace<'a> {
 
     /// Whether library package `pkg` (a `manifest`) has a library target.
     fn has_library(&self, pkg: &str, manifest: &CargoManifest) -> bool {
-        manifest.declares_lib() || self.paths.contains(format!("{pkg}src/lib.rs").as_str())
+        manifest.declares_lib()
+            || self
+                .paths
+                .contains(format!("{pkg}{DEFAULT_CARGO_LIB_PATH}").as_str())
     }
 }
 
@@ -802,7 +806,7 @@ impl PackageCheck<'_> {
 /// (and maybe others) uses.
 fn opaque_item(items: &[&SymbolVersion], shown: &str, dependent: &str) -> Option<String> {
     items.iter().find_map(|sv| {
-        let what = if sv.kind == "macro" || sv.body.contains("#[proc_macro") {
+        let what = if sv.kind == "macro" || is_proc_macro_body(&sv.body) {
             "macro (its expansion sites"
         } else if matches!(sv.kind.as_str(), "trait" | "trait_alias") {
             "trait (calls of its methods"

@@ -8,6 +8,7 @@
 //! Both the cross-crate impact check (manifests read from the graph) and the test runner port
 //! (manifests read from a checkout) use it, so neither guesses crate names from directory names.
 
+use sace_adapter_rs::cargo_layout::DEFAULT_CARGO_LIB_PATH;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -148,7 +149,7 @@ impl CargoManifest {
 
     /// The library root relative to the manifest's directory: `[lib] path`, else `src/lib.rs`.
     pub fn lib_root(&self) -> &str {
-        self.lib_path.as_deref().unwrap_or("src/lib.rs")
+        self.lib_path.as_deref().unwrap_or(DEFAULT_CARGO_LIB_PATH)
     }
 
     /// Whether the manifest itself declares a library target (`[lib]`); a package without one

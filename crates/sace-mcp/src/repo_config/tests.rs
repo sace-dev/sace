@@ -1014,6 +1014,9 @@ max_symbol_lines = 120
         sace_model::PolicyEnforcement::Warn
     );
 
+    assert_eq!(warn.policy.warn_container_lines, None);
+    assert_eq!(warn.policy.warn_symbol_lines, None);
+
     let error = RepoConfig::parse(
         r#"
 [policy]
@@ -1048,6 +1051,32 @@ orphan_symbols = true
     );
     let neg = issues("[policy]\nmax_container_lines = -5\n");
     assert!(neg[0].contains("line 2"), "{neg:?}");
+}
+
+#[test]
+fn policy_validates_advisory_line_thresholds() {
+    let config = RepoConfig::parse(
+        "[policy]\nwarn_container_lines = 750\nmax_container_lines = 1_000\nwarn_symbol_lines = 80\n",
+    )
+    .unwrap();
+    assert_eq!(config.policy.warn_container_lines, Some(750));
+    assert_eq!(config.policy.warn_symbol_lines, Some(80));
+    assert_eq!(config.policy.max_symbol_lines, None);
+    assert!(config.policy.bloat_policy_enabled());
+    assert!(config.policy.has_active_bloat_checks());
+
+    for scope in ["container", "symbol"] {
+        let warn = format!("warn_{scope}_lines");
+        let max = format!("max_{scope}_lines");
+        let key = format!("policy.{warn}");
+        assert!(RepoConfig::parse(&format!("[policy]\n{warn} = 5\n{max} = 5\n")).is_ok());
+        assert_issue(&format!("[policy]\n{warn} = 0\n"), &key, "at least 1");
+        assert_issue(
+            &format!("[policy]\n{warn} = 6\n{max} = 5\n"),
+            &key,
+            &format!("at most policy.{max}"),
+        );
+    }
 }
 
 #[test]

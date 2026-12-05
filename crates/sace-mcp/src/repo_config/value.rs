@@ -191,7 +191,8 @@ impl Parser<'_> {
                     Value::String(millis.to_string())
                 } else if matches!(full.as_slice(), [section, key]
                     if section == "policy"
-                        && matches!(key.as_str(), "max_container_lines" | "max_symbol_lines"))
+                        && matches!(key.as_str(), "max_container_lines" | "max_symbol_lines"
+                            | "warn_container_lines" | "warn_symbol_lines"))
                     && self
                         .peek()
                         .is_some_and(|b| b.is_ascii_digit() || b == b'+' || b == b'-')

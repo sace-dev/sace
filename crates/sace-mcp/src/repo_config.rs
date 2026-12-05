@@ -1338,17 +1338,33 @@ mod policy_parser {
             check_required_policy_strings(&key, "rules", &rule.rules, false, issues);
             check_policy_strings(&format!("{key}.exclude"), &rule.exclude, true, issues);
         }
-        if policy.max_container_lines == Some(0) {
-            issues.push(ConfigIssue::new(
+        for (warn_key, warn, max_key, max) in [
+            (
+                "policy.warn_container_lines",
+                policy.warn_container_lines,
                 "policy.max_container_lines",
-                "must be at least 1",
-            ));
-        }
-        if policy.max_symbol_lines == Some(0) {
-            issues.push(ConfigIssue::new(
+                policy.max_container_lines,
+            ),
+            (
+                "policy.warn_symbol_lines",
+                policy.warn_symbol_lines,
                 "policy.max_symbol_lines",
-                "must be at least 1",
-            ));
+                policy.max_symbol_lines,
+            ),
+        ] {
+            if max == Some(0) {
+                issues.push(ConfigIssue::new(max_key, "must be at least 1"));
+            }
+            if warn == Some(0) {
+                issues.push(ConfigIssue::new(warn_key, "must be at least 1"));
+            } else if let (Some(warn), Some(max)) = (warn, max)
+                && warn > max
+            {
+                issues.push(ConfigIssue::new(
+                    warn_key,
+                    format!("must be at most {max_key}"),
+                ));
+            }
         }
         policy
     }
