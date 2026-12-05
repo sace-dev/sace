@@ -618,7 +618,7 @@ impl RepoRegistry {
         })
     }
 
-    fn import_lock(&self, repo_id: &str) -> Result<Option<fs::File>, RegistryError> {
+    fn import_lock(&self, repo_id: &str) -> Result<Option<ImportLock>, RegistryError> {
         if !self.persist_metadata {
             return Ok(None);
         }
@@ -639,8 +639,9 @@ impl RepoRegistry {
             }
             Err(fs::TryLockError::Error(error)) => return Err(import_io(&path, error)),
         }
-        recover_initial_import(&self.config.data_dir, repo_id, &marker)?;
-        Ok(Some(marker))
+        let lock = ImportLock(marker);
+        recover_initial_import(&self.config.data_dir, repo_id, &lock)?;
+        Ok(Some(lock))
     }
 
     fn finish_import(
@@ -657,7 +658,7 @@ impl RepoRegistry {
         if self.get_entry(&entry.repo_id).is_some() {
             return Err(RegistryError::AlreadyRegistered(entry.repo_id));
         }
-        let mut rollback = FreshImportDb::reserve(&entry.db_path, marker.as_ref())?;
+        let mut rollback = FreshImportDb::reserve(&entry.db_path, marker.as_deref())?;
         let store_err = |e: sace_engine::StoreError| RegistryError::Store {
             repo_id: entry.repo_id.clone(),
             message: e.to_string(),
@@ -2041,12 +2042,36 @@ fn recover_initial_imports(data_dir: &Path) -> Result<(), RegistryError> {
             .open(&path)
             .map_err(|error| import_io(&path, error))?;
         match marker.try_lock() {
-            Ok(()) => recover_initial_import(data_dir, repo_id, &marker)?,
+            Ok(()) => {
+                let lock = ImportLock(marker);
+                recover_initial_import(data_dir, repo_id, &lock)?;
+            }
             Err(fs::TryLockError::WouldBlock) => {}
             Err(fs::TryLockError::Error(error)) => return Err(import_io(&path, error)),
         }
     }
     Ok(())
+}
+
+/// Exclusive advisory lock on one repo's initial-import marker file.
+///
+/// Explicitly releases the `flock` on drop before closing the descriptor so a concurrent
+/// `fork()` + `exec()` in another thread of the same process cannot keep the lock pinned across
+/// the pre-`exec` `O_CLOEXEC` window.
+struct ImportLock(fs::File);
+
+impl std::ops::Deref for ImportLock {
+    type Target = fs::File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ImportLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 fn recover_initial_import(
@@ -2852,10 +2877,6 @@ mod tests {
             .unwrap();
     }
 
-    /// #258 / #264: `[adapters.typescript] checker` reaches the built-in TypeScript adapter:
-    /// `tsc` validates with the project's own `tsc` although a project `tsgo` is installed (and
-    /// would win under the default `auto`); an unknown value is refused when adapters spawn.
-    #[cfg(unix)]
     fn assert_no_import_files(path: &Path) {
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let mut file = path.as_os_str().to_os_string();
@@ -2937,6 +2958,10 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// #258 / #264: `[adapters.typescript] checker` reaches the built-in TypeScript adapter:
+    /// `tsc` validates with the project's own `tsc` although a project `tsgo` is installed (and
+    /// would win under the default `auto`); an unknown value is refused when adapters spawn.
+    #[cfg(unix)]
     #[test]
     fn the_typescript_checker_of_sace_toml_selects_the_compiler() {
         use std::os::unix::fs::PermissionsExt as _;
