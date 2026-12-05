@@ -2503,16 +2503,8 @@ impl McpServer {
                     .and_then(|groups| Self::resolve_commit(store, base_c).map(|bc| (groups, bc)))
                     .and_then(|(groups, bc)| {
                         let tc = Self::resolve_commit(store, target_c)?;
-                        let checkout_repo = materialize
-                            .as_ref()
-                            .filter(|m| {
-                                m.get("mode").and_then(Value::as_str).unwrap_or("git") == "git"
-                            })
-                            .and_then(|m| m.get("repo").and_then(Value::as_str))
-                            .map(Path::new)
-                            .or(self.repo_root.as_deref());
                         let hints = sace_engine::ValidationHints {
-                            base_matches_checkout: checkout_repo.is_some_and(|repo| {
+                            base_matches_checkout: self.repo_root.as_deref().is_some_and(|repo| {
                                 sace_git::checkout_matches_commit(repo, store, &bc.commit_id, None)
                             }),
                             ..sace_engine::ValidationHints::default()
@@ -2680,34 +2672,46 @@ impl McpServer {
                     Ok(None) => Err(format!(
                         "from is required: no Git cursor is recorded for `{target_ref}`"
                     )),
-                    Ok(Some(from)) => sace_git::sync_from_git_with_options(
-                        store,
-                        adapter,
-                        Path::new(repo),
-                        &from,
-                        to,
-                        target_ref,
-                        parent_ref,
-                        options,
-                    )
-                    .map_err(|e| e.to_string())
-                    .and_then(|report| {
-                        // `target_ref` now reflects Git `to`: make that SHA a valid `ref` and
-                        // the cursor the next sync of `target_ref` resumes from.
-                        if report.git_to != "WORKTREE" {
-                            let cid = match &report.commit {
-                                Some(c) => c.commit_id.clone(),
-                                None => store.get_ref(target_ref).map_err(|e| e.to_string())?,
-                            };
-                            store
-                                .record_git_sha(&report.git_to, &cid)
-                                .map_err(|e| e.to_string())?;
-                            store
-                                .record_git_ref_cursor(target_ref, &report.git_to, &cid)
-                                .map_err(|e| e.to_string())?;
-                        }
-                        to_json(report)
-                    }),
+                    Ok(Some(from)) => {
+                        let repo_path = Path::new(repo);
+                        let exact_prefix = (!options.allow_clobber)
+                            .then(|| {
+                                sace_git::exact_checkout_sync_prefix(
+                                    repo_path, store, target_ref, &from,
+                                )
+                            })
+                            .flatten();
+                        sace_git::sync_from_git_with_options(
+                            store, adapter, repo_path, &from, to, target_ref, parent_ref, options,
+                        )
+                        .map_err(|e| e.to_string())
+                        .and_then(|report| {
+                            // `target_ref` now reflects Git `to`: make that SHA a valid `ref` and
+                            // the cursor the next sync of `target_ref` resumes from.
+                            if report.git_to != "WORKTREE" {
+                                let cid = match &report.commit {
+                                    Some(c) => c.commit_id.clone(),
+                                    None => store.get_ref(target_ref).map_err(|e| e.to_string())?,
+                                };
+                                store
+                                    .record_git_sha(&report.git_to, &cid)
+                                    .map_err(|e| e.to_string())?;
+                                if let Some(prefix) = &exact_prefix {
+                                    store
+                                        .record_git_checkout_provenance(
+                                            &cid,
+                                            &report.git_to,
+                                            prefix,
+                                        )
+                                        .map_err(|e| e.to_string())?;
+                                }
+                                store
+                                    .record_git_ref_cursor(target_ref, &report.git_to, &cid)
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            to_json(report)
+                        })
+                    }
                 }
             }
 

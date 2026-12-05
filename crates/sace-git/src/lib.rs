@@ -1869,10 +1869,31 @@ pub fn clean_head_sha(dir: &Path) -> Option<String> {
     (dirty.trim().is_empty() && !sha.is_empty()).then_some(sha)
 }
 
+/// Normalized Git subdirectory prefix (`""` at repo root, `"sub/dir/"` inside a subdirectory).
+pub fn git_show_prefix(dir: &Path) -> Option<String> {
+    let raw = git(dir, &["rev-parse", "--show-prefix"]).ok()?;
+    Some(raw.trim_end_matches(['\r', '\n']).replace('\\', "/"))
+}
+
+/// If `target_ref` currently points to a commit whose recorded checkout provenance matches
+/// `(rev_parse(from_rev), git_show_prefix(dir))`, returns that normalized prefix.
+pub fn exact_checkout_sync_prefix(
+    dir: &Path,
+    store: &dyn ObjectStore,
+    target_ref: &str,
+    from_rev: &str,
+) -> Option<String> {
+    let head = store.get_ref(target_ref).ok()?;
+    let from_sha = rev_parse_str(dir, from_rev).ok()?;
+    let prefix = git_show_prefix(dir)?;
+    let prov = store.git_checkout_provenance(&head).ok()??;
+    (prov.0 == from_sha.to_ascii_lowercase() && prov.1 == prefix).then_some(prefix)
+}
+
 /// Fail-closed checkout equivalence proof for delta validation (#334): returns `true` only when
 /// the entire Git working tree at `dir` is clean (no tracked, staged, or untracked changes), its
-/// `HEAD` equals `expected_sha` (if given), and `store` records `commit_id` as the SACE commit
-/// imported/synced for that exact Git SHA.
+/// `HEAD` equals `expected_sha` (if given), and `store` records exact checkout provenance
+/// `(git_sha, subdir_prefix)` for `commit_id` matching `dir`'s `HEAD` and `--show-prefix`.
 pub fn checkout_matches_commit(
     dir: &Path,
     store: &dyn ObjectStore,
@@ -1885,17 +1906,23 @@ pub fn checkout_matches_commit(
     if sha.is_empty() || expected_sha.is_some_and(|want| want != sha) {
         return false;
     }
+    let Some(prefix) = git_show_prefix(dir) else {
+        return false;
+    };
     let Ok(dirty) = git(dir, &["status", "--porcelain", "--untracked-files=normal"]) else {
         return false;
     };
     if !dirty.trim().is_empty() {
         return false;
     }
+    let want_sha = sha.to_ascii_lowercase();
     store
-        .resolve_git_sha(&sha)
+        .git_checkout_provenance(commit_id)
         .ok()
         .flatten()
-        .is_some_and(|recorded| recorded == commit_id)
+        .is_some_and(|(recorded_sha, recorded_prefix)| {
+            recorded_sha == want_sha && recorded_prefix == prefix
+        })
 }
 
 /// Parameters of [`pull_from_git`]; [`Default`] is `origin/main` -> `origin-main` -> `main`.

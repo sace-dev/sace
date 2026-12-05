@@ -650,6 +650,15 @@ impl RepoRegistry {
             });
         if let Some(sha) = git_sha {
             store.record_git_sha(sha, &commit_id).map_err(store_err)?;
+            if let Some(prefix) = entry
+                .repo_root
+                .as_deref()
+                .and_then(sace_git::git_show_prefix)
+            {
+                store
+                    .record_git_checkout_provenance(&commit_id, sha, &prefix)
+                    .map_err(store_err)?;
+            }
             // Seed the tracking ref unless `target.branch` exists and diverges from `sha`
             // (e.g. direct snapshot registration while HEAD is on a feature branch). When the
             // repo has no `target.branch` ref at all (such as a fresh `master`-only checkout),

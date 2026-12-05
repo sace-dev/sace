@@ -2106,6 +2106,37 @@ impl SqliteStore {
             .map_err(backend)
     }
 
+    pub(crate) fn os_record_git_checkout_provenance(
+        &mut self,
+        commit_id: &str,
+        git_sha: &str,
+        prefix: &str,
+    ) -> Result<(), StoreError> {
+        let sha = sace_engine::normalized_git_sha(git_sha)?;
+        self.conn()
+            .execute(
+                "INSERT INTO git_checkout_provenance(commit_id, git_sha, prefix) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(commit_id) DO UPDATE SET git_sha = excluded.git_sha, prefix = excluded.prefix",
+                params![commit_id, sha, prefix],
+            )
+            .map_err(backend)?;
+        Ok(())
+    }
+
+    pub(crate) fn os_git_checkout_provenance(
+        &self,
+        commit_id: &str,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        self.read_conn()
+            .query_row(
+                "SELECT git_sha, prefix FROM git_checkout_provenance WHERE commit_id = ?1",
+                params![commit_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(backend)
+    }
+
     pub(crate) fn os_commit_delta(
         &mut self,
         ref_name: &str,

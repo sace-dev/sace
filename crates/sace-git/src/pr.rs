@@ -261,10 +261,10 @@ fn run_bridge_command_within(
 fn refresh_pr_base(
     store: &mut dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
-    (work_root, index): (&Path, &SliceIndex),
+    (work_root, index, subdir): (&Path, &SliceIndex, &str),
     git_sha: &str,
     target: &GitTarget,
-) -> Result<String, GitBridgeError> {
+) -> Result<(String, bool), GitBridgeError> {
     let tracking = target.tracking_ref.as_str();
     let (from_sha, parent) = match store.get_git_ref_cursor(tracking)? {
         Some(cursor) => cursor,
@@ -291,13 +291,17 @@ fn refresh_pr_base(
             target.remote, target.branch, target.remote, target.branch
         )));
     }
-    match store.get_ref(tracking) {
-        Ok(_) => {}
+    let exact_parent = match store.get_ref(tracking) {
+        Ok(current) => current == parent,
         Err(sace_engine::StoreError::RefNotFound(_)) => {
-            store.cas_ref(tracking, None, parent)?;
+            store.cas_ref(tracking, None, parent.clone())?;
+            true
         }
         Err(error) => return Err(error.into()),
-    }
+    };
+    let parent_provenance = exact_parent
+        && store.git_checkout_provenance(&parent)?.as_ref()
+            == Some(&(from_sha.to_ascii_lowercase(), subdir.replace('\\', "/")));
     let sync = sync_git_sources(
         store,
         adapter,
@@ -312,9 +316,14 @@ fn refresh_pr_base(
         Some(commit) => commit.commit_id,
         None => store.get_ref(tracking)?,
     };
-    store.record_git_sha(git_sha, &base)?;
+    if exact_parent {
+        store.record_git_sha(git_sha, &base)?;
+        if parent_provenance {
+            store.record_git_checkout_provenance(&base, git_sha, &subdir.replace('\\', "/"))?;
+        }
+    }
     store.record_git_ref_cursor(tracking, git_sha, &base)?;
-    Ok(base)
+    Ok((base, parent_provenance))
 }
 
 fn pr_target(
@@ -984,10 +993,10 @@ pub fn export_pr_with_host<T>(
     phase("git_prepare", start);
     let (base_commit_id, base, target, plan) = host.with_store(|store| {
         let start = phase_start();
-        let base_commit_id = refresh_pr_base(
+        let (base_commit_id, exact_git_base) = refresh_pr_base(
             store,
             adapter,
-            (&work_root, &index),
+            (&work_root, &index, &subdir),
             &base_git_sha,
             git_target,
         )?;
@@ -1007,12 +1016,13 @@ pub fn export_pr_with_host<T>(
         phase("load", start);
         let start = phase_start();
         let hints = ValidationHints {
-            base_matches_checkout: super::checkout_matches_commit(
-                repo,
-                store,
-                &base_commit_id,
-                Some(&base_git_sha),
-            ),
+            base_matches_checkout: exact_git_base
+                && super::checkout_matches_commit(
+                    repo,
+                    store,
+                    &base_commit_id,
+                    Some(&base_git_sha),
+                ),
             ..ValidationHints::default()
         };
         let plan = if request.stack {
@@ -1192,6 +1202,11 @@ fn apply_pulled_tip(
         }
         Err(error) => return Err(error.into()),
     }
+    let exact_prefix = store.get_ref(opts.tracking_ref).ok().and_then(|head| {
+        let prefix = super::git_show_prefix(repo)?;
+        let prov = store.git_checkout_provenance(&head).ok()??;
+        (prov.0 == from_sha.to_ascii_lowercase() && prov.1 == prefix).then_some(prefix)
+    });
     let sync = sync_from_git_with_options(
         store,
         adapter,
@@ -1207,6 +1222,9 @@ fn apply_pulled_tip(
         None => store.get_ref(opts.tracking_ref)?,
     };
     store.record_git_sha(&sync.git_to, &tracking_commit_id)?;
+    if let Some(prefix) = &exact_prefix {
+        store.record_git_checkout_provenance(&tracking_commit_id, &sync.git_to, prefix)?;
+    }
     store.record_git_ref_cursor(opts.tracking_ref, &sync.git_to, &tracking_commit_id)?;
 
     let mut report = crate::PullReport {

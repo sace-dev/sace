@@ -354,8 +354,7 @@ orphan_symbols = false
         json!({
             "from": root_commit,
             "to": head_commit,
-            "seam_signals": true,
-            "bloat_signals": true
+            "seam_signals": true
         }),
     );
     assert!(ok, "{diff}");

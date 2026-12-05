@@ -1347,6 +1347,22 @@ impl ObjectStore for SqliteStore {
         self.os_get_git_ref_cursor(ref_name)
     }
 
+    fn record_git_checkout_provenance(
+        &mut self,
+        commit_id: &str,
+        git_sha: &str,
+        prefix: &str,
+    ) -> Result<(), StoreError> {
+        self.os_record_git_checkout_provenance(commit_id, git_sha, prefix)
+    }
+
+    fn git_checkout_provenance(
+        &self,
+        commit_id: &str,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        self.os_git_checkout_provenance(commit_id)
+    }
+
     fn commit_delta(
         &mut self,
         ref_name: &str,

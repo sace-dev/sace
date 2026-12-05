@@ -2628,3 +2628,92 @@ fn plumbing_rejects_gitlinks_and_symlinks_at_paths_and_ancestors() {
         assert!(git(&co.repo, &["branch", "--list", "blocked/*"]).is_empty());
     }
 }
+
+#[test]
+fn checkout_matches_commit_enforces_provenance_cleanliness_and_prefix() {
+    use sace_engine::ObjectStore as _;
+    let scratch = sace_host::ScratchDir::new("checkout-prov").unwrap();
+    let root = scratch.path();
+    let sub = root.join("packages").join("app");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("a.ts"), "export const a = 1;\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    );
+    let sha = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    let (mut store, cid) = sace_engine::MemoryStore::init_with_root(
+        Snapshot::from_maps(BTreeMap::new(), BTreeMap::new()),
+        "main",
+    );
+
+    // Recording only git_sha without checkout provenance fails closed.
+    store.record_git_sha(&sha, &cid).unwrap();
+    assert!(!sace_git::checkout_matches_commit(
+        root,
+        &store,
+        &cid,
+        Some(&sha)
+    ));
+
+    // Subdirectory provenance rejects repo root and matches only that exact subdirectory.
+    store
+        .record_git_checkout_provenance(&cid, &sha, "packages/app/")
+        .unwrap();
+    assert!(!sace_git::checkout_matches_commit(
+        root,
+        &store,
+        &cid,
+        Some(&sha)
+    ));
+    assert!(sace_git::checkout_matches_commit(
+        &sub,
+        &store,
+        &cid,
+        Some(&sha)
+    ));
+
+    // Root provenance matches clean repo root, rejects subdirectory and wrong expected SHA.
+    store
+        .record_git_checkout_provenance(&cid, &sha, "")
+        .unwrap();
+    assert!(sace_git::checkout_matches_commit(
+        root,
+        &store,
+        &cid,
+        Some(&sha)
+    ));
+    assert!(!sace_git::checkout_matches_commit(
+        &sub,
+        &store,
+        &cid,
+        Some(&sha)
+    ));
+    assert!(!sace_git::checkout_matches_commit(
+        root,
+        &store,
+        &cid,
+        Some("0000000000000000000000000000000000000000")
+    ));
+
+    // Any dirty or untracked file immediately fails closed.
+    fs::write(root.join("untracked.ts"), "export const dirty = true;\n").unwrap();
+    assert!(!sace_git::checkout_matches_commit(
+        root,
+        &store,
+        &cid,
+        Some(&sha)
+    ));
+}
