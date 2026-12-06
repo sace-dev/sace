@@ -26,6 +26,7 @@ pub mod durable_tx;
 mod graph_health;
 mod head_index;
 mod head_lifecycle;
+pub mod migrations;
 mod object_store;
 mod read_pool;
 mod schema;
@@ -41,6 +42,10 @@ mod tx_ops;
 pub(crate) use codec::{EMPTY_MANIFEST, codec_err, decode_blob};
 pub(crate) use head_index::HeadIdx;
 pub(crate) use head_lifecycle::Dedupe;
+pub use migrations::{
+    CURRENT_SCHEMA_VERSION, MIGRATIONS, Migration, MigrationReport, SchemaInvariantReport,
+    validate_migrations_table,
+};
 pub(crate) use read_pool::{ReadConn, ReadPool};
 pub use test_gate::TestGateCheck;
 
@@ -60,32 +65,19 @@ pub const DEFAULT_READ_POOL_SIZE: usize = 4;
 /// - `2`: symbol bodies checked for compatibility with structural member slots.
 /// - `> SCHEMA_VERSION`: created by a newer version of SACE; refused fail-closed without
 ///   mutating the database.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = CURRENT_SCHEMA_VERSION;
 
 /// Validate `PRAGMA user_version` and scan older schemas for incompatible member markers.
 /// Returns the validated version (`0..=SCHEMA_VERSION`) without mutating the database.
 pub(crate) fn check_schema_version(conn: &Connection) -> Result<u32, StoreError> {
-    let raw: i64 = conn
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(backend)?;
-    if raw < 0 {
-        return Err(StoreError::Backend(format!(
-            "invalid SACE database schema version {raw} (this binary supports up to v{SCHEMA_VERSION}); database header may be corrupted"
-        )));
-    }
-    if raw > i64::from(SCHEMA_VERSION) {
-        return Err(StoreError::Backend(format!(
-            "database was created by a newer version of SACE (schema v{raw}, this binary supports up to v{SCHEMA_VERSION}); upgrade SACE to open this database"
-        )));
-    }
-    let version = u32::try_from(raw).map_err(backend)?;
+    let version = migrations::read_validated_user_version(conn, CURRENT_SCHEMA_VERSION)?;
     if version < 2 {
         check_legacy_projection(conn)?;
     }
     Ok(version)
 }
 
-fn check_legacy_projection(conn: &Connection) -> Result<(), StoreError> {
+pub(crate) fn check_legacy_projection(conn: &Connection) -> Result<(), StoreError> {
     let has_blobs: bool = conn
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'symbol_blobs')",
@@ -672,6 +664,7 @@ impl ObjectStore for SqliteStore {
     fn record_git_checkout_provenance(
         &mut self,
         commit_id: &str,
+
         git_sha: &str,
         prefix: &str,
     ) -> Result<(), StoreError> {

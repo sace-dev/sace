@@ -59,11 +59,9 @@ impl SqliteStore {
         .map_err(backend)
     }
 
-    /// Incrementally update `head_*` tables for ONLY the `k` changed symbols/containers (O(k), < 1 ms!).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one argument per delta component, mirroring `DeltaCommit`"
-    )]
+    /// Incrementally update `head_*` tables for ONLY the `k` changed symbols/containers (O(k), < 1 ms!),
+    /// skipping redundant index, edge, and FTS writes whenever indexed columns did not change (#28).
+    #[expect(clippy::too_many_arguments, reason = "mirrors DeltaCommit components")]
     pub(crate) fn apply_delta_to_head_in_tx(
         tx: &rusqlite::Transaction<'_>,
         ref_name: &str,
@@ -74,150 +72,235 @@ impl SqliteStore {
         deleted_containers: &BTreeSet<ContainerId>,
         blob_keys: &BTreeMap<SymbolId, String>,
     ) -> Result<(), StoreError> {
-        // The body index moves in O(k) only from the exact parent it reflects; otherwise (legacy
-        // DB, or an index left behind by an older build) it is rebuilt once below.
-        let body_incremental =
+        let snap_err = |e: rusqlite::Error| StoreError::SnapshotNotFound(e.to_string());
+        let body_inc =
             Self::body_fts_synced_snapshot(tx, ref_name)?.as_deref() == Some(parent_snapshot_id);
-        let search_incremental =
+        let search_inc =
             Self::search_fts_synced_snapshot(tx, ref_name)?.as_deref() == Some(parent_snapshot_id);
-        // Containers whose path changes in this delta: their untouched members' `path_tokens`
-        // must be re-indexed too (captured before `head_containers` moves).
         let mut path_changed: BTreeSet<&ContainerId> = BTreeSet::new();
-        if search_incremental {
-            let mut old_path = tx
-                .prepare_cached(
-                    "SELECT path_meta FROM head_containers WHERE ref_name = ?1 AND container_id = ?2",
-                )
-                .map_err(backend)?;
+        let mut old_ctrs: BTreeMap<&ContainerId, (String, String)> = BTreeMap::new();
+        let mut old_ctr_paths: BTreeMap<ContainerId, String> = BTreeMap::new();
+        if !delta_containers.is_empty() || (search_inc && !deleted_containers.is_empty()) {
+            let mut old_ctr = tx.prepare_cached("SELECT container_hash, path_meta FROM head_containers WHERE ref_name = ?1 AND container_id = ?2").map_err(backend)?;
             for (cid, ctr) in delta_containers {
-                let old: Option<String> = old_path
-                    .query_row(params![ref_name, cid], |r| r.get(0))
+                if let Some((h, p)) = old_ctr
+                    .query_row(params![ref_name, cid], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
                     .optional()
-                    .map_err(backend)?;
-                if old.is_some_and(|p| p != ctr.path_meta) {
-                    path_changed.insert(cid);
+                    .map_err(backend)?
+                {
+                    if search_inc && p != ctr.path_meta {
+                        path_changed.insert(cid);
+                        old_ctr_paths.insert(cid.clone(), p.clone());
+                    }
+                    old_ctrs.insert(cid, (h, p));
+                }
+            }
+            if search_inc {
+                for cid in deleted_containers {
+                    if let Some(p) = old_ctr
+                        .query_row(params![ref_name, cid], |r| r.get::<_, String>(1))
+                        .optional()
+                        .map_err(backend)?
+                    {
+                        old_ctr_paths.insert(cid.clone(), p);
+                    }
                 }
             }
         }
+        let mut prev_live_syms: BTreeMap<&SymbolId, SymbolVersion> = BTreeMap::new();
         {
-            let mut up_sym = tx
-                .prepare_cached(
-                    "INSERT INTO head_symbols(ref_name, symbol_id, version_hash, display_name, namespace, container_id, alive) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
-                     ON CONFLICT(ref_name, symbol_id) DO UPDATE SET \
-                       version_hash = excluded.version_hash, \
-                       display_name = excluded.display_name, \
-                       namespace = excluded.namespace, \
-                       container_id = excluded.container_id, \
-                       alive = excluded.alive",
-                )
-                .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
+            let mut sel_old = tx.prepare_cached("SELECT version_hash, display_name, namespace, container_id, alive FROM head_symbols WHERE ref_name = ?1 AND symbol_id = ?2").map_err(backend)?;
+            let mut up_sym_full = tx.prepare_cached("INSERT INTO head_symbols(ref_name, symbol_id, version_hash, display_name, namespace, container_id, alive) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(ref_name, symbol_id) DO UPDATE SET version_hash = excluded.version_hash, display_name = excluded.display_name, namespace = excluded.namespace, container_id = excluded.container_id, alive = excluded.alive").map_err(snap_err)?;
+            let mut up_sym_ver = tx.prepare_cached("UPDATE head_symbols SET version_hash = ?3 WHERE ref_name = ?1 AND symbol_id = ?2").map_err(backend)?;
+            let mut sel_edges = tx
+                .prepare_cached("SELECT to_id FROM head_edges WHERE ref_name = ?1 AND from_id = ?2")
+                .map_err(backend)?;
             let mut del_edge = tx
-                .prepare_cached("DELETE FROM head_edges WHERE ref_name = ?1 AND from_id = ?2")
-                .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
-            let mut ins_edge = tx
                 .prepare_cached(
-                    "INSERT OR IGNORE INTO head_edges(ref_name, from_id, to_id) VALUES (?1, ?2, ?3)",
+                    "DELETE FROM head_edges WHERE ref_name = ?1 AND from_id = ?2 AND to_id = ?3",
                 )
-                .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
+                .map_err(snap_err)?;
+            let mut ins_edge = tx.prepare_cached("INSERT OR IGNORE INTO head_edges(ref_name, from_id, to_id) VALUES (?1, ?2, ?3)").map_err(snap_err)?;
             let mut del_fts = tx
                 .prepare_cached(
                     "DELETE FROM head_symbols_fts WHERE ref_name = ?1 AND symbol_id = ?2",
                 )
-                .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
-            let mut ins_fts = tx
-                .prepare_cached(
-                    "INSERT INTO head_symbols_fts(ref_name, symbol_id, display_name) VALUES (?1, ?2, ?3)",
-                )
-                .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
+                .map_err(snap_err)?;
+            let mut ins_fts = tx.prepare_cached("INSERT INTO head_symbols_fts(ref_name, symbol_id, display_name) VALUES (?1, ?2, ?3)").map_err(snap_err)?;
 
             for (sym_id, sv) in delta_symbols {
                 let key = blob_keys.get(sym_id).unwrap_or(&sv.version_hash);
-                if body_incremental {
+                let prev = sel_old
+                    .query_row(params![ref_name, sym_id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)? != 0,
+                        ))
+                    })
+                    .optional()
+                    .map_err(backend)?;
+                let was_live = prev.as_ref().is_some_and(|r| r.4);
+                let prev_sv = if was_live && (body_inc || search_inc) {
+                    prev.as_ref()
+                        .map(|r| Self::load_sym_blob(tx, &r.0))
+                        .transpose()?
+                } else {
+                    None
+                };
+                if body_inc {
                     if sv.alive {
-                        Self::put_body_row(tx, ref_name, sym_id, &sv.body)?;
-                    } else if Self::drop_body_row(tx, ref_name, sym_id)?.is_some() {
-                        tx.prepare_cached(
-                            "DELETE FROM head_bodies_fts_ids WHERE ref_name = ?1 AND symbol_id = ?2",
-                        )
-                        .map_err(backend)?
-                        .execute(params![ref_name, sym_id])
-                        .map_err(backend)?;
+                        if prev_sv.as_ref().is_none_or(|p| p.body != sv.body) {
+                            Self::put_body_row(tx, ref_name, sym_id, &sv.body)?;
+                        }
+                    } else if was_live && Self::drop_body_row(tx, ref_name, sym_id)?.is_some() {
+                        tx.prepare_cached("DELETE FROM head_bodies_fts_ids WHERE ref_name = ?1 AND symbol_id = ?2").map_err(backend)?.execute(params![ref_name, sym_id]).map_err(backend)?;
                     }
                 }
-                up_sym
-                    .execute(params![
-                        ref_name,
-                        sym_id,
-                        key,
-                        sv.display_name,
-                        sv.namespace,
-                        sv.container_id,
-                        i64::from(sv.alive)
-                    ])
-                    .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
-
-                del_edge
-                    .execute(params![ref_name, sym_id])
-                    .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
-                del_fts
-                    .execute(params![ref_name, sym_id])
-                    .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
-
-                if sv.alive {
-                    ins_fts
-                        .execute(params![ref_name, sym_id, sv.display_name])
-                        .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
-                    for e in &sv.refs {
-                        if e.kind != EdgeKind::Unresolved {
-                            let _ = ins_edge.execute(params![ref_name, sym_id, e.to]);
+                if search_inc && let Some(p) = prev_sv {
+                    prev_live_syms.insert(sym_id, p);
+                }
+                match &prev {
+                    Some((vh, name, ns, ctr, alive))
+                        if name == &sv.display_name
+                            && ns == &sv.namespace
+                            && ctr == &sv.container_id
+                            && *alive == sv.alive =>
+                    {
+                        if vh != key {
+                            up_sym_ver
+                                .execute(params![ref_name, sym_id, key])
+                                .map_err(snap_err)?;
                         }
                     }
+                    _ => {
+                        up_sym_full
+                            .execute(params![
+                                ref_name,
+                                sym_id,
+                                key,
+                                sv.display_name,
+                                sv.namespace,
+                                sv.container_id,
+                                i64::from(sv.alive)
+                            ])
+                            .map_err(snap_err)?;
+                    }
+                }
+                let mut new_edges: BTreeSet<&str> = BTreeSet::new();
+                if sv.alive {
+                    new_edges.extend(
+                        sv.refs
+                            .iter()
+                            .filter(|e| e.kind != EdgeKind::Unresolved)
+                            .map(|e| e.to.as_str()),
+                    );
                     if let Some(pid) = &sv.parent_id {
-                        let _ = ins_edge.execute(params![ref_name, sym_id, pid]);
+                        new_edges.insert(pid.as_str());
+                    }
+                }
+                let old_edges: BTreeSet<String> = if was_live {
+                    sel_edges
+                        .query_map(params![ref_name, sym_id], |r| r.get::<_, String>(0))
+                        .map_err(backend)?
+                        .collect::<Result<_, _>>()
+                        .map_err(backend)?
+                } else {
+                    BTreeSet::new()
+                };
+                for to in &old_edges {
+                    if !new_edges.contains(to.as_str()) {
+                        del_edge
+                            .execute(params![ref_name, sym_id, to])
+                            .map_err(snap_err)?;
+                    }
+                }
+                for to in &new_edges {
+                    if !old_edges.contains(*to) {
+                        let _ = ins_edge.execute(params![ref_name, sym_id, to]);
+                    }
+                }
+                if !(was_live && sv.alive && prev.as_ref().is_some_and(|r| r.1 == sv.display_name))
+                {
+                    if was_live {
+                        del_fts
+                            .execute(params![ref_name, sym_id])
+                            .map_err(snap_err)?;
+                    }
+                    if sv.alive {
+                        ins_fts
+                            .execute(params![ref_name, sym_id, sv.display_name])
+                            .map_err(snap_err)?;
                     }
                 }
             }
-
-            let mut up_ctr = tx
-                .prepare_cached(
-                    "INSERT INTO head_containers(ref_name, container_id, container_hash, path_meta) \
-                     VALUES (?1, ?2, ?3, ?4) \
-                     ON CONFLICT(ref_name, container_id) DO UPDATE SET \
-                       container_hash = excluded.container_hash, \
-                       path_meta = excluded.path_meta",
-                )
-                .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
-            for (ctr_id, ctr) in delta_containers {
-                up_ctr
-                    .execute(params![ref_name, ctr_id, ctr.container_hash, ctr.path_meta])
-                    .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
+            if !delta_containers.is_empty() {
+                let mut up_ctr = tx.prepare_cached("INSERT INTO head_containers(ref_name, container_id, container_hash, path_meta) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(ref_name, container_id) DO UPDATE SET container_hash = excluded.container_hash, path_meta = excluded.path_meta").map_err(snap_err)?;
+                let mut up_ctr_hash = tx.prepare_cached("UPDATE head_containers SET container_hash = ?3 WHERE ref_name = ?1 AND container_id = ?2").map_err(backend)?;
+                for (ctr_id, ctr) in delta_containers {
+                    match old_ctrs.get(ctr_id) {
+                        Some((h, p)) if h == &ctr.container_hash && p == &ctr.path_meta => {}
+                        Some((_, p)) if p == &ctr.path_meta => {
+                            up_ctr_hash
+                                .execute(params![ref_name, ctr_id, ctr.container_hash])
+                                .map_err(snap_err)?;
+                        }
+                        _ => {
+                            up_ctr
+                                .execute(params![
+                                    ref_name,
+                                    ctr_id,
+                                    ctr.container_hash,
+                                    ctr.path_meta
+                                ])
+                                .map_err(snap_err)?;
+                        }
+                    }
+                }
             }
-            let mut del_ctr = tx
-                .prepare_cached(
-                    "DELETE FROM head_containers WHERE ref_name = ?1 AND container_id = ?2",
-                )
-                .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
-            for ctr_id in deleted_containers {
-                del_ctr
-                    .execute(params![ref_name, ctr_id])
-                    .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
+            if !deleted_containers.is_empty() {
+                let mut del_ctr = tx
+                    .prepare_cached(
+                        "DELETE FROM head_containers WHERE ref_name = ?1 AND container_id = ?2",
+                    )
+                    .map_err(snap_err)?;
+                for ctr_id in deleted_containers {
+                    del_ctr
+                        .execute(params![ref_name, ctr_id])
+                        .map_err(snap_err)?;
+                }
             }
         }
-
-        tx.execute(
-            "INSERT INTO head_refs_synced(ref_name, snapshot_id) VALUES (?1, ?2) \
-             ON CONFLICT(ref_name) DO UPDATE SET snapshot_id = excluded.snapshot_id",
-            params![ref_name, new_snapshot_id],
-        )
-        .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
-        if body_incremental {
+        let updated = tx
+            .prepare_cached("UPDATE head_refs_synced SET snapshot_id = ?2 WHERE ref_name = ?1")
+            .map_err(snap_err)?
+            .execute(params![ref_name, new_snapshot_id])
+            .map_err(snap_err)?;
+        if updated == 0 {
+            tx.execute(
+                "INSERT INTO head_refs_synced(ref_name, snapshot_id) VALUES (?1, ?2)",
+                params![ref_name, new_snapshot_id],
+            )
+            .map_err(snap_err)?;
+        }
+        if body_inc {
             Self::mark_body_fts_synced(tx, ref_name, new_snapshot_id)?;
         } else {
             Self::rebuild_body_fts_in_tx(tx, ref_name, new_snapshot_id)?;
         }
-        if search_incremental {
-            Self::apply_delta_to_search_in_tx(tx, ref_name, delta_symbols, &path_changed)?;
+        if search_inc {
+            Self::apply_delta_to_search_in_tx(
+                tx,
+                ref_name,
+                delta_symbols,
+                &path_changed,
+                &prev_live_syms,
+                &old_ctr_paths,
+            )?;
             Self::mark_search_fts_synced(tx, ref_name, new_snapshot_id)
         } else {
             Self::rebuild_search_fts_in_tx(tx, ref_name, new_snapshot_id)
@@ -225,13 +308,15 @@ impl SqliteStore {
     }
 
     /// O(k) maintenance of `head_search_fts` after `head_symbols` / `head_containers` moved to
-    /// the new snapshot: re-index every delta symbol, plus the untouched members of containers
-    /// whose path changed.
+    /// the new snapshot: re-index every changed delta symbol (skipping unchanged search tokens,
+    /// metadata, and unresolved edges), plus untouched members of containers whose path changed.
     pub(crate) fn apply_delta_to_search_in_tx(
         tx: &rusqlite::Transaction<'_>,
         ref_name: &str,
         delta_symbols: &BTreeMap<SymbolId, SymbolVersion>,
         path_changed: &BTreeSet<&ContainerId>,
+        prev_live_syms: &BTreeMap<&SymbolId, SymbolVersion>,
+        old_ctr_paths: &BTreeMap<ContainerId, String>,
     ) -> Result<(), StoreError> {
         let mut paths: BTreeMap<String, String> = BTreeMap::new();
         let mut path_of = |cid: &str| -> Result<String, StoreError> {
@@ -239,9 +324,7 @@ impl SqliteStore {
                 return Ok(p.clone());
             }
             let p: String = tx
-                .prepare_cached(
-                    "SELECT path_meta FROM head_containers WHERE ref_name = ?1 AND container_id = ?2",
-                )
+                .prepare_cached("SELECT path_meta FROM head_containers WHERE ref_name = ?1 AND container_id = ?2")
                 .map_err(backend)?
                 .query_row(params![ref_name, cid], |r| r.get(0))
                 .optional()
@@ -251,20 +334,97 @@ impl SqliteStore {
             Ok(p)
         };
         for (sym_id, sv) in delta_symbols {
-            if sv.alive {
-                let path = path_of(&sv.container_id)?;
+            if !sv.alive {
+                if prev_live_syms.contains_key(sym_id) {
+                    Self::drop_search_row(tx, ref_name, sym_id)?;
+                }
+                continue;
+            }
+            let path = path_of(&sv.container_id)?;
+            let Some(old_sv) = prev_live_syms.get(sym_id) else {
                 Self::put_search_row(tx, ref_name, sv, &path)?;
+                continue;
+            };
+            let old_path = if old_sv.container_id == sv.container_id
+                && !path_changed.contains(&sv.container_id)
+            {
+                path.clone()
+            } else if let Some(p) = old_ctr_paths.get(&old_sv.container_id) {
+                p.clone()
             } else {
-                Self::drop_search_row(tx, ref_name, sym_id)?;
+                path_of(&old_sv.container_id)?
+            };
+            let meta_same = old_sv.container_id == sv.container_id && old_sv.kind == sv.kind;
+            let tokens_same = old_sv.display_name == sv.display_name
+                && old_path == path
+                && old_sv.contract.surface == sv.contract.surface
+                && old_sv.doc == sv.doc;
+            if !meta_same || !tokens_same {
+                let existing_id: Option<i64> = tx
+                    .prepare_cached(
+                        "SELECT id FROM head_search_fts_ids WHERE ref_name = ?1 AND symbol_id = ?2",
+                    )
+                    .map_err(backend)?
+                    .query_row(params![ref_name, sym_id], |r| r.get(0))
+                    .optional()
+                    .map_err(backend)?;
+                let Some(id) = existing_id else {
+                    Self::put_search_row(tx, ref_name, sv, &path)?;
+                    continue;
+                };
+                if !meta_same {
+                    if old_sv.container_id == sv.container_id {
+                        tx.prepare_cached("UPDATE head_search_fts_ids SET kind = ?2 WHERE id = ?1")
+                            .map_err(backend)?
+                            .execute(params![id, sv.kind])
+                            .map_err(backend)?;
+                    } else {
+                        tx.prepare_cached("UPDATE head_search_fts_ids SET container_id = ?2, kind = ?3 WHERE id = ?1")
+                            .map_err(backend)?.execute(params![id, sv.container_id, sv.kind]).map_err(backend)?;
+                    }
+                }
+                if !tokens_same {
+                    tx.prepare_cached("DELETE FROM head_search_fts WHERE rowid = ?1")
+                        .map_err(backend)?
+                        .execute(params![id])
+                        .map_err(backend)?;
+                    let [name, path_toks, contract, doc] =
+                        sace_engine::search::symbol_columns(sv, &path);
+                    tx.prepare_cached(
+                        "INSERT INTO head_search_fts(rowid, name_tokens, path_tokens, contract_tokens, doc_tokens) \
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                    )
+                    .map_err(backend)?.execute(params![id, name, path_toks, contract, doc]).map_err(backend)?;
+                }
+            }
+            let old_unres: BTreeSet<&str> = old_sv
+                .refs
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Unresolved)
+                .map(|e| e.to.as_str())
+                .collect();
+            let new_unres: BTreeSet<&str> = sv
+                .refs
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Unresolved)
+                .map(|e| e.to.as_str())
+                .collect();
+            if old_unres != new_unres {
+                let mut del = tx.prepare_cached("DELETE FROM head_unresolved_edges WHERE ref_name = ?1 AND from_id = ?2 AND to_name = ?3").map_err(backend)?;
+                for to in old_unres.difference(&new_unres) {
+                    del.execute(params![ref_name, sym_id, to])
+                        .map_err(backend)?;
+                }
+                let mut ins = tx.prepare_cached("INSERT OR IGNORE INTO head_unresolved_edges(ref_name, from_id, to_name) VALUES (?1, ?2, ?3)").map_err(backend)?;
+                for to in new_unres.difference(&old_unres) {
+                    ins.execute(params![ref_name, sym_id, to])
+                        .map_err(backend)?;
+                }
             }
         }
         for cid in path_changed {
             let members: Vec<String> = {
-                let mut stmt = tx
-                    .prepare_cached(
-                        "SELECT symbol_id FROM head_search_fts_ids WHERE ref_name = ?1 AND container_id = ?2",
-                    )
-                    .map_err(backend)?;
+                let mut stmt = tx.prepare_cached("SELECT symbol_id FROM head_search_fts_ids WHERE ref_name = ?1 AND container_id = ?2").map_err(backend)?;
                 stmt.query_map(params![ref_name, cid], |r| r.get(0))
                     .map_err(backend)?
                     .collect::<Result<_, _>>()
@@ -276,13 +436,8 @@ impl SqliteStore {
                     continue;
                 }
                 let vh: Option<String> = tx
-                    .prepare_cached(
-                        "SELECT version_hash FROM head_symbols WHERE ref_name = ?1 AND symbol_id = ?2 AND alive = 1",
-                    )
-                    .map_err(backend)?
-                    .query_row(params![ref_name, sid], |r| r.get(0))
-                    .optional()
-                    .map_err(backend)?;
+                    .prepare_cached("SELECT version_hash FROM head_symbols WHERE ref_name = ?1 AND symbol_id = ?2 AND alive = 1")
+                    .map_err(backend)?.query_row(params![ref_name, sid], |r| r.get(0)).optional().map_err(backend)?;
                 if let Some(vh) = vh {
                     let sv = Self::load_sym_blob(tx, &vh)?;
                     Self::put_search_row(tx, ref_name, &sv, &path)?;

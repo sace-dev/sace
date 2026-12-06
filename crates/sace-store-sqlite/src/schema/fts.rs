@@ -289,12 +289,20 @@ impl SqliteStore {
         ref_name: &str,
         snapshot_id: &str,
     ) -> Result<(), StoreError> {
-        tx.execute(
-            "INSERT INTO head_bodies_fts_synced(ref_name, snapshot_id) VALUES (?1, ?2) \
-             ON CONFLICT(ref_name) DO UPDATE SET snapshot_id = excluded.snapshot_id",
-            params![ref_name, snapshot_id],
-        )
-        .map_err(backend)?;
+        let updated = tx
+            .prepare_cached(
+                "UPDATE head_bodies_fts_synced SET snapshot_id = ?2 WHERE ref_name = ?1",
+            )
+            .map_err(backend)?
+            .execute(params![ref_name, snapshot_id])
+            .map_err(backend)?;
+        if updated == 0 {
+            tx.execute(
+                "INSERT INTO head_bodies_fts_synced(ref_name, snapshot_id) VALUES (?1, ?2)",
+                params![ref_name, snapshot_id],
+            )
+            .map_err(backend)?;
+        }
         Ok(())
     }
 
@@ -381,12 +389,20 @@ impl SqliteStore {
         ref_name: &str,
         snapshot_id: &str,
     ) -> Result<(), StoreError> {
-        tx.execute(
-            "INSERT INTO head_search_fts_synced(ref_name, snapshot_id) VALUES (?1, ?2) \
-             ON CONFLICT(ref_name) DO UPDATE SET snapshot_id = excluded.snapshot_id",
-            params![ref_name, snapshot_id],
-        )
-        .map_err(backend)?;
+        let updated = tx
+            .prepare_cached(
+                "UPDATE head_search_fts_synced SET snapshot_id = ?2 WHERE ref_name = ?1",
+            )
+            .map_err(backend)?
+            .execute(params![ref_name, snapshot_id])
+            .map_err(backend)?;
+        if updated == 0 {
+            tx.execute(
+                "INSERT INTO head_search_fts_synced(ref_name, snapshot_id) VALUES (?1, ?2)",
+                params![ref_name, snapshot_id],
+            )
+            .map_err(backend)?;
+        }
         Ok(())
     }
 
