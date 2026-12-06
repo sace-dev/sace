@@ -458,28 +458,55 @@ impl RouterAdapter {
     /// Merge per-language snapshots into one polyglot snapshot, rejecting any duplicate
     /// `container_id`, `symbol_id` or container `path_meta`; then link every cross-language
     /// contract and recompute `snapshot_id`.
-    pub fn merge_language_snapshots(parts: Vec<(String, Snapshot)>) -> Result<Snapshot, String> {
-        let mut merged = Snapshot::default();
-        let mut paths: BTreeMap<String, String> = BTreeMap::new();
-        for (lang, part) in parts {
-            for (cid, c) in part.containers {
-                if let Some(owner) = paths.insert(c.path_meta.clone(), lang.clone()) {
+    pub fn merge_language_snapshots(
+        mut parts: Vec<(String, Snapshot)>,
+    ) -> Result<Snapshot, String> {
+        let mut paths: BTreeMap<&str, &str> = BTreeMap::new();
+        for (lang, part) in &parts {
+            for c in part.containers.values() {
+                if let Some(owner) = paths.insert(c.path_meta.as_str(), lang.as_str()) {
                     return Err(format!(
                         "polyglot import: path `{}` imported by both `{owner}` and `{lang}`",
                         c.path_meta
                     ));
                 }
-                if merged.containers.insert(cid.clone(), c).is_some() {
-                    return Err(format!(
-                        "polyglot import: duplicate container_id `{cid}` (from `{lang}`)"
-                    ));
+            }
+        }
+        drop(paths);
+        let largest_idx = parts
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, (_, part))| part.symbols.len() + part.containers.len())
+            .map(|(index, _)| index);
+        let mut merged = match largest_idx {
+            Some(index) => parts.remove(index).1,
+            None => Snapshot::default(),
+        };
+        for (lang, part) in parts {
+            for (cid, c) in part.containers {
+                match merged.containers.entry(cid) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(c);
+                    }
+                    std::collections::btree_map::Entry::Occupied(slot) => {
+                        return Err(format!(
+                            "polyglot import: duplicate container_id `{}` (from `{lang}`)",
+                            slot.key()
+                        ));
+                    }
                 }
             }
             for (sid, sv) in part.symbols {
-                if merged.symbols.insert(sid.clone(), sv).is_some() {
-                    return Err(format!(
-                        "polyglot import: duplicate symbol_id `{sid}` (from `{lang}`)"
-                    ));
+                match merged.symbols.entry(sid) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(sv);
+                    }
+                    std::collections::btree_map::Entry::Occupied(slot) => {
+                        return Err(format!(
+                            "polyglot import: duplicate symbol_id `{}` (from `{lang}`)",
+                            slot.key()
+                        ));
+                    }
                 }
             }
         }

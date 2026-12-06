@@ -107,8 +107,11 @@ struct Lexer<'a> {
     old: &'a str,
     new: &'a str,
     syn: Syntax,
-    /// Import-line mode: a token followed by `::` / `.` is a module path segment, not a name.
+    /// Import-line mode: a token followed by `::` / `.` is a module path segment, and a token
+    /// immediately following `as` is a local alias target, not the imported name.
     skip_path_segments: bool,
+    /// Import-line mode: whether the immediately preceding non-whitespace/comment token was `as`.
+    prev_was_as: bool,
 }
 
 impl Lexer<'_> {
@@ -153,14 +156,19 @@ impl Lexer<'_> {
             } else if self.syn.hash_comments && c == '#' {
                 self.line_comment();
             } else if c == '"' {
+                self.prev_was_as = false;
                 self.quoted('"', false, false);
             } else if c == '\'' && self.syn.rust_quotes {
+                self.prev_was_as = false;
                 self.rust_quote();
             } else if c == '\'' && self.syn.single_quote_strings {
+                self.prev_was_as = false;
                 self.quoted('\'', false, false);
             } else if c == '`' && self.syn.template_literals {
+                self.prev_was_as = false;
                 self.template();
             } else if c == '`' && self.syn.raw_backticks {
+                self.prev_was_as = false;
                 self.copy(1);
                 while let Some(d) = self.peek(0) {
                     self.copy(1);
@@ -171,6 +179,7 @@ impl Lexer<'_> {
             } else if is_ident_start(c, self.syn) {
                 self.ident();
             } else if c.is_ascii_digit() {
+                self.prev_was_as = false;
                 // Number literal (incl. suffixes like `1u32`, `0xFF`, `1e5`): never an identifier.
                 while self
                     .peek(0)
@@ -180,6 +189,9 @@ impl Lexer<'_> {
                     self.copy(1);
                 }
             } else {
+                if !c.is_whitespace() {
+                    self.prev_was_as = false;
+                }
                 self.copy(1);
             }
         }
@@ -323,6 +335,7 @@ impl Lexer<'_> {
                 .chars()
                 .all(|c| matches!(c.to_ascii_lowercase(), 'r' | 'b' | 'f' | 'u'))
         {
+            self.prev_was_as = false;
             self.out.push_str(&word);
             let lower = word.to_ascii_lowercase();
             let quote = next.unwrap_or('"');
@@ -331,16 +344,19 @@ impl Lexer<'_> {
         }
         if self.syn.rust_raw_strings && matches!(word.as_str(), "r" | "br" | "b" | "c" | "cr") {
             if matches!(word.as_str(), "r" | "br" | "cr") && matches!(next, Some('"' | '#')) {
+                self.prev_was_as = false;
                 self.out.push_str(&word);
                 self.rust_raw();
                 return;
             }
             if next == Some('"') {
+                self.prev_was_as = false;
                 self.out.push_str(&word);
                 self.quoted('"', false, false);
                 return;
             }
             if word == "b" && next == Some('\'') {
+                self.prev_was_as = false;
                 self.out.push_str(&word);
                 self.rust_quote();
                 return;
@@ -348,12 +364,14 @@ impl Lexer<'_> {
         }
         let path_segment = self.skip_path_segments
             && (next == Some('.') || (next == Some(':') && self.peek(1) == Some(':')));
-        if word == self.old && !path_segment {
+        let alias_target = self.skip_path_segments && self.prev_was_as;
+        if word == self.old && !path_segment && !alias_target {
             self.out.push_str(self.new);
             self.count += 1;
         } else {
             self.out.push_str(&word);
         }
+        self.prev_was_as = self.skip_path_segments && word == "as";
     }
 }
 
@@ -400,6 +418,7 @@ fn rename_with(
         new: new_name,
         syn: syntax_for(language),
         skip_path_segments,
+        prev_was_as: false,
     };
     lx.code(false);
     (lx.out, lx.count)
@@ -474,6 +493,33 @@ mod tests {
             "yell",
         );
         assert_eq!(out, "from .strings import yell");
+        let (out, n) = rename_identifier_in_import_line(
+            "typescript",
+            "import { shout as s } from \"./shout.js\";",
+            "shout",
+            "yell",
+        );
+        assert_eq!(
+            (out.as_str(), n),
+            ("import { yell as s } from \"./shout.js\";", 1)
+        );
+        let (out, n) = rename_identifier_in_import_line(
+            "typescript",
+            "import { other as shout } from \"./other.js\";",
+            "shout",
+            "yell",
+        );
+        assert_eq!(
+            (out.as_str(), n),
+            ("import { other as shout } from \"./other.js\";", 0)
+        );
+        let (out, n) = rename_identifier_in_import_line(
+            "rust",
+            "use crate::money::other as Money;",
+            "Money",
+            "Cash",
+        );
+        assert_eq!((out.as_str(), n), ("use crate::money::other as Money;", 0));
     }
 
     #[test]

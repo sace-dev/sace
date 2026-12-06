@@ -1,4 +1,7 @@
-use super::{DeltaCommit, ExportProvenance, GitSyncLanding, StoreError, normalized_git_sha};
+use super::{
+    CachedTestResult, DeltaCommit, ExportProvenance, GitSyncLanding, StoreError,
+    check_cacheable_test_result, normalized_git_sha,
+};
 use crate::graph_audit::{ContainerTally, UnresolvedEdge};
 use sace_model::{
     Commit, CommitId, Container, ContainerId, RefName, RuntimeEdge, ScopeKey, Snapshot, SnapshotId,
@@ -57,13 +60,10 @@ macro_rules! __object_store_methods {
                             return Ok(BTreeMap::new());
                         }
                         let snap = self.get_snapshot(snapshot_id)?;
-                        let mut out = BTreeMap::new();
-                        for sid in symbol_ids {
-                            if let Some(sv) = snap.symbols.get(sid) {
-                                out.insert(sid.clone(), sv.clone());
-                            }
-                        }
-                        Ok(out)
+                        Ok(symbol_ids
+                            .iter()
+                            .filter_map(|id| snap.symbols.get(id).map(|sv| (id.clone(), sv.clone())))
+                            .collect())
                     }
 
                     fn symbol_versions_in_snapshot(
@@ -75,13 +75,12 @@ macro_rules! __object_store_methods {
                             return Ok(BTreeMap::new());
                         }
                         let snap = self.get_snapshot(snapshot_id)?;
-                        let mut out = BTreeMap::new();
-                        for sid in symbol_ids {
-                            if let Some(sv) = snap.symbols.get(sid) {
-                                out.insert(sid.clone(), sv.version_hash.clone());
-                            }
-                        }
-                        Ok(out)
+                        Ok(symbol_ids
+                            .iter()
+                            .filter_map(|id| {
+                                snap.symbols.get(id).map(|sv| (id.clone(), sv.version_hash.clone()))
+                            })
+                            .collect())
                     }
 
                     fn search_symbols_in_snapshot(
@@ -185,13 +184,10 @@ macro_rules! __object_store_methods {
                             return Ok(BTreeMap::new());
                         }
                         let snap = self.get_snapshot(snapshot_id)?;
-                        let mut out = BTreeMap::new();
-                        for cid in container_ids {
-                            if let Some(c) = snap.containers.get(cid) {
-                                out.insert(cid.clone(), c.clone());
-                            }
-                        }
-                        Ok(out)
+                        Ok(container_ids
+                            .iter()
+                            .filter_map(|id| snap.containers.get(id).map(|c| (id.clone(), c.clone())))
+                            .collect())
                     }
 
                     /// Reverse-dependency lookup: all live `symbol_id`s referencing `target_id` (or with
@@ -203,21 +199,17 @@ macro_rules! __object_store_methods {
                         target_id: &str,
                     ) -> Result<BTreeSet<SymbolId>, StoreError> {
                         let snap = self.get_snapshot(snapshot_id)?;
-                        let mut out = BTreeSet::new();
-                        for sv in snap.symbols.values() {
-                            if !sv.alive {
-                                continue;
-                            }
-                            if sv
-                                .refs
-                                .iter()
-                                .any(|e| e.to == target_id && e.kind != sace_model::EdgeKind::Unresolved)
-                                || sv.parent_id.as_deref() == Some(target_id)
-                            {
-                                out.insert(sv.symbol_id.clone());
-                            }
-                        }
-                        Ok(out)
+                        Ok(snap
+                            .live_symbols()
+                            .filter(|(_, sv)| {
+                                sv.parent_id.as_deref() == Some(target_id)
+                                    || sv.refs.iter().any(|e| {
+                                        e.to == target_id
+                                            && e.kind != sace_model::EdgeKind::Unresolved
+                                    })
+                            })
+                            .map(|(id, _)| id.clone())
+                            .collect())
                     }
 
                     /// O(1) namespace-aware scope collision check against live symbols in `snapshot_id`.
@@ -340,6 +332,17 @@ macro_rules! __object_store_methods {
                         Ok(None)
                     }
 
+                    /// Matched scoped snapshots `(base, target)` holding only changed symbols,
+                    /// container siblings, 1-hop reverse callers, forward-ref targets, and
+                    /// lightweight container stubs (`None` falls back to full `get_snapshot`).
+                    fn load_diff_snapshots(
+                        &self,
+                        _base_snapshot_id: &str,
+                        _target_snapshot_id: &str,
+                    ) -> Result<Option<(Snapshot, Snapshot)>, StoreError> {
+                        Ok(None)
+                    }
+
                     /// Ranked natural-language (BM25) search over split symbol names, container paths, contract
                     /// surfaces and docs (`$crate::search`). Best hit first; ties broken by `symbol_id`.
                     /// `SqliteStore` answers from its `head_search_fts` FTS5 index in `O(k)`; this default ranks
@@ -454,38 +457,16 @@ macro_rules! __object_store_methods {
                         Ok(Vec::new())
                     }
 
-                    /// The `(git_sha, commit_id)` cursor last recorded for `ref_name` by
-                    /// [`Self::record_git_ref_cursor`]. Default: nothing recorded.
-                    fn get_git_ref_cursor(
-                        &self,
-                        _ref_name: &str,
-                    ) -> Result<Option<(String, CommitId)>, StoreError> {
-                        Ok(None)
-                    }
-
-                    /// The exact `(git_sha, subdir_prefix)` recorded for `commit_id` only when the
-                    /// commit was imported or synced cleanly from that exact Git tree and prefix
-                    /// (#334). Default: `Ok(None)` (fail-closed for delta checkout validation).
-                    fn git_checkout_provenance(
-                        &self,
-                        _commit_id: &str,
-                    ) -> Result<Option<(String, String)>, StoreError> {
-                        Ok(None)
-                    }
-
-                    /// The export receipt for exactly `(symbol_id, version_hash)`, if one was recorded.
-                    fn lookup_export_provenance(
-                        &self,
-                        _symbol_id: &str,
-                        _version_hash: &str,
-                    ) -> Result<Option<ExportProvenance>, StoreError> {
-                        Ok(None)
-                    }
-
+                    /// The `(git_sha, commit_id)` cursor last recorded for `ref_name`.
+                    fn get_git_ref_cursor(&self, _ref_name: &str) -> Result<Option<(String, CommitId)>, StoreError> { Ok(None) }
+                    /// Exact `(git_sha, subdir_prefix)` recorded for `commit_id` (#334).
+                    fn git_checkout_provenance(&self, _commit_id: &str) -> Result<Option<(String, String)>, StoreError> { Ok(None) }
+                    /// The export receipt for `(symbol_id, version_hash)`, if recorded.
+                    fn lookup_export_provenance(&self, _symbol_id: &str, _version_hash: &str) -> Result<Option<ExportProvenance>, StoreError> { Ok(None) }
                     /// Whether this store supports true O(k) atomic delta commits (`commit_delta`).
-                    fn supports_delta_commit(&self) -> bool {
-                        false
-                    }
+                    fn supports_delta_commit(&self) -> bool { false }
+                    /// Look up a cached passing test result (`models/test_cache.qnt`).
+                    fn get_cached_test_result(&self, _cache_key: &str) -> Result<Option<CachedTestResult>, StoreError> { Ok(None) }
                 }
             }
             writes {
@@ -657,6 +638,10 @@ macro_rules! __object_store_methods {
                         self.record_git_ref_cursor(landing.ref_name(), &sha, &commit_id)?;
                         Ok(commit_id)
                     }
+                    /// Persist a passing test result (`models/test_cache.qnt` `NoCachedFailure`).
+                    fn put_cached_test_result(&mut self, _cache_key: &str, entry: &CachedTestResult) -> Result<(), StoreError> {
+                        check_cacheable_test_result(entry)
+                    }
                 }
             }
             infallible_writes {
@@ -707,7 +692,9 @@ pub trait ObjectStore: Send + Sync {
 /// [`delegate_object_store!`](crate::delegate_object_store) expansion.
 #[doc(hidden)]
 pub mod delegate_prelude {
-    pub use super::super::{DeltaCommit, ExportProvenance, GitSyncLanding, StoreError};
+    pub use super::super::{
+        CachedTestResult, DeltaCommit, ExportProvenance, GitSyncLanding, StoreError,
+    };
     pub use crate::graph_audit::{ContainerTally, UnresolvedEdge};
     pub use sace_model::{
         Commit, CommitId, Container, ContainerId, RefName, RuntimeEdge, ScopeKey, Snapshot,

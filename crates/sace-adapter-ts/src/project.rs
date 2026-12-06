@@ -50,6 +50,9 @@ struct ImportedFile<'a> {
     text: &'a str,
     container_id: ContainerId,
     symbols: Vec<SymbolVersion>,
+    maps: Vec<SymbolMapEntry>,
+    import_uses: Vec<(SymbolId, Vec<crate::extract::ImportSpecifierUse>)>,
+    has_children: bool,
     declaration_offset: usize,
     declaration_line: u32,
     names: BTreeMap<(&'static str, String), u32>,
@@ -99,6 +102,12 @@ impl ImportedFile<'_> {
 
     fn declaration(&mut self, mut declaration: DeclarationSpan) {
         let mut symbol = self.declaration_symbol(&declaration);
+        if !declaration.import_uses.is_empty() {
+            self.import_uses.push((
+                symbol.symbol_id.clone(),
+                std::mem::take(&mut declaration.import_uses),
+            ));
+        }
         let base = declaration.start as usize;
         let text = self
             .text
@@ -126,17 +135,59 @@ impl ImportedFile<'_> {
             });
         let Some((cut, ranges)) = cut else {
             // No structural slot for some child: the declaration stays ONE symbol.
+            if symbol.kind != "binding_group" && !text.is_empty() {
+                self.maps.push(SymbolMapEntry {
+                    start_byte: base,
+                    end_byte: base + text.len(),
+                    symbol_id: Some(symbol.symbol_id.clone()),
+                    line_offset: 1,
+                });
+            }
             symbol.body = text.to_string();
             self.push(symbol);
             return;
         };
+        self.has_children = true;
         symbol.body = cut.reduced;
         let mut children = Vec::with_capacity(spans.len());
+        let is_binding_group = symbol.kind == "binding_group";
+        let mut cursor = base;
         for ((child, range), rank) in spans.iter().zip(ranges).zip(cut.ranks) {
             let mut child_symbol = self.declaration_symbol(child);
             child_symbol.parent_id = Some(symbol.symbol_id.clone());
-            child_symbol.body = text.get(range).unwrap_or_default().to_string();
+            child_symbol.body = text.get(range.clone()).unwrap_or_default().to_string();
+            let child_start = base + range.start;
+            let child_end = base + range.end;
+            if !is_binding_group {
+                let sep_len = slot_separator(rank).len();
+                let parent_end = child_start.saturating_sub(sep_len).max(cursor);
+                if cursor < parent_end {
+                    self.maps.push(SymbolMapEntry {
+                        start_byte: cursor,
+                        end_byte: parent_end,
+                        symbol_id: Some(symbol.symbol_id.clone()),
+                        line_offset: 1,
+                    });
+                }
+                cursor = child_end;
+            }
+            if child_start < child_end {
+                self.maps.push(SymbolMapEntry {
+                    start_byte: child_start,
+                    end_byte: child_end,
+                    symbol_id: Some(child_symbol.symbol_id.clone()),
+                    line_offset: 1,
+                });
+            }
             children.push((child_symbol, rank));
+        }
+        if !is_binding_group && cursor < base + text.len() {
+            self.maps.push(SymbolMapEntry {
+                start_byte: cursor,
+                end_byte: base + text.len(),
+                symbol_id: Some(symbol.symbol_id.clone()),
+                line_offset: 1,
+            });
         }
         self.push(symbol);
         for (child, rank) in children {
@@ -205,31 +256,8 @@ pub(crate) fn build_file(
     text: &str,
     source_type: SourceType,
 ) -> (Container, Vec<SymbolVersion>) {
-    let container_id = stable_id("ctr", path);
-    let mut file = ImportedFile {
-        path,
-        text,
-        container_id: container_id.clone(),
-        symbols: Vec::new(),
-        declaration_offset: 0,
-        declaration_line: 1,
-        names: BTreeMap::new(),
-    };
-    let mut cursor = 0;
-    for declaration in inspect(text, source_type, false).declarations {
-        file.trivia(cursor, declaration.start);
-        cursor = declaration.span.end;
-        file.declaration(declaration);
-    }
-    file.trivia(cursor, u32::try_from(text.len()).unwrap_or(u32::MAX));
-    let mut container = Container::new(container_id, LANGUAGE, "module", path, true);
-    container.members = file
-        .symbols
-        .iter()
-        .map(|symbol| symbol.symbol_id.clone())
-        .collect();
-    container.rehash();
-    (container, file.symbols)
+    let built = build_file_with_map(path, text, source_type);
+    (built.container, built.symbols)
 }
 
 #[derive(Debug, Default)]
@@ -505,12 +533,31 @@ pub(crate) fn import(
     loaded.report("sace-adapter-ts");
     let discover = discover_start.map_or(Duration::ZERO, |start| start.elapsed());
     let extract_start = timings.then(Instant::now);
-    let extracted = sace_host::parallel_map(&loaded.files, |(relative, text)| {
-        source_type(relative).map(|source_type| build_file(relative, text, source_type))
+    let extracted = sace_host::parallel_try_map(&loaded.files, |(relative, text)| {
+        let Some(source_type) = source_type(relative) else {
+            return Ok(None);
+        };
+        let built = build_file_with_map(relative, text, source_type);
+        let prepared = crate::resolve::prepared::analyze_prepared(
+            relative,
+            text,
+            built.maps,
+            built.import_uses,
+            built.fatal_error,
+            built.has_statements,
+            built.has_children,
+        )?;
+        Ok::<_, String>(Some((
+            relative.clone(),
+            built.container,
+            built.symbols,
+            prepared,
+        )))
     })?;
     drop(loaded);
     let mut snapshot = Snapshot::default();
-    for (container, symbols) in extracted.into_iter().flatten() {
+    let mut prepared = Vec::with_capacity(extracted.len());
+    for (relative, container, symbols, module) in extracted.into_iter().flatten() {
         snapshot
             .containers
             .insert(container.container_id.clone(), container);
@@ -519,10 +566,11 @@ pub(crate) fn import(
                 .into_iter()
                 .map(|symbol| (symbol.symbol_id.clone(), symbol)),
         );
+        prepared.push((relative, module));
     }
     let extract = extract_start.map_or(Duration::ZERO, |start| start.elapsed());
     let (analyze, link) =
-        crate::resolve::link_import(&mut snapshot, &root, configured_project, timings)?;
+        crate::resolve::link_import(&mut snapshot, &root, configured_project, prepared, timings)?;
     if timings {
         eprintln!(
             "[sace-import:ts] discover={}ms extract={}ms analyze={}ms link={}ms",
@@ -534,6 +582,56 @@ pub(crate) fn import(
     }
     snapshot.compute_id();
     Ok(snapshot)
+}
+
+pub(crate) struct BuiltFile {
+    pub(crate) container: Container,
+    pub(crate) symbols: Vec<SymbolVersion>,
+    pub(crate) maps: Vec<SymbolMapEntry>,
+    pub(crate) import_uses: Vec<(SymbolId, Vec<crate::extract::ImportSpecifierUse>)>,
+    pub(crate) fatal_error: bool,
+    pub(crate) has_statements: bool,
+    pub(crate) has_children: bool,
+}
+
+pub(crate) fn build_file_with_map(path: &str, text: &str, source_type: SourceType) -> BuiltFile {
+    let container_id = stable_id("ctr", path);
+    let mut file = ImportedFile {
+        path,
+        text,
+        container_id: container_id.clone(),
+        symbols: Vec::new(),
+        maps: Vec::new(),
+        import_uses: Vec::new(),
+        has_children: false,
+        declaration_offset: 0,
+        declaration_line: 1,
+        names: BTreeMap::new(),
+    };
+    let extracted = inspect(text, source_type, false);
+    let mut cursor = 0;
+    for declaration in extracted.declarations {
+        file.trivia(cursor, declaration.start);
+        cursor = declaration.span.end;
+        file.declaration(declaration);
+    }
+    file.trivia(cursor, u32::try_from(text.len()).unwrap_or(u32::MAX));
+    let mut container = Container::new(container_id, LANGUAGE, "module", path, true);
+    container.members = file
+        .symbols
+        .iter()
+        .map(|symbol| symbol.symbol_id.clone())
+        .collect();
+    container.rehash();
+    BuiltFile {
+        container,
+        symbols: file.symbols,
+        maps: file.maps,
+        import_uses: file.import_uses,
+        fatal_error: extracted.fatal_error,
+        has_statements: extracted.has_statements,
+        has_children: file.has_children,
+    }
 }
 
 #[cfg(test)]

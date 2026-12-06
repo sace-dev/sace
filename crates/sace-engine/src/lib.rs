@@ -59,8 +59,9 @@ pub use search::{ScoredSymbol, SearchFilter};
 pub use slice::{MemberIndex, PrSlice, SliceError, SlicePlan};
 pub use split_suggest::{SplitBoundarySymbol, SplitCluster, SplitSuggestion, suggest_split};
 pub use store::{
-    CommitPins, DeltaCommit, ExportProvenance, GitSyncLanding, MemoryStore, ObjectStore,
-    StoreError, normalized_git_sha,
+    CachedTestResult, CommitPins, DeltaCommit, ExportProvenance, GitSyncLanding,
+    MAX_TEST_CACHE_ENTRIES, MemoryStore, ObjectStore, StoreError, check_cacheable_test_result,
+    normalized_git_sha,
 };
 pub use warnings::{StaleItem, WarningCursor, WarningDelivery};
 

@@ -574,3 +574,383 @@ mod bridge_command_tests {
         );
     }
 }
+
+fn run_plumbing_git_stdin(
+    repo: &std::path::Path,
+    args: &[&str],
+    index: Option<&std::path::Path>,
+    stdin: &[u8],
+) -> String {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut cmd = crate::git_command(repo);
+    if let Some(idx) = index {
+        cmd.env("GIT_INDEX_FILE", idx);
+    }
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn ref_apply_index_slice(
+    repo: &std::path::Path,
+    ref_index: &std::path::Path,
+    upserts: &[(&str, &str, &[u8])],
+    deletes: &[&str],
+) -> String {
+    // @sace-calls run_plumbing_git_stdin
+    use std::io::Write as _;
+    let zero = "0".repeat(40);
+    let mut info = Vec::new();
+    for &(rel, mode, bytes) in upserts {
+        let oid = run_plumbing_git_stdin(
+            repo,
+            &[
+                "-c",
+                "core.safecrlf=false",
+                "hash-object",
+                "-w",
+                "--stdin",
+                &format!("--path={rel}"),
+            ],
+            Some(ref_index),
+            bytes,
+        );
+        write!(info, "{mode} {}\t{rel}\0", oid.trim()).unwrap();
+    }
+    for &rel in deletes {
+        write!(info, "0 {zero}\t{rel}\0").unwrap();
+    }
+    run_plumbing_git_stdin(
+        repo,
+        &["update-index", "-z", "--index-info"],
+        Some(ref_index),
+        &info,
+    );
+    run_plumbing_git_stdin(repo, &["write-tree"], Some(ref_index), &[])
+        .trim()
+        .to_owned()
+}
+
+fn insert_py_file(
+    adapter: &sace_adapter_py::PyAdapter,
+    snap: &mut sace_model::Snapshot,
+    path: &str,
+    fn_name: &str,
+    val: usize,
+) -> (sace_model::ContainerId, String) {
+    use sace_engine::LanguageAdapter as _;
+    let body = format!("def {fn_name}():\n    return {val}\n");
+    let part = adapter.parse_in_memory(path, &body).unwrap();
+    let cid = part.containers.keys().next().unwrap().clone();
+    snap.containers.extend(part.containers);
+    snap.symbols.extend(part.symbols);
+    (cid, body)
+}
+
+fn bump_py_symbol(
+    snap: &mut sace_model::Snapshot,
+    path: &str,
+    new_val: usize,
+) -> sace_model::ContainerId {
+    let cid = snap
+        .containers
+        .values()
+        .find(|c| c.path_meta == path)
+        .unwrap()
+        .container_id
+        .clone();
+    for sv in snap.symbols.values_mut() {
+        if sv.container_id == cid && sv.alive {
+            sv.body = format!("def {}():\n    return {new_val}\n", sv.display_name);
+            sv.version_hash = format!("vh_{}_{new_val}", sv.symbol_id);
+        }
+    }
+    cid
+}
+
+fn init_equiv_repo(repo: &std::path::Path) -> String {
+    // @sace-calls run_plumbing_git_stdin
+    let write = |rel: &str, body: &[u8]| {
+        let dest = repo.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(dest, body).unwrap();
+    };
+    std::fs::create_dir(repo).unwrap();
+    crate::git(repo, &["init", "-q"]).unwrap();
+    crate::git(repo, &["config", "user.name", "SACE Test"]).unwrap();
+    crate::git(repo, &["config", "user.email", "sace@example.test"]).unwrap();
+    crate::git(repo, &["config", "core.autocrlf", "false"]).unwrap();
+    write(".gitattributes", b"*.py text eol=crlf\n");
+    write(".gitignore", b"ignored/\n");
+    write("foo-bar.py", b"def foo_bar():\r\n    return 1\r\n");
+    write("foo/x.py", b"def x():\r\n    return 1\r\n");
+    write("foo_baz.py", b"def foo_baz():\r\n    return 1\r\n");
+    write("scripts/run.py", b"def run():\r\n    return 1\r\n");
+    write("deep/nested/only.py", b"def only():\r\n    return 1\r\n");
+    crate::git(repo, &["add", "-A"]).unwrap();
+    let run_oid = crate::git(repo, &["rev-parse", ":scripts/run.py"]).unwrap();
+    let link_oid =
+        run_plumbing_git_stdin(repo, &["hash-object", "-w", "--stdin"], None, b"foo/x.py");
+    let sub_oid = "1".repeat(40);
+    let special = format!(
+        "100755 {}\tscripts/run.py\0120000 {}\tlink.txt\0160000 {sub_oid}\tvendor/sub\0",
+        run_oid.trim(),
+        link_oid.trim()
+    );
+    run_plumbing_git_stdin(
+        repo,
+        &["update-index", "-z", "--index-info"],
+        None,
+        special.as_bytes(),
+    );
+    crate::git(repo, &["commit", "-q", "-m", "base"]).unwrap();
+    crate::git(repo, &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn multi_slice_index_trees_match_git_read_tree_write_tree_bit_for_bit() {
+    // @sace-calls init_equiv_repo
+    // @sace-calls ref_apply_index_slice
+    // @sace-calls insert_py_file
+    // @sace-calls bump_py_symbol
+    // @sace-calls run_plumbing_git_stdin
+    use crate::plumbing::SliceIndex;
+    use sace_engine::LanguageAdapter as _;
+    use std::collections::BTreeSet;
+
+    let dir = sace_host::ScratchDir::new("plumbing-equiv").unwrap();
+    let repo = dir.path().join("repo");
+    let base_sha = init_equiv_repo(&repo);
+    let adapter = sace_adapter_py::PyAdapter::new();
+    let base_snap = adapter.import_repo(&repo.to_string_lossy()).unwrap();
+    let mut index = SliceIndex::new(&repo, "", &base_sha).unwrap();
+    let ref_index = dir.path().join("ref.index");
+    run_plumbing_git_stdin(&repo, &["read-tree", &base_sha], Some(&ref_index), &[]);
+
+    // Slice 1: modify existing + executable, add 2 new nested files + ignored file.
+    let mut s1 = base_snap.clone();
+    let c_x = bump_py_symbol(&mut s1, "foo/x.py", 2);
+    let c_run = bump_py_symbol(&mut s1, "scripts/run.py", 2);
+    let (c_one, _) = insert_py_file(&adapter, &mut s1, "pkg/a/one.py", "one", 10);
+    let (c_two, _) = insert_py_file(&adapter, &mut s1, "pkg/b/two.py", "two", 20);
+    let (c_ign, _) = insert_py_file(&adapter, &mut s1, "ignored/skip.py", "skip", 99);
+    let s1_ctrs: BTreeSet<_> = [c_x, c_run, c_one, c_two, c_ign].into_iter().collect();
+    let staged1 = index
+        .stage_snapshots(&adapter, &base_snap, &s1, &s1_ctrs, true)
+        .unwrap();
+    assert!(!staged1.files_written.iter().any(|p| p == "ignored/skip.py"));
+    let sha1 = index.commit("sace/test/s1", "slice 1").unwrap();
+    let ref_t1 = ref_apply_index_slice(
+        &repo,
+        &ref_index,
+        &[
+            ("foo/x.py", "100644", b"def x():\r\n    return 2\r\n"),
+            (
+                "scripts/run.py",
+                "100755",
+                b"def run():\r\n    return 2\r\n",
+            ),
+            ("pkg/a/one.py", "100644", b"def one():\n    return 10\n"),
+            ("pkg/b/two.py", "100644", b"def two():\n    return 20\n"),
+        ],
+        &[],
+    );
+    assert_eq!(
+        crate::git(&repo, &["rev-parse", &format!("{sha1}^{{tree}}")])
+            .unwrap()
+            .trim(),
+        ref_t1
+    );
+
+    // Slice 2: modify sorting-adjacent files foo-bar.py & foo_baz.py.
+    let mut s2 = s1.clone();
+    let s2_ctrs: BTreeSet<_> = [
+        bump_py_symbol(&mut s2, "foo-bar.py", 3),
+        bump_py_symbol(&mut s2, "foo_baz.py", 4),
+    ]
+    .into_iter()
+    .collect();
+    index
+        .stage_snapshots(&adapter, &s1, &s2, &s2_ctrs, true)
+        .unwrap();
+    let sha2 = index.commit("sace/test/s2", "slice 2").unwrap();
+    let ref_t2 = ref_apply_index_slice(
+        &repo,
+        &ref_index,
+        &[
+            (
+                "foo-bar.py",
+                "100644",
+                b"def foo_bar():\r\n    return 3\r\n",
+            ),
+            (
+                "foo_baz.py",
+                "100644",
+                b"def foo_baz():\r\n    return 4\r\n",
+            ),
+        ],
+        &[],
+    );
+    assert_eq!(
+        crate::git(&repo, &["rev-parse", &format!("{sha2}^{{tree}}")])
+            .unwrap()
+            .trim(),
+        ref_t2
+    );
+
+    // Slice 3: delete deep/nested/only.py so empty ancestor directories are pruned.
+    let mut s3 = s2.clone();
+    let c_only = s3
+        .containers
+        .values()
+        .find(|c| c.path_meta == "deep/nested/only.py")
+        .unwrap()
+        .container_id
+        .clone();
+    s3.containers.remove(&c_only);
+    s3.symbols.retain(|_, sv| sv.container_id != c_only);
+    let s3_ctrs: BTreeSet<_> = [c_only].into_iter().collect();
+    index
+        .stage_snapshots(&adapter, &s2, &s3, &s3_ctrs, true)
+        .unwrap();
+    let sha3 = index.commit("sace/test/s3", "slice 3").unwrap();
+    let ref_t3 = ref_apply_index_slice(&repo, &ref_index, &[], &["deep/nested/only.py"]);
+    assert_eq!(
+        crate::git(&repo, &["rev-parse", &format!("{sha3}^{{tree}}")])
+            .unwrap()
+            .trim(),
+        ref_t3
+    );
+
+    // Slice 4: modify pkg/a/one.py created in Slice 1 (verifies warm incremental dir cache).
+    let mut s4 = s3.clone();
+    let s4_ctrs: BTreeSet<_> = [bump_py_symbol(&mut s4, "pkg/a/one.py", 11)]
+        .into_iter()
+        .collect();
+    index
+        .stage_snapshots(&adapter, &s3, &s4, &s4_ctrs, true)
+        .unwrap();
+    let sha4 = index.commit("sace/test/s4", "slice 4").unwrap();
+    let ref_t4 = ref_apply_index_slice(
+        &repo,
+        &ref_index,
+        &[("pkg/a/one.py", "100644", b"def one():\n    return 11\n")],
+        &[],
+    );
+    assert_eq!(
+        crate::git(&repo, &["rev-parse", &format!("{sha4}^{{tree}}")])
+            .unwrap()
+            .trim(),
+        ref_t4
+    );
+
+    let listing = crate::git(&repo, &["ls-tree", "-r", &sha4]).unwrap();
+    assert!(listing.contains("100755 blob") && listing.contains("scripts/run.py"));
+    assert!(listing.contains("120000 blob") && listing.contains("link.txt"));
+    assert!(listing.contains("160000 commit") && listing.contains("vendor/sub"));
+    assert!(!listing.contains("deep/") && !listing.contains("ignored/"));
+    let blob = run_plumbing_git_stdin(
+        &repo,
+        &["cat-file", "blob", &format!("{sha4}:foo/x.py")],
+        None,
+        &[],
+    );
+    assert_eq!(blob, "def x():\n    return 2\n");
+}
+
+#[test]
+fn scoped_snapshot_export_and_receipts_match_full_on_large_snapshot() {
+    // @sace-calls insert_py_file
+    // @sace-calls bump_py_symbol
+    // @sace-calls run_plumbing_git_stdin
+    use crate::plumbing::SliceIndex;
+    use crate::surgical::{export_changed_containers, scoped_snapshot_for};
+    use crate::{PlannedExportOp, export_receipts};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::Write as _;
+
+    let dir = sace_host::ScratchDir::new("scoped-scale").unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    crate::git(&repo, &["init", "-q"]).unwrap();
+    crate::git(&repo, &["config", "user.name", "SACE Test"]).unwrap();
+    crate::git(&repo, &["config", "user.email", "sace@example.test"]).unwrap();
+
+    let adapter = sace_adapter_py::PyAdapter::new();
+    let mut base = sace_model::Snapshot {
+        snapshot_id: "snap_base".into(),
+        symbols: BTreeMap::new(),
+        containers: BTreeMap::new(),
+    };
+    let mut idx_info = Vec::new();
+    for i in 0..200_usize {
+        let path = format!("mods/g{:02}/m{i:03}.py", i % 20);
+        let (_, body) = insert_py_file(&adapter, &mut base, &path, &format!("f_{i}"), i);
+        let oid = run_plumbing_git_stdin(
+            &repo,
+            &["hash-object", "-w", "--stdin"],
+            None,
+            body.as_bytes(),
+        );
+        write!(idx_info, "100644 {}\t{path}\0", oid.trim()).unwrap();
+    }
+    run_plumbing_git_stdin(
+        &repo,
+        &["update-index", "-z", "--index-info"],
+        None,
+        &idx_info,
+    );
+    crate::git(&repo, &["commit", "-q", "-m", "base 200"]).unwrap();
+    let base_sha = crate::git(&repo, &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    let mut target = base.clone();
+    target.snapshot_id = "snap_target".into();
+    let changed_cid = bump_py_symbol(&mut target, "mods/g05/m005.py", 999);
+    let (added_cid, _) =
+        insert_py_file(&adapter, &mut target, "mods/new_dir/added.py", "added", 42);
+
+    let candidates: BTreeSet<_> = [changed_cid, added_cid].into_iter().collect();
+    let scoped_target = scoped_snapshot_for(&target, Some(&candidates));
+    assert_eq!(scoped_target.containers.len(), 2);
+    assert_eq!(scoped_target.symbols.len(), 2);
+    let index = SliceIndex::new(&repo, "", &base_sha).unwrap();
+    let ops_scoped =
+        export_changed_containers(&adapter, &base, &target, Some(&candidates), &index).unwrap();
+    let ops_full = export_changed_containers(&adapter, &base, &target, None, &index).unwrap();
+    let summarize = |ops: Vec<PlannedExportOp>| -> Vec<(String, String)> {
+        ops.into_iter()
+            .map(|op| match op {
+                PlannedExportOp::Write { rel, text, .. } => (rel, text),
+                PlannedExportOp::Remove(rel) => (rel, "<remove>".into()),
+                PlannedExportOp::SkipIdentical(rel) => (rel, "<skip>".into()),
+            })
+            .collect()
+    };
+    assert_eq!(summarize(ops_scoped), summarize(ops_full));
+
+    let files_written = vec!["mods/g05/m005.py".into(), "mods/new_dir/added.py".into()];
+    assert_eq!(
+        export_receipts(&scoped_target, &files_written),
+        export_receipts(&target, &files_written)
+    );
+}

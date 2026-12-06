@@ -111,6 +111,7 @@ const REQUIRED_TABLES_V2: &[&str] = &[
     "git_checkout_provenance",
     "export_receipts",
     "tx_test_gates",
+    "test_result_cache",
     "gc_pins",
     "active_txs",
     "idempotency_keys",
@@ -137,6 +138,7 @@ const REQUIRED_INDEXES_V2: &[&str] = &[
     "idx_active_txs_agent",
     "idx_idempotency_created",
     "idx_sgp_txs_state",
+    "idx_test_result_cache_lru",
 ];
 
 /// Required versioned columns `(table_name, column_name)` at [`CURRENT_SCHEMA_VERSION`].

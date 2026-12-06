@@ -37,6 +37,15 @@ pub struct ValidationHints {
     /// deleted containers. If an old path cannot be represented by the overlay,
     /// leave this unset. `None` requires the full overlay.
     pub changed_containers: Option<BTreeSet<ContainerId>>,
+    /// Git commit SHA (or opaque checkout baseline identifier) matching the clean checkout when
+    /// `base_matches_checkout` is true. Checkout-backed adapters may safely key warm language
+    /// server or checker pools on `(repo_root, base_git_sha)` and reuse one warm session across
+    /// slices sharing the same baseline without risking cross-baseline cache poisoning.
+    pub base_git_sha: Option<String>,
+    /// True when the caller already verified for this checkout baseline that no untracked source
+    /// files on disk collide with the snapshot, allowing checkout-backed adapters to skip
+    /// repeating full-repository untracked-file scans on subsequent slices.
+    pub untracked_verified: bool,
     /// When `Some(paths)`, the caller is computing pre-existing baseline diagnostics on an
     /// unmodified base snapshot for the given repo-relative untouched container paths that
     /// produced diagnostics during overlay validation (#317).
@@ -57,6 +66,8 @@ impl ValidationHints {
         advisory: true,
         base_matches_checkout: false,
         changed_containers: None,
+        base_git_sha: None,
+        untracked_verified: false,
         baseline_paths: None,
         include_test_targets: false,
     };

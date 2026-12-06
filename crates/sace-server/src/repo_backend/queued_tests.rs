@@ -639,8 +639,23 @@ fn run(
             server.begin_run_tests(&mut *store, handle.adapter().as_ref(), &key.owner, args)
         })
     };
-    let response = super::finish_warm_test(handle, pending, &slot);
+    let cache_key = pending.cache_key().map(str::to_owned);
+    let response = if pending.is_cache_hit() {
+        pending.finish(handle.adapter().as_ref())
+    } else {
+        super::finish_warm_test(handle, pending, &slot)
+    };
     drop(slot);
+    if response.ok
+        && let Some(cache_key) = cache_key
+    {
+        sace_sgp::test_runner::TestCacheCodec::store_json_result(
+            &mut *runtime.store_lock(),
+            &cache_key,
+            &response.result,
+            sace_sgp::SystemClock.now_ms(),
+        );
+    }
     let status = if response.ok && response.result["passed"] == true {
         Status::Passed
     } else {
@@ -650,6 +665,35 @@ fn run(
     response
 }
 
+fn finish_and_cache_immediate(
+    handle: &crate::registry::RepoHandle,
+    call: &super::ToolCall<'_>,
+    tx_id: u64,
+    pending: sace_sgp::test_runner::RunTestsCall,
+    slot: Option<&super::WarmTestSlot<'_>>,
+) -> Value {
+    if let Err(refusal) = handle.lease_check(&call.id, tx_id) {
+        return refusal;
+    }
+    let cache_key = pending.cache_key().map(str::to_owned);
+    let response = match slot {
+        Some(slot) if !pending.is_cache_hit() => super::finish_warm_test(handle, pending, slot),
+        _ => pending.finish(handle.adapter().as_ref()),
+    };
+    if response.ok
+        && let Some(key) = cache_key
+    {
+        sace_sgp::test_runner::TestCacheCodec::store_json_result(
+            &mut *handle.sgp().store_lock(),
+            &key,
+            &response.result,
+            sace_sgp::SystemClock.now_ms(),
+        );
+    }
+    reply(call, response)
+}
+
+// @sace-calls finish_and_cache_immediate
 pub(super) fn schedule(
     handle: &Arc<crate::registry::RepoHandle>,
     session: &str,
@@ -689,7 +733,7 @@ pub(super) fn schedule(
             return super::tool_reply(call.id.clone(), true, super::no_warnings(), job);
         }
         let has_gate = queue.has_gate(tx_id);
-        let (pending, immediate, class, is_cargo) = {
+        let (pending, immediate, class, is_cargo, cache_hit) = {
             let mut store = runtime.store_lock();
             runtime.with_session_cursor(&mut inner.server, session, |server| {
                 let cursor = server.take_warning_cursor(session);
@@ -702,29 +746,28 @@ pub(super) fn schedule(
                     session,
                     call.args,
                 );
-                // Resolved suites use the same Cargo lane and workspace as direct commands.
+                let cache_hit = pending.is_cache_hit();
                 let is_cargo = super::planned_run_is_cargo(&pending);
                 let class = crate::scheduler::run_tests_class(call.args, is_cargo);
-                let immediate = crate::scheduler::try_admit_queued_test(runtime.scheduler(), class)
+                let immediate = (!cache_hit)
+                    .then(|| crate::scheduler::try_admit_queued_test(runtime.scheduler(), class))
+                    .flatten()
                     .and_then(|permit| Some((permit, try_test_slot(handle, is_cargo)?)));
-                if (has_gate || immediate.is_none())
+                if !cache_hit
+                    && (has_gate || immediate.is_none())
                     && let Some(cursor) = cursor
                 {
-                    // A queued job plans again after admission. Deliver warnings then.
                     server.put_warning_cursor(session, cursor);
                 }
-                (pending, immediate, class, is_cargo)
+                (pending, immediate, class, is_cargo, cache_hit)
             })
         };
-        if !has_gate && let Some((_permit, slot)) = immediate {
+        if !has_gate && (cache_hit || immediate.is_some()) {
             drop(inner);
-            if let Err(refusal) = handle.lease_check(&call.id, tx_id) {
-                return refusal;
-            }
-            let response = super::finish_warm_test(handle, pending, &slot);
-            return reply(call, response);
+            let slot = immediate.as_ref().map(|(_, s)| s);
+            return finish_and_cache_immediate(handle, call, tx_id, pending, slot);
         }
-        if immediate.is_none() && !queue.has_room() {
+        if !cache_hit && immediate.is_none() && !queue.has_room() {
             return queue_full(call, tx_id);
         }
         let tested_impact = {
@@ -759,6 +802,15 @@ pub(super) fn schedule(
                 );
             }
         };
+        if cache_hit {
+            drop(inner);
+            if let Err(refusal) = handle.lease_check(&call.id, tx_id) {
+                return refusal;
+            }
+            let response = pending.finish(handle.adapter().as_ref());
+            queue.update(&key, Status::Passed, Some(response.result.clone()));
+            return reply(call, response);
+        }
         (key, immediate, class, is_cargo)
     };
     if let Some((_permit, slot)) = immediate {

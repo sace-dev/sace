@@ -13,6 +13,9 @@ pub(crate) const ZSTD_MAGIC: &[u8; 4] = b"ZSTD";
 
 pub(crate) const ZSTD_LEVEL: i32 = 1;
 
+/// Upper bound on retained thread-local scratch buffer capacity after encoding a single large blob.
+const MAX_RETAINED_SCRATCH: usize = 64 * 1024;
+
 /// Hard cap on any decompressed blob payload (64 MiB). Defends against corrupt or crafted zstd
 /// frames whose header declares a huge content size (e.g. 2^62 bytes) or unknown-size zip bombs.
 pub(crate) const MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
@@ -49,11 +52,27 @@ pub(crate) const OVERLAY_MIN_MATERIALIZE_ROWS: i64 = 2_048;
 /// rows is materialized: its reads would otherwise pay for a large merge on every query (#77).
 pub(crate) const OVERLAY_MATERIALIZE_DIVISOR: i64 = 4;
 
+struct ThreadEncodeScratch {
+    compressor: Option<zstd::bulk::Compressor<'static>>,
+    json_buf: Vec<u8>,
+    comp_buf: Vec<u8>,
+}
+
+impl ThreadEncodeScratch {
+    const fn new() -> Self {
+        Self {
+            compressor: None,
+            json_buf: Vec::new(),
+            comp_buf: Vec::new(),
+        }
+    }
+}
+
 thread_local! {
     // Lazily-created per-thread contexts; creation failure (allocation) is surfaced as a
     // `StoreError::Backend` on first use instead of aborting the thread.
-    static ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> =
-        const { RefCell::new(None) };
+    static ZSTD_ENCODE: RefCell<ThreadEncodeScratch> =
+        const { RefCell::new(ThreadEncodeScratch::new()) };
     static ZSTD_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
         const { RefCell::new(None) };
 }
@@ -92,41 +111,94 @@ pub(crate) fn codec_err(e: impl std::fmt::Display) -> StoreError {
     StoreError::SnapshotNotFound(format!("blob codec error: {e}"))
 }
 
-/// Serialize to raw JSON for small values or a `ZSTD`-prefixed frame for larger values.
-pub(crate) fn encode_blob<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
-    let json = serde_json::to_vec(value).map_err(codec_err)?;
+fn encode_blob_with_scratch<T: Serialize>(
+    value: &T,
+    compressor: &mut zstd::bulk::Compressor<'_>,
+    json_buf: &mut Vec<u8>,
+    comp_buf: &mut Vec<u8>,
+) -> Result<Vec<u8>, StoreError> {
+    json_buf.clear();
+    serde_json::to_writer(&mut *json_buf, value).map_err(codec_err)?;
     // Valid JSON cannot begin with the unquoted token ZSTD.
-    if json.len() < 256 {
-        return Ok(json);
+    if json_buf.len() < 256 {
+        return Ok(json_buf.clone());
     }
-    let frame = ZSTD_COMPRESSOR.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(zstd::bulk::Compressor::new(ZSTD_LEVEL).map_err(codec_err)?);
-        }
-        match slot.as_mut() {
-            Some(c) => c.compress(&json).map_err(codec_err),
-            None => Err(codec_err("zstd compressor unavailable")),
-        }
-    })?;
-    let mut out = Vec::with_capacity(ZSTD_MAGIC.len() + frame.len());
+    let bound = zstd::zstd_safe::compress_bound(json_buf.len());
+    if comp_buf.len() < bound {
+        comp_buf.resize(bound, 0);
+    }
+    let written = compressor
+        .compress_to_buffer(json_buf, comp_buf)
+        .map_err(codec_err)?;
+    let mut out = Vec::with_capacity(ZSTD_MAGIC.len() + written);
     out.extend_from_slice(ZSTD_MAGIC);
-    out.extend_from_slice(&frame);
+    out.extend_from_slice(&comp_buf[..written]);
     Ok(out)
 }
 
+/// Serialize to raw JSON for small values or a `ZSTD`-prefixed frame for larger values.
+// @sace-calls encode_blob_with_scratch
+pub(crate) fn encode_blob<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
+    ZSTD_ENCODE.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        if scratch.compressor.is_none() {
+            scratch.compressor = Some(zstd::bulk::Compressor::new(ZSTD_LEVEL).map_err(codec_err)?);
+        }
+        let ThreadEncodeScratch {
+            compressor,
+            json_buf,
+            comp_buf,
+        } = &mut *scratch;
+        let result = match compressor.as_mut() {
+            Some(c) => encode_blob_with_scratch(value, c, json_buf, comp_buf),
+            None => Err(codec_err("zstd compressor unavailable")),
+        };
+        if json_buf.capacity() > MAX_RETAINED_SCRATCH {
+            json_buf.clear();
+            json_buf.shrink_to(4096);
+        }
+        if comp_buf.capacity() > MAX_RETAINED_SCRATCH {
+            comp_buf.clear();
+            comp_buf.shrink_to(4096);
+        }
+        result
+    })
+}
+
 /// Encode independent values in parallel while preserving input order.
+// @sace-calls encode_blob_with_scratch
 pub(crate) fn encode_blobs<T: Serialize + Sync>(values: &[&T]) -> Result<Vec<Vec<u8>>, StoreError> {
+    if values.is_empty() {
+        return Ok(Vec::new());
+    }
+    let encode_chunk = |chunk: &[&T]| -> Result<Vec<Vec<u8>>, StoreError> {
+        let mut compressor = zstd::bulk::Compressor::new(ZSTD_LEVEL).map_err(codec_err)?;
+        let mut json_buf = Vec::with_capacity(2048);
+        let mut comp_buf = Vec::with_capacity(2048);
+        let mut out = Vec::with_capacity(chunk.len());
+        for value in chunk {
+            out.push(encode_blob_with_scratch(
+                *value,
+                &mut compressor,
+                &mut json_buf,
+                &mut comp_buf,
+            )?);
+        }
+        Ok(out)
+    };
     let workers = thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let chunk_size = values.len().div_ceil(workers).max(64);
-    let encode_chunk = |chunk: &[&T]| chunk.iter().map(|value| encode_blob(*value)).collect();
     if values.len() <= chunk_size {
         return encode_chunk(values);
     }
+    let mut chunks = values.chunks(chunk_size);
+    let Some(first_chunk) = chunks.next() else {
+        return Ok(Vec::new());
+    };
     thread::scope(|scope| {
         let mut handles = Vec::new();
         let mut failure = None;
-        for chunk in values.chunks(chunk_size) {
+        for chunk in chunks {
             match thread::Builder::new().spawn_scoped(scope, move || encode_chunk(chunk)) {
                 Ok(handle) => handles.push(handle),
                 Err(error) => {
@@ -136,12 +208,22 @@ pub(crate) fn encode_blobs<T: Serialize + Sync>(values: &[&T]) -> Result<Vec<Vec
             }
         }
         let mut encoded = Vec::with_capacity(values.len());
+        match encode_chunk(first_chunk) {
+            Ok(mut chunk) => encoded.append(&mut chunk),
+            Err(error) => failure = Some(error),
+        }
         for handle in handles {
             match handle.join() {
                 Ok(Ok(mut chunk)) => encoded.append(&mut chunk),
-                Ok(Err(error)) => failure = Some(error),
+                Ok(Err(error)) => {
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
+                }
                 Err(_) => {
-                    failure = Some(StoreError::Backend("blob encoding worker panicked".into()));
+                    if failure.is_none() {
+                        failure = Some(StoreError::Backend("blob encoding worker panicked".into()));
+                    }
                 }
             }
         }

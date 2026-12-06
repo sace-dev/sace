@@ -18,7 +18,7 @@ Read:
   list [--prefix <p>] [--paths-only] [--limit <n>]  List files (containers)
   callers <target>                                  Who references a symbol
   read <target>... [--no-bodies] [--scope file|symbol]
-  split <file>                                      Plan a cohesive module split
+  split <file> [--include-fragments]                Plan a cohesive module split
   cleanup [--id <id>] [--limit <n>]                  Show cleanup progress and sample violations
   cleanup retire [<id>]                             Retire completed cleanups
   cleanup cancel <id> --reason <text>               Cancel a cleanup as an administrator
@@ -31,7 +31,7 @@ Write (staged in the sticky transaction on `main` by default):
 Review and land:
   diff [<from>..<to> | <commit>] [--seam-signals] [--prefix <p>]
   preview                                           Diff + full pre-commit validation
-  test [--suite <s> | -- <cmd>...] [--impacted-only]
+  test [--suite <s> | -- <cmd>...] [--impacted-only] [--no-cache]
   commit [-m <msg>]
   pr [--stack] [--draft] [--dry-run] [--title <t>]  Slice & export clean PRs off `main` (`slice_pr`)
   export-git --out <dir> [--branch <b>] [--surgical]
@@ -167,7 +167,13 @@ const WRITE_FILE_OPTS: &[Opt] = &[
 const MOVE_OPTS: &[Opt] = &[Opt::flag("dry-run")];
 const RENAME_OPTS: &[Opt] = &[Opt::flag("metadata-only"), Opt::flag("validate")];
 const DIFF_OPTS: &[Opt] = &[Opt::flag("seam-signals"), PREFIX];
-const TEST_OPTS: &[Opt] = &[Opt::value("suite"), Opt::flag("impacted-only")];
+
+const TEST_OPTS: &[Opt] = &[
+    Opt::value("suite"),
+    Opt::flag("impacted-only"),
+    Opt::flag("no-cache"),
+];
+
 const COMMIT_OPTS: &[Opt] = &[Opt::value("message").short('m')];
 
 const PR_OPTS: &[Opt] = &[
@@ -197,7 +203,7 @@ const COMMANDS: &[Command] = &[
     command("list", LIST_OPTS, 0, 0),
     command("callers", NO_OPTS, 1, 1),
     command("read", READ_OPTS, 0, usize::MAX),
-    command("split", NO_OPTS, 1, 1),
+    command("split", &[Opt::flag("include-fragments")], 1, 1),
     command(
         "cleanup",
         &[Opt::value("id"), Opt::value("limit"), Opt::value("reason")],

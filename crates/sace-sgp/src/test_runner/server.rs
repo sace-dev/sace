@@ -1,8 +1,10 @@
 //! SGP tool entry points (`prepare_run_tests`, `begin_run_tests`, `RunTestsCall`) and
 //! `commands` batch parsing for `run_tests`.
 
+use super::cache::{ClosureDigest, ExecContext, TestCacheCodec};
 use super::{
-    CommandBatch, PreparedTestRun, ProjectionMode, RunTarget, TestRunSpec, WarmSlot, prepare_tests,
+    CommandBatch, FULL_PROJECTION_MAX_CONTAINERS, PreparedTestRun, ProjectionMode, RunTarget,
+    TestRunSpec, WarmSlot, prepare_tests, use_delta, wall_clock_now,
 };
 use crate::runner_port::full_run;
 use crate::{SgpServer, ToolResponse, str_param, string_list, to_json};
@@ -152,6 +154,7 @@ fn parse_command_batch(params: &Value) -> Result<Option<CommandBatch>, String> {
 impl SgpServer {
     /// Phase A of the `run_tests` tool: parse `params`, apply `impacted_only`, resolve the open
     /// tx (`tx_id`) or the committed `ref` / commit id (default `main`) and plan the workspace.
+    // @sace-calls lookup_test_cache
     pub fn prepare_run_tests(
         &self,
         store: &mut dyn ObjectStore,
@@ -255,6 +258,29 @@ impl SgpServer {
         } else {
             self.impacted_run_spec(store, adapter, tx_id, impacted_only, spec, suite.as_ref())?
         };
+        let spec = crate::runner_port::with_local_runner(spec, self.repo_root());
+        let cache_key = match self.lookup_test_cache(
+            store,
+            params,
+            tx_id,
+            ref_name,
+            mode,
+            suite.as_ref(),
+            &spec,
+            batch.as_ref(),
+        )? {
+            Ok(hit) => {
+                return Ok(PreparedTestRun::cached_hit(
+                    spec,
+                    batch,
+                    tx_id,
+                    self.repo_root(),
+                    impact,
+                    hit,
+                ));
+            }
+            Err(miss_key) => miss_key,
+        };
         let target = match tx_id {
             Some(tx_id) => RunTarget::Staged {
                 tx_id,
@@ -265,9 +291,116 @@ impl SgpServer {
                 mode,
             },
         };
-        let mut run = prepare_tests(store, self.repo_root(), target, spec)?.with_impact(impact);
+        let mut run = prepare_tests(store, self.repo_root(), target, spec)?
+            .with_impact(impact)
+            .with_cache_key(cache_key);
         run.batch = batch;
         Ok(run)
+    }
+
+    /// Check `test_result_cache` before workspace materialization (`models/test_cache.qnt`).
+    /// Returns `Ok(Ok(report))` on cache hit, `Ok(Err(Some(key)))` on cacheable miss, or
+    /// `Ok(Err(None))` when uncacheable (`no_cache`, uncacheable suite, dirty checkout, or
+    /// unknown toolchain).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal Phase A cache lookup helper"
+    )]
+    fn lookup_test_cache(
+        &self,
+        store: &dyn ObjectStore,
+        params: &Value,
+        tx_id: Option<u64>,
+        ref_name: &str,
+        mode: ProjectionMode,
+        suite: Option<&crate::repo_config::ResolvedSuite>,
+        spec: &TestRunSpec,
+        batch: Option<&CommandBatch>,
+    ) -> Result<Result<super::TestRunReport, Option<String>>, String> {
+        if spec.command.trim().is_empty() {
+            return Err("run_tests requires a non-empty `command`".into());
+        }
+        let no_cache = params
+            .get("no_cache")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if no_cache
+            || !suite.is_none_or(|s| s.cacheable)
+            || crate::runtime_trace::wants_runtime_edges(params)
+        {
+            return Ok(Err(None));
+        }
+        let Some(toolchain_digest) = self
+            .toolchain_versions
+            .probe_for_spec(spec, batch.map(|b| b.commands.as_slice()))
+        else {
+            return Ok(Err(None));
+        };
+        let started = wall_clock_now();
+        let base_snap_id = match tx_id {
+            Some(id) => self
+                .commit_engine()
+                .active_tx(id)
+                .ok_or_else(|| format!("tx not found: {id}"))?
+                .base_snapshot_id
+                .clone(),
+            None => Self::resolve_commit(store, ref_name)?.snapshot_id,
+        };
+        let is_delta = use_delta(store, &base_snap_id, mode, self.repo_root().is_some())?;
+        if !ExecContext::is_checkout_clean(self.repo_root(), is_delta) {
+            return Ok(Err(None));
+        }
+        let count = store
+            .container_count_in_snapshot(&base_snap_id)
+            .map_err(|e| e.to_string())?;
+        let (effective_snapshot_id, closure) = if count <= FULL_PROJECTION_MAX_CONTAINERS {
+            let snapshot = match tx_id {
+                Some(id) => self
+                    .commit_engine()
+                    .tx_overlay_snapshot(store, id)
+                    .map_err(|e| e.to_string())?,
+                None => store
+                    .get_snapshot(&base_snap_id)
+                    .map_err(|e| e.to_string())?,
+            };
+            let has_runtime_edges = store.runtime_edge_count().unwrap_or(0) > 0;
+            let closure = ClosureDigest::compute(
+                &snapshot,
+                has_runtime_edges,
+                self.repo_root(),
+                spec,
+                batch.is_some(),
+            );
+            (snapshot.snapshot_id, closure)
+        } else {
+            let eff_id = match tx_id {
+                Some(id) => {
+                    let tx = self
+                        .commit_engine()
+                        .active_tx(id)
+                        .ok_or_else(|| format!("tx not found: {id}"))?;
+                    sace_model::content_hash(&(&base_snap_id, sace_model::content_hash(tx)))
+                }
+                None => base_snap_id,
+            };
+            let closure = ClosureDigest::full_snapshot(eff_id.clone(), self.repo_root());
+            (eff_id, closure)
+        };
+        let suite_name = suite.map(|s| s.name.clone());
+        let ctx = ExecContext::from_spec(
+            suite_name,
+            spec,
+            batch.map(|b| (b.commands.as_slice(), b.fail_fast)),
+            toolchain_digest,
+        );
+        let key = ctx.cache_key(&closure);
+        if let Ok(Some(entry)) = store.get_cached_test_result(&key) {
+            let lookup_ms = super::exec::elapsed_ms(started);
+            let report =
+                TestCacheCodec::report_from_entry(&entry, effective_snapshot_id, tx_id, lookup_ms);
+            return Ok(Ok(report));
+        }
+        Ok(Err(Some(key)))
     }
 
     /// `run_tests(suite: name)` (#142): the `[tests.<name>]` suite of the `sace.toml` the run
@@ -340,6 +473,18 @@ impl RunTestsCall {
     pub fn with_workspace_slot(mut self, dir: &Path) -> Self {
         self.run = self.run.map(|run| run.with_workspace_slot(dir));
         self
+    }
+
+    /// `true` when Phase A resolved a cached passing result (`test_result_cache`).
+    #[must_use]
+    pub fn is_cache_hit(&self) -> bool {
+        self.run.as_ref().is_ok_and(PreparedTestRun::is_cache_hit)
+    }
+
+    /// Content-addressed test cache key eligible to store on pass (`None` on hit or uncacheable).
+    #[must_use]
+    pub fn cache_key(&self) -> Option<&str> {
+        self.run.as_ref().ok().and_then(PreparedTestRun::cache_key)
     }
 
     /// Phase B: run the prepared command (no store, no lock) and build exactly the

@@ -74,15 +74,21 @@ fn render_split(result: &Value, out: &mut String) {
 
     if let Some(tests) = result.get("test_cluster").filter(|v| v.is_object()) {
         let lines = tests["line_count"].as_u64().unwrap_or_default();
+        let assoc_imports = tests["associated_imports"].as_array().map_or(0, Vec::len);
         let names: Vec<&str> = tests["symbols"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
             .collect();
+        let imports_suffix = if assoc_imports > 0 {
+            format!(", {assoc_imports} associated imports")
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "tests ({lines} lines, {} symbols): {}",
+            "tests ({lines} lines, {} symbols{imports_suffix}): {}",
             names.len(),
             names.join(", ")
         );
@@ -96,15 +102,21 @@ fn render_split(result: &Value, out: &mut String) {
             let lines = cluster["line_count"].as_u64().unwrap_or_default();
             let internal_edges = cluster["internal_edges"].as_u64().unwrap_or_default();
             let external_callers = cluster["external_callers"].as_array().map_or(0, Vec::len);
+            let assoc_imports = cluster["associated_imports"].as_array().map_or(0, Vec::len);
             let names: Vec<&str> = cluster["symbols"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
                 .collect();
+            let imports_suffix = if assoc_imports > 0 {
+                format!(", {assoc_imports} associated imports")
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 out,
-                "  {name} ({lines} lines, {} symbols, {internal_edges} internal edges, {external_callers} external callers): {}",
+                "  {name} ({lines} lines, {} symbols, {internal_edges} internal edges, {external_callers} external callers{imports_suffix}): {}",
                 names.len(),
                 names.join(", ")
             );
@@ -137,6 +149,18 @@ fn render_split(result: &Value, out: &mut String) {
                 refs.join(", ")
             );
         }
+    }
+
+    let shared_imports = result["shared_imports"].as_array().map_or(0, Vec::len);
+    let omitted_fragments = result["omitted_fragments"].as_u64().unwrap_or_default();
+    if shared_imports > 0 {
+        let _ = writeln!(out, "Shared imports: {shared_imports}");
+    }
+    if omitted_fragments > 0 {
+        let _ = writeln!(
+            out,
+            "Suppressed fragments: {omitted_fragments} (pass --include-fragments for raw view)"
+        );
     }
 }
 
@@ -506,7 +530,16 @@ fn render_test(result: &Value, out: &mut String) -> bool {
             }
         }
     }
-    let _ = writeln!(out, "test {}", if passed { "passed" } else { "failed" });
+    let verdict = if passed { "passed" } else { "failed" };
+    if result["cached"] == true {
+        if let Some(original_ms) = result["original_duration_ms"].as_u64() {
+            let _ = writeln!(out, "test {verdict} [cached, original {original_ms}ms]");
+        } else {
+            let _ = writeln!(out, "test {verdict} [cached]");
+        }
+    } else {
+        let _ = writeln!(out, "test {verdict}");
+    }
     passed
 }
 

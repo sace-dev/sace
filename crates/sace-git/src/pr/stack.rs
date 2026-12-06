@@ -3,18 +3,20 @@
 use super::transport::{authenticated_git, git_command, remote_git};
 use super::{ExportedPr, GitTarget};
 use crate::plumbing::SliceIndex;
+use crate::surgical::scoped_snapshot_for;
 use crate::{
     GitBridgeError, SyncOptions, export_receipts, git, git_ok, rev_parse_str, sync_git_sources,
 };
 use sace_engine::merge::{MergeEngine, MergeOutcome};
 use sace_engine::slice::{
-    SlicePlan, changed_symbols, plan_single_pr_with_hints, plan_slices_with_hints, pr_commit_edits,
-    pr_commits,
+    SliceOptions, SlicePlan, changed_symbols, plan_single_pr_with_hints, plan_slices_with_options,
+    pr_commit_edits, pr_commits,
 };
 use sace_engine::{
     ExportProvenance, LanguageAdapter, ObjectStore, PrSlice, StoreError, ValidationHints,
 };
-use sace_model::{Snapshot, SymbolId, VersionHash};
+use sace_model::{ContainerId, Snapshot, SymbolId, VersionHash};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -123,11 +125,16 @@ pub(super) fn stack_plan(
     groups: Option<&[Vec<String>]>,
     hints: &ValidationHints,
 ) -> Result<SlicePlan, GitBridgeError> {
+    let options = SliceOptions {
+        compute_snapshot_ids: false,
+    };
     let Some(groups) = groups else {
         if changed_symbols(base, target).is_empty() {
             return Ok(plan_single_pr_with_hints(adapter, base, target, hints));
         }
-        return Ok(plan_slices_with_hints(adapter, base, target, None, hints)?);
+        return Ok(plan_slices_with_options(
+            adapter, base, target, None, hints, options,
+        )?);
     };
     let ahead = pr_commits(store, commits.0, commits.1)?;
     let edits = changed_symbols(base, target);
@@ -149,12 +156,13 @@ pub(super) fn stack_plan(
     if edits.is_empty() && expanded.is_empty() {
         return Ok(plan_single_pr_with_hints(adapter, base, target, hints));
     }
-    Ok(plan_slices_with_hints(
+    Ok(plan_slices_with_options(
         adapter,
         base,
         target,
         Some(&expanded),
         hints,
+        options,
     )?)
 }
 
@@ -168,7 +176,12 @@ pub(super) fn write_pr_stack(
 ) -> Result<(Vec<ExportedPr>, Vec<PrReceipt>), GitBridgeError> {
     let mut slices = Vec::new();
     let mut receipts = Vec::new();
-    let mut previous_snapshot = base;
+    let stack_containers: BTreeSet<ContainerId> = plan
+        .slices
+        .iter()
+        .flat_map(|slice| slice.containers.iter().cloned())
+        .collect();
+    let mut previous_scoped = scoped_snapshot_for(base, Some(&stack_containers));
     let mut base_branch = base_branch.to_owned();
     for slice in &plan.slices {
         let branch = if stack {
@@ -176,8 +189,15 @@ pub(super) fn write_pr_stack(
         } else {
             prefix.into()
         };
-        let report = index.stage(adapter, previous_snapshot, slice, true)?;
-        previous_snapshot = &slice.snapshot;
+        let slice_scoped = scoped_snapshot_for(&slice.snapshot, Some(&stack_containers));
+        let report = index.stage_snapshots(
+            adapter,
+            &previous_scoped,
+            &slice_scoped,
+            &slice.containers,
+            true,
+        )?;
+        previous_scoped = slice_scoped;
         if index.is_empty() {
             continue;
         }
@@ -185,7 +205,19 @@ pub(super) fn write_pr_stack(
         let files_deleted = report.files_deleted;
         let message = format!("{title}\n\n{marker}");
         let git_sha = index.commit(&branch, &message)?;
-        receipts.extend(export_receipts(&slice.snapshot, &files_written));
+        let written: BTreeSet<&str> = files_written.iter().map(String::as_str).collect();
+        let receipt_snap = if previous_scoped
+            .containers
+            .values()
+            .filter(|c| written.contains(c.path_meta.as_str()))
+            .count()
+            == written.len()
+        {
+            previous_scoped.as_ref()
+        } else {
+            &slice.snapshot
+        };
+        receipts.extend(export_receipts(receipt_snap, &files_written));
         slices.push(ExportedPr {
             branch: branch.clone(),
             base_branch,

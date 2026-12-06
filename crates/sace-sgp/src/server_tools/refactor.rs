@@ -4,10 +4,32 @@ use crate::test_runner::{Materialization, ProjectionMode};
 use crate::{
     SgpServer, ToolRequest, slug, str_param, string_list, test_runner, tx_param, write_file,
 };
-use sace_engine::{LanguageAdapter, ObjectStore, TxHandle};
-use sace_model::{Container, ContainerId, SymbolId, SymbolVersion};
+use sace_engine::{CommitError, LanguageAdapter, ObjectStore, TxHandle};
+use sace_model::{Container, ContainerId, Diagnostic, EdgeKind, SymbolId, SymbolVersion};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+struct RenameTarget<'a> {
+    sid: &'a str,
+    def_container_id: &'a str,
+    old_name: &'a str,
+    new_name: &'a str,
+    ref_import_ids: &'a BTreeSet<SymbolId>,
+}
+
+struct PlannedSymbolImport {
+    symbol: SymbolVersion,
+    body: String,
+    occurrences: usize,
+    directly_refs_target: bool,
+}
+
+struct PlannedContainerImport {
+    container_id: ContainerId,
+    path: String,
+    external_imports: Option<Vec<String>>,
+    symbol_imports: Vec<PlannedSymbolImport>,
+}
 
 impl SgpServer {
     /// Deterministic fallback container id for a new path (`ctr_<path slug>`), used only when
@@ -205,6 +227,209 @@ impl SgpServer {
         Ok(report)
     }
 
+    fn is_import_or_reexport_symbol(sv: &SymbolVersion) -> bool {
+        matches!(sv.kind.as_str(), "import" | "reexport" | "export")
+            || sv.display_name.starts_with("__import_")
+    }
+
+    fn has_resolved_refs(sv: &SymbolVersion) -> bool {
+        sv.refs.iter().any(|e| e.kind != EdgeKind::Unresolved)
+    }
+
+    fn plan_container_imports(
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx: &TxHandle,
+        target: &RenameTarget<'_>,
+        caller_ctrs: &BTreeSet<ContainerId>,
+        planned_caller_ids: &BTreeSet<SymbolId>,
+    ) -> Result<Vec<PlannedContainerImport>, String> {
+        // @sace-calls is_import_or_reexport_symbol
+        // @sace-calls has_resolved_refs
+        use sace_engine::rename::rename_identifier_in_import_line;
+        let mut planned = Vec::new();
+        for cid in caller_ctrs {
+            let Some(ctr) = Self::staged_container(store, tx, cid)? else {
+                continue;
+            };
+            let mut ext_total = 0;
+            let ext_lines: Vec<String> = ctr
+                .external_imports
+                .iter()
+                .map(|line| {
+                    let (l, n) = rename_identifier_in_import_line(
+                        &ctr.language,
+                        line,
+                        target.old_name,
+                        target.new_name,
+                    );
+                    ext_total += n;
+                    l
+                })
+                .collect();
+            let external_imports = (ext_total > 0).then_some(ext_lines);
+
+            let members =
+                crate::replace::live_members(store, &tx.base_snapshot_id, Some(tx), &ctr)?;
+            let mut symbol_imports = Vec::new();
+            for member in members {
+                if member.symbol_id == target.sid
+                    || !Self::is_import_or_reexport_symbol(&member)
+                    || planned_caller_ids.contains(&member.symbol_id)
+                {
+                    continue;
+                }
+                let directly_refs_target = target.ref_import_ids.contains(&member.symbol_id);
+                if (cid == target.def_container_id || Self::has_resolved_refs(&member))
+                    && !directly_refs_target
+                {
+                    continue;
+                }
+                let (body, occurrences) = adapter.rename_symbol_body(
+                    &member.language,
+                    &member.body,
+                    target.old_name,
+                    target.new_name,
+                    false,
+                )?;
+                if occurrences > 0 {
+                    symbol_imports.push(PlannedSymbolImport {
+                        symbol: member,
+                        body,
+                        occurrences,
+                        directly_refs_target,
+                    });
+                }
+            }
+
+            if external_imports.is_some() || !symbol_imports.is_empty() {
+                planned.push(PlannedContainerImport {
+                    container_id: cid.clone(),
+                    path: ctr.path_meta,
+                    external_imports,
+                    symbol_imports,
+                });
+            }
+        }
+        Ok(planned)
+    }
+
+    fn check_rename_stage_budget(
+        tx: &TxHandle,
+        limit: usize,
+        sid: &str,
+        planned_callers: &[(SymbolVersion, String, usize)],
+        planned_imports: &[PlannedContainerImport],
+    ) -> Result<(), String> {
+        let mut new_sym_ids: BTreeSet<&str> = BTreeSet::new();
+        if !tx.writes.contains_key(sid) {
+            new_sym_ids.insert(sid);
+        }
+        for (caller, _, _) in planned_callers {
+            if !tx.writes.contains_key(&caller.symbol_id) {
+                new_sym_ids.insert(&caller.symbol_id);
+            }
+        }
+        let mut import_sym_count = 0usize;
+        let mut new_ctr_writes = 0usize;
+        for plan in planned_imports {
+            if plan.external_imports.is_some()
+                && !tx.container_writes.contains_key(&plan.container_id)
+            {
+                new_ctr_writes += 1;
+            }
+            for imp in &plan.symbol_imports {
+                import_sym_count += 1;
+                if !tx.writes.contains_key(&imp.symbol.symbol_id) {
+                    new_sym_ids.insert(&imp.symbol.symbol_id);
+                }
+            }
+        }
+        let new_writes = new_sym_ids.len() + new_ctr_writes;
+        if tx.staged_len() + new_writes > limit {
+            return Err(format!(
+                "rename_symbol would stage {new_writes} more items ({} callers, {import_sym_count} import symbols, {new_ctr_writes} containers) and exceed the per-tx limit of {limit}",
+                planned_callers.len()
+            ));
+        }
+        Ok(())
+    }
+
+    fn stage_planned_imports(
+        &mut self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx_id: u64,
+        sid: &str,
+        planned_imports: Vec<PlannedContainerImport>,
+    ) -> Result<(Vec<Value>, Vec<Diagnostic>), CommitError> {
+        let mut updated_imports = Vec::new();
+        let mut diags = Vec::new();
+        let mut staged_ref_imports: Vec<SymbolVersion> = Vec::new();
+        let mut sym_import_ctrs = 0usize;
+        for plan in planned_imports {
+            let mut entry = serde_json::Map::new();
+            entry.insert("container_id".into(), json!(plan.container_id));
+            entry.insert("path".into(), json!(plan.path));
+            if let Some(imports) = plan.external_imports {
+                diags.extend(self.commit_engine.stage_update_container_imports(
+                    store,
+                    adapter,
+                    tx_id,
+                    plan.container_id.clone(),
+                    imports.clone(),
+                )?);
+                entry.insert("external_imports".into(), json!(imports));
+            }
+            if !plan.symbol_imports.is_empty() {
+                sym_import_ctrs += 1;
+                let mut sym_reports = Vec::new();
+                for imp in plan.symbol_imports {
+                    let mut next = imp.symbol.clone();
+                    next.body = imp.body;
+                    next.rehash();
+                    diags.extend(self.commit_engine.stage_write(
+                        store,
+                        adapter,
+                        tx_id,
+                        next.clone(),
+                        BTreeSet::new(),
+                    )?);
+                    if imp.directly_refs_target {
+                        staged_ref_imports.push(next);
+                    }
+                    sym_reports.push(json!({
+                        "symbol_id": imp.symbol.symbol_id,
+                        "name": imp.symbol.display_name,
+                        "kind": imp.symbol.kind,
+                        "occurrences": imp.occurrences,
+                    }));
+                }
+                entry.insert("symbols".into(), Value::Array(sym_reports));
+            }
+            updated_imports.push(Value::Object(entry));
+        }
+        if sym_import_ctrs > 1 {
+            for sym in staged_ref_imports {
+                let needs_relink = self
+                    .commit_engine
+                    .active_tx(tx_id)
+                    .and_then(|tx| tx.writes.get(&sym.symbol_id))
+                    .is_some_and(|staged| !Self::references(staged, sid));
+                if needs_relink {
+                    diags.extend(self.commit_engine.stage_write(
+                        store,
+                        adapter,
+                        tx_id,
+                        sym,
+                        BTreeSet::new(),
+                    )?);
+                }
+            }
+        }
+        Ok((updated_imports, diags))
+    }
+
     fn rename_refactor_inner(
         &mut self,
         store: &dyn ObjectStore,
@@ -214,7 +439,11 @@ impl SgpServer {
         new_name: &str,
         failure_detail: &mut Option<Value>,
     ) -> Result<Value, String> {
-        use sace_engine::rename::{is_identifier, rename_identifier_in_import_line};
+        // @sace-calls is_import_or_reexport_symbol
+        // @sace-calls plan_container_imports
+        // @sace-calls check_rename_stage_budget
+        // @sace-calls stage_planned_imports
+        use sace_engine::rename::is_identifier;
         let tx = self
             .commit_engine
             .active_tx(tx_id)
@@ -256,43 +485,28 @@ impl SgpServer {
             }
         }
         caller_ids.remove(sid);
-        let mut callers: Vec<SymbolVersion> = Vec::new();
+        let mut regular_callers: Vec<SymbolVersion> = Vec::new();
+        let mut ref_import_ids: BTreeSet<SymbolId> = BTreeSet::new();
+        let mut caller_ctrs: BTreeSet<ContainerId> = BTreeSet::new();
         for id in &caller_ids {
             if let Some(sv) = load(id)?.filter(|sv| sv.alive && Self::references(sv, sid)) {
-                callers.push(sv);
+                caller_ctrs.insert(sv.container_id.clone());
+                if Self::is_import_or_reexport_symbol(&sv) {
+                    ref_import_ids.insert(sv.symbol_id.clone());
+                } else {
+                    regular_callers.push(sv);
+                }
             }
         }
-        let new_writes = callers
-            .iter()
-            .map(|c| c.symbol_id.as_str())
-            .chain(std::iter::once(sid))
-            .filter(|id| !tx.writes.contains_key(*id))
-            .count();
-        let limit = self.commit_engine.max_staged_per_tx();
-        if tx.staged_len() + new_writes > limit {
-            return Err(format!(
-                "rename_symbol would stage {new_writes} more symbols ({} callers) and exceed the per-tx limit of {limit}",
-                callers.len()
-            ));
-        }
 
-        // 1. The definition: name AND its own body.
+        // Plan all rewrites before staging so capture/syntax errors and stage-limit overflows fail
+        // fast before mutating the transaction.
         let (def_body, def_occurrences) =
             adapter.rename_symbol_body(&def.language, &def.body, &old_name, new_name, true)?;
-        let mut renamed = def.renamed(new_name);
-        renamed.body = def_body;
-        renamed.rehash();
-        let mut diags = self
-            .commit_engine
-            .stage_write(store, adapter, tx_id, renamed, BTreeSet::new())
-            .map_err(|e| Self::policy_tool_error(failure_detail, &e))?;
-
-        // 2. Every caller body (refs + contract re-extracted by stage_write).
-        let mut updated_callers = Vec::new();
+        let mut planned_callers = Vec::new();
         let mut unchanged_callers = Vec::new();
-        let mut caller_ctrs: BTreeSet<ContainerId> = BTreeSet::new();
-        for caller in callers {
-            caller_ctrs.insert(caller.container_id.clone());
+        let mut planned_caller_ids: BTreeSet<SymbolId> = BTreeSet::new();
+        for caller in regular_callers {
             let (body, n) = adapter.rename_symbol_body(
                 &caller.language,
                 &caller.body,
@@ -308,6 +522,51 @@ impl SgpServer {
                 }));
                 continue;
             }
+            planned_caller_ids.insert(caller.symbol_id.clone());
+            planned_callers.push((caller, body, n));
+        }
+        let target = RenameTarget {
+            sid,
+            def_container_id: &def.container_id,
+            old_name: &old_name,
+            new_name,
+            ref_import_ids: &ref_import_ids,
+        };
+        let planned_imports = Self::plan_container_imports(
+            store,
+            adapter,
+            tx,
+            &target,
+            &caller_ctrs,
+            &planned_caller_ids,
+        )?;
+        Self::check_rename_stage_budget(
+            tx,
+            self.commit_engine.max_staged_per_tx(),
+            sid,
+            &planned_callers,
+            &planned_imports,
+        )?;
+
+        // 1. The definition: name AND its own body.
+        let mut renamed = def.renamed(new_name);
+        renamed.body = def_body;
+        renamed.rehash();
+        let mut diags = self
+            .commit_engine
+            .stage_write(store, adapter, tx_id, renamed, BTreeSet::new())
+            .map_err(|e| Self::policy_tool_error(failure_detail, &e))?;
+
+        // 2. Container imports & re-exports (`external_imports` and symbol-backed imports) BEFORE
+        //    caller bodies so caller re-analysis resolves `new_name` through the updated imports.
+        let (updated_imports, import_diags) = self
+            .stage_planned_imports(store, adapter, tx_id, sid, planned_imports)
+            .map_err(|e| Self::policy_tool_error(failure_detail, &e))?;
+        diags.extend(import_diags);
+
+        // 3. Every caller body (refs + contract re-extracted by stage_write).
+        let mut updated_callers = Vec::new();
+        for (caller, body, n) in planned_callers {
             let mut next = caller.clone();
             next.body = body;
             next.rehash();
@@ -324,49 +583,6 @@ impl SgpServer {
             }));
         }
 
-        // 3. Verbatim import lines of the callers' containers (`use crate::m::Old;`,
-        //    `import { old } from "./m.js"`, `from .m import old`).
-        let mut updated_imports = Vec::new();
-        for cid in caller_ctrs {
-            let ctr = {
-                let tx = self
-                    .commit_engine
-                    .active_tx(tx_id)
-                    .ok_or_else(|| format!("tx not found: {tx_id}"))?;
-                Self::staged_container(store, tx, &cid)?
-            };
-            let Some(ctr) = ctr else { continue };
-            let mut n_total = 0;
-            let imports: Vec<String> = ctr
-                .external_imports
-                .iter()
-                .map(|line| {
-                    let (l, n) =
-                        rename_identifier_in_import_line(&ctr.language, line, &old_name, new_name);
-                    n_total += n;
-                    l
-                })
-                .collect();
-            if n_total == 0 {
-                continue;
-            }
-            diags.extend(
-                self.commit_engine
-                    .stage_update_container_imports(
-                        store,
-                        adapter,
-                        tx_id,
-                        cid.clone(),
-                        imports.clone(),
-                    )
-                    .map_err(|e| Self::policy_tool_error(failure_detail, &e))?,
-            );
-            updated_imports.push(json!({
-                "container_id": cid,
-                "path": ctr.path_meta,
-                "external_imports": imports,
-            }));
-        }
         // Per-step diagnostics would see half-applied edits (e.g. the renamed definition before
         // its callers): `rename_refactor` reports one validation of the tx as a whole instead.
         Ok(json!({

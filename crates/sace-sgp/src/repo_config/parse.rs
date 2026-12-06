@@ -291,6 +291,17 @@ fn test_suite(mut f: Fields, issues: &mut Vec<ConfigIssue>) -> TestSuite {
     }
     let runner = suite_runner(&mut f, issues);
     let narrow = narrow_template(&mut f, issues);
+    let cacheable = match f.take("cacheable") {
+        None => None,
+        Some(Value::Bool(b)) => Some(b),
+        Some(other) => {
+            issues.push(ConfigIssue::new(
+                format!("{key}.cacheable"),
+                format!("must be a boolean, not {}", other.kind()),
+            ));
+            None
+        }
+    };
     f.finish(
         &[
             "command",
@@ -300,6 +311,7 @@ fn test_suite(mut f: Fields, issues: &mut Vec<ConfigIssue>) -> TestSuite {
             "requires_local",
             "runner",
             "narrow",
+            "cacheable",
         ],
         issues,
     );
@@ -311,6 +323,7 @@ fn test_suite(mut f: Fields, issues: &mut Vec<ConfigIssue>) -> TestSuite {
         requires_local,
         runner,
         narrow,
+        cacheable,
     }
 }
 

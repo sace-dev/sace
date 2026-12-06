@@ -438,10 +438,18 @@ impl SgpServer {
         params: &Value,
     ) -> Result<Value, String> {
         if !wants_runtime_edges(params) {
-            return self
-                .prepare_run_tests(store, adapter, params)
-                .and_then(|run| run.run(adapter))
-                .and_then(to_json);
+            let run = self.prepare_run_tests(store, adapter, params)?;
+            let cache_key = run.cache_key().map(str::to_owned);
+            let report = run.run(adapter)?;
+            if let Some(key) = cache_key {
+                crate::test_runner::TestCacheCodec::store_report(
+                    store,
+                    &key,
+                    &report,
+                    self.clock.0.now_ms(),
+                );
+            }
+            return to_json(report);
         }
         self.prepare_traced_run(store, params)?
             .execute(adapter)?

@@ -44,6 +44,7 @@
 #        ./check.sh blob_gc     Model 37: safe GC of content-addressed upload blobs (lease gate vs sweep, grace period, no dangling reference) (#181)
 #        ./check.sh pinned_indexes Model 38: pinned-base SQLite HEAD index lifecycle & overlay reuse (atomic own-pin release, shared pin overlay, prune on unpin) (#284)
 #        ./check.sh bound_review_merge Model 39: protected-branch propose_merge/approve_merge & bound ReviewPacket (#25)
+#        ./check.sh test_cache  Model 40: content-addressed test result cache soundness & post-rebase gating
 #        ./check.sh traces     regenerate ITF fixtures and replay them in Rust
 #        ./check.sh itf        fresh unscripted Quint ITF commit traces (random seeds) replayed in Rust (ITF_SEEDS, ITF_STEPS)
 # Check kinds: holds (TLC [ok]), bug (planted [violation]), obs (reachability witness), sim (randomized [ok]).
@@ -1375,8 +1376,7 @@ check_git_export_safety() {
 }
 
 check_bound_review_merge() {
-  local f=bound_review_merge.qnt
-  local D="NoDirectWriteToProtected" S="NoStaleApprovalLands" A="AdminOnlyApproval"
+  local f=bound_review_merge.qnt; local D="NoDirectWriteToProtected" S="NoStaleApprovalLands" A="AdminOnlyApproval"
   echo "#### Model 39: protected-branch propose_merge / approve_merge & bound ReviewPacket (#25) ($f)"
   tlc "$f" "real: all 3 invariants (exhaustive)" bound_review_merge_real "invAll" ok
   tlc "$f" "bug: skip digest re-verify -> stale approval lands" bound_review_merge_bug "$S" violation
@@ -1389,10 +1389,8 @@ check_bound_review_merge() {
   tlc "$f" "reachable: head_moved rejected" bound_review_merge_real "not(obsRejectedHeadMoved)" violation
   tlc "$f" "reachable: stale_source rejected" bound_review_merge_real "not(obsRejectedStaleSource)" violation
   tlc "$f" "reachable: stale_policy rejected" bound_review_merge_real "not(obsRejectedStalePolicy)" violation
-  tlc "$f" "reachable: replay rejected" bound_review_merge_real "not(obsRejectedReplay)" violation
-  echo
-}
-
+  tlc "$f" "reachable: replay rejected" bound_review_merge_real "not(obsRejectedReplay)" violation; echo; }
+check_test_cache() { local f=test_cache.qnt; source ./check_test_cache.sh; }
 # Run each requested model through the dispatch table below (kept one `<model>) check_<fn> ;;`
 # per line: CI shards models by parsing those lines), then wait for the worker pool.
 run_models() {
@@ -1423,8 +1421,7 @@ case "$which" in
   dpool)     check_delta_and_readpool ;;
   twr)       check_text_warm_runner ;;
   onboard)   check_dynamic_repo_onboard ;;
-  dynamic_repo_onboard)
-    check_dynamic_repo_onboard ;;
+  dynamic_repo_onboard) check_dynamic_repo_onboard ;;
   merge_res) check_merge_resolutions ;;
   git_provenance) check_git_provenance ;;
   promote)   check_adapter_promotion ;;
@@ -1444,8 +1441,9 @@ case "$which" in
   pinned_indexes) check_pinned_indexes ;;
   git_export_safety) check_git_export_safety ;;
   bound_review_merge) check_bound_review_merge ;;
-  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_scratch_gc; check_blob_gc; check_pinned_indexes; check_test_gate; check_git_export_safety; check_bound_review_merge; check_merge; check_commit; check_warnings; check_itf ;;
-  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, scratch_gc, blob_gc, pinned_indexes, test_gate, git_export_safety, bound_review_merge, merge, commit, warnings, traces, itf or all)"; exit 2 ;;
+  test_cache) check_test_cache ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_scratch_gc; check_blob_gc; check_pinned_indexes; check_test_gate; check_git_export_safety; check_bound_review_merge; check_test_cache; check_merge; check_commit; check_warnings; check_itf ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, scratch_gc, blob_gc, pinned_indexes, test_gate, git_export_safety, bound_review_merge, test_cache, merge, commit, warnings, traces, itf or all)"; exit 2 ;;
 esac
     [ "$failed" -eq 0 ] || status=1
   done

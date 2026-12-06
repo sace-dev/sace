@@ -4,9 +4,12 @@
     reason = "unit tests assert expected split suggestions directly"
 )]
 
-use super::{SplitBoundarySymbol, suggest_split, to_snake_slug};
+use super::{
+    SplitBoundarySymbol, SplitOptions, suggest_split, suggest_split_with_options, to_snake_slug,
+};
 use sace_model::{Container, Contract, DependencyEdge, EdgeKind, Snapshot, SymbolVersion};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 fn make_container(id: &str, path: &str, imports: &[&str], members: &[&str]) -> Container {
     let mut c = Container::new(id, "generic", "module", path, false);
@@ -58,12 +61,28 @@ fn make_sym(
     sv
 }
 
+fn with_kind_ns(mut sv: SymbolVersion, kind: &str, namespace: &str) -> SymbolVersion {
+    sv.kind = kind.to_owned();
+    sv.namespace = namespace.to_owned();
+    sv.rehash();
+    sv
+}
+
 fn no_tests(_: &SymbolVersion, _: &str) -> bool {
     false
 }
 
 fn name_starts_with_test(sv: &SymbolVersion, _: &str) -> bool {
     sv.display_name.starts_with("test_") || sv.display_name == "tests"
+}
+
+fn pad_lines(header: &str, extra_lines: usize) -> String {
+    let mut out = String::from(header);
+    for idx in 0..extra_lines {
+        let _ = write!(out, "\n  const step_{idx} = {idx};");
+    }
+    out.push_str("\n}");
+    out
 }
 
 #[test]
@@ -87,6 +106,8 @@ fn empty_and_single_symbol_containers() {
     assert!(res.test_cluster.is_none());
     assert!(res.clusters.is_empty());
     assert!(res.cross_cluster_exports.is_empty());
+    assert!(res.shared_imports.is_empty());
+    assert_eq!(res.omitted_fragments, 0);
 
     let s1 = make_sym("s1", "ctr_one", "onlyFunc", None, 10, "line1\nline2", &[]);
     let c_one = make_container("ctr_one", "src/one.x", &[], &["s1"]);
@@ -103,6 +124,9 @@ fn empty_and_single_symbol_containers() {
     assert_eq!(res.clusters[0].symbols, vec!["onlyFunc"]);
     assert_eq!(res.clusters[0].internal_edges, 0);
     assert!(res.clusters[0].external_callers.is_empty());
+    assert!(res.clusters[0].associated_imports.is_empty());
+    assert!(res.shared_imports.is_empty());
+    assert_eq!(res.omitted_fragments, 0);
 }
 
 #[test]
@@ -358,4 +382,528 @@ fn parent_cycle_keeps_lexicographically_smaller_child_in_cycle_group() {
     assert_eq!(prod_only.clusters.len(), 1);
     assert_eq!(prod_only.clusters[0].symbol_ids, vec!["s_b", "s_c", "s_a"]);
     assert!(prod_only.cross_cluster_exports.is_empty());
+}
+
+#[test]
+fn suppresses_fragments_and_associates_imports_in_large_lifecycle_module() {
+    let cid = "ctr_orders";
+    let mut syms: BTreeMap<String, SymbolVersion> = BTreeMap::new();
+    let mut member_ids: Vec<String> = Vec::new();
+    let mut rank = 1u64;
+
+    let import_bodies = [
+        (
+            "imp_00",
+            "import { OpenOrderValidator } from \"./open-validator\";",
+        ),
+        (
+            "imp_01",
+            "import type { OpenOrderInput, OpenOrderResult } from \"./open-types\";",
+        ),
+        (
+            "imp_02",
+            "import { reserveInventory as holdStock } from \"../inventory\";",
+        ),
+        ("imp_03", "import OpenOrderAudit from \"./open-audit\";"),
+        (
+            "imp_04",
+            "import { RefundGateway } from \"../payments/refund\";",
+        ),
+        (
+            "imp_05",
+            "import type { CancelReasonCode } from \"./cancel-types\";",
+        ),
+        (
+            "imp_06",
+            "import * as CancelNotifier from \"./cancel-notifier\";",
+        ),
+        (
+            "imp_07",
+            "import { enforceCancelWindow } from \"./cancel-policy\";",
+        ),
+        (
+            "imp_08",
+            "import { DraftSnapshotStore } from \"./draft-store\";",
+        ),
+        (
+            "imp_09",
+            "import type { DraftTransitionGuard } from \"./draft-guard\";",
+        ),
+        (
+            "imp_10",
+            "import { emitDraftReopened } from \"./draft-events\";",
+        ),
+        (
+            "imp_11",
+            "import type { Order, OrderStatus } from \"./order-model\";",
+        ),
+        (
+            "imp_12",
+            "import { OrderRepository } from \"./order-repo\";",
+        ),
+        ("imp_13", "import { AuditLogger } from \"../logging\";"),
+        ("imp_14", "import \"./orders-telemetry\";"),
+    ];
+    for (idx, (id, body)) in import_bodies.iter().enumerate() {
+        let sv = with_kind_ns(
+            make_sym(id, cid, &format!("__import_{idx}"), None, rank, body, &[]),
+            "import",
+            "layout",
+        );
+        rank += 1;
+        member_ids.push((*id).to_owned());
+        syms.insert((*id).to_owned(), sv);
+    }
+
+    for idx in 0..20usize {
+        let id = format!("triv_{idx:02}");
+        let body = match idx % 4 {
+            0 => "\n\n",
+            1 => "   \n  ",
+            2 => "// --- lifecycle section divider ---\n",
+            _ => "/* layout trivia comment */\n",
+        };
+        let sv = with_kind_ns(
+            make_sym(&id, cid, &format!("__trivia_{idx}"), None, rank, body, &[]),
+            "trivia",
+            "layout",
+        );
+        rank += 1;
+        member_ids.push(id.clone());
+        syms.insert(id, sv);
+    }
+
+    // 3 cohesive domain clusters totaling 400+ lines.
+    let domain_specs = [
+        (
+            "s_open",
+            "OpenOrder",
+            pad_lines(
+                "export function OpenOrder(input: OpenOrderInput): OpenOrderResult {\n  const order: Order = OrderRepository.load(input.id);\n  AuditLogger.info(order.status as OrderStatus);\n  return OpenOrderAudit.record(validateOpenOrder(order), reserveOrderItems(order));",
+                60,
+            ),
+            vec![
+                ("s_open_val", EdgeKind::Calls),
+                ("s_open_res", EdgeKind::Calls),
+            ],
+        ),
+        (
+            "s_open_val",
+            "validateOpenOrder",
+            pad_lines(
+                "function validateOpenOrder(o: Order) {\n  return OpenOrderValidator.check(o);",
+                45,
+            ),
+            vec![],
+        ),
+        (
+            "s_open_res",
+            "reserveOrderItems",
+            pad_lines(
+                "function reserveOrderItems(o: Order) {\n  return holdStock(o.items);",
+                45,
+            ),
+            vec![],
+        ),
+        (
+            "s_cancel",
+            "CancelOrder",
+            pad_lines(
+                "export function CancelOrder(o: Order, reason: CancelReasonCode) {\n  enforceCancelWindow(o);\n  AuditLogger.warn(reason);\n  OrderRepository.save(o);\n  processOrderRefund(o);\n  notifyCancellation(o);",
+                60,
+            ),
+            vec![
+                ("s_cancel_ref", EdgeKind::Calls),
+                ("s_cancel_not", EdgeKind::Calls),
+            ],
+        ),
+        (
+            "s_cancel_ref",
+            "processOrderRefund",
+            pad_lines(
+                "function processOrderRefund(o: Order) {\n  return RefundGateway.refund(o.id);",
+                45,
+            ),
+            vec![],
+        ),
+        (
+            "s_cancel_not",
+            "notifyCancellation",
+            pad_lines(
+                "function notifyCancellation(o: Order) {\n  return CancelNotifier.send(o.id);",
+                45,
+            ),
+            vec![],
+        ),
+        (
+            "s_draft",
+            "ReturnOrderToDraft",
+            pad_lines(
+                "export function ReturnOrderToDraft(o: Order, guard: DraftTransitionGuard) {\n  guard.verify(o);\n  OrderRepository.save(o);\n  emitDraftReopened(buildDraftSnapshot(o));",
+                60,
+            ),
+            vec![("s_draft_snap", EdgeKind::Calls)],
+        ),
+        (
+            "s_draft_snap",
+            "buildDraftSnapshot",
+            pad_lines(
+                "function buildDraftSnapshot(o: Order) {\n  return DraftSnapshotStore.create(o);",
+                45,
+            ),
+            vec![],
+        ),
+    ];
+    for (id, name, body, refs) in domain_specs {
+        let sv = make_sym(id, cid, name, None, rank, &body, &refs);
+        rank += 1;
+        member_ids.push(id.to_owned());
+        syms.insert(id.to_owned(), sv);
+    }
+
+    let member_refs: Vec<&str> = member_ids.iter().map(String::as_str).collect();
+    let ctr = make_container(cid, "src/orders/lifecycle.ts", &[], &member_refs);
+    let snap = Snapshot::from_maps(syms, BTreeMap::from([(cid.into(), ctr)]));
+
+    let res = suggest_split(&snap, cid, no_tests).unwrap();
+    assert!(
+        res.total_lines >= 400,
+        "expected >= 400 lines, got {}",
+        res.total_lines
+    );
+    assert_eq!(res.omitted_fragments, 35);
+    assert_eq!(res.clusters.len(), 3);
+    let names: Vec<&str> = res
+        .clusters
+        .iter()
+        .map(|c| c.suggested_name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["open_order", "cancel_order", "return_order_to_draft"]
+    );
+    assert_eq!(
+        res.clusters[0].associated_imports,
+        vec!["imp_00", "imp_01", "imp_02", "imp_03"]
+    );
+    assert_eq!(
+        res.clusters[1].associated_imports,
+        vec!["imp_04", "imp_05", "imp_06", "imp_07"]
+    );
+    assert_eq!(
+        res.clusters[2].associated_imports,
+        vec!["imp_08", "imp_09", "imp_10"]
+    );
+    assert_eq!(
+        res.shared_imports,
+        vec!["imp_11", "imp_12", "imp_13", "imp_14"]
+    );
+
+    let raw = suggest_split_with_options(
+        &snap,
+        cid,
+        no_tests,
+        SplitOptions {
+            include_fragments: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(raw.clusters.len(), 38);
+    assert_eq!(raw.omitted_fragments, 0);
+    assert!(raw.shared_imports.is_empty());
+    assert!(raw.clusters.iter().all(|c| c.associated_imports.is_empty()));
+}
+
+#[test]
+fn import_association_handles_direct_edges_shared_targets_aliases_and_tests() {
+    let cid = "ctr_mix";
+    let imp_direct = with_kind_ns(
+        make_sym(
+            "imp_direct",
+            cid,
+            "__import_0",
+            None,
+            1,
+            "import \"./opaque\";",
+            &[],
+        ),
+        "import",
+        "layout",
+    );
+    let imp_ext = with_kind_ns(
+        make_sym(
+            "imp_ext",
+            cid,
+            "__import_1",
+            None,
+            2,
+            "import \"./external\";",
+            &[("ext_a", EdgeKind::References)],
+        ),
+        "import",
+        "layout",
+    );
+    let imp_py = with_kind_ns(
+        make_sym(
+            "imp_py",
+            cid,
+            "__import_2",
+            None,
+            3,
+            "from pkg.mod import RawName as AliasedName",
+            &[],
+        ),
+        "import",
+        "layout",
+    );
+    let imp_rs = with_kind_ns(
+        make_sym(
+            "imp_rs",
+            cid,
+            "__import_3",
+            None,
+            4,
+            "use crate::orders::OrderToken;",
+            &[],
+        ),
+        "import",
+        "layout",
+    );
+    let imp_test_only = with_kind_ns(
+        make_sym(
+            "imp_test_only",
+            cid,
+            "__import_4",
+            None,
+            5,
+            "import { expect } from \"vitest\";",
+            &[],
+        ),
+        "import",
+        "layout",
+    );
+    let imp_shared_test = with_kind_ns(
+        make_sym(
+            "imp_shared_test",
+            cid,
+            "__import_5",
+            None,
+            6,
+            "import { SharedFixture } from \"./fixture\";",
+            &[],
+        ),
+        "import",
+        "layout",
+    );
+
+    let ext_a = make_sym(
+        "ext_a",
+        "ctr_other",
+        "ExternalA",
+        None,
+        1,
+        "fn ExternalA() {}",
+        &[],
+    );
+    let fn_a = make_sym(
+        "s_a",
+        cid,
+        "alphaHandler",
+        None,
+        10,
+        "fn alphaHandler() { let from = 1; let RawName = 0; let orders = 2; return SharedFixture; }",
+        &[
+            ("imp_direct", EdgeKind::References),
+            ("ext_a", EdgeKind::Calls),
+        ],
+    );
+    let fn_b = make_sym(
+        "s_b",
+        cid,
+        "betaHandler",
+        None,
+        20,
+        "fn betaHandler() { return AliasedName(OrderToken); }",
+        &[],
+    );
+    let fn_test = make_sym(
+        "s_t",
+        cid,
+        "test_alpha",
+        None,
+        30,
+        "fn test_alpha() { expect(SharedFixture); }",
+        &[("s_a", EdgeKind::Calls)],
+    );
+
+    let ctr = make_container(
+        cid,
+        "src/mix.x",
+        &[],
+        &[
+            "imp_direct",
+            "imp_ext",
+            "imp_py",
+            "imp_rs",
+            "imp_test_only",
+            "imp_shared_test",
+            "s_a",
+            "s_b",
+            "s_t",
+        ],
+    );
+    let ctr_other = make_container("ctr_other", "src/other.x", &[], &["ext_a"]);
+    let snap = Snapshot::from_maps(
+        BTreeMap::from([
+            ("imp_direct".into(), imp_direct),
+            ("imp_ext".into(), imp_ext),
+            ("imp_py".into(), imp_py),
+            ("imp_rs".into(), imp_rs),
+            ("imp_test_only".into(), imp_test_only),
+            ("imp_shared_test".into(), imp_shared_test),
+            ("ext_a".into(), ext_a),
+            ("s_a".into(), fn_a),
+            ("s_b".into(), fn_b),
+            ("s_t".into(), fn_test),
+        ]),
+        BTreeMap::from([(cid.into(), ctr), ("ctr_other".into(), ctr_other)]),
+    );
+
+    let res = suggest_split(&snap, cid, name_starts_with_test).unwrap();
+    assert_eq!(res.omitted_fragments, 6);
+    assert_eq!(res.clusters.len(), 2);
+    assert_eq!(res.clusters[0].suggested_name, "alpha_handler");
+    assert_eq!(
+        res.clusters[0].associated_imports,
+        vec!["imp_direct", "imp_ext"]
+    );
+    assert_eq!(res.clusters[1].suggested_name, "beta_handler");
+    assert_eq!(res.clusters[1].associated_imports, vec!["imp_py", "imp_rs"]);
+    let tc = res.test_cluster.expect("test cluster must exist");
+    assert_eq!(tc.associated_imports, vec!["imp_test_only"]);
+    assert_eq!(res.shared_imports, vec!["imp_shared_test"]);
+}
+
+#[test]
+fn fragment_suppression_preserves_semantic_declarations_and_default_options() {
+    assert!(!SplitOptions::default().include_fragments);
+    let cid = "ctr_edge";
+    let blank = make_sym("f_blank", cid, "blankNode", None, 1, "   \n\t  ", &[]);
+    let comments = make_sym(
+        "f_comments",
+        cid,
+        "headerNote",
+        None,
+        2,
+        "// line\n/* block */\n# py note\n-- sql note\n",
+        &[],
+    );
+    let glue = with_kind_ns(
+        make_sym("f_glue", cid, "__glue_0", None, 3, ";", &[]),
+        "statement",
+        "value",
+    );
+    let bg_parent = with_kind_ns(
+        make_sym(
+            "s_bg",
+            cid,
+            "__bindings_0",
+            None,
+            4,
+            "const A = 1, B = 2;",
+            &[],
+        ),
+        "binding_group",
+        "layout",
+    );
+    let bg_child = with_kind_ns(
+        make_sym("s_bg_a", cid, "A", Some("s_bg"), 5, "A = 1", &[]),
+        "const",
+        "value",
+    );
+    let default_exp = with_kind_ns(
+        make_sym(
+            "s_def",
+            cid,
+            "__init_1",
+            None,
+            6,
+            "export default { ok: true };",
+            &[],
+        ),
+        "default_export",
+        "value",
+    );
+    let refd_anon = with_kind_ns(
+        make_sym("s_refd", cid, "__stmt_2", None, 7, "initRuntime();", &[]),
+        "statement",
+        "value",
+    );
+    let caller = make_sym(
+        "s_caller",
+        cid,
+        "bootApp",
+        None,
+        8,
+        "fn bootApp() {}",
+        &[("s_refd", EdgeKind::References)],
+    );
+
+    let ctr = make_container(
+        cid,
+        "src/edge.x",
+        &[],
+        &[
+            "f_blank",
+            "f_comments",
+            "f_glue",
+            "s_bg",
+            "s_bg_a",
+            "s_def",
+            "s_refd",
+            "s_caller",
+        ],
+    );
+    let snap = Snapshot::from_maps(
+        BTreeMap::from([
+            ("f_blank".into(), blank),
+            ("f_comments".into(), comments),
+            ("f_glue".into(), glue),
+            ("s_bg".into(), bg_parent),
+            ("s_bg_a".into(), bg_child),
+            ("s_def".into(), default_exp),
+            ("s_refd".into(), refd_anon),
+            ("s_caller".into(), caller),
+        ]),
+        BTreeMap::from([(cid.into(), ctr)]),
+    );
+
+    let res = suggest_split(&snap, cid, no_tests).unwrap();
+    assert_eq!(res.omitted_fragments, 3);
+    assert_eq!(res.clusters.len(), 3);
+    let all_ids: BTreeSet<&str> = res
+        .clusters
+        .iter()
+        .flat_map(|c| c.symbol_ids.iter().map(String::as_str))
+        .collect();
+    assert!(all_ids.contains("s_bg") && all_ids.contains("s_bg_a"));
+    assert!(all_ids.contains("s_def"));
+    assert!(all_ids.contains("s_refd") && all_ids.contains("s_caller"));
+    assert!(
+        !all_ids.contains("f_blank")
+            && !all_ids.contains("f_comments")
+            && !all_ids.contains("f_glue")
+    );
+
+    let raw = suggest_split_with_options(
+        &snap,
+        cid,
+        no_tests,
+        SplitOptions {
+            include_fragments: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(raw.omitted_fragments, 0);
+    assert_eq!(raw.clusters.len(), 6);
 }

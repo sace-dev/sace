@@ -166,6 +166,34 @@ mod trait_def;
 pub use delta::{
     SnapshotDelta, commit_snapshot_onto, commit_snapshot_onto_recording_git, snapshot_delta,
 };
+
+/// Maximum number of passing test results retained in the bounded LRU test cache
+/// (`models/test_cache.qnt`).
+pub const MAX_TEST_CACHE_ENTRIES: usize = 1_000;
+
+/// One cached passing test result keyed by its content-addressed execution key
+/// (`models/test_cache.qnt`, `proofs/SACE/TestCache.lean`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CachedTestResult {
+    pub exit_code: i32,
+    pub stdout_tail: String,
+    pub stderr_tail: String,
+    pub duration_ms: u64,
+    pub created_at: u64,
+    pub last_used_at: u64,
+}
+
+/// Reject any non-zero exit code before entering the test cache (`NoCachedFailure`).
+pub fn check_cacheable_test_result(entry: &CachedTestResult) -> Result<(), StoreError> {
+    if entry.exit_code != 0 {
+        return Err(StoreError::Backend(format!(
+            "test_result_cache refuses non-zero exit_code {}",
+            entry.exit_code
+        )));
+    }
+    Ok(())
+}
+
 pub use trait_def::{ObjectStore, delegate_prelude};
 
 /// Deterministic in-memory MVCC store for DST, property tests, and fast unit tests.
@@ -185,6 +213,8 @@ pub struct MemoryStore {
     git_checkout_provenance: BTreeMap<CommitId, (String, String)>,
     /// Export receipts keyed by `(symbol_id, version_hash)` (#56).
     export_receipts: BTreeMap<(SymbolId, VersionHash), ExportProvenance>,
+    /// Bounded LRU content-addressed test result cache (`models/test_cache.qnt`).
+    test_result_cache: BTreeMap<String, CachedTestResult>,
 }
 
 impl MemoryStore {
@@ -353,6 +383,52 @@ impl ObjectStore for MemoryStore {
             .export_receipts
             .get(&(symbol_id.to_string(), version_hash.to_string()))
             .cloned())
+    }
+
+    fn get_cached_test_result(
+        &self,
+        cache_key: &str,
+    ) -> Result<Option<CachedTestResult>, StoreError> {
+        Ok(self
+            .test_result_cache
+            .get(cache_key)
+            .filter(|entry| entry.exit_code == 0)
+            .cloned())
+    }
+
+    fn put_cached_test_result(
+        &mut self,
+        cache_key: &str,
+        entry: &CachedTestResult,
+    ) -> Result<(), StoreError> {
+        if entry.exit_code != 0 {
+            return Err(StoreError::Backend(format!(
+                "test_result_cache refuses non-zero exit_code {}",
+                entry.exit_code
+            )));
+        }
+        self.test_result_cache
+            .insert(cache_key.to_string(), entry.clone());
+        while self.test_result_cache.len() > MAX_TEST_CACHE_ENTRIES {
+            let oldest = self
+                .test_result_cache
+                .iter()
+                .min_by(|(k1, e1), (k2, e2)| {
+                    (e1.last_used_at, e1.created_at, k1.as_str()).cmp(&(
+                        e2.last_used_at,
+                        e2.created_at,
+                        k2.as_str(),
+                    ))
+                })
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(key) => {
+                    self.test_result_cache.remove(&key);
+                }
+                None => break,
+            }
+        }
+        Ok(())
     }
 
     fn get_snapshot(&self, id: &str) -> Result<Snapshot, StoreError> {

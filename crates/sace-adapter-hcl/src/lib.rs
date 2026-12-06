@@ -49,15 +49,20 @@ impl HclAdapter {
     /// Re-extract refs, contract and doc of every live HCL symbol in `containers` (all HCL
     /// containers when `None`) against `snapshot`. Recomputes `snapshot_id`.
     pub fn relink(snapshot: &mut Snapshot, containers: Option<&BTreeSet<ContainerId>>) {
-        let mut updates: Vec<(SymbolId, SymbolAnalysis)> = Vec::new();
-        for (cid, ctr) in &snapshot.containers {
-            if ctr.language != LANGUAGE || containers.is_some_and(|c| !c.contains(cid)) {
-                continue;
-            }
-            for sv in members(snapshot, cid) {
-                updates.push((sv.symbol_id.clone(), Self::analyze_import(snapshot, sv)));
-            }
-        }
+        let updates: Vec<(SymbolId, SymbolAnalysis)> = {
+            let targets: Vec<&SymbolVersion> = snapshot
+                .containers
+                .iter()
+                .filter(|(cid, ctr)| {
+                    ctr.language == LANGUAGE && containers.is_none_or(|c| c.contains(*cid))
+                })
+                .flat_map(|(cid, _)| members(snapshot, cid))
+                .collect();
+            let analyze =
+                |sv: &&SymbolVersion| (sv.symbol_id.clone(), Self::analyze_import(snapshot, sv));
+            sace_host::parallel_map(&targets, analyze)
+                .unwrap_or_else(|_| targets.iter().map(analyze).collect())
+        };
         for (sid, a) in updates {
             if let Some(sv) = snapshot.symbols.get_mut(&sid) {
                 let doc = a.doc.unwrap_or_default();

@@ -168,6 +168,10 @@ pub struct TestSuite {
     pub requires_local: Vec<String>,
     pub runner: Option<String>,
     pub narrow: Option<NarrowTemplate>,
+    /// Whether passing runs of this suite may be served from and stored in SACE's
+    /// content-addressed test cache (`models/test_cache.qnt`). Default: `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cacheable: Option<bool>,
 }
 
 /// `[sandbox]`.
@@ -279,6 +283,8 @@ pub struct LocalSuite {
     pub runner: Option<String>,
     pub narrow: Option<NarrowTemplate>,
     pub env: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cacheable: Option<bool>,
 }
 
 /// A suite resolved for one run: committed suite, local overrides and machine values.
@@ -291,6 +297,7 @@ pub struct ResolvedSuite {
     pub command: Vec<String>,
     pub cwd: Option<String>,
     pub env: Vec<(String, String)>,
+    pub cacheable: bool,
 }
 
 /// Local file name of `repo_id`'s `local.toml` inside the data dir.
@@ -499,6 +506,10 @@ impl RepoConfig {
             command,
             cwd,
             env: env.into_iter().collect(),
+            cacheable: overrides
+                .and_then(|s| s.cacheable)
+                .or(base.cacheable)
+                .unwrap_or(true),
         })
     }
 
@@ -602,8 +613,27 @@ impl LocalConfig {
                     .unwrap_or_default();
                 let runner = suite_runner(&mut f, &mut issues);
                 let narrow = narrow_template(&mut f, &mut issues);
+                let cacheable = match f.take("cacheable") {
+                    None => None,
+                    Some(Value::Bool(b)) => Some(b),
+                    Some(other) => {
+                        issues.push(ConfigIssue::new(
+                            format!("{key}.cacheable"),
+                            format!("must be a boolean, not {}", other.kind()),
+                        ));
+                        None
+                    }
+                };
                 f.finish(
-                    &["command", "cwd", "match", "env", "runner", "narrow"],
+                    &[
+                        "command",
+                        "cwd",
+                        "match",
+                        "env",
+                        "runner",
+                        "narrow",
+                        "cacheable",
+                    ],
                     &mut issues,
                 );
                 local.tests.insert(
@@ -615,6 +645,7 @@ impl LocalConfig {
                         runner,
                         narrow,
                         env,
+                        cacheable,
                     },
                 );
             }

@@ -76,7 +76,9 @@ struct PoolState {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct SessionKey {
     root: PathBuf,
+    project: Option<PathBuf>,
     executable: PathBuf,
+    baseline: Option<String>,
 }
 
 /// A bounded map of independently locked slots with least-recently-used eviction. The map
@@ -142,6 +144,10 @@ pub(crate) struct Request<'a> {
     pub(crate) executable: PathBuf,
     /// Canonical repository root the server is rooted at.
     pub(crate) root: PathBuf,
+    /// Configured repo-relative TypeScript project, if explicitly selected.
+    pub(crate) project: Option<PathBuf>,
+    /// Checkout baseline identifier (e.g. Git HEAD SHA) for checkout-keyed warm reuse.
+    pub(crate) baseline: Option<String>,
     /// Absolute paths overlaid with these exact bytes for this call only.
     pub(crate) open: Vec<(PathBuf, &'a str)>,
     /// Absolute paths whose diagnostics are collected (each is also in `open`).
@@ -181,9 +187,82 @@ impl LspPool {
         &self,
         request: &Request<'_>,
     ) -> Result<BTreeMap<PathBuf, Vec<LspDiagnostic>>, String> {
+        fn resolve_git_ref(git_dir: &Path, ref_name: &str) -> Option<String> {
+            let common = fs::read_to_string(git_dir.join("commondir")).ok().map(|t| {
+                let rel = Path::new(t.trim());
+                if rel.is_absolute() {
+                    rel.to_path_buf()
+                } else {
+                    git_dir.join(rel)
+                }
+            });
+            for base in [Some(git_dir), common.as_deref()].into_iter().flatten() {
+                if let Ok(text) = fs::read_to_string(base.join(ref_name)) {
+                    return Some(text.trim().to_owned());
+                }
+            }
+            let packed =
+                fs::read_to_string(common.as_deref().unwrap_or(git_dir).join("packed-refs"))
+                    .ok()?;
+            packed.lines().find_map(|line| {
+                let (sha, name) = line.trim().split_once(' ')?;
+                (!sha.starts_with(['#', '^']) && name.trim() == ref_name).then(|| sha.to_owned())
+            })
+        }
+        fn checkout_head_matches(root: &Path, expected: &str) -> bool {
+            let Some((repo_dir, dot_git)) = root.ancestors().find_map(|d| {
+                let c = d.join(".git");
+                c.exists().then_some((d, c))
+            }) else {
+                return true;
+            };
+            let git_dir = if dot_git.is_dir() {
+                dot_git
+            } else {
+                let Some(t) = fs::read_to_string(&dot_git).ok().and_then(|s| {
+                    s.trim()
+                        .strip_prefix("gitdir:")
+                        .map(str::trim)
+                        .map(PathBuf::from)
+                }) else {
+                    return true;
+                };
+                if t.is_absolute() { t } else { repo_dir.join(t) }
+            };
+            let Ok(head) = fs::read_to_string(git_dir.join("HEAD")) else {
+                return true;
+            };
+            let head = head.trim();
+            let Some(sha) = head.strip_prefix("ref:").map_or_else(
+                || Some(head.to_owned()),
+                |r| resolve_git_ref(&git_dir, r.trim()),
+            ) else {
+                return true;
+            };
+            sha.len() < 40
+                || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+                || (expected.len() >= 7
+                    && sha.len() >= expected.len()
+                    && sha[..expected.len()].eq_ignore_ascii_case(expected))
+        }
+        if let Some(expected) = request.baseline.as_deref()
+            && !checkout_head_matches(&request.root, expected)
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state
+                .sessions
+                .entries
+                .retain(|other, _| other.root != request.root);
+            return Err(format!(
+                "checkout HEAD at {} no longer matches baseline {expected}",
+                request.root.display()
+            ));
+        }
         let key = SessionKey {
             root: request.root.clone(),
+            project: request.project.clone(),
             executable: request.executable.clone(),
+            baseline: request.baseline.clone(),
         };
         let slot = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -193,12 +272,23 @@ impl LspPool {
                     request.executable.display()
                 ));
             }
+            if key.baseline.is_some() {
+                state.sessions.entries.retain(|other, _| {
+                    !(other.root == key.root
+                        && other.project == key.project
+                        && other.executable == key.executable
+                        && other.baseline.is_some()
+                        && other.baseline != key.baseline)
+                });
+            }
             state.sessions.checkout(&key)
         };
         let mut session = slot.lock().unwrap_or_else(PoisonError::into_inner);
         let modules = fingerprint_modules(&request.modules);
         let reusable = session.as_mut().is_some_and(|session| {
-            session.modules == modules && matches!(session.child.try_wait(), Ok(None))
+            session.dirty_uris.is_empty()
+                && session.modules == modules
+                && matches!(session.child.try_wait(), Ok(None))
         });
         if !reusable {
             *session = None;
@@ -217,7 +307,7 @@ impl LspPool {
             return Err("tsgo --lsp session is unavailable".into());
         };
         let result = running.diagnose(request);
-        if result.is_err() {
+        if result.is_err() || !running.dirty_uris.is_empty() {
             *session = None;
         }
         result
@@ -248,6 +338,8 @@ struct Session {
     modules: BTreeMap<PathBuf, Option<SystemTime>>,
     /// Whether the server has already read the checkout (its disk cache may be stale).
     used: bool,
+    /// URIs opened via `didOpen` and not yet confirmed closed via `didClose`.
+    dirty_uris: BTreeSet<String>,
 }
 
 impl Session {
@@ -322,6 +414,7 @@ impl Session {
             files: BTreeMap::new(),
             modules,
             used: false,
+            dirty_uris: BTreeSet::new(),
         };
         let uri = file_uri(root);
         let params = json!({
@@ -361,10 +454,14 @@ impl Session {
         &mut self,
         request: &Request<'_>,
     ) -> Result<BTreeMap<PathBuf, Vec<LspDiagnostic>>, String> {
+        if !self.dirty_uris.is_empty() {
+            return Err("tsgo --lsp session has unclosed overlay documents".into());
+        }
         self.refresh(&request.watched)?;
         self.used = true;
         let mut documents = OpenDocuments {
             session: self,
+            opened: Vec::new(),
             uris: BTreeSet::new(),
         };
         for (path, text) in &request.open {
@@ -379,6 +476,25 @@ impl Session {
                 timeout,
             )?;
             diagnostics.insert(target.clone(), parse_report(&report)?);
+        }
+        let mut virtual_deleted = Vec::new();
+        for (path, uri) in std::mem::take(&mut documents.opened) {
+            documents.uris.remove(&uri);
+            documents.session.notify(
+                "textDocument/didClose",
+                &json!({"textDocument": {"uri": uri}}),
+            )?;
+            documents.session.dirty_uris.remove(&uri);
+            if fs::symlink_metadata(&path).is_err() {
+                documents.session.files.insert(path, None);
+                virtual_deleted.push(json!({"uri": uri, "type": 3}));
+            }
+        }
+        if !virtual_deleted.is_empty() {
+            documents.session.notify(
+                "workspace/didChangeWatchedFiles",
+                &json!({"changes": virtual_deleted}),
+            )?;
         }
         Ok(diagnostics)
     }
@@ -491,6 +607,7 @@ impl Drop for Session {
 /// so no staged buffer outlives its validation.
 struct OpenDocuments<'a> {
     session: &'a mut Session,
+    opened: Vec<(PathBuf, String)>,
     uris: BTreeSet<String>,
 }
 
@@ -502,6 +619,7 @@ impl OpenDocuments<'_> {
         }
         let version = self.session.next_version;
         self.session.next_version += 1;
+        self.session.dirty_uris.insert(uri.clone());
         self.session.notify(
             "textDocument/didOpen",
             &json!({"textDocument": {
@@ -511,18 +629,26 @@ impl OpenDocuments<'_> {
                 "text": text,
             }}),
         )?;
-        self.uris.insert(uri);
+        self.uris.insert(uri.clone());
+        self.opened.push((path.to_path_buf(), uri));
         Ok(())
     }
 }
 
 impl Drop for OpenDocuments<'_> {
     fn drop(&mut self) {
-        for uri in std::mem::take(&mut self.uris) {
-            let _ = self.session.notify(
-                "textDocument/didClose",
-                &json!({"textDocument": {"uri": uri}}),
-            );
+        for (_, uri) in std::mem::take(&mut self.opened) {
+            self.uris.remove(&uri);
+            if self
+                .session
+                .notify(
+                    "textDocument/didClose",
+                    &json!({"textDocument": {"uri": uri}}),
+                )
+                .is_ok()
+            {
+                self.session.dirty_uris.remove(&uri);
+            }
         }
     }
 }
@@ -739,6 +865,8 @@ mod tests {
         Request {
             executable,
             root,
+            project: None,
+            baseline: None,
             open: Vec::new(),
             targets: Vec::new(),
             watched: Vec::new(),

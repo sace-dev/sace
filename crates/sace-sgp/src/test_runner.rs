@@ -64,9 +64,7 @@ pub use crate::runner_port::{
 };
 pub(crate) use exec::committed_reference_paths;
 use sace_engine::{LanguageAdapter, ObjectStore};
-use sace_model::Commit;
-#[cfg(test)]
-use sace_model::Snapshot;
+use sace_model::{Commit, Snapshot};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fs;
@@ -74,6 +72,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+pub mod cache;
 mod config;
 mod delta;
 mod exec;
@@ -87,6 +86,7 @@ mod tests;
 
 mod warm_slot;
 
+pub use cache::{ClosureDigest, ExecContext, TestCacheCodec, ToolchainVersionCache};
 pub(crate) use config::is_owned_slot_target_dir;
 pub use config::{
     BUILD_OUTPUT_DIRS, DEFAULT_MAX_SCAFFOLD_BYTES, DEFAULT_MAX_SCAFFOLD_FILES,
@@ -276,6 +276,10 @@ pub enum RunTarget {
 
 /// `run_tests` result (serialized verbatim as the tool result).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "JSON wire schema exposes passed, timed_out, truncated, and cached as independent booleans"
+)]
 pub struct TestRunReport {
     /// Ordered results for the commands that ran in a compound request.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -331,6 +335,11 @@ pub struct TestRunReport {
     /// Selection outcome when impact filtering was requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub impact_selection: Option<&'static str>,
+    /// `true` when served from SACE's content-addressed test result cache without running.
+    pub cached: bool,
+    /// Original execution duration in milliseconds when `cached == true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_duration_ms: Option<u64>,
 }
 
 /// Result of a single command in a compound test run.
@@ -652,6 +661,10 @@ pub struct PreparedTestRun {
     workspace_slot: Option<PathBuf>,
     /// `workspace_slot`'s warm state ([`PreparedTestRun::with_warm_workspace_slot`]).
     warm_slot: Option<WarmSlot>,
+    /// Content-addressed test cache key when this run is eligible to store on pass.
+    cache_key: Option<String>,
+    /// Pre-resolved passing report when Phase A hit `test_result_cache`.
+    cached_hit: Option<TestRunReport>,
 }
 
 #[derive(Debug, Clone)]
@@ -687,9 +700,54 @@ impl PreparedTestRun {
         self
     }
 
+    /// Build a Phase A cache hit carrying the resolved command metadata without planning an overlay.
+    fn cached_hit(
+        spec: TestRunSpec,
+        batch: Option<CommandBatch>,
+        tx_id: Option<u64>,
+        repo_root: Option<&Path>,
+        impact: ImpactRun,
+        report: TestRunReport,
+    ) -> Self {
+        Self {
+            plan: Materialization::full(Snapshot::default(), &BTreeSet::new()),
+            spec,
+            batch,
+            tx_id,
+            repo_root: repo_root.map(Path::to_path_buf),
+            impact,
+            workspace_slot: None,
+            warm_slot: None,
+            cache_key: None,
+            cached_hit: Some(report),
+        }
+    }
+
+    /// `true` when Phase A resolved a passing entry from `test_result_cache`.
+    #[must_use]
+    pub fn is_cache_hit(&self) -> bool {
+        self.cached_hit.is_some()
+    }
+
+    /// Content-addressed cache key eligible to store on pass (`None` when uncacheable or already hit).
+    #[must_use]
+    pub fn cache_key(&self) -> Option<&str> {
+        self.cache_key.as_deref()
+    }
+
+    /// Attach the cache key computed in Phase A for post-run persistence on pass.
+    #[must_use]
+    pub fn with_cache_key(mut self, cache_key: Option<String>) -> Self {
+        self.cache_key = cache_key;
+        self
+    }
+
     /// Phase B: project the plan through `adapter`, materialize the workspace, run the command
     /// (hard timeout, process-group kill) and remove an ephemeral workspace on every exit path.
     pub fn run(self, adapter: &dyn LanguageAdapter) -> Result<TestRunReport, String> {
+        if let Some(hit) = self.cached_hit {
+            return Ok(self.impact.finish(hit));
+        }
         let report = execute(
             adapter,
             self.repo_root.as_deref(),
@@ -760,6 +818,8 @@ pub fn prepare_tests(
         impact: ImpactRun::default(),
         workspace_slot: None,
         warm_slot: None,
+        cache_key: None,
+        cached_hit: None,
     })
 }
 

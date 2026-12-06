@@ -789,3 +789,207 @@ fn merge_lines_keeps_human_order_and_refuses_ambiguity() {
         None
     );
 }
+
+#[test]
+fn fast_slice_planning_matches_oracle_across_renames_deletions_and_callers() {
+    use super::{plan_single_pr_with_hints, plan_slices_with_hints, text_changed_containers};
+    use crate::adapter::ValidationHints;
+    use crate::adapter::test_support::{VocabAdapter, symbol};
+    use sace_model::{DepOrderEntry, DependencyEdge, EdgeKind};
+
+    let sym = |id: &str, ctr: &str, name: &str, body: &str, refs: &[&str]| {
+        let mut sv = symbol("visible", id);
+        (sv.symbol_id, sv.container_id, sv.display_name, sv.body) =
+            (id.into(), ctr.into(), name.into(), body.into());
+        sv.refs = refs
+            .iter()
+            .map(|to| DependencyEdge {
+                to: (*to).into(),
+                kind: EdgeKind::Calls,
+            })
+            .collect();
+        sv.rehash();
+        sv
+    };
+    let ctr = |id: &str, path: &str, members: &[&str], deps: &[&str]| {
+        let mut c = Container::new(id, "toy", "file", path, false);
+        c.members = members.iter().map(|s| (*s).into()).collect();
+        c.dep_order = deps
+            .iter()
+            .map(|d| DepOrderEntry {
+                container_id: (*d).into(),
+                side_effect_only: false,
+            })
+            .collect();
+        c.rehash();
+        c
+    };
+
+    let base = Snapshot::from_maps(
+        BTreeMap::from([
+            ("u1".into(), sym("u1", "c_u", "u1", "fn u1() { 1 }", &[])),
+            ("u2".into(), sym("u2", "c_u", "u2", "fn u2() { 2 }", &[])),
+            (
+                "m1".into(),
+                sym("m1", "c_m", "m1", "fn m1() { u1() }", &["u1"]),
+            ),
+            (
+                "old".into(),
+                sym("old", "c_m", "old", "fn old() { 0 }", &[]),
+            ),
+            (
+                "a1".into(),
+                sym("a1", "c_a", "a1", "fn a1() { m1(); old() }", &["m1", "old"]),
+            ),
+            ("z1".into(), sym("z1", "c_z", "z1", "fn z1() { 9 }", &[])),
+        ]),
+        BTreeMap::from([
+            ("c_u".into(), ctr("c_u", "src/u.toy", &["u1", "u2"], &[])),
+            (
+                "c_m".into(),
+                ctr("c_m", "src/m.toy", &["m1", "old"], &["c_u"]),
+            ),
+            ("c_a".into(), ctr("c_a", "src/a.toy", &["a1"], &["c_m"])),
+            ("c_z".into(), ctr("c_z", "src/z.toy", &["z1"], &[])),
+        ]),
+    );
+
+    let mut target = base.clone();
+    target
+        .symbols
+        .insert("u1".into(), sym("u1", "c_u", "u1", "fn u1() { 10 }", &[]));
+    target.symbols.insert(
+        "m1".into(),
+        sym("m1", "c_m", "m1_v2", "fn m1() { u1() }", &["u1"]),
+    );
+    let mut tomb = sym("old", "c_m", "old", "fn old() { 0 }", &[]);
+    tomb.alive = false;
+    tomb.rehash();
+    target.symbols.insert("old".into(), tomb);
+    target.symbols.insert(
+        "a1".into(),
+        sym("a1", "c_a", "a1", "fn a1() { m1_v2() }", &["m1"]),
+    );
+    target.symbols.insert(
+        "n1".into(),
+        sym("n1", "c_new", "n1", "fn n1() { u1() }", &["u1"]),
+    );
+    target.containers.insert(
+        "c_new".into(),
+        ctr("c_new", "src/new.toy", &["n1"], &["c_u"]),
+    );
+    target
+        .containers
+        .insert("c_m".into(), ctr("c_m", "src/m.toy", &["m1"], &["c_u"]));
+    target
+        .containers
+        .insert("c_z".into(), ctr("c_z", "src/z_renamed.toy", &["z1"], &[]));
+    target.compute_id();
+
+    let adapter = VocabAdapter::default();
+    let graph = edit_graph(&base, &target);
+    let plan = plan_slices(&adapter, &base, &target, None).unwrap();
+    assert!(plan.slices.len() >= 3);
+    let (mut applied, mut prev) = (BTreeSet::new(), base.clone());
+    for slice in &plan.slices {
+        applied.extend(slice.symbols.iter().cloned());
+        let expected = build_mixed_snapshot(&base, &target, &graph, &applied);
+        assert_eq!(slice.snapshot, expected);
+        assert_eq!(slice.containers, text_changed_containers(&prev, &expected));
+        prev = expected;
+    }
+
+    let hints = ValidationHints {
+        base_matches_checkout: true,
+        ..ValidationHints::default()
+    };
+    let hinted = plan_slices_with_hints(&adapter, &base, &target, None, &hints).unwrap();
+    assert_eq!(hinted.slices.len(), plan.slices.len());
+    for (a, b) in plan.slices.iter().zip(hinted.slices.iter()) {
+        assert_eq!(
+            (&a.symbols, &a.containers, &a.paths, &a.checked, a.valid),
+            (&b.symbols, &b.containers, &b.paths, &b.checked, b.valid)
+        );
+    }
+    let single = plan_single_pr_with_hints(&adapter, &base, &target, &hints);
+    assert_eq!(single.slices.len(), 1);
+    assert_eq!(
+        single.slices[0].containers,
+        text_changed_containers(&base, &target)
+    );
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "scale regression wall-clock timing benchmark"
+)]
+fn slice_planning_scales_o_edits_on_10k_symbols_in_under_200ms() {
+    use super::plan_slices_with_hints;
+    use crate::adapter::ValidationHints;
+    use crate::adapter::test_support::{VocabAdapter, symbol};
+    use std::time::Instant;
+
+    let (mut symbols, mut containers) = (BTreeMap::new(), BTreeMap::new());
+    for c in 0..1_000usize {
+        let cid = format!("c_{c:04}");
+        let mut members = Vec::with_capacity(10);
+        for m in 0..10usize {
+            let sid = format!("s_{c:04}_{m:02}");
+            let mut sv = symbol("visible", &sid);
+            (
+                sv.symbol_id,
+                sv.container_id,
+                sv.display_name,
+                sv.body,
+                sv.order_rank,
+            ) = (
+                sid.clone(),
+                cid.clone(),
+                format!("fn_{c}_{m}"),
+                format!("fn fn_{c}_{m}() {{ {m} }}"),
+                m as u64,
+            );
+            sv.rehash();
+            symbols.insert(sid.clone(), sv);
+            members.push(sid);
+        }
+        let mut ctr = Container::new(&cid, "toy", "file", format!("src/mod_{c:04}.toy"), false);
+        ctr.members = members;
+        ctr.rehash();
+        containers.insert(cid, ctr);
+    }
+    let base = Snapshot {
+        snapshot_id: "base_10k".into(),
+        symbols,
+        containers,
+    };
+    let mut target = base.clone();
+    target.snapshot_id = "target_10k".into();
+    for idx in 0..4usize {
+        if let Some(sv) = target.symbols.get_mut(&format!("s_{idx:04}_00")) {
+            sv.body = format!("fn fn_{idx}_0() {{ {} }}", 100 + idx);
+            sv.rehash();
+        }
+    }
+
+    let hints = ValidationHints {
+        base_matches_checkout: true,
+        ..ValidationHints::default()
+    };
+    let start = Instant::now();
+    let plan =
+        plan_slices_with_hints(&VocabAdapter::default(), &base, &target, None, &hints).unwrap();
+    let elapsed_ms = start.elapsed().as_millis();
+    eprintln!("[slice_plan 10k bench] 10k-symbol 4-slice plan = {elapsed_ms} ms");
+    assert_eq!(plan.slices.len(), 4);
+    for (i, slice) in plan.slices.iter().enumerate() {
+        assert_eq!(slice.symbols, BTreeSet::from([format!("s_{i:04}_00")]));
+        assert_eq!(slice.containers, BTreeSet::from([format!("c_{i:04}")]));
+        assert!(slice.valid);
+    }
+    assert!(
+        elapsed_ms < 200,
+        "10k-symbol 4-slice plan took {elapsed_ms}ms (budget: < 200ms)"
+    );
+}

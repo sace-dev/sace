@@ -116,27 +116,29 @@ pub(super) fn validate_inner(
         match project_with(snap, &c.container_id, syms) {
             Ok(mut p) => {
                 p.path = compiler_path(&p.path);
-                let digest = sha256_bytes(p.text.as_bytes());
-                let verdict = match state.parse_memo.get(p.path.as_str()) {
-                    Some((cached, v)) if *cached == digest => v.clone(),
-                    _ => {
-                        let v = syn::parse_file(&p.text)
-                            .err()
-                            .map(|e| (line_u32(e.span().start().line), e.to_string()));
-                        state.parse_memo.insert(p.path.clone(), (digest, v.clone()));
-                        v
+                if checked_ctrs.contains(c.container_id.as_str())
+                    || baseline.is_some_and(|b| b.paths.contains(&p.path))
+                {
+                    let digest = sha256_bytes(p.text.as_bytes());
+                    let verdict = match state.parse_memo.get(p.path.as_str()) {
+                        Some((cached, v)) if *cached == digest => v.clone(),
+                        _ => {
+                            let v = syn::parse_file(&p.text)
+                                .err()
+                                .map(|e| (line_u32(e.span().start().line), e.to_string()));
+                            state.parse_memo.insert(p.path.clone(), (digest, v.clone()));
+                            v
+                        }
+                    };
+                    if let Some((err_line, e)) = verdict {
+                        let (sid, line) = locate(&p, &c.container_id, err_line);
+                        out.push(diag(
+                            &sid,
+                            line,
+                            format!("syntax error in projected {}: {e}", p.path),
+                            None,
+                        ));
                     }
-                };
-                let report_parse = checked_ctrs.contains(c.container_id.as_str())
-                    || baseline.is_some_and(|b| b.paths.contains(&p.path));
-                if report_parse && let Some((err_line, e)) = verdict {
-                    let (sid, line) = locate(&p, &c.container_id, err_line);
-                    out.push(diag(
-                        &sid,
-                        line,
-                        format!("syntax error in projected {}: {e}", p.path),
-                        None,
-                    ));
                 }
                 ctr_of_path.insert(p.path.clone(), c.container_id.clone());
                 projections.insert(p.path.clone(), p);
@@ -201,11 +203,10 @@ pub(super) fn validate_inner(
         )];
     };
     let override_all = all_targets_override();
-    let test_only = test_only_containers(snap);
-    for c in rust_containers(snap) {
-        let path = compiler_path(&c.path_meta);
-        if state.ctr_paths.peek(&c.container_id) != Some(&path) {
-            state.ctr_paths.insert(c.container_id.clone(), path);
+    let mut test_only: Option<BTreeSet<String>> = None;
+    for (path, cid) in &ctr_of_path {
+        if state.ctr_paths.peek(cid) != Some(path) {
+            state.ctr_paths.insert(cid.clone(), path.clone());
         }
     }
     let deleted: BTreeSet<String> = to_check
@@ -234,6 +235,7 @@ pub(super) fn validate_inner(
     } else {
         find_manifest_dir(&root)
     };
+    let empty_test_only = BTreeSet::new();
     let mut groups: BTreeMap<PathBuf, (bool, BTreeSet<String>)> = baseline
         .filter(|b| !b.paths.is_empty())
         .map(|b| {
@@ -244,7 +246,11 @@ pub(super) fn validate_inner(
                 b,
                 &projections,
                 &ctr_of_path,
-                &test_only,
+                if override_all.is_some() {
+                    &empty_test_only
+                } else {
+                    test_only.get_or_insert_with(|| test_only_containers(snap))
+                },
             )
         })
         .unwrap_or_default();
@@ -307,9 +313,12 @@ pub(super) fn validate_inner(
                 )];
             }
         };
-        let tests = mentions_test_cfg(&sv.body)
-            || in_aux_target(&file)
-            || test_only.contains(&sv.container_id);
+        let tests = override_all.is_none()
+            && (mentions_test_cfg(&sv.body)
+                || in_aux_target(&file)
+                || test_only
+                    .get_or_insert_with(|| test_only_containers(snap))
+                    .contains(&sv.container_id));
         let group = groups.entry(manifest).or_default();
         group.0 |= tests;
         group.1.insert(path_meta);

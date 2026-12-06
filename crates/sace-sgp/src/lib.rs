@@ -106,6 +106,8 @@ pub struct SgpServer {
     response_budget: Option<token_budget::TokenBudget>,
     /// Bounded immutable merge proposals indexed by `proposal_id` (#25).
     proposals: review_merge::ProposalStore,
+    /// Instance-scoped toolchain version probe cache for `run_tests` (`models/test_cache.qnt`).
+    toolchain_versions: test_runner::ToolchainVersionCache,
 }
 
 /// One export receipt (#56): `(symbol_id, version_hash, provenance)`.
@@ -191,6 +193,7 @@ impl SgpServer {
             standalone_sgp: false,
             local_config_path: None,
             proposals: review_merge::ProposalStore::default(),
+            toolchain_versions: test_runner::ToolchainVersionCache::new(),
         }
     }
 

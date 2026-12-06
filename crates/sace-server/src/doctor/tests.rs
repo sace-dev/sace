@@ -269,6 +269,7 @@ fn test_suites_check_lists_suites_and_warns_on_missing_runners_or_none() {
         command: command.iter().map(|word| (*word).to_owned()).collect(),
         cwd: None,
         env: Vec::new(),
+        cacheable: true,
     };
     let none = evaluate_test_suites(&[], false);
     assert_eq!(none.status, CheckStatus::Warn);

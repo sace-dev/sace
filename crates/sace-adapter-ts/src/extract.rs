@@ -14,6 +14,8 @@ use sace_host::MemberLayout;
 pub(crate) struct ExtractedFile {
     pub(crate) declarations: Vec<DeclarationSpan>,
     pub(crate) error: Option<SyntaxError>,
+    pub(crate) fatal_error: bool,
+    pub(crate) has_statements: bool,
 }
 
 #[derive(Debug)]
@@ -31,6 +33,8 @@ pub(crate) struct DeclarationSpan {
     /// children may sit and which of its members stay in its own body (see
     /// [`sace_host::cut_children`]).
     pub(crate) layout: Option<MemberLayout>,
+    /// Named and default specifiers of an `import` declaration: `(source, names, is_type)`.
+    pub(crate) import_uses: Vec<ImportSpecifierUse>,
     overload_pending: bool,
 }
 
@@ -47,6 +51,7 @@ impl DeclarationSpan {
             start: 0,
             children: Vec::new(),
             layout: None,
+            import_uses: Vec::new(),
             overload_pending: false,
         }
     }
@@ -210,9 +215,33 @@ impl Source<'_> {
         }
         let declaration = if exported {
             DeclarationSpan::new("reexport", "value", unnamed()).with_surface(self.face_text(span))
-        } else if matches!(statement, Statement::ImportDeclaration(_)) {
-            DeclarationSpan::new("import", "layout", format!("__import_{rank}"))
-                .with_surface(self.face_text(span))
+        } else if let Statement::ImportDeclaration(import) = statement {
+            let mut decl = DeclarationSpan::new("import", "layout", format!("__import_{rank}"))
+                .with_surface(self.face_text(span));
+            if let Some(specifiers) = &import.specifiers {
+                let specifier_source = import.source.value.to_string();
+                let decl_is_type = import.import_kind.is_type();
+                for specifier in specifiers {
+                    let (names, is_type) = match specifier {
+                        oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(spec) => (
+                            vec![spec.imported.name().to_string()],
+                            decl_is_type || spec.import_kind.is_type(),
+                        ),
+                        oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => {
+                            (vec!["default".to_owned()], decl_is_type)
+                        }
+                        oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => {
+                            continue;
+                        }
+                    };
+                    decl.import_uses.push(ImportSpecifierUse {
+                        specifier: specifier_source.clone(),
+                        names,
+                        is_type,
+                    });
+                }
+            }
+            decl
         } else if self.javascript
             && let Statement::ExpressionStatement(statement) = statement
             && let Expression::AssignmentExpression(assignment) = &statement.expression
@@ -611,6 +640,8 @@ pub(crate) fn inspect(text: &str, source_type: SourceType, check_semantics: bool
         return ExtractedFile {
             declarations: Vec::new(),
             error: parser_error,
+            fatal_error: true,
+            has_statements: false,
         };
     }
 
@@ -633,6 +664,7 @@ pub(crate) fn inspect(text: &str, source_type: SourceType, check_semantics: bool
         parser_error
     };
 
+    let has_statements = !parsed.program.body.is_empty();
     let source = Source {
         text,
         comments: &parsed.program.comments,
@@ -657,6 +689,8 @@ pub(crate) fn inspect(text: &str, source_type: SourceType, check_semantics: bool
     ExtractedFile {
         declarations,
         error,
+        fatal_error: false,
+        has_statements,
     }
 }
 
@@ -721,6 +755,28 @@ pub(crate) fn line_at(text: &str, offset: usize) -> u32 {
         return 1;
     };
     let mut line = 1u32;
+    if prefix.is_ascii() {
+        let bytes = prefix.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\n' => {
+                    line = line.saturating_add(1);
+                    i += 1;
+                }
+                b'\r' => {
+                    line = line.saturating_add(1);
+                    i += if bytes.get(i + 1) == Some(&b'\n') {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                _ => i += 1,
+            }
+        }
+        return line;
+    }
     let mut chars = prefix.chars().peekable();
     while let Some(ch) = chars.next() {
         if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
@@ -805,4 +861,11 @@ pub(crate) fn module_requests(body: &str) -> Vec<String> {
         }
     }
     requests.into_iter().collect()
+}
+
+#[derive(Debug)]
+pub(crate) struct ImportSpecifierUse {
+    pub(crate) specifier: String,
+    pub(crate) names: Vec<String>,
+    pub(crate) is_type: bool,
 }

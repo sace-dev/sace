@@ -48,6 +48,7 @@ mod sfc_adapter_e2e;
 mod storage_and_tsgo_bench;
 mod swarm_e2e;
 mod swift_adapter_e2e;
+mod test_cache_dst;
 mod test_gate_dst;
 mod text_containers_e2e;
 mod ts_adapter_e2e;
@@ -108,4 +109,5 @@ pub(crate) fn bench_timer() -> std::time::Instant {
 
 mod divergent_disk_validation_e2e;
 mod git_export_safety_dst;
+mod pr_stack_fast_path_e2e;
 mod rebase_tx_rank_shift_dst;

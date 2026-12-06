@@ -23,7 +23,7 @@ use crate::{
     GitBridgeError, GitRefName, GitRemote, checkout_matches_commit, ensure_plan_valid, git_ok,
 };
 use publish::{BridgeRunner, ForgeRoute, PrText, publish_prs, route_entry, same_repository};
-use sace_engine::slice::{PrSelection, plan_single_pr_with_hints, select_pr_snapshot};
+use sace_engine::slice::{PrSelection, SlicePlan, plan_single_pr_with_hints, select_pr_snapshot};
 use sace_engine::{LanguageAdapter, ObjectStore, ValidationHints};
 use sace_model::{Snapshot, SymbolId};
 use serde::{Deserialize, Serialize};
@@ -327,51 +327,15 @@ pub fn export_pr_with_host<T>(
     // Give Git a real cwd for its registration-relative diff. No files are checked out.
     fs::create_dir_all(&work_root)?;
     phase("git_prepare", start);
+    // @sace-calls load_and_plan_pr
     let (base_commit_id, base, target, plan) = host.with_store(|store| {
-        let start = phase_start();
-        let (base_commit_id, exact_git_base) = refresh_pr_base(
+        load_and_plan_pr(
             store,
             adapter,
-            (&work_root, &index, &subdir),
-            &base_git_sha,
-            git_target,
-        )?;
-        let base = store.get_snapshot(&store.get_commit(&base_commit_id)?.snapshot_id)?;
-        let target = pr_target(store, adapter, &base_commit_id, &target_commit_id, &base)?;
-        let target = match selection {
-            Some(selection) => select_pr_snapshot(
-                store,
-                &base_commit_id,
-                &target_commit_id,
-                &base,
-                &target,
-                selection,
-            )?,
-            None => target,
-        };
-        phase("load", start);
-        let start = phase_start();
-        let hints = ValidationHints {
-            base_matches_checkout: exact_git_base
-                && checkout_matches_commit(repo, store, &base_commit_id, Some(&base_git_sha)),
-            ..ValidationHints::default()
-        };
-        let plan = if request.stack {
-            stack_plan(
-                store,
-                adapter,
-                (&base_commit_id, &target_commit_id),
-                &base,
-                &target,
-                request.groups.as_deref(),
-                &hints,
-            )?
-        } else {
-            plan_single_pr_with_hints(adapter, &base, &target, &hints)
-        };
-        ensure_plan_valid(&plan)?;
-        phase("plan", start);
-        Ok::<_, GitBridgeError>((base_commit_id, base, target, plan))
+            (repo, &work_root, &index, &subdir),
+            (&base_git_sha, &target_commit_id),
+            (request, git_target, selection),
+        )
     })?;
     let title = request.title.as_deref().unwrap_or(target_ref);
     let marker = format!("SACE-Export: {owner} {target_ref} {prefix}");
@@ -385,17 +349,15 @@ pub fn export_pr_with_host<T>(
         (request.stack, &git_target.branch),
     )?;
     phase("git", start);
-    let (metadata, body_section) = host.with_store(|store| {
-        prepare_metadata(
-            store,
-            PrExportRange {
-                base_commit: &base_commit_id,
-                head_commit: &target_commit_id,
-                base: &base,
-                head: &target,
-            },
-        )
-    })?;
+    let start = phase_start();
+    let range = PrExportRange {
+        base_commit: &base_commit_id,
+        head_commit: &target_commit_id,
+        base: &base,
+        head: &target,
+    };
+    let (metadata, body_section) = host.with_store(|store| prepare_metadata(store, range))?;
+    phase("metadata", start);
     let mut receipts_recorded = 0;
     let mut pushed = false;
     if !request.dry_run && !slices.is_empty() {
@@ -488,4 +450,94 @@ pub fn export_pr_with_host<T>(
         },
         metadata,
     ))
+}
+
+fn load_and_plan_pr(
+    store: &mut dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    (repo, work_root, index, subdir): (&Path, &Path, &SliceIndex, &str),
+    (base_git_sha, target_commit_id): (&str, &str),
+    (request, git_target, selection): (&ExportPrRequest, &GitTarget, Option<PrSelection<'_>>),
+) -> Result<(String, Snapshot, Snapshot, SlicePlan), GitBridgeError> {
+    let start = phase_start();
+    let (base_commit_id, exact_git_base) = refresh_pr_base(
+        store,
+        adapter,
+        (work_root, index, subdir),
+        base_git_sha,
+        git_target,
+    )?;
+    let base_matches_checkout =
+        exact_git_base && checkout_matches_commit(repo, store, &base_commit_id, Some(base_git_sha));
+    let base_snap_id = store.get_commit(&base_commit_id)?.snapshot_id;
+    let scoped = if selection.is_none()
+        && base_matches_checkout
+        && store.ancestors(target_commit_id)?.contains(&base_commit_id)
+    {
+        let target_snap_id = store.get_commit(target_commit_id)?.snapshot_id;
+        store.load_diff_snapshots(&base_snap_id, &target_snap_id)?
+    } else {
+        None
+    };
+    let (mut base, mut target, used_scoped) = if let Some((scoped_base, scoped_target)) = scoped {
+        (scoped_base, scoped_target, true)
+    } else {
+        let base = store.get_snapshot(&base_snap_id)?;
+        let target = pr_target(store, adapter, &base_commit_id, target_commit_id, &base)?;
+        let target = match selection {
+            Some(selection) => select_pr_snapshot(
+                store,
+                &base_commit_id,
+                target_commit_id,
+                &base,
+                &target,
+                selection,
+            )?,
+            None => target,
+        };
+        (base, target, false)
+    };
+    phase("load", start);
+    let start = phase_start();
+    let hints = ValidationHints {
+        base_matches_checkout,
+        base_git_sha: base_matches_checkout.then(|| base_git_sha.to_owned()),
+        ..ValidationHints::default()
+    };
+    let plan_for = |base: &Snapshot, target: &Snapshot| -> Result<SlicePlan, GitBridgeError> {
+        if request.stack {
+            stack_plan(
+                store,
+                adapter,
+                (&base_commit_id, target_commit_id),
+                base,
+                target,
+                request.groups.as_deref(),
+                &hints,
+            )
+        } else {
+            Ok(plan_single_pr_with_hints(adapter, base, target, &hints))
+        }
+    };
+    let mut plan = plan_for(&base, &target)?;
+    // A scoped snapshot omits unchanged non-caller containers and stubs forward-ref targets.
+    // If validation fails on the scoped view (e.g. an adapter that fell back from checkout
+    // delta validation to a scratch tree), re-validate against the full snapshots so a stub
+    // never triggers a spurious failure and real errors report authoritative diagnostics.
+    if used_scoped && !plan.all_valid() {
+        let full_base = store.get_snapshot(&base_snap_id)?;
+        let full_target = pr_target(
+            store,
+            adapter,
+            &base_commit_id,
+            target_commit_id,
+            &full_base,
+        )?;
+        plan = plan_for(&full_base, &full_target)?;
+        base = full_base;
+        target = full_target;
+    }
+    ensure_plan_valid(&plan)?;
+    phase("plan", start);
+    Ok((base_commit_id, base, target, plan))
 }

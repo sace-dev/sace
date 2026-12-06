@@ -30,6 +30,8 @@ serde.workspace = true
 serde_json.workspace = true
 toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 
+[dev-dependencies]
+sace-adapter-ts.workspace = true
 
 [lints]
 workspace = true

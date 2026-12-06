@@ -296,20 +296,29 @@ pub fn checkout_matches_commit(
     let Some(prefix) = git_show_prefix(dir) else {
         return false;
     };
-    let Ok(dirty) = git(dir, &["status", "--porcelain", "--untracked-files=normal"]) else {
-        return false;
-    };
-    if !dirty.trim().is_empty() {
-        return false;
-    }
     let want_sha = sha.to_ascii_lowercase();
-    store
+    let provenance_matches = store
         .git_checkout_provenance(commit_id)
         .ok()
         .flatten()
         .is_some_and(|(recorded_sha, recorded_prefix)| {
             recorded_sha == want_sha && recorded_prefix == prefix
-        })
+        });
+    if !provenance_matches {
+        return false;
+    }
+    let Ok(dirty) = git(
+        dir,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--no-renames",
+        ],
+    ) else {
+        return false;
+    };
+    dirty.trim().is_empty()
 }
 
 /// Files visible to a Git worktree import, relative to its registered root.

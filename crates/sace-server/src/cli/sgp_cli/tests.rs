@@ -962,3 +962,53 @@ async fn heartbeats_emit_for_slow_calls_and_stay_silent_for_fast_calls() {
 }
 
 mod graph_commands;
+
+#[test]
+fn sgp_test_no_cache_flag_and_cached_output_rendering() -> super::super::Result<()> {
+    let parsed = parse(&[
+        "test".into(),
+        "--no-cache".into(),
+        "--".into(),
+        "cargo".into(),
+        "test".into(),
+        "-p".into(),
+        "sace-model".into(),
+    ])?;
+    assert!(parsed.flag("no-cache"));
+    let planned = plan(&parsed, false, &|_, _, _| Err("unexpected input".into()))?;
+    assert_eq!(
+        planned,
+        Plan::Steps(vec![json!({
+            "op": "test",
+            "command": ["cargo", "test", "-p", "sace-model"],
+            "no_cache": true,
+        })])
+    );
+
+    let cached_reply = json!({
+        "ok": true,
+        "result": {
+            "steps": [{
+                "op": "test",
+                "result": {
+                    "passed": true,
+                    "cached": true,
+                    "original_duration_ms": 420,
+                    "duration_ms": 0,
+                    "stdout": "ok\n",
+                    "stderr": ""
+                }
+            }]
+        }
+    });
+    let rendered = render("test", &cached_reply, true, false);
+    assert!(rendered.ok);
+    assert!(
+        rendered
+            .stdout
+            .contains("test passed [cached, original 420ms]"),
+        "expected cached banner, got: {}",
+        rendered.stdout
+    );
+    Ok(())
+}
