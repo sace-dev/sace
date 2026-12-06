@@ -671,6 +671,7 @@ pub struct PreparedTestRun {
 struct CommandBatch {
     commands: Vec<(String, Vec<String>)>,
     fail_fast: bool,
+    pub cacheable: bool,
 }
 
 impl PreparedTestRun {

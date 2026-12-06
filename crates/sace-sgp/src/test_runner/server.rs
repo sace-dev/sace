@@ -4,7 +4,7 @@
 use super::cache::{ClosureDigest, ExecContext, TestCacheCodec};
 use super::{
     CommandBatch, FULL_PROJECTION_MAX_CONTAINERS, PreparedTestRun, ProjectionMode, RunTarget,
-    TestRunSpec, WarmSlot, prepare_tests, use_delta, wall_clock_now,
+    TestRunSpec, WarmSlot, prepare_tests, wall_clock_now,
 };
 use crate::runner_port::full_run;
 use crate::{SgpServer, ToolResponse, str_param, string_list, to_json};
@@ -75,7 +75,7 @@ fn default_test_run(
                 .into(),
         ),
         [one] => Ok((Some(one.clone()), None)),
-        many if many.len() > 16 || many.iter().any(|s| s.cwd.is_some() || !s.env.is_empty()) => {
+        many if 16 < many.len() || many.iter().any(|s| s.cwd.is_some() || !s.env.is_empty()) => {
             Err(format!(
                 "`run_tests`: {} test suites ({}) cannot run as one batch; pass `suite`",
                 many.len(),
@@ -93,6 +93,7 @@ fn default_test_run(
                     })
                     .collect(),
                 fail_fast: true,
+                cacheable: many.iter().all(|s| s.cacheable),
             }),
         )),
     }
@@ -148,6 +149,7 @@ fn parse_command_batch(params: &Value) -> Result<Option<CommandBatch>, String> {
     Ok(Some(CommandBatch {
         commands,
         fail_fast,
+        cacheable: true,
     }))
 }
 
@@ -264,7 +266,6 @@ impl SgpServer {
             params,
             tx_id,
             ref_name,
-            mode,
             suite.as_ref(),
             &spec,
             batch.as_ref(),
@@ -300,8 +301,8 @@ impl SgpServer {
 
     /// Check `test_result_cache` before workspace materialization (`models/test_cache.qnt`).
     /// Returns `Ok(Ok(report))` on cache hit, `Ok(Err(Some(key)))` on cacheable miss, or
-    /// `Ok(Err(None))` when uncacheable (`no_cache`, uncacheable suite, dirty checkout, or
-    /// unknown toolchain).
+    /// `Ok(Err(None))` when uncacheable (`no_cache`, uncacheable suite/batch, dirty/non-Git
+    /// checkout, or unknown toolchain).
     #[expect(
         clippy::too_many_arguments,
         reason = "internal Phase A cache lookup helper"
@@ -312,7 +313,6 @@ impl SgpServer {
         params: &Value,
         tx_id: Option<u64>,
         ref_name: &str,
-        mode: ProjectionMode,
         suite: Option<&crate::repo_config::ResolvedSuite>,
         spec: &TestRunSpec,
         batch: Option<&CommandBatch>,
@@ -326,14 +326,16 @@ impl SgpServer {
             .unwrap_or(false);
         if no_cache
             || !suite.is_none_or(|s| s.cacheable)
+            || !batch.is_none_or(|b| b.cacheable)
             || crate::runtime_trace::wants_runtime_edges(params)
         {
             return Ok(Err(None));
         }
-        let Some(toolchain_digest) = self
-            .toolchain_versions
-            .probe_for_spec(spec, batch.map(|b| b.commands.as_slice()))
-        else {
+        let Some(toolchain_digest) = self.toolchain_versions.probe_for_spec(
+            spec,
+            batch.map(|b| b.commands.as_slice()),
+            self.repo_root(),
+        ) else {
             return Ok(Err(None));
         };
         let started = wall_clock_now();
@@ -346,10 +348,9 @@ impl SgpServer {
                 .clone(),
             None => Self::resolve_commit(store, ref_name)?.snapshot_id,
         };
-        let is_delta = use_delta(store, &base_snap_id, mode, self.repo_root().is_some())?;
-        if !ExecContext::is_checkout_clean(self.repo_root(), is_delta) {
+        let Some(checkout_head) = ExecContext::verified_checkout_head(self.repo_root()) else {
             return Ok(Err(None));
-        }
+        };
         let count = store
             .container_count_in_snapshot(&base_snap_id)
             .map_err(|e| e.to_string())?;
@@ -363,11 +364,12 @@ impl SgpServer {
                     .get_snapshot(&base_snap_id)
                     .map_err(|e| e.to_string())?,
             };
-            let has_runtime_edges = store.runtime_edge_count().unwrap_or(0) > 0;
-            let closure = ClosureDigest::compute(
+            let has_runtime_edges = store.runtime_edge_count().unwrap_or(0) != 0;
+            let closure = ClosureDigest::compute_with_head(
                 &snapshot,
                 has_runtime_edges,
                 self.repo_root(),
+                checkout_head.as_deref(),
                 spec,
                 batch.is_some(),
             );
@@ -383,7 +385,11 @@ impl SgpServer {
                 }
                 None => base_snap_id,
             };
-            let closure = ClosureDigest::full_snapshot(eff_id.clone(), self.repo_root());
+            let closure = ClosureDigest::full_snapshot_with_head(
+                eff_id.clone(),
+                self.repo_root(),
+                checkout_head.as_deref(),
+            );
             (eff_id, closure)
         };
         let suite_name = suite.map(|s| s.name.clone());

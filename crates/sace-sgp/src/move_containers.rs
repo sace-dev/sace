@@ -139,6 +139,7 @@ impl SgpServer {
                 ));
             }
         }
+        validate_plan_prefix_collisions(&paths, &plan)?;
         if dry_run {
             return Ok(json!({ "dry_run": true, "staged": false, "plan": plan }));
         }
@@ -450,6 +451,43 @@ impl SgpServer {
         }
         Ok(out)
     }
+}
+
+/// Reject any move plan that creates a file-vs-directory prefix collision across the full
+/// polyglot snapshot (e.g. moving `src/a.ts` -> `docs/guide.md/a.ts` when `docs/guide.md` exists,
+/// or moving a file onto an existing directory prefix).
+fn validate_plan_prefix_collisions(
+    existing_paths: &BTreeSet<&str>,
+    plan: &MovePlan,
+) -> Result<(), String> {
+    let moving: BTreeSet<&str> = plan
+        .container_renames
+        .iter()
+        .map(|r| r.from_path.as_str())
+        .collect();
+    let dests: BTreeSet<&str> = plan
+        .container_renames
+        .iter()
+        .map(|r| r.to_path.as_str())
+        .collect();
+    let mut final_paths: BTreeSet<&str> = existing_paths
+        .iter()
+        .copied()
+        .filter(|path| !moving.contains(*path))
+        .collect();
+    final_paths.extend(dests.iter().copied());
+    for &path in &final_paths {
+        let mut cursor = path;
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            if final_paths.contains(parent) && (dests.contains(path) || dests.contains(parent)) {
+                return Err(format!(
+                    "move_containers: path `{path}` collides with container `{parent}`"
+                ));
+            }
+            cursor = parent;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 //! forward migrations, schema invariant verification, and legacy fixture upgrades (#108).
 
 use rusqlite::{Connection, OpenFlags, params};
-use sace_engine::{ExportProvenance, ObjectStore, StoreError};
+use sace_engine::{CachedTestResult, ExportProvenance, ObjectStore, StoreError};
 use sace_model::{Commit, Container, Contract, Snapshot, SymbolVersion};
 use sace_store_sqlite::{
     CURRENT_SCHEMA_VERSION, MIGRATIONS, SCHEMA_VERSION, SqliteStore, validate_migrations_table,
@@ -584,6 +584,102 @@ fn concurrent_openers_on_legacy_v0_db_upgrade_safely() -> TestResult {
     assert_eq!(
         read_pragma_i64(tmp.path(), "user_version")?,
         i64::from(CURRENT_SCHEMA_VERSION)
+    );
+    Ok(())
+}
+
+#[test]
+fn pre_cache_v2_db_atomically_creates_test_result_cache_preserving_data() -> TestResult {
+    let tmp = TempDb::new("pre_cache_v2");
+    let sym_a = make_symbol("sym_alpha", "alpha", "pub fn alpha() -> u32 { 7 }", 1);
+    let base_snap = make_snapshot(vec![sym_a]);
+    let root_commit = Commit::new(
+        vec![],
+        base_snap.snapshot_id.clone(),
+        "pre-cache-v2",
+        1,
+        BTreeSet::new(),
+    );
+
+    {
+        let mut store = SqliteStore::open(tmp.path(), 8)?;
+        store.put_snapshot(base_snap.clone())?;
+        let cid = store.put_commit(root_commit.clone())?;
+        store.cas_ref("main", None, cid)?;
+        store.set_scoped_tx_test_gate(9, &base_snap.snapshot_id, Some("src/lib.rs"))?;
+    }
+    {
+        let conn = Connection::open(tmp.path())?;
+        conn.execute_batch(
+            "DROP INDEX idx_test_result_cache_lru;
+             DROP TABLE test_result_cache;",
+        )?;
+        let has_table: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'test_result_cache')",
+            [],
+            |row| row.get(0),
+        )?;
+        let has_index: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'idx_test_result_cache_lru')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(!has_table && !has_index);
+    }
+    assert_eq!(read_pragma_i64(tmp.path(), "user_version")?, 2);
+
+    let mut store = SqliteStore::open(tmp.path(), 8)?;
+    assert_eq!(store.schema_version()?, CURRENT_SCHEMA_VERSION);
+    store.verify_schema_invariants()?;
+
+    let (got_commit, got_snap) = store.head_snapshot("main")?;
+    assert_eq!(got_commit.commit_id, root_commit.commit_id);
+    assert_eq!(got_snap.snapshot_id, base_snap.snapshot_id);
+    assert_eq!(
+        got_snap
+            .symbols
+            .get("sym_alpha")
+            .ok_or("missing sym_alpha after pre-cache v2 upgrade")?
+            .body,
+        "pub fn alpha() -> u32 { 7 }"
+    );
+    assert_eq!(
+        store.get_scoped_tx_test_gate(9)?,
+        Some((base_snap.snapshot_id, Some("src/lib.rs".to_string())))
+    );
+
+    let entry = CachedTestResult {
+        exit_code: 0,
+        stdout_tail: "ok".into(),
+        stderr_tail: String::new(),
+        duration_ms: 12,
+        created_at: 100,
+        last_used_at: 100,
+    };
+    store.put_cached_test_result("k_pre_cache_v2", &entry)?;
+    assert_eq!(
+        store
+            .get_cached_test_result("k_pre_cache_v2")?
+            .map(|e| e.stdout_tail),
+        Some("ok".to_string())
+    );
+    drop(store);
+
+    let conn = Connection::open_with_flags(tmp.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'test_result_cache')",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_index: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'idx_test_result_cache_lru')",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(has_table, "test_result_cache table must exist after open");
+    assert!(
+        has_index,
+        "idx_test_result_cache_lru index must exist after open"
     );
     Ok(())
 }

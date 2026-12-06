@@ -1,17 +1,5 @@
-//! Deterministic Simulation Tests for SACE's formally proven content-addressed test result cache
+//! Deterministic Simulation Tests for SACE's content-addressed test result cache
 //! (`models/test_cache.qnt`, `proofs/SACE/TestCache.lean`).
-//!
-//! Exercises all 6 proven soundness properties end-to-end against real `SqliteStore` + `SgpServer`:
-//! 1. Identical rerun hits cache (`cached: true`, runner invocation count == 1).
-//! 2. Disjoint rebase onto a concurrent commit touching an unrelated crate hits cache soundly
-//!    (`cached: true`, `commit` passes `test_gate`).
-//! 3. Mutation inside the tested crate OR its transitive workspace dependency OR a global root
-//!    (`Cargo.lock` / `sace.toml`) strictly misses cache and re-executes.
-//! 4. Unresolved dependency (`EdgeKind::Unresolved`) in closure falls back fail-closed to full
-//!    snapshot (any unrelated edit misses).
-//! 5. Argv / env / toolchain change strictly misses cache.
-//! 6. Failed or timed-out run never enters cache, and `no_cache: true` / `cacheable: false`
-//!    always bypasses lookup and store.
 
 use sace_adapter_config::ConfigAdapter;
 use sace_adapter_py::PyAdapter;
@@ -19,6 +7,7 @@ use sace_adapter_rs::RustAdapter;
 use sace_adapter_text::TextAdapter;
 use sace_engine::{LanguageAdapter, ObjectStore, RouterAdapter};
 use sace_model::{Commit, Container, Contract, DependencyEdge, EdgeKind, Snapshot, SymbolVersion};
+use sace_sgp::test_runner::{ClosureDigest, ExecContext, TestRunSpec};
 use sace_sgp::{SgpServer, ToolRequest};
 use sace_sim::SplitMix64;
 use sace_store_sqlite::{SqliteStore, TestGateCheck};
@@ -51,6 +40,72 @@ impl Drop for TempArea {
     }
 }
 
+struct DstEnv {
+    server: SgpServer,
+    store: SqliteStore,
+    adapter: RouterAdapter,
+}
+
+impl DstEnv {
+    fn from_dir(db_path: &Path, repo_root: &Path) -> Self {
+        let adapter = make_router();
+        let snap = adapter.import_repo(repo_root.to_str().unwrap()).unwrap();
+        let mut store = SqliteStore::open(db_path, 8).unwrap();
+        let snap_id = store.put_snapshot(snap).unwrap();
+        let cid = store
+            .put_commit(Commit::new(vec![], snap_id, "init", 1, BTreeSet::new()))
+            .unwrap();
+        store.cas_ref("main", None, cid).unwrap();
+        let server = SgpServer::new(4, 32).with_repo_root(repo_root);
+        Self {
+            server,
+            store,
+            adapter,
+        }
+    }
+
+    fn call(&mut self, tool: &str, params: Value) -> Value {
+        let resp = self.server.handle(
+            &mut self.store,
+            &self.adapter,
+            &ToolRequest {
+                session_id: "dst".into(),
+                tool: tool.to_string(),
+                params,
+            },
+        );
+        assert!(resp.ok, "{tool} failed: {}", resp.result);
+        resp.result
+    }
+
+    fn run_tests(&mut self, params: Value) -> Value {
+        self.call("run_tests", params)
+    }
+
+    fn run_cmd(&mut self, cmd: &str, args: &[&str]) -> Value {
+        self.run_tests(json!({"command": cmd, "args": args}))
+    }
+
+    fn assert_cmd(&mut self, cmd: &str, args: &[&str], cached: bool) {
+        let r = self.run_cmd(cmd, args);
+        assert_eq!(r["cached"], cached, "cmd={cmd} args={args:?}");
+    }
+
+    fn begin_tx(&mut self, agent_id: &str) -> u64 {
+        self.call("begin_tx", json!({"agent_id": agent_id, "ref": "main"}))["tx_id"]
+            .as_u64()
+            .unwrap()
+    }
+
+    fn write_sym(&mut self, tx_id: u64, path: &str, name: &str, body: &str) {
+        let sym = find_symbol_in_path(&self.store, path, name);
+        self.call(
+            "write_symbol",
+            json!({"tx_id": tx_id, "symbol_id": sym, "body": body}),
+        );
+    }
+}
+
 fn write_tree(root: &Path, files: &[(&str, &str)]) {
     for (rel, body) in files {
         let dest = root.join(rel);
@@ -59,6 +114,35 @@ fn write_tree(root: &Path, files: &[(&str, &str)]) {
         }
         fs::write(dest, body).unwrap();
     }
+}
+
+fn git_commit_all(dir: &Path, init: bool, msg: &str) {
+    let run = |args: &[&str]| {
+        let out = sace_host::command("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    if init {
+        run(&["init"]);
+    }
+    run(&["add", "-A"]);
+    run(&[
+        "-c",
+        "user.name=sace",
+        "-c",
+        "user.email=sace@example.com",
+        "commit",
+        "-m",
+        msg,
+    ]);
 }
 
 fn count_lines(path: &Path) -> usize {
@@ -72,40 +156,6 @@ fn make_router() -> RouterAdapter {
         .with("config", Box::new(ConfigAdapter::new()));
     router.register_fallback("text", Box::new(TextAdapter::with_patterns(["*"]).unwrap()));
     router
-}
-
-fn call_tool(
-    server: &mut SgpServer,
-    store: &mut SqliteStore,
-    adapter: &dyn LanguageAdapter,
-    tool: &str,
-    params: Value,
-) -> Value {
-    let resp = server.handle(
-        store,
-        adapter,
-        &ToolRequest {
-            session_id: "dst".into(),
-            tool: tool.to_string(),
-            params,
-        },
-    );
-    assert!(resp.ok, "{tool} failed: {}", resp.result);
-    resp.result
-}
-
-fn init_sqlite_from_dir(
-    db_path: &Path,
-    repo_root: &Path,
-    adapter: &dyn LanguageAdapter,
-) -> SqliteStore {
-    let snap = adapter.import_repo(repo_root.to_str().unwrap()).unwrap();
-    let mut store = SqliteStore::open(db_path, 8).unwrap();
-    let snap_id = store.put_snapshot(snap).unwrap();
-    let root = Commit::new(vec![], snap_id, "init", 1, BTreeSet::new());
-    let cid = store.put_commit(root).unwrap();
-    store.cas_ref("main", None, cid).unwrap();
-    store
 }
 
 fn find_symbol_in_path(store: &SqliteStore, path: &str, name: &str) -> String {
@@ -130,22 +180,10 @@ fn build_cargo_workspace_fixture(root: &Path, counter_file: &Path) {
     let counter_lit = counter_file.to_string_lossy().replace('\\', "\\\\");
     let crate_a_lib = format!(
         "pub fn val_a() -> i32 {{ crate_b::val_b() + 1 }}\n\
-         \n\
-         #[cfg(test)]\n\
-         mod tests {{\n\
-             use super::val_a;\n\
-             use std::io::Write;\n\
-             #[test]\n\
-             fn checks_val_a() {{\n\
-                 let mut f = std::fs::OpenOptions::new()\n\
-                     .create(true)\n\
-                     .append(true)\n\
-                     .open(\"{counter_lit}\")\n\
-                     .unwrap();\n\
-                 writeln!(f, \"run\").unwrap();\n\
-                 assert!(val_a() >= 3);\n\
-             }}\n\
-         }}\n"
+         #[cfg(test)]\nmod tests {{\nuse super::val_a;\nuse std::io::Write;\n\
+         #[test]\nfn checks_val_a() {{\n\
+         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(\"{counter_lit}\").unwrap();\n\
+         writeln!(f, \"run\").unwrap();\nassert!(val_a() >= 3);\n}}\n}}\n"
     );
     write_tree(
         root,
@@ -161,12 +199,12 @@ fn build_cargo_workspace_fixture(root: &Path, counter_file: &Path) {
             ),
             (
                 "crates/crate_a/Cargo.toml",
-                "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncrate_b = { path = \"../crate_b\" }\n",
+                "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncrate_b = { path = \"../crate_b\" }\n",
             ),
             ("crates/crate_a/src/lib.rs", &crate_a_lib),
             (
                 "crates/crate_b/Cargo.toml",
-                "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncrate_c = { path = \"../crate_c\" }\n",
+                "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncrate_c = { path = \"../crate_c\" }\n",
             ),
             (
                 "crates/crate_b/src/lib.rs",
@@ -187,6 +225,7 @@ fn build_cargo_workspace_fixture(root: &Path, counter_file: &Path) {
             ),
         ],
     );
+    git_commit_all(root, true, "init");
 }
 
 #[test]
@@ -194,129 +233,77 @@ fn cargo_cache_hit_and_disjoint_rebase_with_test_gate() {
     let area = TempArea::new("cargo_rebase");
     let repo_dir = area.path().join("repo");
     let counter = area.path().join("invocations.log");
-    let db_path = area.path().join("sace.db");
     build_cargo_workspace_fixture(&repo_dir, &counter);
+    let mut env = DstEnv::from_dir(&area.path().join("sace.db"), &repo_dir);
 
-    let adapter = make_router();
-    let mut store = init_sqlite_from_dir(&db_path, &repo_dir, &adapter);
-    let mut server = SgpServer::new(4, 32).with_repo_root(&repo_dir);
-
-    // Property 1: Identical rerun hits cache (cached: true, runner invocation count == 1).
-    let run_args = json!({"command": "cargo", "args": ["test", "-p", "crate_a"]});
-    let r1 = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        run_args.clone(),
+    let r1 = env.run_cmd("cargo", &["test", "-p", "crate_a"]);
+    assert_eq!(
+        (
+            r1["passed"].as_bool(),
+            r1["cached"].as_bool(),
+            count_lines(&counter)
+        ),
+        (Some(true), Some(false), 1)
     );
-    assert_eq!(r1["passed"], true);
-    assert_eq!(r1["cached"], false);
-    assert_eq!(count_lines(&counter), 1);
-
-    let r2 = call_tool(&mut server, &mut store, &adapter, "run_tests", run_args);
-    assert_eq!(r2["passed"], true);
-    assert_eq!(r2["cached"], true);
+    let r2 = env.run_cmd("cargo", &["test", "-p", "crate_a"]);
+    assert_eq!(
+        (
+            r2["passed"].as_bool(),
+            r2["cached"].as_bool(),
+            count_lines(&counter)
+        ),
+        (Some(true), Some(true), 1)
+    );
     assert!(r2["original_duration_ms"].as_u64().is_some());
-    assert_eq!(count_lines(&counter), 1, "cache hit must not spawn cargo");
 
-    // Property 2: Disjoint rebase onto a concurrent commit touching unrelated `crate_d` hits
-    // cache soundly and satisfies `test_gate` for commit.
-    let tx_a = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "begin_tx",
-        json!({"agent_id": "agent-a", "ref": "main"}),
-    )["tx_id"]
-        .as_u64()
-        .unwrap();
-    let sym_a = find_symbol_in_path(&store, "crates/crate_a/src/lib.rs", "val_a");
-    call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "write_symbol",
-        json!({
-            "tx_id": tx_a,
-            "symbol_id": sym_a,
-            "body": "pub fn val_a() -> i32 { crate_b::val_b() + 2 }",
-        }),
+    let tx_a = env.begin_tx("agent-a");
+    env.write_sym(
+        tx_a,
+        "crates/crate_a/src/lib.rs",
+        "val_a",
+        "pub fn val_a() -> i32 { crate_b::val_b() + 2 }",
     );
-    let r_tx1 = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"tx_id": tx_a, "command": "cargo", "args": ["test", "-p", "crate_a"]}),
+    let r_tx1 = env
+        .run_tests(json!({"tx_id": tx_a, "command": "cargo", "args": ["test", "-p", "crate_a"]}));
+    assert_eq!(
+        (&r_tx1["cached"], count_lines(&counter)),
+        (&json!(false), 2)
     );
-    assert_eq!(r_tx1["cached"], false);
-    assert_eq!(count_lines(&counter), 2);
-    let old_base_snap = store.head_snapshot("main").unwrap().1.snapshot_id;
-    store.set_tx_test_gate(tx_a, &old_base_snap).unwrap();
+    let old_base_snap = env.store.head_snapshot("main").unwrap().1.snapshot_id;
+    env.store.set_tx_test_gate(tx_a, &old_base_snap).unwrap();
 
-    // Concurrent commit modifies unrelated `crate_d`.
-    let tx_d = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "begin_tx",
-        json!({"agent_id": "agent-d", "ref": "main"}),
-    )["tx_id"]
-        .as_u64()
-        .unwrap();
-    let sym_d = find_symbol_in_path(&store, "crates/crate_d/src/lib.rs", "val_d");
-    call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "write_symbol",
-        json!({"tx_id": tx_d, "symbol_id": sym_d, "body": "pub fn val_d() -> i32 { 999 }"}),
+    let tx_d = env.begin_tx("agent-d");
+    env.write_sym(
+        tx_d,
+        "crates/crate_d/src/lib.rs",
+        "val_d",
+        "pub fn val_d() -> i32 { 999 }",
     );
-    call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "commit",
-        json!({"tx_id": tx_d, "message": "edit unrelated crate_d"}),
-    );
+    env.call("commit", json!({"tx_id": tx_d, "message": "edit crate_d"}));
 
-    // Rebase `tx_a`, rerun tests -> cache HIT, gate updated, commit succeeds.
-    call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "rebase_tx",
-        json!({"tx_id": tx_a}),
-    );
-    let new_base_snap = store.head_snapshot("main").unwrap().1.snapshot_id;
+    env.call("rebase_tx", json!({"tx_id": tx_a}));
+    let new_base_snap = env.store.head_snapshot("main").unwrap().1.snapshot_id;
     assert_ne!(old_base_snap, new_base_snap);
     assert!(matches!(
-        store.check_tx_test_gate(tx_a, &new_base_snap).unwrap(),
+        env.store.check_tx_test_gate(tx_a, &new_base_snap).unwrap(),
         TestGateCheck::Moved { .. }
     ));
-    let r_rebased = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"tx_id": tx_a, "command": "cargo", "args": ["test", "-p", "crate_a"]}),
-    );
-    assert_eq!(r_rebased["passed"], true);
-    assert_eq!(r_rebased["cached"], true);
-    assert_eq!(count_lines(&counter), 2, "disjoint rebase must hit cache");
-    store.set_tx_test_gate(tx_a, &new_base_snap).unwrap();
+    let r_rebased = env
+        .run_tests(json!({"tx_id": tx_a, "command": "cargo", "args": ["test", "-p", "crate_a"]}));
     assert_eq!(
-        store.check_tx_test_gate(tx_a, &new_base_snap).unwrap(),
+        (
+            &r_rebased["passed"],
+            &r_rebased["cached"],
+            count_lines(&counter)
+        ),
+        (&json!(true), &json!(true), 2)
+    );
+    env.store.set_tx_test_gate(tx_a, &new_base_snap).unwrap();
+    assert_eq!(
+        env.store.check_tx_test_gate(tx_a, &new_base_snap).unwrap(),
         TestGateCheck::Matches
     );
-    call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "commit",
-        json!({"tx_id": tx_a, "message": "land crate_a after cached rebase"}),
-    );
+    env.call("commit", json!({"tx_id": tx_a, "message": "land crate_a"}));
 }
 
 #[test]
@@ -324,94 +311,39 @@ fn cargo_closure_mutation_invalidation_tested_transitive_and_global_roots() {
     let area = TempArea::new("cargo_invalidate");
     let repo_dir = area.path().join("repo");
     let counter = area.path().join("invocations.log");
-    let db_path = area.path().join("sace.db");
     build_cargo_workspace_fixture(&repo_dir, &counter);
+    let mut env = DstEnv::from_dir(&area.path().join("sace.db"), &repo_dir);
 
-    let adapter = make_router();
-    let mut store = init_sqlite_from_dir(&db_path, &repo_dir, &adapter);
-    let mut server = SgpServer::new(4, 32).with_repo_root(&repo_dir);
-
-    let warm = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"command": "cargo", "args": ["test", "-p", "crate_a"]}),
-    );
-    assert_eq!(warm["cached"], false);
+    env.assert_cmd("cargo", &["test", "-p", "crate_a"], false);
     assert_eq!(count_lines(&counter), 1);
 
-    // Property 3a: Mutation inside tested crate (`crate_a`) strictly misses.
-    let tx_a = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "begin_tx",
-        json!({"agent_id": "mut-a", "ref": "main"}),
-    )["tx_id"]
-        .as_u64()
-        .unwrap();
-    let sym_a = find_symbol_in_path(&store, "crates/crate_a/src/lib.rs", "val_a");
-    call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "write_symbol",
-        json!({"tx_id": tx_a, "symbol_id": sym_a, "body": "pub fn val_a() -> i32 { crate_b::val_b() + 5 }"}),
-    );
-    let r_a = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"tx_id": tx_a, "command": "cargo", "args": ["test", "-p", "crate_a"]}),
-    );
-    assert_eq!(r_a["cached"], false);
-    assert_eq!(count_lines(&counter), 2);
-    call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "abort",
-        json!({"tx_id": tx_a}),
-    );
+    for (agent, path, sym, body, expected_runs) in [
+        (
+            "mut-a",
+            "crates/crate_a/src/lib.rs",
+            "val_a",
+            "pub fn val_a() -> i32 { crate_b::val_b() + 5 }",
+            2usize,
+        ),
+        (
+            "mut-c",
+            "crates/crate_c/src/lib.rs",
+            "val_c",
+            "pub fn val_c() -> i32 { 2 }",
+            3usize,
+        ),
+    ] {
+        let tx = env.begin_tx(agent);
+        env.write_sym(tx, path, sym, body);
+        let r = env
+            .run_tests(json!({"tx_id": tx, "command": "cargo", "args": ["test", "-p", "crate_a"]}));
+        assert_eq!(
+            (&r["cached"], count_lines(&counter)),
+            (&json!(false), expected_runs)
+        );
+        env.call("abort", json!({"tx_id": tx}));
+    }
 
-    // Property 3b: Mutation inside transitive workspace dep (`crate_c`: A -> B -> C) strictly misses.
-    let tx_c = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "begin_tx",
-        json!({"agent_id": "mut-c", "ref": "main"}),
-    )["tx_id"]
-        .as_u64()
-        .unwrap();
-    let sym_c = find_symbol_in_path(&store, "crates/crate_c/src/lib.rs", "val_c");
-    call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "write_symbol",
-        json!({"tx_id": tx_c, "symbol_id": sym_c, "body": "pub fn val_c() -> i32 { 2 }"}),
-    );
-    let r_c = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"tx_id": tx_c, "command": "cargo", "args": ["test", "-p", "crate_a"]}),
-    );
-    assert_eq!(r_c["cached"], false);
-    assert_eq!(count_lines(&counter), 3);
-    call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "abort",
-        json!({"tx_id": tx_c}),
-    );
-
-    // Property 3c & 3d: Mutation in global roots (`Cargo.lock` and `sace.toml`) strictly misses.
     for (root_file, content, expected_runs) in [
         ("Cargo.lock", "# lockfile v2\nversion = 3\n", 4usize),
         (
@@ -420,38 +352,18 @@ fn cargo_closure_mutation_invalidation_tested_transitive_and_global_roots() {
             5usize,
         ),
     ] {
-        let tx_root = call_tool(
-            &mut server,
-            &mut store,
-            &adapter,
-            "begin_tx",
-            json!({"agent_id": "mut-root", "ref": "main"}),
-        )["tx_id"]
-            .as_u64()
-            .unwrap();
-        call_tool(
-            &mut server,
-            &mut store,
-            &adapter,
+        let tx = env.begin_tx("mut-root");
+        env.call(
             "write_file",
-            json!({"tx_id": tx_root, "path": root_file, "content": content, "overwrite": true}),
+            json!({"tx_id": tx, "path": root_file, "content": content, "overwrite": true}),
         );
-        let r_root = call_tool(
-            &mut server,
-            &mut store,
-            &adapter,
-            "run_tests",
-            json!({"tx_id": tx_root, "command": "cargo", "args": ["test", "-p", "crate_a"]}),
+        let r = env
+            .run_tests(json!({"tx_id": tx, "command": "cargo", "args": ["test", "-p", "crate_a"]}));
+        assert_eq!(
+            (&r["cached"], count_lines(&counter)),
+            (&json!(false), expected_runs)
         );
-        assert_eq!(r_root["cached"], false, "mutating {root_file} must miss");
-        assert_eq!(count_lines(&counter), expected_runs);
-        call_tool(
-            &mut server,
-            &mut store,
-            &adapter,
-            "abort",
-            json!({"tx_id": tx_root}),
-        );
+        env.call("abort", json!({"tx_id": tx}));
     }
 }
 
@@ -489,57 +401,10 @@ fn make_py_symbol(
     sv
 }
 
-fn build_py_graph_snapshot(counter_file: &Path, unresolved_in_b: bool, d_val: i32) -> Snapshot {
-    let counter_lit = counter_file.to_string_lossy().replace('\\', "\\\\");
-    let test_body = format!(
-        concat!(
-            "import os, sys\n",
-            "def run_check():\n",
-            "    with open(r\"{counter_lit}\", \"a\") as f:\n",
-            "        f.write(\"run\\n\")\n",
-            "    print(\"ok\", os.environ.get(\"CACHE_ENV_MODE\", \"default\"), sys.argv[1:])\n",
-            "run_check()\n",
-        ),
-        counter_lit = counter_lit,
-    );
-    let mut b_refs = Vec::new();
-    if unresolved_in_b {
-        b_refs.push(DependencyEdge {
-            to: "unresolved::dynamic_plugin".into(),
-            kind: EdgeKind::Unresolved,
-        });
-    }
-    let sym_a = make_py_symbol(
-        "sym_test_a",
-        "ctr_test_a",
-        "run_check",
-        &test_body,
-        vec![DependencyEdge {
-            to: "sym_b".into(),
-            kind: EdgeKind::Calls,
-        }],
-    );
-    let sym_b = make_py_symbol(
-        "sym_b",
-        "ctr_b",
-        "helper_b",
-        "def helper_b():\n    return 1\n",
-        b_refs,
-    );
-    let sym_d = make_py_symbol(
-        "sym_d",
-        "ctr_d",
-        "unrelated_d",
-        &format!("def unrelated_d():\n    return {d_val}\n"),
-        vec![],
-    );
+fn build_snap(entries: Vec<(&str, &str, SymbolVersion)>) -> Snapshot {
     let mut ctrs = BTreeMap::new();
     let mut syms = BTreeMap::new();
-    for (cid, path, sv) in [
-        ("ctr_test_a", "tests/test_a.py", sym_a),
-        ("ctr_b", "pkg/b.py", sym_b),
-        ("ctr_d", "pkg/d.py", sym_d),
-    ] {
+    for (cid, path, sv) in entries {
         let mut ctr = Container::new(cid, "python", "module", path, false);
         ctr.members.push(sv.symbol_id.clone());
         ctr.rehash();
@@ -547,6 +412,59 @@ fn build_py_graph_snapshot(counter_file: &Path, unresolved_in_b: bool, d_val: i3
         ctrs.insert(cid.to_string(), ctr);
     }
     Snapshot::from_maps(syms, ctrs)
+}
+
+fn build_py_graph_snapshot(counter_file: &Path, unresolved_in_b: bool, d_val: i32) -> Snapshot {
+    let lit = counter_file.to_string_lossy().replace('\\', "\\\\");
+    let test_body = format!(
+        "import os, sys\ndef run_check():\n    with open(r\"{lit}\", \"a\") as f:\n        f.write(\"run\\n\")\n    print(\"ok\", os.environ.get(\"CACHE_ENV_MODE\", \"default\"), sys.argv[1:])\nrun_check()\n",
+    );
+    let b_refs = if unresolved_in_b {
+        vec![DependencyEdge {
+            to: "unresolved::dynamic_plugin".into(),
+            kind: EdgeKind::Unresolved,
+        }]
+    } else {
+        Vec::new()
+    };
+    build_snap(vec![
+        (
+            "ctr_test_a",
+            "tests/test_a.py",
+            make_py_symbol(
+                "sym_test_a",
+                "ctr_test_a",
+                "run_check",
+                &test_body,
+                vec![DependencyEdge {
+                    to: "sym_b".into(),
+                    kind: EdgeKind::Calls,
+                }],
+            ),
+        ),
+        (
+            "ctr_b",
+            "pkg/b.py",
+            make_py_symbol(
+                "sym_b",
+                "ctr_b",
+                "helper_b",
+                "def helper_b():\n    return 1\n",
+                b_refs,
+            ),
+        ),
+        (
+            "ctr_d",
+            "pkg/d.py",
+            make_py_symbol(
+                "sym_d",
+                "ctr_d",
+                "unrelated_d",
+                &format!("def unrelated_d():\n    return {d_val}\n"),
+                vec![],
+            ),
+        ),
+    ])
 }
 
 fn commit_snapshot(
@@ -557,215 +475,101 @@ fn commit_snapshot(
 ) -> String {
     let snap_id = store.put_snapshot(snap).unwrap();
     let parents = parent.map(|p| vec![p.to_string()]).unwrap_or_default();
-    let commit = Commit::new(parents, snap_id, "dst", seq, BTreeSet::new());
-    let cid = store.put_commit(commit).unwrap();
+    let cid = store
+        .put_commit(Commit::new(parents, snap_id, "dst", seq, BTreeSet::new()))
+        .unwrap();
     store.cas_ref("main", parent, cid.clone()).unwrap();
     cid
 }
 
-fn setup_py_gate_fixture(
-    area: &TempArea,
-) -> (
-    PathBuf,
-    PathBuf,
-    String,
-    RouterAdapter,
-    SqliteStore,
-    SgpServer,
-) {
+fn setup_py_gate_fixture(area: &TempArea) -> (PathBuf, String, DstEnv) {
     let repo_dir = area.path().join("repo");
     let counter = area.path().join("gates.log");
-    let db_path = area.path().join("sace.db");
     let py = crate::default_python();
     let py_cmd = Path::new(&py)
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or(&py)
-        .to_string();
-    let counter_lit = counter.to_string_lossy().replace('\\', "\\\\");
+        .unwrap_or(&py);
+    let lit = counter.to_string_lossy().replace('\\', "\\\\");
     let script = format!(
-        concat!(
-            "import os, sys, time\n",
-            "with open(r\"{counter_lit}\", \"a\") as f:\n",
-            "    f.write(\"run\\n\")\n",
-            "if \"--fail\" in sys.argv:\n",
-            "    sys.exit(2)\n",
-            "if \"--sleep\" in sys.argv:\n",
-            "    time.sleep(3)\n",
-            "print(\"ok\", os.environ.get(\"CACHE_ENV_MODE\", \"none\"), sys.argv[1:])\n",
-        ),
-        counter_lit = counter_lit,
+        "import os, sys, time\nwith open(r\"{lit}\", \"a\") as f:\n    f.write(\"run\\n\")\nif \"--fail\" in sys.argv:\n    sys.exit(2)\nif \"--sleep\" in sys.argv:\n    time.sleep(3)\nprint(\"ok\", os.environ.get(\"CACHE_ENV_MODE\", \"none\"), sys.argv[1:])\n",
     );
     let sace_toml = format!(
-        concat!(
-            "[tests.env_a]\n",
-            "command = [\"{py_cmd}\", \"tests/check.py\"]\n",
-            "[tests.env_a.env]\n",
-            "CACHE_ENV_MODE = \"alpha\"\n",
-            "\n",
-            "[tests.env_b]\n",
-            "command = [\"{py_cmd}\", \"tests/check.py\"]\n",
-            "[tests.env_b.env]\n",
-            "CACHE_ENV_MODE = \"beta\"\n",
-            "\n",
-            "[tests.uncacheable]\n",
-            "command = [\"{py_cmd}\", \"tests/check.py\"]\n",
-            "cacheable = false\n",
-        ),
-        py_cmd = py_cmd,
+        "[tests.env_a]\ncommand = [\"{py_cmd}\", \"tests/check.py\"]\n[tests.env_a.env]\nCACHE_ENV_MODE = \"alpha\"\n\
+         [tests.env_b]\ncommand = [\"{py_cmd}\", \"tests/check.py\"]\n[tests.env_b.env]\nCACHE_ENV_MODE = \"beta\"\n\
+         [tests.uncacheable]\ncommand = [\"{py_cmd}\", \"tests/check.py\"]\ncacheable = false\n",
     );
     write_tree(
         &repo_dir,
         &[("sace.toml", &sace_toml), ("tests/check.py", &script)],
     );
-    let adapter = make_router();
-    let store = init_sqlite_from_dir(&db_path, &repo_dir, &adapter);
-    let server = SgpServer::new(4, 32).with_repo_root(&repo_dir);
-    (repo_dir, counter, py, adapter, store, server)
+    git_commit_all(&repo_dir, true, "init");
+    (
+        counter,
+        py,
+        DstEnv::from_dir(&area.path().join("sace.db"), &repo_dir),
+    )
 }
 
 #[test]
 fn unresolved_dep_falls_back_fail_closed_to_full_snapshot() {
     let area = TempArea::new("unresolved_fallback");
     let counter = area.path().join("py_invocations.log");
-    let db_path = area.path().join("sace.db");
     let py = crate::default_python();
-    let adapter = make_router();
-
-    let mut store = SqliteStore::open(&db_path, 8).unwrap();
+    let mut env = DstEnv {
+        server: SgpServer::new(4, 32),
+        store: SqliteStore::open(area.path().join("sace.db"), 8).unwrap(),
+        adapter: make_router(),
+    };
     let c1 = commit_snapshot(
-        &mut store,
+        &mut env.store,
         build_py_graph_snapshot(&counter, false, 1),
         None,
         1,
     );
-    let mut server = SgpServer::new(4, 32);
-
-    let r1 = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"command": py, "args": ["tests/test_a.py"]}),
-    );
-    assert_eq!(r1["passed"], true);
-    assert_eq!(r1["cached"], false);
+    env.assert_cmd(&py, &["tests/test_a.py"], false);
     assert_eq!(count_lines(&counter), 1);
 
     let c2 = commit_snapshot(
-        &mut store,
+        &mut env.store,
         build_py_graph_snapshot(&counter, false, 2),
         Some(&c1),
         2,
     );
-    let r2 = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"command": py, "args": ["tests/test_a.py"]}),
-    );
-    assert_eq!(
-        r2["cached"], true,
-        "resolved graph ignores unrelated pkg/d.py"
-    );
+    env.assert_cmd(&py, &["tests/test_a.py"], true);
     assert_eq!(count_lines(&counter), 1);
 
-    // Property 4: Unresolved edge in closure forces fail-closed FullSnapshot fallback.
     let c3 = commit_snapshot(
-        &mut store,
+        &mut env.store,
         build_py_graph_snapshot(&counter, true, 2),
         Some(&c2),
         3,
     );
-    let r3 = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"command": py, "args": ["tests/test_a.py"]}),
-    );
-    assert_eq!(r3["cached"], false);
+    env.assert_cmd(&py, &["tests/test_a.py"], false);
     assert_eq!(count_lines(&counter), 2);
 
     let _c4 = commit_snapshot(
-        &mut store,
+        &mut env.store,
         build_py_graph_snapshot(&counter, true, 3),
         Some(&c3),
         4,
     );
-    let r4 = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"command": py, "args": ["tests/test_a.py"]}),
-    );
-    assert_eq!(
-        r4["cached"], false,
-        "unresolved dependency in closure must fail closed to full snapshot"
-    );
+    env.assert_cmd(&py, &["tests/test_a.py"], false);
     assert_eq!(count_lines(&counter), 3);
 }
 
 #[test]
 fn argv_env_and_toolchain_change_strictly_misses_cache() {
     let area = TempArea::new("ctx_invalidation");
-    let (_repo_dir, counter, py, adapter, mut store, mut server) = setup_py_gate_fixture(&area);
+    let (counter, py, mut env) = setup_py_gate_fixture(&area);
 
-    // Property 5a: Argv change strictly misses.
-    let a1 = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"command": py, "args": ["tests/check.py", "--tag", "one"]}),
-    );
-    assert_eq!(a1["cached"], false);
-    let a1_hit = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"command": py, "args": ["tests/check.py", "--tag", "one"]}),
-    );
-    assert_eq!(a1_hit["cached"], true);
-    let a2 = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"command": py, "args": ["tests/check.py", "--tag", "two"]}),
-    );
-    assert_eq!(a2["cached"], false);
+    env.assert_cmd(&py, &["tests/check.py", "--tag", "one"], false);
+    env.assert_cmd(&py, &["tests/check.py", "--tag", "one"], true);
+    env.assert_cmd(&py, &["tests/check.py", "--tag", "two"], false);
+    assert_eq!(env.run_tests(json!({"suite": "env_a"}))["cached"], false);
+    assert_eq!(env.run_tests(json!({"suite": "env_a"}))["cached"], true);
+    assert_eq!(env.run_tests(json!({"suite": "env_b"}))["cached"], false);
 
-    // Property 5b: Env change (`env_a` vs `env_b`) strictly misses.
-    let env_a1 = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"suite": "env_a"}),
-    );
-    assert_eq!(env_a1["cached"], false);
-    let env_a2 = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"suite": "env_a"}),
-    );
-    assert_eq!(env_a2["cached"], true);
-    let env_b = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"suite": "env_b"}),
-    );
-    assert_eq!(env_b["cached"], false);
-
-    // Property 5c: Toolchain version change strictly misses.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -773,44 +577,16 @@ fn argv_env_and_toolchain_change_strictly_misses_cache() {
         let shim_v2 = area.path().join("bin_v2/python3");
         for (shim, ver) in [(&shim_v1, "Python 3.11.1"), (&shim_v2, "Python 3.12.2")] {
             fs::create_dir_all(shim.parent().unwrap()).unwrap();
-            fs::write(
-                shim,
-                format!(
-                    "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"{ver}\"; exit 0; fi\nexec \"{py}\" \"$@\"\n"
-                ),
-            )
-            .unwrap();
+            fs::write(shim, format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"{ver}\"; exit 0; fi\nexec \"{py}\" \"$@\"\n")).unwrap();
             let mut perms = fs::metadata(shim).unwrap().permissions();
             perms.set_mode(0o755);
             fs::set_permissions(shim, perms).unwrap();
         }
         let before = count_lines(&counter);
-        let t1 = call_tool(
-            &mut server,
-            &mut store,
-            &adapter,
-            "run_tests",
-            json!({"command": shim_v1.to_string_lossy(), "args": ["tests/check.py"]}),
-        );
-        assert_eq!(t1["cached"], false);
+        env.assert_cmd(&shim_v1.to_string_lossy(), &["tests/check.py"], false);
         assert_eq!(count_lines(&counter), before + 1);
-        let t1_hit = call_tool(
-            &mut server,
-            &mut store,
-            &adapter,
-            "run_tests",
-            json!({"command": shim_v1.to_string_lossy(), "args": ["tests/check.py"]}),
-        );
-        assert_eq!(t1_hit["cached"], true);
-        assert_eq!(count_lines(&counter), before + 1);
-        let t2 = call_tool(
-            &mut server,
-            &mut store,
-            &adapter,
-            "run_tests",
-            json!({"command": shim_v2.to_string_lossy(), "args": ["tests/check.py"]}),
-        );
-        assert_eq!(t2["cached"], false, "toolchain version change must miss");
+        env.assert_cmd(&shim_v1.to_string_lossy(), &["tests/check.py"], true);
+        env.assert_cmd(&shim_v2.to_string_lossy(), &["tests/check.py"], false);
         assert_eq!(count_lines(&counter), before + 2);
     }
 }
@@ -818,114 +594,255 @@ fn argv_env_and_toolchain_change_strictly_misses_cache() {
 #[test]
 fn failure_timeout_nocache_and_uncacheable_never_cache_or_hit() {
     let area = TempArea::new("gates_nocache");
-    let (_repo_dir, counter, py, adapter, mut store, mut server) = setup_py_gate_fixture(&area);
+    let (counter, py, mut env) = setup_py_gate_fixture(&area);
 
-    // Property 6a: Failed run NEVER enters cache.
-    let fail1 = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"command": py, "args": ["tests/check.py", "--fail"]}),
+    let fail1 = env.run_cmd(&py, &["tests/check.py", "--fail"]);
+    assert_eq!(
+        (
+            &fail1["passed"],
+            &fail1["cached"],
+            env.store.test_cache_len().unwrap()
+        ),
+        (&json!(false), &json!(false), 0)
     );
-    assert_eq!(fail1["passed"], false);
-    assert_eq!(fail1["cached"], false);
-    assert_eq!(store.test_cache_len().unwrap(), 0);
-    let fail2 = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"command": py, "args": ["tests/check.py", "--fail"]}),
-    );
-    assert_eq!(fail2["cached"], false);
+    env.assert_cmd(&py, &["tests/check.py", "--fail"], false);
     assert_eq!(count_lines(&counter), 2);
-    assert_eq!(store.test_cache_len().unwrap(), 0);
 
-    // Property 6b: Timed-out run NEVER enters cache.
-    let timed = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
+    let timed = env.run_tests(
         json!({"command": py, "args": ["tests/check.py", "--sleep"], "timeout_ms": 1000}),
     );
-    assert_eq!(timed["timed_out"], true);
-    assert_eq!(timed["passed"], false);
-    assert_eq!(store.test_cache_len().unwrap(), 0);
+    assert_eq!(
+        (
+            &timed["timed_out"],
+            &timed["passed"],
+            env.store.test_cache_len().unwrap()
+        ),
+        (&json!(true), &json!(false), 0)
+    );
 
-    // Property 6c: `cacheable = false` suite bypasses both lookup AND store.
-    let u1 = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"suite": "uncacheable"}),
-    );
-    assert_eq!(u1["passed"], true);
-    assert_eq!(u1["cached"], false);
-    assert_eq!(store.test_cache_len().unwrap(), 0);
-    let u2 = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"suite": "uncacheable"}),
-    );
-    assert_eq!(u2["cached"], false);
-    assert_eq!(store.test_cache_len().unwrap(), 0);
+    for _ in 0..2 {
+        let u = env.run_tests(json!({"suite": "uncacheable"}));
+        assert_eq!(
+            (
+                &u["passed"],
+                &u["cached"],
+                env.store.test_cache_len().unwrap()
+            ),
+            (&json!(true), &json!(false), 0)
+        );
+    }
 
-    // Property 6d: `no_cache: true` bypasses both store (when cold) AND lookup (when warm).
-    let nc1 = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"command": py, "args": ["tests/check.py", "--tag", "nc"], "no_cache": true}),
-    );
-    assert_eq!(nc1["passed"], true);
-    assert_eq!(nc1["cached"], false);
-    assert_eq!(store.test_cache_len().unwrap(), 0);
-
-    let warm = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"command": py, "args": ["tests/check.py", "--tag", "nc"]}),
-    );
-    assert_eq!(warm["cached"], false);
-    assert_eq!(store.test_cache_len().unwrap(), 1);
-    let hit = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
-        json!({"command": py, "args": ["tests/check.py", "--tag", "nc"]}),
-    );
-    assert_eq!(hit["cached"], true);
-    let nc2 = call_tool(
-        &mut server,
-        &mut store,
-        &adapter,
-        "run_tests",
+    let nc1 = env.run_tests(
         json!({"command": py, "args": ["tests/check.py", "--tag", "nc"], "no_cache": true}),
     );
     assert_eq!(
-        nc2["cached"], false,
-        "no_cache: true must bypass warm cache"
+        (
+            &nc1["passed"],
+            &nc1["cached"],
+            env.store.test_cache_len().unwrap()
+        ),
+        (&json!(true), &json!(false), 0)
+    );
+    env.assert_cmd(&py, &["tests/check.py", "--tag", "nc"], false);
+    assert_eq!(env.store.test_cache_len().unwrap(), 1);
+    env.assert_cmd(&py, &["tests/check.py", "--tag", "nc"], true);
+    assert_eq!(
+        env.run_tests(
+            json!({"command": py, "args": ["tests/check.py", "--tag", "nc"], "no_cache": true})
+        )["cached"],
+        false
+    );
+}
+
+#[test]
+fn multi_suite_default_run_tests_never_caches_when_any_suite_uncacheable() {
+    let area = TempArea::new("multi_suite_uncacheable");
+    let repo_dir = area.path().join("repo");
+    let counter = area.path().join("multi.log");
+    let py = crate::default_python();
+    let py_cmd = Path::new(&py)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&py);
+    let lit = counter.to_string_lossy().replace('\\', "\\\\");
+    let script =
+        format!("with open(r\"{lit}\", \"a\") as f:\n    f.write(\"run\\n\")\nprint(\"ok\")\n");
+    let sace_toml = format!(
+        "[tests.fast]\ncommand = [\"{py_cmd}\", \"tests/check.py\"]\n\
+         [tests.live]\ncommand = [\"{py_cmd}\", \"tests/check.py\"]\ncacheable = false\n",
+    );
+    write_tree(
+        &repo_dir,
+        &[("sace.toml", &sace_toml), ("tests/check.py", &script)],
+    );
+    git_commit_all(&repo_dir, true, "init");
+    let mut env = DstEnv::from_dir(&area.path().join("sace.db"), &repo_dir);
+
+    for expected_runs in [2usize, 4usize] {
+        let r = env.run_tests(json!({}));
+        assert!(r["passed"] == true && r["cached"] == false);
+        assert_eq!(env.store.test_cache_len().unwrap(), 0);
+        assert_eq!(count_lines(&counter), expected_runs);
+    }
+}
+
+#[test]
+fn checkout_non_git_subdir_and_head_advance_gates() {
+    let area = TempArea::new("checkout_gates");
+    let py = crate::default_python();
+    let py_cmd = Path::new(&py)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&py);
+
+    let non_git = area.path().join("non_git_repo");
+    let ng_counter = area.path().join("non_git.log");
+    let ng_lit = ng_counter.to_string_lossy().replace('\\', "\\\\");
+    write_tree(
+        &non_git,
+        &[(
+            "tests/check.py",
+            &format!("with open(r\"{ng_lit}\", \"a\") as f:\n    f.write(\"run\\n\")\n"),
+        )],
+    );
+    let mut ng_env = DstEnv::from_dir(&area.path().join("ng.db"), &non_git);
+    for expected in [1usize, 2usize] {
+        ng_env.assert_cmd(py_cmd, &["tests/check.py"], false);
+        assert_eq!(
+            (
+                ng_env.store.test_cache_len().unwrap(),
+                count_lines(&ng_counter)
+            ),
+            (0, expected)
+        );
+    }
+
+    let git_parent = area.path().join("git_parent");
+    let subdir = git_parent.join("sub");
+    let sub_counter = area.path().join("sub.log");
+    let sub_lit = sub_counter.to_string_lossy().replace('\\', "\\\\");
+    write_tree(
+        &subdir,
+        &[
+            (
+                "tests/check.py",
+                &format!("with open(r\"{sub_lit}\", \"a\") as f:\n    f.write(\"run\\n\")\n"),
+            ),
+            ("fixture.txt", "v1"),
+        ],
+    );
+    git_commit_all(&git_parent, true, "init");
+    let mut sub_env = DstEnv::from_dir(&area.path().join("sub.db"), &subdir);
+    sub_env.assert_cmd(py_cmd, &["tests/check.py"], false);
+    sub_env.assert_cmd(py_cmd, &["tests/check.py"], true);
+    assert_eq!(count_lines(&sub_counter), 1);
+
+    fs::write(git_parent.join("dirty.txt"), "dirty").unwrap();
+    sub_env.assert_cmd(py_cmd, &["tests/check.py"], false);
+    assert_eq!(count_lines(&sub_counter), 2);
+
+    git_commit_all(&git_parent, false, "advance head");
+    sub_env.assert_cmd(py_cmd, &["tests/check.py"], false);
+    assert_eq!(count_lines(&sub_counter), 3);
+    sub_env.assert_cmd(py_cmd, &["tests/check.py"], true);
+}
+
+#[test]
+fn scoped_closure_counterexamples_fail_closed_and_invalidate() {
+    let sym = |id: &str, ctr: &str, body: &str| make_py_symbol(id, ctr, id, body, vec![]);
+    let is_full = |snap: &Snapshot, cmd: &str, args: &[&str]| {
+        let a: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let spec = TestRunSpec::new(cmd, a, None, None);
+        matches!(
+            ClosureDigest::compute(snap, false, None, &spec, false),
+            ClosureDigest::FullSnapshot { .. }
+        )
+    };
+    let a_toml =
+        "[package]\nname=\"a\"\nversion=\"0.1.0\"\n[[test]]\nname=\"t\"\npath=\"../shared/t.rs\"\n";
+    let cargo_snap = build_snap(vec![
+        (
+            "ws",
+            "Cargo.toml",
+            sym("sws", "ws", "[workspace]\nmembers=[\"crates/a\"]\n"),
+        ),
+        ("ca", "crates/a/Cargo.toml", sym("sca", "ca", a_toml)),
+        (
+            "la",
+            "crates/a/src/lib.rs",
+            sym("sla", "la", "pub fn a() {}"),
+        ),
+    ]);
+    assert!(is_full(&cargo_snap, "cargo", &["test", "-p", "a"]));
+    assert!(is_full(
+        &cargo_snap,
+        "cargo",
+        &["test", "-p", "a", "--config", "x=1"]
+    ));
+
+    let call_b = vec![DependencyEdge {
+        to: "sgb".into(),
+        kind: EdgeKind::Calls,
+    }];
+    let multi_snap = build_snap(vec![
+        ("cf", "tests/conftest.py", sym("scf", "cf", "V=1")),
+        (
+            "pt",
+            "tests/test_a.py",
+            sym("spt", "pt", "def test_a(): pass"),
+        ),
+        ("va", "billing/auth.test.ts", sym("sva", "va", "test()")),
+        (
+            "gf",
+            "pkg/foo/foo_test.go",
+            make_py_symbol("sgf", "gf", "gf", "func TestFoo() {}", call_b),
+        ),
+        ("gb", "pkg/bar/bar.go", sym("sgb", "gb", "func Bar() {}")),
+        (
+            "gi",
+            "pkg/bar/init.go",
+            sym("sgi", "gi", "func init() { x = 1 }"),
+        ),
+    ]);
+    assert!(is_full(
+        &multi_snap,
+        "pytest",
+        &["-c", "alt.ini", "tests/test_a.py"]
+    ));
+    assert!(is_full(
+        &multi_snap,
+        "node",
+        &["--import", "./h.mjs", "--test", "tests/test_a.py"]
+    ));
+    assert!(is_full(&multi_snap, "vitest", &["run", "auth"]));
+
+    let py_spec = TestRunSpec::new("pytest", vec!["tests/test_a.py".into()], None, None);
+    let go_spec = TestRunSpec::new("go", vec!["test".into(), "./pkg/foo".into()], None, None);
+    let d_py1 = ClosureDigest::compute(&multi_snap, false, None, &py_spec, false);
+    let d_go1 = ClosureDigest::compute(&multi_snap, false, None, &go_spec, false);
+    let mut mut_snap = multi_snap;
+    mut_snap
+        .symbols
+        .insert("scf".into(), sym("scf", "cf", "V=2"));
+    mut_snap
+        .symbols
+        .insert("sgi".into(), sym("sgi", "gi", "func init() { x = 2 }"));
+    mut_snap.compute_id();
+    assert_ne!(
+        ClosureDigest::compute(&mut_snap, false, None, &py_spec, false),
+        d_py1
+    );
+    assert_ne!(
+        ClosureDigest::compute(&mut_snap, false, None, &go_spec, false),
+        d_go1
     );
 }
 
 #[test]
 fn seeded_dst_trace_preserves_all_test_cache_invariants() {
-    use sace_sgp::test_runner::{ClosureDigest, ExecContext, TestRunSpec};
-
     let area = TempArea::new("seeded_invariants");
-
     for seed in 0..8u64 {
-        let db_path = area.path().join(format!("dst_{seed}.db"));
-        let mut store = SqliteStore::open(&db_path, 8).unwrap();
+        let mut store = SqliteStore::open(area.path().join(format!("dst_{seed}.db")), 8).unwrap();
         let mut rng = SplitMix64::new(seed + 40);
         let mut vers = [0i32; 5];
         let mut unresolved = false;
@@ -933,18 +850,13 @@ fn seeded_dst_trace_preserves_all_test_cache_invariants() {
 
         for step in 0..30u64 {
             match rng.next_u64() % 5 {
-                0 => {
-                    let pkg = usize::try_from(rng.next_u64() % 5).unwrap();
-                    vers[pkg] += 1;
-                }
+                0 => vers[usize::try_from(rng.next_u64() % 5).unwrap()] += 1,
                 1 => unresolved = !unresolved,
                 _ => {
-                    let no_cache = rng.next_u64().is_multiple_of(4);
-                    let suite_cacheable = !rng.next_u64().is_multiple_of(5);
-                    let argv_tag = rng.next_u64() % 2;
-                    let env_tag = rng.next_u64() % 2;
-                    let tc_tag = rng.next_u64() % 2;
-
+                    let eligible =
+                        !rng.next_u64().is_multiple_of(4) && !rng.next_u64().is_multiple_of(5);
+                    let (argv_tag, env_tag, tc_tag) =
+                        (rng.next_u64() % 2, rng.next_u64() % 2, rng.next_u64() % 2);
                     let mut snap = build_py_graph_snapshot(
                         &area.path().join("unused.log"),
                         unresolved,
@@ -995,33 +907,25 @@ fn seeded_dst_trace_preserves_all_test_cache_invariants() {
                         toolchain_version_digest: format!("tc-{tc_tag}"),
                     };
                     let key = ctx.cache_key(&closure);
-                    let eligible = !no_cache && suite_cacheable;
                     if eligible && let Some(entry) = store.get_cached_test_result(&key).unwrap() {
                         assert_eq!(entry.exit_code, 0);
-                        assert!(
-                            executed_passes.contains(&key),
-                            "seed={seed} step={step}: cache hit without prior real passing run"
-                        );
+                        assert!(executed_passes.contains(&key));
                         continue;
                     }
                     let oracle_pass =
                         argv_tag == 0 && env_tag == 0 && tc_tag == 0 && vers[0] % 2 == 0;
                     if oracle_pass {
                         executed_passes.insert(key.clone());
+                        let ok = sace_engine::CachedTestResult {
+                            exit_code: 0,
+                            stdout_tail: "ok".into(),
+                            stderr_tail: String::new(),
+                            duration_ms: 5,
+                            created_at: step + 1,
+                            last_used_at: step + 1,
+                        };
                         if eligible {
-                            store
-                                .put_cached_test_result(
-                                    &key,
-                                    &sace_engine::CachedTestResult {
-                                        exit_code: 0,
-                                        stdout_tail: "ok".into(),
-                                        stderr_tail: String::new(),
-                                        duration_ms: 5,
-                                        created_at: step + 1,
-                                        last_used_at: step + 1,
-                                    },
-                                )
-                                .unwrap();
+                            store.put_cached_test_result(&key, &ok).unwrap();
                         }
                     } else if eligible {
                         let bad = sace_engine::CachedTestResult {

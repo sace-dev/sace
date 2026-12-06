@@ -502,6 +502,7 @@ fn load_and_plan_pr(
     let hints = ValidationHints {
         base_matches_checkout,
         base_git_sha: base_matches_checkout.then(|| base_git_sha.to_owned()),
+        untracked_verified: base_matches_checkout,
         ..ValidationHints::default()
     };
     let plan_for = |base: &Snapshot, target: &Snapshot| -> Result<SlicePlan, GitBridgeError> {
