@@ -149,7 +149,7 @@ impl SqliteStore {
         )
         .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
         tx.execute(
-            "INSERT INTO refs(name, commit_id) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET commit_id = excluded.commit_id",
+            "UPDATE refs SET commit_id = ?2 WHERE name = ?1",
             params![ref_name, cid],
         )
         .map_err(|e| StoreError::RefNotFound(e.to_string()))?;
