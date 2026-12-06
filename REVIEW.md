@@ -1,8 +1,8 @@
 # Review Rules for SACE
 
-How changes to **this repository** are reviewed before they are pushed. These rules govern SACE's own development process; they impose nothing on SACE users or their repositories.
+How changes to **this repository** are reviewed before they are pushed. These rules govern SACE's own development process; they impose nothing on SACE users or their repositories by default (external teams can opt in with `sace connect --red-team`; see [§2](#2-red-team-gate-non-trivial-prs)).
 
-Every PR gets the self-review in §1. Non-trivial PRs also pass the Red-Team Gate in §2.
+Every PR gets the self-review in §1. Non-trivial PRs also pass the 3-stage Red-Team Gate in §2.
 
 ## 1. Self-Review (every PR)
 
@@ -19,9 +19,25 @@ Read the full `git diff origin/main...HEAD`, not only the files you remember tou
 
 **When (risk-tiered):** required when the diff changes more than 100 lines, or touches `crates/sace-engine`, `crates/sace-model`, `crates/sace-store-*`, `crates/sace-sgp`, auth / concurrency / TLS code in `crates/sace-server`, `models/` or `proofs/`. Skip it for trivial docs, typo and comment-only changes.
 
-**Loop:** builder → mechanical gate (`cargo xtask ci`, plus `bash models/check.sh --changed` when `models/` changed) → a fresh-context, read-only Red-Team Reviewer on `git diff origin/main...HEAD` → builder fixes → Round 2 → `pull_request_create`.
+**Pipeline:** builder → mechanical gate (`cargo xtask ci`, plus `bash models/check.sh --changed` when `models/` changed) → **Stage 1** Blind Red-Team Reviewer → *(if `BLOCK`)* **Stage 2** Hot-Context SACE Fixer → **Stage 3** Fresh Round 2 Verifier → `pull_request_create`.
 
-**Proof-of-harm burden.** The reviewer may block only with one of:
+### 3-Stage Review Pipeline
+
+1. **Stage 1 — Blind, Fresh-Context, Read-Only Red-Team Reviewer**
+   - Launch a fresh-context, read-only reviewer on `git diff origin/main...HEAD` (or `sgp diff <base>..<head>`).
+   - **Keep the prompt strictly blind:** NEVER tell the Stage 1 reviewer that it may become the fixer if it blocks. Telling a reviewer it will have to fix its own findings biases it toward soft reviews or premature self-patching.
+   - Apply the strict **proof-of-harm burden** below. The reviewer returns `APPROVE` or `BLOCK` with exact `file:line` citations and concrete counterexamples.
+2. **Stage 2 — Promote-to-Fixer via SACE (only on `BLOCK`)**
+   - Reply directly to **that same Round 1 reviewer** — which already holds every relevant file, invariant, and counterexample hot in context — instructing it to fix every blocker at its root.
+   - All fixes MUST go **exclusively through SACE (`sgp`)** (directing parallel SACE sub-sessions/subagents when fixes span multiple modules). NEVER make traditional disk edits outside SACE.
+   - Re-run affected checks (`sgp test --impacted-only`, `cargo xtask ci`, `bash models/check.sh --changed` as applicable) and commit cleanly before Stage 3.
+3. **Stage 3 — Fresh-Context, Read-Only Round 2 Verifier**
+   - Launch a **brand-new** read-only reviewer (distinct conversation/session, zero shared author bias).
+   - **Max 2 rounds, scope locked:** Round 2 checks ONLY that every Round 1 blocker was fixed at its root (not band-aided at one callsite) and that the fixes introduced no regressions; it raises nothing new. Other findings become follow-up issues. After Round 2 the PR proceeds; any unresolved disagreement goes into the PR description for the maintainer.
+
+### Proof-of-Harm Burden & Where to Look
+
+The reviewer may block only with one of:
 
 1. **A concrete counterexample:** input, interleaving or platform → wrong output, crash, data loss or security hole, shown as a failing test or exact repro steps.
 2. **A hard-rule violation:** a binary rule in `AGENTS.md` or this file, cited with `file:line`.
@@ -37,9 +53,16 @@ Everything else (style, naming, structure preferences, "could be cleaner") is a 
 - Do the Quint / Lean artifacts check the real state machine, with a planted bug?
 - Windows paths, macOS bash 3.2, CI versus local environment.
 
-**Max 2 rounds, scope locked.** Round 1 reviews the whole diff. Round 2 only checks that each Round 1 blocker was fixed at its root (not band-aided at one callsite) and that the fixes caused no regression; it raises nothing new. Other findings become follow-up issues. After Round 2 the PR proceeds; any unresolved disagreement goes into the PR description for the maintainer.
-
 **Ratchet rule.** Each newly discovered bug class gets a permanent guard in the same PR, or in a linked follow-up before the issue closes: a `cargo xtask check-architecture` rule (`xtask/src/arch.rs`, with a planted-violation unit test), a compile-time type or trait check, or a cross-language regression test. Allowlist entries in `xtask/src/arch.rs` are reviewed debt; the lists only shrink, and a stale entry fails the check.
+
+### Opt-In for External Repositories
+
+External teams adopting SACE can enable this same 3-stage Red-Team pipeline with zero boilerplate:
+
+- **`sace connect --red-team`** — adds an opt-in Red-Team pipeline rule block to the repository's agent instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`, `.cursor/rules/sace.mdc`) and installs the `/sace-red-team` skill.
+- **`sace agent template reviewer`** — prints the Stage 1 blind, fresh-context, read-only Red-Team reviewer prompt.
+- **`sace agent template fixer`** — prints the Stage 2 hot-context, SACE-only (`sgp`) promote-to-fixer prompt.
+- **`sace agent template verifier`** — prints the Stage 3 fresh-context, read-only Round 2 verifier prompt.
 
 ## 3. Quint Locally
 

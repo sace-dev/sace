@@ -16,22 +16,64 @@ const AGENT_RULE_FILES: &[&str] = &[
     CURSOR_RULE,
 ];
 
-// @sace-calls validate_project_root
+const RED_TEAM_GATE_SECTION: &str = r"### Opt-in Red-Team Gate (Blind Reviewer -> SACE Fixer -> Fresh Round 2)
+
+Before exporting non-trivial changes via `sgp pr` / `slice_pr` (or anytime via `/sace-red-team`), run this 3-stage SACE-native gate (max 2 rounds):
+1. **Stage 1 (Blind Reviewer):** Spawn a fresh, read-only reviewer using `sace agent template reviewer` under a distinct `SACE_AGENT`/`SACE_SGP_SESSION`. It audits `sgp diff <base>..<head>` under a proof-of-harm burden (`APPROVE` or `BLOCK`) without knowing it may later fix findings.
+2. **Stage 2 (SACE Fixer):** On `BLOCK`, send `sace agent template fixer` back to that same hot-context reviewer to fix every blocker at its root exclusively via `sgp` (fanning out parallel SACE sub-sessions when fixes span modules), add regression tests, and run affected `sgp test` checks.
+3. **Stage 3 (Fresh Round 2 Verifier):** Spawn a new, read-only verifier under a distinct session using `sace agent template verifier`, scope-locked strictly to confirming every Round 1 blocker is fixed at root with no regressions (`APPROVE` or `BLOCK`).";
+
+/// Options controlling repo-scoped SACE setup (`sace up` / `sace connect`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ConfigureOptions {
+    pub(super) write_agent_md: bool,
+    pub(super) red_team: bool,
+}
+
+impl ConfigureOptions {
+    pub(super) fn validate(self) -> super::Result<()> {
+        if self.red_team && !self.write_agent_md {
+            return Err("cannot combine --red-team with --no-agent-md: the Red-Team Gate is written to managed agent rule files (the on-demand /sace-red-team skill is already installed by default)".into());
+        }
+        Ok(())
+    }
+}
+
+// @sace-calls configure_with_options
 pub(super) fn configure(root: &Path, write_agent_md: bool) -> super::Result<()> {
+    let options = ConfigureOptions {
+        write_agent_md,
+        red_team: false,
+    };
+    configure_with_options(root, options)
+}
+
+// @sace-calls validate_project_root
+// @sace-calls write_agent_docs
+pub(super) fn configure_with_options(root: &Path, options: ConfigureOptions) -> super::Result<()> {
+    options.validate()?;
     validate_project_root(root)?;
-    if write_agent_md {
-        write_agent_docs(root)?;
+    if options.write_agent_md {
+        write_agent_docs(root, options.red_team)?;
     }
     install_platform_hooks(root)?;
     super::init_skills::install_repo_skills(root)?;
-    eprintln!(
+    let msg = if options.red_team {
+        "Connected (Red-Team Gate enabled). Run /sace-init to tailor sace.toml or /sace-red-team for an adversarial review."
+    } else {
         "Connected. Run /sace-init in your agent to tailor sace.toml, policies, and test suites."
-    );
+    };
+    eprintln!("{msg}");
     Ok(())
 }
 
 // @sace-calls cursor_rule_parts
-fn write_agent_docs(root: &Path) -> super::Result<()> {
+fn write_agent_docs(root: &Path, red_team: bool) -> super::Result<()> {
+    let red_team_block = if red_team {
+        format!("\n\n{RED_TEAM_GATE_SECTION}")
+    } else {
+        String::new()
+    };
     let block = format!(
         r#"{BEGIN}
 ## STOP: Use `sgp` ONLY — Do NOT Read, Grep, or Edit Tracked Disk Files
@@ -50,7 +92,7 @@ sgp test -- <cmd> && sgp commit -m ""  # run affected checks and land on SACE ma
 - Assign parallel agents by role or goal straight on `main` (with distinct agent/session IDs). Do not partition by file or folder or pre-audit the work for collisions; symbol-level MVCC merges disjoint edits safely even inside the same file.
 - Reuse existing symbols at HEAD and start with shared interfaces. Commit small compiling slices often (~3-10 symbols) so symbol-level MVCC and caller validation surface overlaps early.
 - Only create a SACE branch off `main` for 4 rare cases: (1) throwaway experiments / A/B bake-offs, (2) multi-step breaking migrations, (3) shipped release maintenance (`release/v0.1`), or (4) quarantined / untrusted runs.
-- After a parallel wave, run `sgp diff <from>..<to> --seam-signals` before `sgp pr` / `slice_pr`. If `needs_consolidation` is true, have one agent review and update the flagged symbols and their callers. Export to Git via `sgp pr` / `slice_pr` when opening a pull request.
+- After a parallel wave, run `sgp diff <from>..<to> --seam-signals` before `sgp pr` / `slice_pr`. If `needs_consolidation` is true, have one agent review and update the flagged symbols and their callers. Export to Git via `sgp pr` / `slice_pr` when opening a pull request.{red_team_block}
 {END}"#
     );
     let paths = AGENT_RULE_FILES
@@ -880,6 +922,75 @@ mod root_tests {
         }
         assert!(!home.0.join("AGENTS.md").exists());
         assert!(!home.0.join("remotes.toml").exists());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod red_team_tests {
+    use super::{
+        AGENT_RULE_FILES, BEGIN, CURSOR_RULE, CURSOR_RULE_HEADER, ConfigureOptions, END, Scratch,
+        configure, configure_with_options,
+    };
+    use crate::cli::{Result, up};
+    use std::fs;
+
+    #[test]
+    fn red_team_gate_is_opt_in_idempotent_and_cleanly_removable() -> Result<()> {
+        let root = Scratch::new()?;
+        let agents_md = root.0.join("AGENTS.md");
+        let user_rules = "# Team Notes
+
+Keep custom team instructions intact.
+";
+        fs::write(&agents_md, user_rules)?;
+
+        configure(&root.0, true)?;
+        let default_text = fs::read_to_string(&agents_md)?;
+        assert!(!default_text.contains("Opt-in Red-Team Gate"));
+        for dir in [".agents", ".claude"] {
+            assert!(
+                root.0
+                    .join(dir)
+                    .join("skills/sace-red-team/SKILL.md")
+                    .is_file()
+            );
+        }
+
+        let opt_in = ConfigureOptions {
+            write_agent_md: true,
+            red_team: true,
+        };
+        configure_with_options(&root.0, opt_in)?;
+        let first_rt = fs::read_to_string(&agents_md)?;
+        for file in AGENT_RULE_FILES {
+            let text = fs::read_to_string(root.0.join(file))?;
+            if *file == CURSOR_RULE {
+                assert!(text.starts_with(CURSOR_RULE_HEADER));
+            }
+            for needle in [
+                "Opt-in Red-Team Gate",
+                "sace agent template reviewer",
+                "sace agent template fixer",
+                "sace agent template verifier",
+            ] {
+                assert!(text.contains(needle), "{file} missing {needle}");
+            }
+            assert_eq!(text.matches(BEGIN).count(), 1);
+            assert_eq!(text.matches(END).count(), 1);
+        }
+        assert!(first_rt.ends_with(&format!("\n\n{user_rules}")));
+        configure_with_options(&root.0, opt_in)?;
+        assert_eq!(fs::read_to_string(&agents_md)?, first_rt);
+
+        let token = up::project_token(&root.0, "demo")?;
+        crate::cli::write_private(&token, b"unused test token")?;
+        let opt_out = ConfigureOptions {
+            write_agent_md: true,
+            red_team: false,
+        };
+        up::connect_with_options(&root.0, &root.0, "demo", opt_out)?;
+        assert_eq!(fs::read_to_string(&agents_md)?, default_text);
         Ok(())
     }
 }
