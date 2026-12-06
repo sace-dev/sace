@@ -349,6 +349,18 @@ jobs:
           fi
       - name: Install pytest for Python E2E tests
         run: python3 -m pip install --quiet pytest
+      - name: Restore SACE portable test-cache bundle
+        id: restore-sace-test-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: .sace-ci-cache/test-cache.zst
+          key: ${{ runner.os }}-sace-test-cache-${{ hashFiles('Cargo.lock', 'sace.toml') }}-shard-${{ matrix.shard }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-sace-test-cache-${{ hashFiles('Cargo.lock', 'sace.toml') }}-shard-${{ matrix.shard }}-
+            ${{ runner.os }}-sace-test-cache-${{ hashFiles('Cargo.lock', 'sace.toml') }}-
+            ${{ runner.os }}-sace-test-cache-
+      - name: Import SACE portable test-cache bundle (fail-open)
+        run: bash scripts/ci_sace_test_cache.sh import .sace-ci-cache/test-cache.zst
       - name: Run test shard ${{ matrix.shard }}/6
         env:
           SHARD: ${{ matrix.shard }}
@@ -374,6 +386,16 @@ jobs:
           print("Running:", " ".join(cmd))
           raise SystemExit(subprocess.run(cmd).returncode)
           PY
+      - name: Export SACE portable test-cache bundle (trusted refs, fail-open)
+        id: export-sace-test-cache
+        if: success() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        run: bash scripts/ci_sace_test_cache.sh export .sace-ci-cache/test-cache.zst
+      - name: Save SACE portable test-cache bundle
+        if: success() && steps.restore-sace-test-cache.outputs.cache-hit != 'true' && steps.export-sace-test-cache.outputs.exported == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/cache/save@v6
+        with:
+          path: .sace-ci-cache/test-cache.zst
+          key: ${{ runner.os }}-sace-test-cache-${{ hashFiles('Cargo.lock', 'sace.toml') }}-shard-${{ matrix.shard }}-${{ github.sha }}
 
   # Required-check aggregator preserving the `rust` status context for branch protection.
   rust:
@@ -547,6 +569,18 @@ jobs:
       - name: Install pytest for Python E2E tests
         shell: bash
         run: python -m pip install --quiet pytest
+      - name: Restore SACE portable test-cache bundle
+        id: restore-sace-test-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: .sace-ci-cache/test-cache.zst
+          key: ${{ runner.os }}-sace-test-cache-${{ hashFiles('Cargo.lock', 'sace.toml') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-sace-test-cache-${{ hashFiles('Cargo.lock', 'sace.toml') }}-
+            ${{ runner.os }}-sace-test-cache-
+      - name: Import SACE portable test-cache bundle (fail-open)
+        shell: bash
+        run: bash scripts/ci_sace_test_cache.sh import .sace-ci-cache/test-cache.zst
       - name: Full Rust workspace test suite (Windows, #134)
         shell: bash
         run: cargo nextest run --workspace --exclude sace-sim --locked --no-fail-fast
@@ -557,6 +591,17 @@ jobs:
       - name: Python adapter unit tests (Windows, #134)
         shell: bash
         run: python -B -m unittest adapters/py/test_sace_adapter_py.py
+      - name: Export SACE portable test-cache bundle (trusted refs, fail-open)
+        id: export-sace-test-cache
+        if: success() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        shell: bash
+        run: bash scripts/ci_sace_test_cache.sh export .sace-ci-cache/test-cache.zst
+      - name: Save SACE portable test-cache bundle
+        if: success() && steps.restore-sace-test-cache.outputs.cache-hit != 'true' && steps.export-sace-test-cache.outputs.exported == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/cache/save@v6
+        with:
+          path: .sace-ci-cache/test-cache.zst
+          key: ${{ runner.os }}-sace-test-cache-${{ hashFiles('Cargo.lock', 'sace.toml') }}-${{ github.sha }}
 
   lean4:
     needs: changes
@@ -648,8 +693,8 @@ jobs:
           npx quint run gc.qnt --main real --invariant noDanglingRef --max-samples 10 --max-steps 5
 
   # Fan out Quint formal models dynamically across 12 parallel runners (1-2 models per runner;
-  # models run sequentially within each runner because Apalache binds localhost:8822).
-  # PRs run only changed models; pushes to main run all models.
+  # models/check.sh allocates unique non-ephemeral per-job Apalache ports and caches content-hashed
+  # passes in models/logs/.cache). PRs run only changed models; nightly/dispatch runs all models.
   quint-shard:
     needs: [changes, quint-prep]
     if: needs.changes.outputs.models == 'true'
@@ -700,21 +745,33 @@ jobs:
           )
           echo "models=$models" >> "$GITHUB_OUTPUT"
           echo "Shard ${{ matrix.shard }}/12 models: ${models:-<none>}"
+      - name: Cache Quint pass results (shard ${{ matrix.shard }}/12)
+        if: steps.select.outputs.models != ''
+        uses: actions/cache@v6
+        with:
+          path: models/logs/.cache
+          key: quint-pass-v1-${{ runner.os }}-shard-${{ matrix.shard }}-${{ hashFiles('models/*.qnt', 'models/check*.sh', 'models/package-lock.json') }}
+          restore-keys: |
+            quint-pass-v1-${{ runner.os }}-shard-${{ matrix.shard }}-
+            quint-pass-v1-${{ runner.os }}-
       - name: npm ci
         if: steps.select.outputs.models != ''
         working-directory: models
         run: npm ci --no-audit --no-fund
       - name: Quint model checking (shard ${{ matrix.shard }}/12)
         if: steps.select.outputs.models != ''
+        env:
+          QUINT_USE_CACHE: "1"
         run: |
           set -euo pipefail
           rc=0
           for m in ${{ steps.select.outputs.models }}; do
-            ./models/check.sh "$m" || rc=1
+            bash ./models/check.sh "$m" || rc=1
           done
           if [ "$rc" -ne 0 ]; then
             echo "=== Quint failure logs ==="
             for f in models/logs/*.log; do
+              [ -f "$f" ] || continue
               if ! grep -qE '^\[(ok|violation)\]' "$f" 2>/dev/null; then
                 echo "--- $f ---"
                 tail -n 30 "$f"
