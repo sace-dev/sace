@@ -381,6 +381,25 @@ pub(super) fn detect_duplicate_helpers(
     severity: BloatSeverity,
     peers: &Snapshot,
 ) -> Vec<BloatSignal> {
+    let mut trait_impl_parents: BTreeSet<&str> = BTreeSet::new();
+    for (sid, sv) in after.live_symbols().chain(peers.live_symbols()) {
+        let is_trait_parent = matches!(sv.kind.as_str(), "trait" | "interface" | "trait_impl")
+            || sv
+                .refs
+                .iter()
+                .any(|edge| matches!(edge.kind, EdgeKind::TraitImpl | EdgeKind::Implements))
+            || (sv.kind == "impl"
+                && sv
+                    .body
+                    .split('{')
+                    .next()
+                    .unwrap_or(&sv.body)
+                    .contains(" for "));
+        if is_trait_parent {
+            trait_impl_parents.insert(sid.as_str());
+        }
+    }
+
     let mut index: BTreeMap<String, Vec<(&SymbolVersion, &str, bool)>> = BTreeMap::new();
     let mut new_helpers: Vec<(&SymbolVersion, &str, Vec<String>)> = Vec::new();
 
@@ -390,6 +409,17 @@ pub(super) fn detect_duplicate_helpers(
         .chain(peers.live_symbols().map(|item| (peers, item, true)))
     {
         if !is_helper_kind(&sv.kind) {
+            continue;
+        }
+        if sv
+            .parent_id
+            .as_deref()
+            .is_some_and(|parent| trait_impl_parents.contains(parent))
+            || sv
+                .refs
+                .iter()
+                .any(|edge| matches!(edge.kind, EdgeKind::TraitImpl | EdgeKind::Implements))
+        {
             continue;
         }
         let path = container_path(snapshot, &sv.container_id);

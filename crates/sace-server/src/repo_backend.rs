@@ -53,6 +53,12 @@ mod sgp_bridge;
 mod slot_pool;
 mod test_slots;
 mod traced_runs;
+mod tx_handoff;
+
+pub use tx_handoff::{
+    AdoptedTxResult, StagedContainerInfo, StagedSymbolInfo, TxHandoffError, TxInspect,
+    TxPreviousOwner, TxSummary,
+};
 
 #[cfg(test)]
 mod tests;

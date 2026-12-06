@@ -13,9 +13,9 @@
 //! - `hybrid`: warm RA first (fast rejects), then direct `rustc` certifies every RA-clean edit, so
 //!   rustc-only errors (borrowck `E0382`, …) can never slip through. `StaticSound`.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+pub(crate) use validate::{BaselineScope, ValidateHints, validate_scoped_with_baseline};
 
 mod cargo_env;
 mod engines;
@@ -34,7 +34,7 @@ pub(crate) use cargo_env::{CARGO_ENV_SCRUB, background_command, metadata, pick_r
 pub(crate) use manifest::line_u32;
 pub(crate) use mirror::compiler_path;
 pub(crate) use state::{CheckState, Engine, MetaCache, Validation};
-pub(crate) use validate::{ValidateHints, validate_scoped_with_hints};
+use std::fs;
 
 pub(crate) const ADAPTER_SYM: &str = "__adapter__";
 pub(crate) const CRATE_SYM: &str = "__crate__";

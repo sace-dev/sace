@@ -1,10 +1,52 @@
 //! `[policy]` TOML parsing and `SgpServer` policy-loading helpers.
 
 use super::{ConfigIssue, Value, normalize_rel_path};
-use parser::{check_policy_id, check_required_policy_strings, config_json};
+use parser::{check_policy_id, check_policy_strings, check_required_policy_strings, config_json};
 use sace_adapter_text::pattern::Pattern;
 use sace_model::{CleanupGate, ForbidTermRule};
 use std::collections::BTreeSet;
+
+fn check_boundary_rules<'a>(
+    policy: &'a sace_model::RepoPolicy,
+    ids: &mut BTreeSet<&'a str>,
+    issues: &mut Vec<ConfigIssue>,
+) {
+    // @sace-calls check_optional_reason
+    for (index, rule) in policy.forbid_imports.iter().enumerate() {
+        let key = format!("policy.forbid_imports[{index}]");
+        check_policy_id(&key, &rule.id, ids, issues);
+        check_required_policy_strings(&key, "from", &rule.from, true, issues);
+        check_required_policy_strings(&key, "to", &rule.to, false, issues);
+        check_policy_strings(&format!("{key}.exclude"), &rule.exclude, true, issues);
+    }
+    for (index, rule) in policy.allow_only.iter().enumerate() {
+        let key = format!("policy.allow_only[{index}]");
+        check_policy_id(&key, &rule.id, ids, issues);
+        check_required_policy_strings(&key, "from", &rule.from, true, issues);
+        check_required_policy_strings(&key, "allow", &rule.allow, false, issues);
+        check_policy_strings(&format!("{key}.exclude"), &rule.exclude, true, issues);
+        check_optional_reason(&key, rule.reason.as_deref(), issues);
+    }
+    for (index, rule) in policy.seal_inbound_to.iter().enumerate() {
+        let key = format!("policy.seal_inbound_to[{index}]");
+        check_policy_id(&key, &rule.id, ids, issues);
+        check_required_policy_strings(&key, "target", &rule.target, false, issues);
+        check_required_policy_strings(&key, "allow_from", &rule.allow_from, true, issues);
+        check_policy_strings(&format!("{key}.exclude"), &rule.exclude, true, issues);
+        check_optional_reason(&key, rule.reason.as_deref(), issues);
+    }
+}
+
+fn check_optional_reason(key: &str, reason: Option<&str>, issues: &mut Vec<ConfigIssue>) {
+    if let Some(reason) = reason
+        && (reason.trim().is_empty() || reason.contains('\0'))
+    {
+        issues.push(ConfigIssue::new(
+            format!("{key}.reason"),
+            "must be non-empty and contain no NUL",
+        ));
+    }
+}
 
 fn check_forbid_terms<'a>(
     rules: &'a [ForbidTermRule],
@@ -87,6 +129,7 @@ pub(super) mod parser {
         value: Value,
         issues: &mut Vec<ConfigIssue>,
     ) -> sace_model::RepoPolicy {
+        // @sace-calls check_boundary_rules
         // @sace-calls check_forbid_terms
         let policy: sace_model::RepoPolicy = match serde_json::from_value(config_json(value)) {
             Ok(policy) => policy,
@@ -108,12 +151,7 @@ pub(super) mod parser {
             false,
             issues,
         );
-        for (index, rule) in policy.forbid_imports.iter().enumerate() {
-            let key = format!("policy.forbid_imports[{index}]");
-            check_policy_id(&key, &rule.id, &mut ids, issues);
-            check_required_policy_strings(&key, "from", &rule.from, true, issues);
-            check_required_policy_strings(&key, "to", &rule.to, false, issues);
-        }
+        super::check_boundary_rules(&policy, &mut ids, issues);
         for (index, rule) in policy.forbid_patterns.iter().enumerate() {
             let key = format!("policy.forbid_patterns[{index}]");
             check_policy_id(&key, &rule.id, &mut ids, issues);
@@ -205,7 +243,7 @@ pub(super) mod parser {
         check_policy_strings(&key, values, glob, issues);
     }
 
-    fn check_policy_strings(
+    pub(super) fn check_policy_strings(
         key: &str,
         values: &[String],
         glob: bool,
@@ -296,12 +334,33 @@ mod tools {
             }
         }
 
+        /// Actionable `fix_hint` for a multi-item symbol body rejection (#320).
+        pub(crate) fn multi_item_fix_hint(message: &str) -> &'static str {
+            if message.contains("impl member") {
+                "Each symbol holds one Rust impl member. Keep the edited member in `edit`, and use `create` (`create_symbol`) with `parent_id` or `within` to add additional members to the impl block."
+            } else {
+                "Each symbol holds one top-level Rust item. Keep the edited item in `edit`, and use `create` (`create_symbol`) to add each additional top-level item."
+            }
+        }
+
         pub(crate) fn policy_tool_error(detail: &mut Option<Value>, error: &CommitError) -> String {
-            if let CommitError::PolicyDenied(violation) = error {
-                *detail = Some(json!({
-                    "error_code": "POLICY_DENIED",
-                    "policy_violation": violation,
-                }));
+            match error {
+                CommitError::PolicyDenied(violation) => {
+                    *detail = Some(json!({
+                        "error_code": "POLICY_DENIED",
+                        "policy_violation": violation,
+                    }));
+                }
+                CommitError::AnalysisFailed { symbol_id, message }
+                    if message.contains("must contain exactly one") =>
+                {
+                    *detail = Some(json!({
+                        "code": "multi_item_body",
+                        "symbol_id": symbol_id,
+                        "fix_hint": Self::multi_item_fix_hint(message),
+                    }));
+                }
+                _ => {}
             }
             error.to_string()
         }
@@ -323,3 +382,6 @@ mod tools {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

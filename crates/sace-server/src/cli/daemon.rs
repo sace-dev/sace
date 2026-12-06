@@ -184,8 +184,92 @@ where
     }
 }
 
+/// Windows `CreateProcessW` flag: detach from the spawning console so the daemon outlives it.
+#[cfg(any(windows, test))]
+const WIN_DETACHED_PROCESS: u32 = 0x0000_0008;
+
+/// Windows `CreateProcessW` flag: start the daemon in its own process group.
+#[cfg(any(windows, test))]
+const WIN_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+/// Windows `CreateProcessW` flag: escape a parent Job Object that would otherwise terminate
+/// child processes when the spawning subshell exits.
+#[cfg(any(windows, test))]
+const WIN_CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+/// Win32 `ERROR_ACCESS_DENIED`, returned by `CreateProcessW` when the parent Job Object does
+/// not permit `CREATE_BREAKAWAY_FROM_JOB`.
+#[cfg(any(windows, test))]
+const WIN_ERROR_ACCESS_DENIED: i32 = 5;
+
+/// Base Windows creation flags for the background daemon (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`).
+#[cfg(any(windows, test))]
+const WINDOWS_DAEMON_BASE_FLAGS: u32 = WIN_DETACHED_PROCESS | WIN_CREATE_NEW_PROCESS_GROUP;
+
+/// Preferred Windows creation flags, adding `CREATE_BREAKAWAY_FROM_JOB` so the daemon survives
+/// IDE and agent subshell exits.
+#[cfg(any(windows, test))]
+const WINDOWS_DAEMON_BREAKAWAY_FLAGS: u32 =
+    WINDOWS_DAEMON_BASE_FLAGS | WIN_CREATE_BREAKAWAY_FROM_JOB;
+
+/// Stderr warning emitted when Windows denies `CREATE_BREAKAWAY_FROM_JOB`.
+#[cfg(any(windows, test))]
+const WINDOWS_BREAKAWAY_DENIED_WARNING: &str = "sace: warning: parent Windows Job Object denied \
+    CREATE_BREAKAWAY_FROM_JOB; spawned daemon with DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP \
+    instead. If the daemon exits when this subshell closes, start `sace-server serve` from a \
+    persistent terminal or configure your runner to allow job breakaway";
+
+/// Result of attempting to spawn the Windows daemon with job breakaway and optional fallback.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+struct WindowsSpawnOutcome<C> {
+    child: C,
+    breakaway_denied: bool,
+}
+
+#[cfg(any(windows, test))]
+impl<C> WindowsSpawnOutcome<C> {
+    /// Warning to display on stderr when the parent Job Object refused breakaway.
+    fn warning(&self) -> Option<&'static str> {
+        self.breakaway_denied
+            .then_some(WINDOWS_BREAKAWAY_DENIED_WARNING)
+    }
+}
+
+/// Whether `error` indicates Windows rejected `CREATE_BREAKAWAY_FROM_JOB` (`ERROR_ACCESS_DENIED`).
+#[cfg(any(windows, test))]
+fn is_breakaway_access_denied(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
+        || error.raw_os_error() == Some(WIN_ERROR_ACCESS_DENIED)
+}
+
+/// Spawn a Windows daemon with `WINDOWS_DAEMON_BREAKAWAY_FLAGS`, falling back to
+/// `WINDOWS_DAEMON_BASE_FLAGS` (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`) if the parent
+/// Job Object denies breakaway with `ERROR_ACCESS_DENIED`.
+#[cfg(any(windows, test))]
+fn spawn_with_windows_flags<C>(
+    mut spawn_with_flags: impl FnMut(u32) -> std::io::Result<C>,
+) -> std::io::Result<WindowsSpawnOutcome<C>> {
+    // @sace-calls is_breakaway_access_denied
+    match spawn_with_flags(WINDOWS_DAEMON_BREAKAWAY_FLAGS) {
+        Ok(child) => Ok(WindowsSpawnOutcome {
+            child,
+            breakaway_denied: false,
+        }),
+        Err(error) if is_breakaway_access_denied(&error) => {
+            let child = spawn_with_flags(WINDOWS_DAEMON_BASE_FLAGS)?;
+            Ok(WindowsSpawnOutcome {
+                child,
+                breakaway_denied: true,
+            })
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Spawn `serve` on loopback `addr` with `home`'s data directory, detached from our stdio.
 fn spawn_server(home: &Path, addr: SocketAddr) -> super::Result<std::process::Child> {
+    // @sace-calls spawn_with_windows_flags @sace-calls warning
     let log = File::options()
         .create(true)
         .append(true)
@@ -207,10 +291,20 @@ fn spawn_server(home: &Path, addr: SocketAddr) -> super::Result<std::process::Ch
         .stderr(Stdio::from(log));
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0000_0008);
+        use std::os::windows::process::CommandExt as _;
+        let outcome = spawn_with_windows_flags(|flags| {
+            command.creation_flags(flags);
+            sace_host::spawn_in_group(&mut command)
+        })?;
+        if let Some(warning) = outcome.warning() {
+            eprintln!("{warning}");
+        }
+        Ok(outcome.child)
     }
-    Ok(sace_host::spawn_in_group(&mut command)?)
+    #[cfg(not(windows))]
+    {
+        Ok(sace_host::spawn_in_group(&mut command)?)
+    }
 }
 
 /// The `sace-server` executable's name, run as `sace-server serve ...`.
@@ -276,6 +370,116 @@ pub(crate) fn is_local_managed_bind(url: &str, bind: SocketAddr) -> bool {
     let same_host = host.eq_ignore_ascii_case("localhost")
         || host.parse::<IpAddr>().is_ok_and(|ip| ip == bind.ip());
     uri.scheme_str() == Some("http") && same_host && uri.port_u16().unwrap_or(80) == bind.port()
+}
+
+#[cfg(test)]
+mod windows_spawn_tests {
+    use super::{
+        WIN_CREATE_BREAKAWAY_FROM_JOB, WIN_CREATE_NEW_PROCESS_GROUP, WIN_DETACHED_PROCESS,
+        WIN_ERROR_ACCESS_DENIED, WINDOWS_DAEMON_BASE_FLAGS, WINDOWS_DAEMON_BREAKAWAY_FLAGS,
+        spawn_with_windows_flags,
+    };
+
+    type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    #[test]
+    fn windows_daemon_creation_flags_match_win32_constants() {
+        assert_eq!(WIN_DETACHED_PROCESS, 0x0000_0008);
+        assert_eq!(WIN_CREATE_NEW_PROCESS_GROUP, 0x0000_0200);
+        assert_eq!(WIN_CREATE_BREAKAWAY_FROM_JOB, 0x0100_0000);
+        assert_eq!(WINDOWS_DAEMON_BASE_FLAGS, 0x0000_0208);
+        assert_eq!(WINDOWS_DAEMON_BREAKAWAY_FLAGS, 0x0100_0208);
+    }
+
+    #[test]
+    fn windows_spawn_prefers_breakaway_and_falls_back_on_access_denied() -> TestResult {
+        // 1. Parent Job Object permits breakaway: single attempt with breakaway flags, no warning.
+        let mut attempts = Vec::new();
+        let outcome = spawn_with_windows_flags(|flags| {
+            attempts.push(flags);
+            Ok("daemon-child")
+        })?;
+        assert_eq!(attempts, vec![WINDOWS_DAEMON_BREAKAWAY_FLAGS]);
+        assert_eq!(outcome.child, "daemon-child");
+        assert!(!outcome.breakaway_denied);
+        assert_eq!(outcome.warning(), None);
+
+        // 2. Parent Job Object denies breakaway with PermissionDenied: falls back to base flags
+        //    and emits an actionable warning.
+        let mut attempts = Vec::new();
+        let outcome = spawn_with_windows_flags(|flags| {
+            attempts.push(flags);
+            if flags & WIN_CREATE_BREAKAWAY_FROM_JOB != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "job object denies breakaway",
+                ));
+            }
+            Ok("fallback-child")
+        })?;
+        assert_eq!(
+            attempts,
+            vec![WINDOWS_DAEMON_BREAKAWAY_FLAGS, WINDOWS_DAEMON_BASE_FLAGS]
+        );
+        assert_eq!(outcome.child, "fallback-child");
+        assert!(outcome.breakaway_denied);
+        let warning = outcome.warning().ok_or("expected breakaway warning")?;
+        assert!(warning.contains("CREATE_BREAKAWAY_FROM_JOB"), "{warning}");
+        assert!(
+            warning.contains("DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP"),
+            "{warning}"
+        );
+        assert!(warning.contains("sace-server serve"), "{warning}");
+
+        // 3. Raw Win32 ERROR_ACCESS_DENIED (5) also triggers the clean fallback.
+        let mut attempts = Vec::new();
+        let outcome = spawn_with_windows_flags(|flags| {
+            attempts.push(flags);
+            if flags & WIN_CREATE_BREAKAWAY_FROM_JOB != 0 {
+                return Err(std::io::Error::from_raw_os_error(WIN_ERROR_ACCESS_DENIED));
+            }
+            Ok("raw-fallback-child")
+        })?;
+        assert_eq!(
+            attempts,
+            vec![WINDOWS_DAEMON_BREAKAWAY_FLAGS, WINDOWS_DAEMON_BASE_FLAGS]
+        );
+        assert_eq!(outcome.child, "raw-fallback-child");
+        assert!(outcome.breakaway_denied);
+        assert!(outcome.warning().is_some());
+
+        // 4. Non-access-denied errors do not retry.
+        let mut attempts = Vec::new();
+        let error = spawn_with_windows_flags(|flags| {
+            attempts.push(flags);
+            Err::<(), _>(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "sace-server missing",
+            ))
+        })
+        .err()
+        .ok_or("expected NotFound error")?;
+        assert_eq!(attempts, vec![WINDOWS_DAEMON_BREAKAWAY_FLAGS]);
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+
+        // 5. Persistent PermissionDenied (e.g. executable ACL denial) surfaces the fallback error.
+        let mut attempts = Vec::new();
+        let error = spawn_with_windows_flags(|flags| {
+            attempts.push(flags);
+            Err::<(), _>(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "executable ACL denied",
+            ))
+        })
+        .err()
+        .ok_or("expected PermissionDenied error")?;
+        assert_eq!(
+            attempts,
+            vec![WINDOWS_DAEMON_BREAKAWAY_FLAGS, WINDOWS_DAEMON_BASE_FLAGS]
+        );
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

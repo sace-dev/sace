@@ -141,7 +141,7 @@ enum CheckTarget {
 
 /// A passed Phase 1 run, matching its [`CheckTarget`].
 enum Checked {
-    Full(CheckedTx),
+    Full(Box<CheckedTx>),
     Delta(Box<CheckedDeltaTx>),
 }
 
@@ -610,7 +610,7 @@ impl RepoCommitter {
                             )
                         })
                         .await?
-                        .map(Checked::Full)
+                        .map(|c| Checked::Full(Box::new(c)))
                 }
                 CheckTarget::Delta(check_snap_id) => {
                     // Close the read snapshot before validating the slice on the worker.

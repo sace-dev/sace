@@ -303,6 +303,8 @@ pub(crate) struct CheckState {
     /// strictly newer, so a changed file of this mirror must land past it; other mirrors, slots
     /// and repositories never move it.
     pub(super) mirror_mtimes: BoundedLru<PathBuf, SystemTime>,
+    /// Cached baseline diagnostics for unmodified snapshots (#317, bounded LRU).
+    pub(super) baseline_cache: BoundedLru<String, Vec<Diagnostic>>,
 }
 
 impl Default for CheckState {
@@ -321,6 +323,7 @@ impl Default for CheckState {
             flags: FlagCache::default(),
             ra: None,
             mirror_mtimes: BoundedLru::new(MAX_MIRROR_CACHE_ENTRIES),
+            baseline_cache: BoundedLru::new(MAX_MIRROR_CACHE_ENTRIES),
         }
     }
 }

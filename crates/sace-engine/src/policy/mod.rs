@@ -246,7 +246,11 @@ impl<'a> PolicyContext<'a> {
     }
 }
 
+mod boundaries;
 mod evaluation;
 
 #[cfg(test)]
 mod adapter_advisory_tests;
+
+#[cfg(test)]
+mod tests;

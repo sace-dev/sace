@@ -172,6 +172,9 @@ pub struct AppState {
     /// Coordinates blob GC sweeps with uploads that create blob references
     /// ([`blob_store::gc::BlobGcGate`]); survives [`AppState::with_blob_store`].
     pub blob_gc: blob_store::gc::BlobGcGate,
+    /// Shared SGP session & tx-ownership table so REST handoff/abort stays synchronized with
+    /// `POST /v1/repos/{repo}/sgp`.
+    pub sgp_sessions: Arc<sgp_http::SgpSessionTable>,
 }
 
 impl AppState {
@@ -208,6 +211,7 @@ impl AppState {
             metrics,
             status: Arc::new(status_ui::StatusRuntime::new()),
             session_signer: session_token::SessionSigner::ephemeral(),
+            sgp_sessions: Arc::new(sgp_http::SgpSessionTable::new()),
         }
     }
 
@@ -295,7 +299,9 @@ pub fn build_router(state: AppState) -> Router {
     };
     Router::new()
         .merge(rest::routes())
-        .merge(sgp_http::routes())
+        .merge(sgp_http::router_with_table::<AppState>(Arc::clone(
+            &state.sgp_sessions,
+        )))
         .merge(delta::routes())
         .merge(delta::routes_with::<AppState>(delta_backend))
         .merge(events::routes())

@@ -13,6 +13,10 @@ pub struct RepoPolicy {
     pub deny_test_weakening: bool,
     #[serde(alias = "forbid_import")]
     pub forbid_imports: Vec<ForbidImportRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_only: Vec<AllowOnlyRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seal_inbound_to: Vec<SealInboundRule>,
     #[serde(alias = "forbid_pattern")]
     pub forbid_patterns: Vec<ForbidPatternRule>,
     #[serde(default, alias = "forbid_term", skip_serializing_if = "Vec::is_empty")]
@@ -50,7 +54,35 @@ pub struct RepoPolicy {
 pub struct ForbidImportRule {
     pub id: String,
     pub from: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
     pub to: Vec<String>,
+}
+
+/// Restricts matching repository-relative paths to importing only allowed dependency prefixes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowOnlyRule {
+    pub id: String,
+    pub from: Vec<String>,
+    pub allow: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Seals matching targets so only allowed repository-relative caller paths may import or depend on them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SealInboundRule {
+    pub id: String,
+    pub target: Vec<String>,
+    pub allow_from: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Prohibits literal substrings in symbol bodies at matching paths.

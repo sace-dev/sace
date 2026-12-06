@@ -38,7 +38,7 @@ use sace_model::SymbolId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 pub(crate) use server_tools::git_handlers::export_pr_reply;
-use server_tools::read_handlers::grep_graph_at;
+use server_tools::grep::grep_graph_at;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -104,6 +104,8 @@ pub struct SgpServer {
     /// Server-wide response budget of the unbounded read tools (`SACE_SGP_MAX_RESPONSE_BYTES`,
     /// default 25k tokens / 100 KB, `None` = off; `response_budget.rs`, #72).
     response_budget: Option<token_budget::TokenBudget>,
+    /// Bounded immutable merge proposals indexed by `proposal_id` (#25).
+    proposals: review_merge::ProposalStore,
 }
 
 /// One export receipt (#56): `(symbol_id, version_hash, provenance)`.
@@ -188,6 +190,7 @@ impl SgpServer {
             response_budget: token_budget::budget_from_env(),
             standalone_sgp: false,
             local_config_path: None,
+            proposals: review_merge::ProposalStore::default(),
         }
     }
 
@@ -463,14 +466,15 @@ impl SgpServer {
                 Err(dep_index::read_only_error(&req.params))
             }
 
-            "grep_graph" => grep_graph_at(store, adapter, ref_name, &req.params),
-
             // `tx_id` reads see the caller's OWN open tx (`tx.base + staged`), never `main`.
             "read_symbol" | "read_symbols" | "read_neighborhood" | "read_container" | "callers"
+            | "grep_graph"
                 if req.params.get("tx_id").is_some_and(|t| !t.is_null()) =>
             {
                 self.read_in_tx(store, adapter, &req.tool, &req.params, &mut returned_reads)
             }
+
+            "grep_graph" => grep_graph_at(store, adapter, ref_name, &req.params),
 
             "read_symbol" => Self::handle_read_symbol(
                 &*store,
@@ -552,7 +556,9 @@ impl SgpServer {
             ),
 
             "write_file" => self.write_file_tool(store, adapter, &req.params, &mut failure_detail),
-
+            "replace_in_graph" => {
+                self.replace_in_graph(store, adapter, &req.params, ref_name, &mut failure_detail)
+            }
             "find_impacted_tests" => {
                 self.find_impacted_tests_tool(store, adapter, &req.params, ref_name)
             }
@@ -570,9 +576,7 @@ impl SgpServer {
             "preview_tx" => self.preview_tx(store, adapter, &req.params),
 
             "graph_health" => Self::graph_health_tool(store, &req.params, ref_name),
-
             "list_unresolved" => self.list_unresolved_tool(store, &req.params, ref_name),
-
             "run_tests" => self.run_tests_tool(store, adapter, &req.params),
 
             "run_codegen" => self
@@ -603,7 +607,9 @@ impl SgpServer {
             "create_branch" | "list_branches" | "delete_branch" => {
                 self.branch_tool(store, req.tool.as_str(), &req.params)
             }
-
+            "propose_merge" | "approve_merge" => {
+                self.handle_review_merge_tool(store, adapter, req, &mut failure_detail)
+            }
             other => Err(format!("unknown tool: {other}")),
         };
 
@@ -761,4 +767,7 @@ pub fn text_import_candidates(root: &str) -> Result<Option<Vec<String>>, String>
 }
 
 pub mod bloat_audit;
+pub(crate) mod line_endings;
+pub mod replace;
+pub mod review_merge;
 mod split_suggest;

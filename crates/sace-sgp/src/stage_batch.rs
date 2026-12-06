@@ -12,9 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const DEFAULT_TX_WARN_THRESHOLD: usize = 20;
 
 /// Tools that stage into an open tx, and so carry the soft tx-size advisory.
-pub const STAGING_TOOLS: [&str; 11] = [
+pub const STAGING_TOOLS: [&str; 12] = [
     "write_symbol",
     "replace_in_symbol",
+    "replace_in_graph",
     "rename_symbol",
     "move_symbol",
     "create_symbol",
@@ -214,7 +215,13 @@ impl SgpServer {
             }
             let mut slim = Map::new();
             slim.insert("staged".into(), json!(true));
-            for key in ["symbol_id", "container_id", "display_name", "path"] {
+            for key in [
+                "symbol_id",
+                "container_id",
+                "display_name",
+                "path",
+                "parent_id",
+            ] {
                 if let Some(v) = op_result.get(key) {
                     slim.insert(key.into(), v.clone());
                 } else if let Some(v) = op_result.get("symbol").and_then(|s| s.get(key)) {
@@ -232,7 +239,7 @@ impl SgpServer {
                 .and_then(Value::as_str)
                 .unwrap_or("op failed")
                 .to_string();
-            return Err(json!({
+            let mut failure = json!({
                 "error": format!(
                     "stage_batch op #{op_index} ({}) failed: {msg}; rolled back the {op_index} earlier op(s), the tx is exactly as before this call",
                     call.tool
@@ -242,7 +249,15 @@ impl SgpServer {
                 "op_error": op_result,
                 "rolled_back_ops": op_index,
                 "tx_alive": restored && self.commit_engine.active_tx(tx_id).is_some(),
-            }));
+            });
+            if let Value::Object(out) = &mut failure {
+                for key in ["code", "fix_hint"] {
+                    if let Some(value) = out["op_error"].get(key).cloned() {
+                        out.insert(key.into(), value);
+                    }
+                }
+            }
+            return Err(failure);
         }
         // The batch as a whole: policy once (it restores the tx on a denial), then one check.
         let diagnostics = match self

@@ -367,13 +367,16 @@ pub(crate) fn parse_single_item(body: &str) -> Result<Item, (u32, String)> {
             "inner attributes (`#![...]`) are container imports, not symbol bodies".into(),
         ));
     }
+    let count = file.items.len();
     let mut items = file.items.into_iter();
     match (items.next(), items.next()) {
         (Some(it), None) => Ok(it),
         (None, _) => Err((1, "symbol body contains no Rust item".into())),
         (Some(_), Some(second)) => Err((
             crate::check::line_u32(second.span().start().line.max(1)),
-            "symbol body must contain exactly one top-level Rust item".into(),
+            format!(
+                "symbol body must contain exactly one top-level Rust item (found {count} items); {MULTI_ITEM_HINT}"
+            ),
         )),
     }
 }
@@ -388,12 +391,26 @@ fn slice(body: &str, s: usize, e: usize) -> &str {
 
 /// Parse exactly one associated item in its impl context.
 pub(crate) fn parse_impl_member(body: &str) -> Result<ImplItem, (u32, String)> {
-    let item: ImplItem = syn::parse_str(body).map_err(|e| {
+    let ImplItems(items) = syn::parse_str(body).map_err(|e| {
         (
             crate::check::line_u32(e.span().start().line.max(1)),
             format!("syntax error: {e}"),
         )
     })?;
+    let count = items.len();
+    let mut iter = items.into_iter();
+    let item = match (iter.next(), iter.next()) {
+        (Some(it), None) => it,
+        (None, _) => return Err((1, "symbol body contains no Rust impl member".into())),
+        (Some(_), Some(second)) => {
+            return Err((
+                crate::check::line_u32(second.span().start().line.max(1)),
+                format!(
+                    "symbol body must contain exactly one Rust impl member (found {count} items); {MULTI_IMPL_MEMBER_HINT}"
+                ),
+            ));
+        }
+    };
     if impl_member_info(&item).is_none() {
         return Err((1, "unsupported Rust impl member".into()));
     }
@@ -724,4 +741,20 @@ pub(crate) fn doc_for(body: &str) -> String {
     parse_single_item(body)
         .map(|item| doc_of(item_attrs(&item)))
         .unwrap_or_default()
+}
+
+pub(crate) const MULTI_ITEM_HINT: &str =
+    "use `create` (`create_symbol`) to add additional top-level items";
+pub(crate) const MULTI_IMPL_MEMBER_HINT: &str = "use `create` (`create_symbol`) with `parent_id` or `within` to add additional members to this impl block";
+
+struct ImplItems(Vec<ImplItem>);
+
+impl syn::parse::Parse for ImplItems {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let mut items = Vec::new();
+        while !input.is_empty() {
+            items.push(input.parse()?);
+        }
+        Ok(Self(items))
+    }
 }

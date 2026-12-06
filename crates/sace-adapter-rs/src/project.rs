@@ -104,14 +104,15 @@ fn project_impl(
         } else {
             close
         };
+        let nl = if body.contains("\r\n") { "\r\n" } else { "\n" };
         let line = emit_parent(text, map, insert);
         if !text.ends_with('\n') {
-            append_mapped(text, map, "\n", parent_id, line);
+            append_mapped(text, map, nl, parent_id, line);
         }
         for child in appended {
             append_mapped(text, map, "    ", parent_id, line);
             append_mapped(text, map, child.body.trim_end(), Some(&child.symbol_id), 1);
-            append_mapped(text, map, "\n", parent_id, line);
+            append_mapped(text, map, nl, parent_id, line);
         }
     }
     emit_parent(text, map, body.len());
@@ -148,13 +149,16 @@ pub(crate) fn project_with(
     for members in children.values_mut() {
         members.sort_by_key(|symbol| (symbol.order_rank, &symbol.symbol_id));
     }
+    let crlf = ctr.external_imports.iter().any(|s| s.contains("\r\n"))
+        || syms.iter().any(|s| s.body.contains("\r\n"));
+    let nl = if crlf { "\r\n" } else { "\n" };
     let elements = layout(&ctr.external_imports, &roots);
     let mut text = String::new();
     let mut map = Vec::with_capacity(elements.len());
     for (i, el) in elements.iter().enumerate() {
         let sep = elements
             .get(i + 1)
-            .map_or("\n", |next| separator(el, next, &children));
+            .map_or(nl, |next| separator(el, next, &children, crlf));
         match el {
             Element::Symbol(sv) if sv.kind == "impl" => {
                 let members = children.get(sv.symbol_id.as_str()).map(Vec::as_slice);
@@ -333,7 +337,13 @@ fn separator<'a>(
     a: &Element<'_>,
     b: &Element<'a>,
     children: &BTreeMap<&str, Vec<&SymbolVersion>>,
+    crlf: bool,
 ) -> &'a str {
+    let (nl, blank) = if crlf {
+        ("\r\n", "\r\n\r\n")
+    } else {
+        ("\n", "\n\n")
+    };
     let multiline = |sv: &SymbolVersion| match children.get(sv.symbol_id.as_str()) {
         Some(members) if sv.kind == "impl" => impl_text(sv, members).contains('\n'),
         _ => sv.body.trim_end().contains('\n'),
@@ -341,14 +351,14 @@ fn separator<'a>(
     let tight = match (a, b) {
         (Element::Inner(x), Element::Inner(y)) => !is_inner_doc(x) || is_inner_doc(y),
         (Element::Import(_), Element::Import(entry)) => {
-            return split_import_gap(entry).0.unwrap_or("\n");
+            return split_import_gap(entry).0.unwrap_or(nl);
         }
         (Element::Symbol(x), Element::Symbol(y)) => {
             x.kind == y.kind && !multiline(x) && !multiline(y)
         }
         _ => false,
     };
-    if tight { "\n" } else { "\n\n" }
+    if tight { nl } else { blank }
 }
 
 /// Projection order of a container: inner attributes, header imports, then every symbol in
@@ -450,7 +460,7 @@ fn is_inner_doc(entry: &str) -> bool {
 
 /// Split the original blank-line gap from an import so projection can reuse it only
 /// when the import still follows another import.
-fn split_import_gap(entry: &str) -> (Option<&str>, &str) {
+pub(crate) fn split_import_gap(entry: &str) -> (Option<&str>, &str) {
     let source = entry.trim_start();
     let gap = &entry[..entry.len() - source.len()];
     if gap.split('\n').nth(2).is_some() {

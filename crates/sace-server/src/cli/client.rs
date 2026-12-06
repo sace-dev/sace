@@ -10,6 +10,7 @@ use super::options::Options;
 use crate::http_client::{HttpClient, HttpClientConfig, HttpClientError};
 use http::{HeaderMap, StatusCode};
 use serde_json::Value;
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -21,6 +22,50 @@ const ADMIN_TOKEN_FILE: &str = "local-admin.token";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const NOT_CONNECTED: &str = "not connected to SACE";
 const RUN_UP: &str = "run `sace up` in this repository first";
+
+/// Where a resolved bearer token originated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TokenOrigin {
+    /// Explicit `--token` CLI flag.
+    Flag,
+    /// Explicit `--token-file` CLI flag.
+    TokenFile,
+    /// Inherited `$SACE_TOKEN` environment variable.
+    Env,
+    /// `<SACE_HOME>/local-admin.token`.
+    LocalAdmin,
+}
+
+/// A non-empty bearer token paired with where it came from.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ResolvedToken {
+    pub(super) token: String,
+    pub(super) origin: TokenOrigin,
+}
+
+impl fmt::Debug for ResolvedToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedToken")
+            .field("token", &"<redacted>")
+            .field("origin", &self.origin)
+            .finish()
+    }
+}
+
+/// Context saved when a local daemon client got its bearer token from `$SACE_TOKEN`.
+struct EnvTokenContext {
+    home: PathBuf,
+    token: String,
+}
+
+impl fmt::Debug for EnvTokenContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvTokenContext")
+            .field("home", &self.home)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
 
 /// The managed local daemon's loopback address (`SACE_LOCAL_BIND`, else `127.0.0.1:8442`).
 pub(crate) fn bind() -> Result<SocketAddr> {
@@ -55,6 +100,23 @@ pub(crate) fn read_token_file(path: &Path) -> Result<String> {
     non_empty(&token, "the token file")
 }
 
+/// If `<home>/local-admin.token` exists with a non-empty token that differs from `env_token`,
+/// return a diagnostic explaining that `$SACE_TOKEN` overrode it and how to unset it.
+pub(super) fn stale_env_token_warning(home: &Path, env_token: &str) -> Option<String> {
+    let admin_path = admin_token_path(home);
+    let admin_token = std::fs::read_to_string(&admin_path).ok()?;
+    let admin_token = admin_token.trim();
+    if admin_token.is_empty() || admin_token == env_token.trim() {
+        return None;
+    }
+    Some(format!(
+        "{TOKEN_ENV} is set in the environment and overrode {}, which contains a different \
+         token — unset it with `unset {TOKEN_ENV}` (sh/bash/zsh) or \
+         `Remove-Item Env:{TOKEN_ENV}` (PowerShell) and retry",
+        admin_path.display()
+    ))
+}
+
 fn non_empty(token: &str, label: &str) -> Result<String> {
     let token = token.trim();
     if token.is_empty() {
@@ -64,15 +126,36 @@ fn non_empty(token: &str, label: &str) -> Result<String> {
 }
 
 /// `explicit` (`--token`), else `$SACE_TOKEN`, else the local admin token.
-fn resolve_token(home: &Path, explicit: Option<&str>) -> Result<String> {
+fn resolve_token(home: &Path, explicit: Option<&str>) -> Result<ResolvedToken> {
+    // @sace-calls resolve_token_with_env
+    resolve_token_with_env(home, explicit, |key| std::env::var(key).ok())
+}
+
+fn resolve_token_with_env(
+    home: &Path,
+    explicit: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<ResolvedToken> {
     if let Some(token) = explicit {
-        return non_empty(token, "--token");
+        return Ok(ResolvedToken {
+            token: non_empty(token, "--token")?,
+            origin: TokenOrigin::Flag,
+        });
     }
-    match std::env::var(TOKEN_ENV) {
-        Ok(token) if !token.trim().is_empty() => Ok(token.trim().to_string()),
-        _ => read_admin_token(home).map_err(|_| {
-            format!("{NOT_CONNECTED} — no token: pass --token, set {TOKEN_ENV} or {RUN_UP}").into()
+    match env(TOKEN_ENV) {
+        Some(token) if !token.trim().is_empty() => Ok(ResolvedToken {
+            token: token.trim().to_string(),
+            origin: TokenOrigin::Env,
         }),
+        _ => read_admin_token(home)
+            .map(|token| ResolvedToken {
+                token,
+                origin: TokenOrigin::LocalAdmin,
+            })
+            .map_err(|_| {
+                format!("{NOT_CONNECTED} — no token: pass --token, set {TOKEN_ENV} or {RUN_UP}")
+                    .into()
+            }),
     }
 }
 
@@ -114,6 +197,7 @@ pub(crate) struct LocalDaemonClient {
     http: HttpClient,
     target: Target,
     token_hint: &'static str,
+    env_token: Option<EnvTokenContext>,
 }
 
 impl LocalDaemonClient {
@@ -142,22 +226,22 @@ impl LocalDaemonClient {
             http,
             target: Target::Local(addr),
             token_hint: "run `sace up` in this repository to refresh local-admin.token",
+            env_token: None,
         })
     }
 
     /// `--url` (else the local daemon) with `--token`, `$SACE_TOKEN` or the local admin token.
     pub(super) fn connect(home: &Path, remote: &Remote<'_>) -> Result<Self> {
-        let token = resolve_token(home, remote.token)?;
+        // @sace-calls with_token_origin
+        let resolved = resolve_token(home, remote.token)?;
         let Some(url) = remote.url else {
-            let mut client = Self::local_with_token(&token, None)?;
-            if remote.token.is_some() {
-                client.token_hint = "check --token or SACE_TOKEN";
-            }
-            return Ok(client);
+            return Ok(
+                Self::local_with_token(&resolved.token, None)?.with_token_origin(home, &resolved)
+            );
         };
         let mut client = Self::remote(
             &format!("{}/v1/repos", url.trim_end_matches('/')),
-            &token,
+            &resolved.token,
             remote.ca.map(PathBuf::from),
         )?;
         client.target = Target::Remote(url.trim_end_matches('/').to_string());
@@ -176,6 +260,7 @@ impl LocalDaemonClient {
             http,
             target: Target::Remote(url.to_string()),
             token_hint: "check --token or SACE_TOKEN",
+            env_token: None,
         })
     }
 
@@ -185,6 +270,7 @@ impl LocalDaemonClient {
             http: HttpClient::new_pinned(url, token.into(), fingerprint)?,
             target: Target::Remote(url.to_string()),
             token_hint: "ask for a new `sace share` invitation",
+            env_token: None,
         })
     }
 
@@ -194,9 +280,50 @@ impl LocalDaemonClient {
         self
     }
 
+    /// Apply the right `401 Unauthorized` hint and, for `$SACE_TOKEN`, record `home` so a local
+    /// `401` can warn when `local-admin.token` holds a different token.
+    pub(super) fn with_token_origin(mut self, home: &Path, resolved: &ResolvedToken) -> Self {
+        match resolved.origin {
+            TokenOrigin::Flag => {
+                self.token_hint = "check --token or SACE_TOKEN";
+            }
+            TokenOrigin::TokenFile => {
+                self.token_hint = "check --token-file";
+            }
+            TokenOrigin::Env => {
+                self.token_hint = "check --token or SACE_TOKEN";
+                self.env_token = Some(EnvTokenContext {
+                    home: home.to_path_buf(),
+                    token: resolved.token.trim().to_string(),
+                });
+            }
+            TokenOrigin::LocalAdmin => {}
+        }
+        self
+    }
+
     /// `GET path`; a non-2xx reply becomes `<status>: <error.message>`.
     pub(super) async fn get(&self, path: &str) -> Result<Value> {
         self.request(path, None).await
+    }
+
+    /// `DELETE path`; a non-2xx reply becomes `<status>: <error.message>`.
+    pub(super) async fn delete(&self, path: &str) -> Result<Value> {
+        let (status, reply) = match self.http.delete_json(path).await {
+            Ok(reply) => reply,
+            Err(HttpClientError::Status { status, body, .. }) => {
+                (StatusCode::from_u16(status)?, Value::String(body))
+            }
+            Err(error) => return Err(self.translate(error)),
+        };
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(self.unauthorized());
+        }
+        if status.is_success() {
+            Ok(reply)
+        } else {
+            Err(refusal(status, &reply))
+        }
     }
 
     /// `POST body` to `path`; a non-2xx reply becomes `<status>: <error.message>`.
@@ -327,12 +454,24 @@ impl LocalDaemonClient {
     }
 
     fn unauthorized(&self) -> Box<dyn std::error::Error + Send + Sync> {
+        // @sace-calls stale_env_token_warning
         let hint = self.token_hint;
         match &self.target {
-            Target::Local(addr) => format!(
-                "{NOT_CONNECTED} — the local daemon at {addr} rejected the token \
-                 (401 Unauthorized); {hint}"
-            ),
+            Target::Local(addr) => {
+                if let Some(ctx) = &self.env_token
+                    && let Some(warning) = stale_env_token_warning(&ctx.home, &ctx.token)
+                {
+                    return format!(
+                        "{NOT_CONNECTED} — the local daemon at {addr} rejected the token \
+                         (401 Unauthorized); {warning}"
+                    )
+                    .into();
+                }
+                format!(
+                    "{NOT_CONNECTED} — the local daemon at {addr} rejected the token \
+                     (401 Unauthorized); {hint}"
+                )
+            }
             Target::Remote(url) => {
                 format!("the SACE server at {url} rejected the token (401 Unauthorized); {hint}")
             }
@@ -349,6 +488,155 @@ fn refusal(status: StatusCode, reply: &Value) -> Box<dyn std::error::Error + Sen
         .or_else(|| reply.as_str().filter(|text| !text.trim().is_empty()))
         .unwrap_or("request failed");
     format!("{status}: {message}").into()
+}
+
+#[cfg(test)]
+mod stale_token_tests {
+    use super::{
+        LocalDaemonClient, ResolvedToken, TokenOrigin, admin_token_path, resolve_token_with_env,
+        stale_env_token_warning,
+    };
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use http::StatusCode;
+    use serde_json::json;
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+
+    type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    fn scratch_home(tag: &str) -> std::io::Result<PathBuf> {
+        let home =
+            std::env::temp_dir().join(format!("sace-stale-tok-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home)?;
+        Ok(home)
+    }
+
+    fn tok(token: &str, origin: TokenOrigin) -> ResolvedToken {
+        ResolvedToken {
+            token: token.into(),
+            origin,
+        }
+    }
+
+    async fn unauthorized_stub() -> std::io::Result<SocketAddr> {
+        let reject = || async {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": { "message": "invalid token" } })),
+            )
+        };
+        let app = Router::new()
+            .route("/v1/repos", get(reject))
+            .route("/v1/repos/demo/sgp", post(reject));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Ok(addr)
+    }
+
+    #[tokio::test]
+    async fn stale_sace_token_overriding_local_admin_token_warns_on_401() -> TestResult {
+        let addr = unauthorized_stub().await?;
+        let home = scratch_home("override")?;
+        std::fs::write(admin_token_path(&home), "fresh-admin-secret\n")?;
+        let resolved = tok("stale-env-secret", TokenOrigin::Env);
+        assert!(!format!("{resolved:?}").contains("stale-env-secret"));
+        let rest_client =
+            LocalDaemonClient::at(addr, &resolved.token, None)?.with_token_origin(&home, &resolved);
+        assert!(!format!("{rest_client:?}").contains("stale-env-secret"));
+        let rest_msg = rest_client
+            .get("/v1/repos")
+            .await
+            .err()
+            .ok_or("401")?
+            .to_string();
+        for needle in [
+            "401 Unauthorized",
+            "SACE_TOKEN",
+            "overrode",
+            "local-admin.token",
+            "unset SACE_TOKEN",
+            "Remove-Item Env:SACE_TOKEN",
+        ] {
+            assert!(rest_msg.contains(needle), "missing `{needle}`: {rest_msg}");
+        }
+        assert!(!rest_msg.contains("stale-env-secret") && !rest_msg.contains("fresh-admin-secret"));
+        let sgp_client = LocalDaemonClient::at(addr, &resolved.token, Some("demo"))?
+            .with_token_origin(&home, &resolved);
+        let sgp_msg = sgp_client
+            .post_sgp(&json!({ "steps": [{ "op": "head" }] }), None, None, None)
+            .await
+            .err()
+            .ok_or("401 on sgp")?
+            .to_string();
+        assert_eq!(sgp_msg, rest_msg);
+        let _ = std::fs::remove_dir_all(&home);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_sace_token_warning_skips_matching_missing_flag_and_remote() -> TestResult {
+        let addr = unauthorized_stub().await?;
+        let home = scratch_home("no-override")?;
+        std::fs::write(admin_token_path(&home), "same-token\n")?;
+        let missing = scratch_home("missing")?;
+        let empty = scratch_home("empty")?;
+        std::fs::write(admin_token_path(&empty), "  \n")?;
+        assert_eq!(stale_env_token_warning(&home, " same-token "), None);
+        assert_eq!(stale_env_token_warning(&missing, "stale-env"), None);
+        assert_eq!(stale_env_token_warning(&empty, "stale-env"), None);
+
+        let matching = tok("same-token", TokenOrigin::Env);
+        let env_tok = tok("stale-env", TokenOrigin::Env);
+        let flag_tok = tok("flag-tok", TokenOrigin::Flag);
+        let url = format!("http://{addr}");
+        let cases = [
+            LocalDaemonClient::at(addr, &matching.token, None)?.with_token_origin(&home, &matching),
+            LocalDaemonClient::at(addr, &env_tok.token, None)?
+                .with_token_origin(&missing, &env_tok),
+            LocalDaemonClient::at(addr, &flag_tok.token, None)?.with_token_origin(&home, &flag_tok),
+            LocalDaemonClient::remote(&url, &env_tok.token, None)?
+                .with_token_origin(&home, &env_tok),
+        ];
+        for client in cases {
+            let msg = client
+                .get("/v1/repos")
+                .await
+                .err()
+                .ok_or("401")?
+                .to_string();
+            assert!(
+                !msg.contains("overrode") && !msg.contains("unset SACE_TOKEN"),
+                "{msg}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&missing);
+        let _ = std::fs::remove_dir_all(&empty);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_token_with_env_tracks_origin_and_precedence() -> TestResult {
+        let home = scratch_home("precedence")?;
+        std::fs::write(admin_token_path(&home), "admin-tok\n")?;
+        let flag = resolve_token_with_env(&home, Some(" flag "), |_| Some("env".into()))?;
+        assert_eq!(
+            (flag.token.as_str(), flag.origin),
+            ("flag", TokenOrigin::Flag)
+        );
+        let env = resolve_token_with_env(&home, None, |_| Some(" env \n".into()))?;
+        assert_eq!((env.token.as_str(), env.origin), ("env", TokenOrigin::Env));
+        let admin = resolve_token_with_env(&home, None, |_| Some("  ".into()))?;
+        assert_eq!(
+            (admin.token.as_str(), admin.origin),
+            ("admin-tok", TokenOrigin::LocalAdmin)
+        );
+        let _ = std::fs::remove_dir_all(&home);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -529,7 +817,7 @@ mod tests {
             message.to_string(),
             "not connected to SACE — run `sace up` in this repository first"
         );
-        assert_eq!(resolve_token(&home, Some(" tok \n"))?, "tok");
+        assert_eq!(resolve_token(&home, Some(" tok \n"))?.token, "tok");
         assert!(resolve_token(&home, Some("  ")).is_err());
         Ok(())
     }

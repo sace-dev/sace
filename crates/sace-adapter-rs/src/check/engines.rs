@@ -243,7 +243,7 @@ pub(super) fn run_cargo(mirror: &Mirror, ctx: &Ctx<'_>, capture: Option<&Path>) 
     let snapshot_backed = mirror.layout.as_ref() == Some(&ctx.root);
     prepare_shared_target(mirror, ctx, capture.is_some() && !snapshot_backed);
     let mut cmd = cargo_cmd();
-    cmd.args(["check", "--message-format=json", "--quiet"]);
+    cmd.args(["check", "--message-format=json", "--quiet", "--keep-going"]);
     if mirror.workspace_mode {
         match &mirror.scope {
             Some(scope) => {

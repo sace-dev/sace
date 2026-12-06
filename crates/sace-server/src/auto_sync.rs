@@ -9,6 +9,9 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::{sync::watch, task::JoinHandle};
 
+#[cfg(test)]
+mod default_branch_tests;
+
 pub(crate) fn status_path(entry: &RepoEntry) -> PathBuf {
     entry
         .db_path
@@ -115,8 +118,21 @@ fn sync_one(
         target.remote = crate::cli::git::upstream_remote(root, None)
             .map_err(|error| ("fetch", error.to_string()))?;
     }
-    let tip = fetch(root, &target, registry.clock().as_ref(), cancel)
-        .map_err(|error| ("fetch", error))?;
+    if bridge.branch.is_none()
+        && let Some(branch) = sace_git::detect_default_branch(root, &target.remote)
+    {
+        // #319: resolve the repository's actual default branch when `[bridges.git] branch` is
+        // unset, keeping `tracking_ref` on the ref the import recorded its Git cursor on.
+        target.branch = branch;
+    }
+    let tip = fetch(
+        root,
+        &mut target,
+        bridge.branch.is_none(),
+        registry.clock().as_ref(),
+        cancel,
+    )
+    .map_err(|error| ("fetch", error))?;
     let opts = sace_git::PullOptions {
         remote: &target.remote,
         remote_branch: &target.branch,
@@ -137,103 +153,152 @@ fn sync_one(
 
 fn fetch(
     root: &Path,
-    target: &sace_git::pr::GitTarget,
+    target: &mut sace_git::pr::GitTarget,
+    allow_remote_fallback: bool,
     clock: &dyn Clock,
     cancel: &watch::Receiver<bool>,
 ) -> Result<String, String> {
-    let source_ref = format!("refs/heads/{}", target.branch);
-    let target_ref = format!("refs/sace/remotes/{}/{}", target.remote, target.branch);
     let url = crate::cli::git::origin_url(root, &target.remote)
         .map_err(|error| format!("unknown git remote `{}`: {error}", target.remote))?;
-    let mut command = sace_host::command("git");
-    command
-        .current_dir(root)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        // Never a Git Credential Manager GUI prompt on a background fetch.
-        .env("GCM_INTERACTIVE", "never")
-        .args(["-c", "protocol.ext.allow=never", "-c", "core.hooksPath=/dev/null"]);
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
-        command.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
-    }
-    crate::cli::git::configure_daemon_git(url.trim_end(), &mut command)
-        .map_err(|error| error.to_string())?;
-    let refspec = format!("+{source_ref}:{target_ref}");
-    command
-        .args([
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--refmap=",
-            "--",
-            &target.remote,
-            &refspec,
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    // Its own process group, so a timeout also ends `git-remote-https` / `ssh` children.
-    let mut child = sace_host::spawn_in_group(&mut command)
-        .map_err(|error| format!("start git fetch: {error}"))?;
     let timeout = fetch_timeout_ms(
         std::env::var("SACE_AUTO_SYNC_FETCH_TIMEOUT_MS")
             .ok()
             .as_deref(),
     );
-    let deadline = clock.now_ms().saturating_add(timeout);
-    loop {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|error| format!("wait for git fetch: {error}"))?
-        {
-            if status.success() {
-                let rev = sace_host::command("git")
-                    .current_dir(root)
-                    .env_remove("GIT_DIR")
-                    .env_remove("GIT_WORK_TREE")
-                    .env_remove("GIT_INDEX_FILE")
-                    .args(["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")])
-                    .output()
-                    .map_err(|error| format!("resolve fetched commit: {error}"))?;
-                if !rev.status.success() {
-                    return Err(format!(
-                        "resolve fetched commit failed: {}",
-                        String::from_utf8_lossy(&rev.stderr).trim()
-                    ));
+    let run_git = |args: &[&str], label: &str, capture_stdout: bool| -> Result<String, String> {
+        let mut command = sace_host::command("git");
+        command
+            .current_dir(root)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            // Never a Git Credential Manager GUI prompt on a background fetch.
+            .env("GCM_INTERACTIVE", "never")
+            .args([
+                "-c",
+                "protocol.ext.allow=never",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ]);
+        if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+            command.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+        }
+        crate::cli::git::configure_daemon_git(url.trim_end(), &mut command)
+            .map_err(|error| error.to_string())?;
+        command
+            .args(args)
+            .stdout(if capture_stdout {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stderr(Stdio::piped());
+        // Its own process group, so a timeout also ends `git-remote-https` / `ssh` children.
+        let mut child = sace_host::spawn_in_group(&mut command)
+            .map_err(|error| format!("start {label}: {error}"))?;
+        let deadline = clock.now_ms().saturating_add(timeout);
+        loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|error| format!("wait for {label}: {error}"))?
+            {
+                if status.success() {
+                    let stdout = child
+                        .stdout
+                        .take()
+                        .map(|mut out| {
+                            let mut buf = Vec::new();
+                            let _ = std::io::Read::read_to_end(&mut out, &mut buf);
+                            String::from_utf8_lossy(&buf).into_owned()
+                        })
+                        .unwrap_or_default();
+                    return Ok(stdout);
                 }
-                return Ok(String::from_utf8_lossy(&rev.stdout).trim().to_owned());
+                let stderr = child
+                    .stderr
+                    .take()
+                    .map(|mut err| {
+                        let mut buf = Vec::new();
+                        let _ = std::io::Read::read_to_end(&mut err, &mut buf);
+                        String::from_utf8_lossy(&buf).trim().to_owned()
+                    })
+                    .unwrap_or_default();
+                return Err(if stderr.is_empty() {
+                    format!("{label} failed ({status})")
+                } else {
+                    format!("{label} failed ({status}): {stderr}")
+                });
             }
-            let stderr = child
-                .stderr
-                .take()
-                .map(|mut err| {
-                    let mut buf = Vec::new();
-                    let _ = std::io::Read::read_to_end(&mut err, &mut buf);
-                    String::from_utf8_lossy(&buf).trim().to_owned()
-                })
-                .unwrap_or_default();
-            return Err(if stderr.is_empty() {
-                format!("git fetch failed ({status})")
-            } else {
-                format!("git fetch failed ({status}): {stderr}")
-            });
+            // `serve` awaits this worker on shutdown: a stop request (or a dropped sender) ends
+            // the fetch now instead of after its deadline.
+            let stopping = *cancel.borrow() || cancel.has_changed().is_err();
+            if stopping || clock.now_ms() >= deadline {
+                sace_host::kill_tree(&mut child);
+                let _ = child.wait();
+                return Err(if stopping {
+                    format!("{label} cancelled: server stopping")
+                } else {
+                    format!("{label} timed out after {timeout} ms")
+                });
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        // `serve` awaits this worker on shutdown: a stop request (or a dropped sender) ends the
-        // fetch now instead of after its deadline.
-        let stopping = *cancel.borrow() || cancel.has_changed().is_err();
-        if stopping || clock.now_ms() >= deadline {
-            sace_host::kill_tree(&mut child);
-            let _ = child.wait();
-            return Err(if stopping {
-                "git fetch cancelled: server stopping".into()
+    };
+    let fetch_ref = |branch: &str| -> Result<String, String> {
+        let target_ref = format!("refs/sace/remotes/{}/{branch}", target.remote);
+        let refspec = format!("+refs/heads/{branch}:{target_ref}");
+        run_git(
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--refmap=",
+                "--",
+                &target.remote,
+                &refspec,
+            ],
+            "git fetch",
+            false,
+        )?;
+        Ok(target_ref)
+    };
+    let target_ref = match fetch_ref(&target.branch) {
+        Ok(target_ref) => target_ref,
+        Err(error) if allow_remote_fallback && sace_git::is_missing_remote_ref_error(&error) => {
+            let remote = sace_git::GitRemote::new(&target.remote).map_err(|e| e.to_string())?;
+            let detected = run_git(
+                &["ls-remote", "--symref", "--", remote.as_str(), "HEAD"],
+                "git ls-remote",
+                true,
+            )
+            .ok()
+            .and_then(|stdout| sace_git::parse_ls_remote_symref_head(&stdout));
+            if let Some(branch) = detected.filter(|branch| *branch != target.branch) {
+                target.branch = branch;
+                fetch_ref(&target.branch)?
             } else {
-                format!("git fetch timed out after {timeout} ms")
-            });
+                return Err(error);
+            }
         }
-        std::thread::sleep(Duration::from_millis(50));
+        Err(error) => return Err(error),
+    };
+    let rev = sace_host::command("git")
+        .current_dir(root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .args(["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")])
+        .output()
+        .map_err(|error| format!("resolve fetched commit: {error}"))?;
+    if !rev.status.success() {
+        return Err(format!(
+            "resolve fetched commit failed: {}",
+            String::from_utf8_lossy(&rev.stderr).trim()
+        ));
     }
+    Ok(String::from_utf8_lossy(&rev.stdout).trim().to_owned())
 }
 
 pub(crate) fn status(entry: &RepoEntry) -> Option<Value> {

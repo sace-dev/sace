@@ -105,7 +105,7 @@ impl SgpSessionTable {
         state
     }
 
-    pub(super) fn record_tx(
+    pub(crate) fn record_tx(
         &self,
         repo_id: &str,
         tx_id: u64,
@@ -129,7 +129,7 @@ impl SgpSessionTable {
         );
     }
 
-    pub(super) fn release_tx(&self, repo_id: &str, tx_id: u64) {
+    pub(crate) fn release_tx(&self, repo_id: &str, tx_id: u64) {
         self.lock().tx_owners.remove(&(repo_id.to_owned(), tx_id));
     }
 

@@ -176,6 +176,16 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
                     return Err(Failure::input("use prefix or path_prefix"));
                 }
             }
+            "replace_in_graph" => {
+                if let Some(prefix) = args.remove("path_prefix")
+                    && args.insert("prefix".into(), prefix).is_some()
+                {
+                    return Err(Failure::input("use prefix or path_prefix"));
+                }
+                if let Some(Value::String(glob)) = args.get("exclude") {
+                    args.insert("exclude".into(), json!([glob]));
+                }
+            }
             "create_container" if args.contains_key("body") => {
                 return Err(Failure::new(
                     "invalid_arguments",
@@ -190,7 +200,8 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         let explicit_range = ["from", "to", "commit_id"]
             .iter()
             .any(|key| args.contains_key(*key));
-        let tx_scoped = op.needs_tx()
+        let tx_scoped = (op.needs_tx()
+            && !(op == Op::Replace && args.get("dry_run").and_then(Value::as_bool) == Some(true)))
             || tool == "diff_tx"
             || (tx_id.is_some()
                 && schema["properties"].get("tx_id").is_some()
@@ -287,7 +298,8 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
             && (matches!(
                 op,
                 Op::Edit | Op::Create | Op::Delete | Op::Rename | Op::Imports | Op::WriteFile
-            ) || (op == Op::Move && tool == "move_containers"))
+            ) || (op == Op::Move && tool == "move_containers")
+                || (op == Op::Replace && result["staged"] == true))
         {
             self.staged_since_validation = true;
         }
@@ -328,6 +340,7 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
                 | Op::Neighborhood
                 | Op::Create
                 | Op::WriteFile
+                | Op::Replace
                 | Op::Impacted
         ) {
             let mut ids = BTreeSet::new();

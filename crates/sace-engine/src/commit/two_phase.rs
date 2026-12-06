@@ -1,4 +1,5 @@
 use super::analysis::{peer_patterns, reanalyze_writes, snapshot_peer_versions};
+use super::baseline::{BaselineCheckContext, validate_with_baseline_subtraction};
 use super::delta::{
     Phase2DeltaOutcome, phase1_check_delta, phase2_cas_delta_with_advisories, reanalyze_tx_delta,
 };
@@ -6,7 +7,7 @@ use super::overlay::{FullView, container_guards};
 use super::{
     CheckedTx, CommitEngine, CommitError, CommitMeta, ContainerOps, Phase2Outcome, TxHandle, TxId,
 };
-use crate::adapter::{LanguageAdapter, ValidationHints};
+use crate::adapter::LanguageAdapter;
 use crate::graph_audit::check_unresolved_ratchet;
 use crate::store::{CommitPins, ObjectStore, StoreError};
 use sace_model::{
@@ -199,24 +200,27 @@ impl CommitEngine {
                     })
             });
 
-        // Adapter-specific scoped validation (type check, shadowing, structural, ordering)
-        adapter
-            .validate_scoped_with_hints(
-                &overlay,
-                &checked_set,
-                ValidationHints {
-                    direct_packages_only,
-                    advisory,
-                    ..ValidationHints::default()
-                },
-            )
-            .map_err(CommitError::ValidationFailed)?;
-
+        // @sace-calls validate_with_baseline_subtraction
+        let preexisting_warnings = validate_with_baseline_subtraction(
+            &BaselineCheckContext {
+                adapter,
+                check_snapshot,
+                overlay: &overlay,
+                writes,
+                derived_writes: &derived_writes,
+                order_touched,
+                ops,
+                checked_set: &checked_set,
+                advisory,
+            },
+            direct_packages_only,
+        )?;
         Ok(CheckedTx {
             check_snapshot: check_snapshot.clone(),
             derived_writes,
             checked_set,
             overlay,
+            preexisting_warnings,
         })
     }
 

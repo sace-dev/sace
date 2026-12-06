@@ -133,7 +133,7 @@ pub(super) fn run_bridge_command_within(
     )))
 }
 
-pub(super) fn transport_git(dir: &Path) -> Command {
+pub(crate) fn transport_git(dir: &Path) -> Command {
     let mut command = git_command(dir);
     if std::env::var_os("GIT_SSH_COMMAND").is_none()
         && !git_ok(dir, &["config", "--get", "core.sshCommand"])

@@ -17,6 +17,12 @@
 //! Everything pure (diff, closure, splice, slice planning) lives in `sace_engine::slice` and is
 //! proven unbounded in `proofs/SACE/Slice.lean`. This crate is the thin I/O wrapper.
 
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use thiserror::Error;
+
+mod default_branch;
 mod ledger;
 mod materialize;
 mod plumbing;
@@ -32,6 +38,10 @@ pub mod names;
 pub mod pr;
 pub mod pr_template;
 
+pub use default_branch::{
+    detect_default_branch, detect_default_remote, detect_remote_default_branch,
+    detect_remote_head_symref, is_missing_remote_ref_error, parse_ls_remote_symref_head,
+};
 pub use materialize::{MaterializedSlice, materialize_slices_dir, materialize_slices_git};
 pub use names::{GitRefName, GitRemote, GitRev};
 pub use pull::{
@@ -58,10 +68,6 @@ use sace_engine::slice::SliceError;
 use sace_engine::{ObjectStore, StoreError};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use thiserror::Error;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum GitBridgeError {

@@ -105,10 +105,13 @@ pub(crate) enum Op {
     Cleanup,
     CleanupRetire,
     CleanupCancel,
+    Replace,
+    ProposeMerge,
+    ApproveMerge,
 }
 
 impl Op {
-    pub(crate) const NAMES: [&str; 32] = [
+    pub(crate) const NAMES: &[&str] = &[
         "list",
         "head",
         "branch",
@@ -141,6 +144,9 @@ impl Op {
         "cleanup",
         "cleanup_retire",
         "cleanup_cancel",
+        "replace",
+        "propose_merge",
+        "approve_merge",
     ];
 
     /// Cleanup tools use step `id` as their selector. Their optional result binding is `step_id`.
@@ -165,6 +171,7 @@ impl Op {
                 | Self::Abort
                 | Self::WriteFile
                 | Self::Move
+                | Self::Replace
                 | Self::Preview
         )
     }
@@ -234,6 +241,9 @@ impl Op {
             Self::Cleanup => "cleanup_status",
             Self::CleanupRetire => "cleanup_retire",
             Self::CleanupCancel => "cleanup_cancel",
+            Self::Replace => "replace_in_graph",
+            Self::ProposeMerge => "propose_merge",
+            Self::ApproveMerge => "approve_merge",
         }
     }
 }
@@ -329,12 +339,48 @@ impl Failure {
                 None,
                 None,
             ),
+            Some("stale_review") => (
+                "stale_review",
+                "ReviewPacket drifted; re-run propose_merge and approve using the fresh packet_digest.",
+                None,
+                None,
+            ),
+            Some("head_moved") => (
+                "head_moved",
+                "Target ref HEAD moved; re-run propose_merge against the current target HEAD.",
+                None,
+                None,
+            ),
+            Some("proposal_not_found") => (
+                "proposal_not_found",
+                "Check proposal_id or call propose_merge first.",
+                None,
+                None,
+            ),
+            Some("protected_ref_violation") => (
+                "protected_ref_violation",
+                "Use propose_merge followed by admin approve_merge for protected refs.",
+                None,
+                None,
+            ),
             Some("lease_expired") => (
                 "lease_expired",
                 "Open a new transaction and retry the operation.",
                 None,
                 None,
             ),
+            _ if detail["code"] == "multi_item_body"
+                || reason.contains("must contain exactly one") =>
+            {
+                (
+                    "multi_item_body",
+                    detail["fix_hint"]
+                        .as_str()
+                        .unwrap_or_else(|| SgpServer::multi_item_fix_hint(reason)),
+                    None,
+                    None,
+                )
+            }
             Some("write_conflict" | "stale_read_conflict") => (
                 "conflict",
                 "Read the fresh symbols in detail, resolve the conflicting changes and retry.",
@@ -520,10 +566,13 @@ fn run_pipeline(
         pipeline.active_ref.clone_from(ref_name);
     }
     let mut open_tx = pipeline.tx.tx_id.is_none()
-        && request
-            .steps
-            .iter()
-            .any(|step| serde_json::from_value::<Op>(step["op"].clone()).is_ok_and(Op::needs_tx));
+        && request.steps.iter().any(|step| {
+            serde_json::from_value::<Op>(step["op"].clone()).is_ok_and(|op| {
+                op.needs_tx()
+                    && !(op == Op::Replace
+                        && step.get("dry_run").and_then(Value::as_bool) == Some(true))
+            })
+        });
     let step_count = request.steps.len();
     let mut barrier = None;
     for (index, mut raw) in request.steps.into_iter().enumerate() {

@@ -159,6 +159,7 @@ fn policy() -> RepoPolicy {
         forbid_imports: vec![ForbidImportRule {
             id: RULE.into(),
             from: vec!["src/**".into()],
+            exclude: Vec::new(),
             to: vec!["node:".into(), "child_process".into()],
         }],
         ..RepoPolicy::default()

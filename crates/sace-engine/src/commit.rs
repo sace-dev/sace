@@ -12,7 +12,10 @@
 //!   6. Bounded Phase 1 re-check retries on staleness; exact rejection otherwise
 //! - Interactive `rebase_tx`: two-step pin-new-before-unpin-old rebase advancing `tx.base` to `HEAD`.
 
+pub use baseline::PREEXISTING_BASE_DIAGNOSTIC_CODE;
+
 mod analysis;
+mod baseline;
 mod delta;
 mod overlay;
 mod placement;
@@ -237,10 +240,14 @@ pub struct CheckedTx {
     pub derived_writes: BTreeMap<SymbolId, SymbolVersion>,
     pub checked_set: BTreeSet<SymbolId>,
     pub overlay: Snapshot,
+    /// Pre-existing base diagnostics in untouched reverse-dependent containers that were
+    /// subtracted from blocking validation errors during Phase 1 (#317).
+    pub preexisting_warnings: Vec<AdapterAdvisory>,
 }
 
 impl CheckedTx {
-    /// Evaluate advisories on the same overlay and check set as hard validation.
+    /// Evaluate advisories on the same overlay and check set as hard validation, appending any
+    /// pre-existing base diagnostics subtracted during Phase 1 (#317).
     ///
     /// # Errors
     /// Returns a policy denial for a blocking advisory.
@@ -249,8 +256,15 @@ impl CheckedTx {
         policy: &sace_model::RepoPolicy,
         adapter: &dyn LanguageAdapter,
     ) -> Result<Vec<AdapterAdvisory>, CommitError> {
-        crate::policy::check_adapter_advisories(policy, adapter, &self.overlay, &self.checked_set)
-            .map_err(CommitError::PolicyDenied)
+        let mut warnings = crate::policy::check_adapter_advisories(
+            policy,
+            adapter,
+            &self.overlay,
+            &self.checked_set,
+        )
+        .map_err(CommitError::PolicyDenied)?;
+        warnings.extend(self.preexisting_warnings.iter().cloned());
+        Ok(warnings)
     }
 }
 

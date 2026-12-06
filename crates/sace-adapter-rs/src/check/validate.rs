@@ -15,11 +15,16 @@ use super::engines::{
     Ctx, adapter_diag, cargo_engine, manifest_cache_key, millis_since, ra_engine, rustc_engine,
     target_dir_for,
 };
+use super::epoch_nanos;
 use super::manifest::{PackageScope, line_u32};
+use super::mirror::membership_key;
 use super::mirror::{compiler_path, deleted_container_path};
 use super::snapshot_mirror::{is_cargo_manifest, sync_snapshot_mirror};
 use super::state::{CheckState, Engine, Validation, sha256_bytes};
 use super::{ADAPTER_SYM, monotonic_now};
+use crate::model::sha256_hex;
+use std::fmt::Write as _;
+use std::path::Path;
 
 #[cfg(test)]
 pub(crate) fn validate_scoped(
@@ -41,6 +46,14 @@ pub(crate) struct ValidateHints {
     pub advisory: bool,
 }
 
+/// Baseline-subtraction target scope forwarded from `ValidationHints` (#317).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BaselineScope {
+    pub paths: BTreeSet<String>,
+    pub include_test_targets: bool,
+}
+
+#[cfg(test)]
 pub(crate) fn validate_scoped_with_hints(
     state: &mut CheckState,
     snap: &Snapshot,
@@ -48,9 +61,20 @@ pub(crate) fn validate_scoped_with_hints(
     engine: Engine,
     hints: ValidateHints,
 ) -> Validation {
+    validate_scoped_with_baseline(state, snap, to_check, engine, hints, None)
+}
+
+pub(crate) fn validate_scoped_with_baseline(
+    state: &mut CheckState,
+    snap: &Snapshot,
+    to_check: &BTreeSet<String>,
+    engine: Engine,
+    hints: ValidateHints,
+    baseline: Option<&BaselineScope>,
+) -> Validation {
     let t0 = monotonic_now();
     let mut v = Validation::new(engine);
-    let mut diags = validate_inner(state, snap, to_check, &mut v, hints);
+    let mut diags = validate_inner(state, snap, to_check, &mut v, hints, baseline);
     diags.sort_by(|a, b| {
         (&a.symbol_id, a.line, &a.message).cmp(&(&b.symbol_id, b.line, &b.message))
     });
@@ -66,13 +90,17 @@ pub(super) fn validate_inner(
     to_check: &BTreeSet<String>,
     v: &mut Validation,
     hints: ValidateHints,
+    baseline: Option<&BaselineScope>,
 ) -> Vec<Diagnostic> {
     let pre = syntactic_checks(snap, to_check);
     if !pre.is_empty() {
         return pre;
     }
-
-    // Project every Rust container, and make sure each projected file parses as a whole.
+    let checked_ctrs: BTreeSet<&str> = to_check
+        .iter()
+        .filter_map(|sid| snap.symbols.get(sid))
+        .map(|sv| sv.container_id.as_str())
+        .collect();
     let mut projections: BTreeMap<String, Projection> = BTreeMap::new();
     let mut ctr_of_path: BTreeMap<String, String> = BTreeMap::new();
     let mut out = Vec::new();
@@ -99,7 +127,9 @@ pub(super) fn validate_inner(
                         v
                     }
                 };
-                if let Some((err_line, e)) = verdict {
+                let report_parse = checked_ctrs.contains(c.container_id.as_str())
+                    || baseline.is_some_and(|b| b.paths.contains(&p.path));
+                if report_parse && let Some((err_line, e)) = verdict {
                     let (sid, line) = locate(&p, &c.container_id, err_line);
                     out.push(diag(
                         &sid,
@@ -117,8 +147,6 @@ pub(super) fn validate_inner(
     if !out.is_empty() {
         return out;
     }
-    // Fail closed: a live Rust symbol to check must land in some projected file, or the checker
-    // would never see it.
     let projected_ctrs: BTreeSet<&String> = ctr_of_path.values().collect();
     for sid in to_check {
         if let Some(sv) = snap.symbols.get(sid)
@@ -137,11 +165,6 @@ pub(super) fn validate_inner(
     if !out.is_empty() {
         return out;
     }
-    // Non-Rust files the snapshot carries: build configuration, and the compile-time inputs
-    // (`include_str!` / `include_bytes!` / `include!` targets) the router materialized as `text`
-    // containers (#188). Both are written into the mirror, but only build configuration decides
-    // `--workspace` vs `-p` (`PackageScope::is_build_config`), so an asset never widens the
-    // check. A file without a live symbol stays out: a deleted asset fails closed.
     for c in snap.containers.values() {
         let path = compiler_path(&c.path_meta);
         let input = by_container.contains_key(c.container_id.as_str())
@@ -168,7 +191,6 @@ pub(super) fn validate_inner(
     if projections.is_empty() {
         return Vec::new();
     }
-
     let graph_manifests = projections.keys().any(|p| is_cargo_manifest(p));
     let Some(original_root) = pick_root(&state.meta.roots, snap) else {
         return vec![diag(
@@ -178,10 +200,6 @@ pub(super) fn validate_inner(
             Some("import the repo through this adapter process or set SACE_REPO_ROOT".into()),
         )];
     };
-
-    // One check per Cargo manifest that owns a checked file (normally exactly one; a commit that
-    // spans two workspaces of a multi-workspace repo gets two). Each group mirrors and checks
-    // only its own workspace; any failing group fails the whole validation.
     let override_all = all_targets_override();
     let test_only = test_only_containers(snap);
     for c in rust_containers(snap) {
@@ -196,7 +214,6 @@ pub(super) fn validate_inner(
         .filter(|sv| !sv.alive && !snap.containers.contains_key(&sv.container_id))
         .filter_map(|sv| deleted_container_path(state, &original_root, &sv.container_id))
         .collect();
-    // Cargo must resolve workspace membership against the same files it will compile.
     let snapshot_mirror = if graph_manifests {
         match sync_snapshot_mirror(state, &original_root, &projections, &deleted) {
             Ok(mirror) => Some(mirror),
@@ -217,15 +234,26 @@ pub(super) fn validate_inner(
     } else {
         find_manifest_dir(&root)
     };
-    // Per manifest: (wants test targets, snapshot paths of the files its checked symbols live in).
-    let mut groups: BTreeMap<PathBuf, (bool, BTreeSet<String>)> = BTreeMap::new();
-    // A changed file that cannot be attributed (an unroutable tombstone) or build configuration
-    // (a `Cargo.toml` / `Cargo.lock` container of another language) keeps `--workspace`.
+    let mut groups: BTreeMap<PathBuf, (bool, BTreeSet<String>)> = baseline
+        .filter(|b| !b.paths.is_empty())
+        .map(|b| {
+            baseline_groups(
+                state,
+                &root,
+                legacy.as_deref(),
+                b,
+                &projections,
+                &ctr_of_path,
+                &test_only,
+            )
+        })
+        .unwrap_or_default();
+    let baseline_routed = !groups.is_empty();
     let mut unscoped = false;
-    let mut direct_packages_only = hints.direct_packages_only && !to_check.is_empty();
-    // #281: an interactive check of crate-private edits only needs their own crates.
-    let mut private_only = hints.advisory && !to_check.is_empty();
-    for sid in to_check {
+    let mut direct_packages_only =
+        baseline_routed || (hints.direct_packages_only && !to_check.is_empty());
+    let mut private_only = !baseline_routed && hints.advisory && !to_check.is_empty();
+    for sid in to_check.iter().filter(|_| !baseline_routed) {
         let Some(sv) = snap.symbols.get(sid) else {
             direct_packages_only = false;
             private_only = false;
@@ -255,11 +283,6 @@ pub(super) fn validate_inner(
         if private_only && !is_crate_private_rust_symbol(snap, sv) {
             private_only = false;
         }
-        // Deleted symbols are grouped too: a delete inside a nested workspace must be checked
-        // against THAT workspace even when no live symbol of it is in `to_check`. A whole-file
-        // delete leaves tombstones whose container is gone: route them by the container's last
-        // known path, and take the file out of the mirror (or a dangling `mod x;` would still
-        // compile against the copy on disk).
         let path_meta = match snap.containers.get(&sv.container_id) {
             Some(c) if c.language == "rust" => compiler_path(&c.path_meta),
             None if !sv.alive => {
@@ -301,8 +324,6 @@ pub(super) fn validate_inner(
     }
     let mut diags = Vec::new();
     for (manifest_dir, (wants_tests, touched)) in groups {
-        // Every group sees every projection: its own files map into the mirror, and a nested
-        // workspace's external path packages are overlaid from the same map (#92).
         let all_targets = override_all.unwrap_or(wants_tests);
         let original_manifest = match manifest_dir.strip_prefix(&root) {
             Ok(rel) if rel.as_os_str().is_empty() => original_root.clone(),
@@ -322,17 +343,117 @@ pub(super) fn validate_inner(
             all_targets,
             touched: (!unscoped).then_some(&touched),
             hints: ValidateHints {
-                // Either proof narrows to the owning packages; `for_check` still widens for
-                // deletes, non-`.rs` inputs, build scripts and proc-macro crates.
                 direct_packages_only: direct_packages_only || private_only,
                 advisory: hints.advisory,
             },
         };
+        let cache_key = baseline.and_then(|_| {
+            baseline_cache_key(
+                state,
+                &snap.snapshot_id,
+                &original_root,
+                &original_manifest,
+                &ctx,
+                v.engine,
+            )
+        });
         let manifest_count = v.manifest_dirs.len();
-        diags.extend(validate_group(state, v, &ctx));
+        diags.extend(run_group_cached(state, v, &ctx, cache_key));
         if let Some(last) = v.manifest_dirs.get_mut(manifest_count) {
             *last = original_manifest.to_string_lossy().into_owned();
         }
+    }
+    diags
+}
+
+fn baseline_groups(
+    state: &mut CheckState,
+    root: &Path,
+    legacy: Option<&Path>,
+    baseline: &BaselineScope,
+    projections: &BTreeMap<String, Projection>,
+    ctr_of_path: &BTreeMap<String, String>,
+    test_only: &BTreeSet<String>,
+) -> BTreeMap<PathBuf, (bool, BTreeSet<String>)> {
+    let mut groups: BTreeMap<PathBuf, (bool, BTreeSet<String>)> = BTreeMap::new();
+    for raw_path in &baseline.paths {
+        let path_meta = compiler_path(raw_path);
+        let file = root.join(&path_meta);
+        let Ok(manifest) = manifest_for_file(&mut state.meta, legacy, &file) else {
+            continue;
+        };
+        let wants_tests = baseline.include_test_targets
+            || in_aux_target(&file)
+            || ctr_of_path
+                .get(&path_meta)
+                .is_some_and(|cid| test_only.contains(cid))
+            || projections
+                .get(&path_meta)
+                .is_some_and(|p| mentions_test_cfg(&p.text))
+            || fs::read_to_string(&file).is_ok_and(|text| mentions_test_cfg(&text));
+        let group = groups.entry(manifest).or_default();
+        group.0 |= wants_tests;
+        group.1.insert(path_meta);
+    }
+    groups
+}
+
+fn baseline_cache_key(
+    state: &CheckState,
+    snap_id: &str,
+    original_root: &Path,
+    original_manifest: &Path,
+    ctx: &Ctx<'_>,
+    engine: Engine,
+) -> Option<String> {
+    if snap_id.is_empty() {
+        return None;
+    }
+    let mut buf = format!(
+        "{}|{}|{}|{}|{}",
+        snap_id,
+        manifest_cache_key(original_manifest),
+        engine.name(),
+        ctx.all_targets,
+        membership_key(&state.meta, &ctx.manifest_dir, &ctx.manifest_dir),
+    );
+    if let Some(touched) = ctx.touched {
+        for path in touched {
+            let meta = fs::metadata(original_root.join(path)).ok();
+            let len = meta.as_ref().map_or(0, fs::Metadata::len);
+            let mtime = meta.and_then(|m| m.modified().ok()).map_or(0, epoch_nanos);
+            let _ = write!(buf, "\nt:{path}:{len}:{mtime}");
+        }
+    }
+    for (path, proj) in ctx.projections {
+        let _ = write!(buf, "\np:{path}:{}", sha256_hex(proj.text.as_bytes()));
+    }
+    for path in ctx.deleted {
+        let _ = write!(buf, "\nd:{path}");
+    }
+    Some(sha256_hex(buf.as_bytes()))
+}
+
+fn run_group_cached(
+    state: &mut CheckState,
+    v: &mut Validation,
+    ctx: &Ctx<'_>,
+    cache_key: Option<String>,
+) -> Vec<Diagnostic> {
+    if let Some(key) = &cache_key
+        && let Some(cached) = state.baseline_cache.get(key)
+    {
+        v.all_targets |= ctx.all_targets;
+        v.manifest_dirs
+            .push(ctx.manifest_dir.to_string_lossy().into_owned());
+        v.backend = "baseline-cache".into();
+        return cached.clone();
+    }
+    let diags = validate_group(state, v, ctx);
+    if let Some(key) = cache_key
+        && !diags.iter().any(|d| d.symbol_id == ADAPTER_SYM)
+    {
+        state.baseline_cache.insert(key, diags.clone());
     }
     diags
 }

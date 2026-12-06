@@ -18,6 +18,8 @@ mod output;
 mod plan;
 mod progress;
 mod session;
+mod tx_admin;
+mod watch;
 
 use super::Result;
 use args::{Global, Parsed, USAGE, UsageError, command_index, parse, usage};
@@ -36,8 +38,17 @@ const USAGE_EXIT: u8 = 2;
 async fn run(parsed: &Parsed) -> Result<bool> {
     let global = Global::from_parsed(parsed)?;
     let home = super::home()?;
+    if parsed.command == "watch" {
+        // @sace-calls run
+        return watch::run(&home, &global, parsed).await;
+    }
+    let tx_admin_action = tx_admin::parse_tx_admin_action(parsed)?;
     let key = session_key(global.session.as_deref(), |name| std::env::var(name).ok());
     let target = resolve_target(&home, &global).await?;
+    if let Some(action) = tx_admin_action {
+        // @sace-calls run
+        return tx_admin::run(&home, &global, &target, &key, &action).await;
+    }
     if parsed.command == "tx"
         && parsed
             .positional
@@ -148,4 +159,12 @@ pub fn sgp_entry(args: &[String]) -> ExitCode {
 mod tests;
 
 #[cfg(test)]
+mod token_origin_tests;
+
+#[cfg(test)]
+mod tx_admin_tests;
+
+#[cfg(test)]
 mod ux_307_tests;
+
+mod replace;

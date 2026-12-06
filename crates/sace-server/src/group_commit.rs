@@ -1,7 +1,8 @@
 //! Pre-commit bisecting group commit (issues #98, #102).
 //!
 //! Implements `models/group_commit_bisect.qnt` (Model 28) and `proofs/SACE/GroupCommitBisect.lean`
-//! step for step:
+//! with parallel wave bisection across compiler-pool worker slots and bounded failover retry on
+//! transient worker crashes/timeouts:
 //!
 //! - `formBatch`: the MVCC pre-filter picks up to `max_batch_size` pending txs whose write sets are
 //!   pairwise disjoint and none of which is stale (no symbol it writes moved on `HEAD` since its
@@ -16,20 +17,22 @@
 //!     prefix of the batch is ever published (intermediate chain commits are validated as the
 //!     union, exactly as Model 28 lands a batch atomically);
 //!   - red, one tx: it is rejected with the pass's exact diagnostics;
-//!   - red, `n >= 2`: bisect at `n / 2`; the left half is processed against the current `HEAD`
-//!     and the right half is RE-VALIDATED against the `HEAD` the left half produced, which catches
-//!     a hidden pairwise conflict `(a, b)` split across the halves.
+//!   - red, `n >= 2`: bisect at `n / 2`; when a multi-worker [`CompilerPool`] is attached, sibling
+//!     sub-batches in the bisection frontier validate concurrently against the current `HEAD`, and
+//!     any green sibling whose peer moved `HEAD` is re-validated against the new `HEAD` before
+//!     landing, catching hidden pairwise conflicts `(a, b)` split across halves;
+//!   - transient worker crash/timeout/outage: retried on another worker slot up to a bounded retry
+//!     limit (`max_worker_retries`); if retries are exhausted, fails closed with
+//!     [`GroupTxOutcome::Unavailable`] without bisecting or corrupting repository state.
 //!
-//! A batch of `K` txs costs at most `2K - 1` passes (`bisect_passes`), and exactly one when green.
-//! Group commit runs on full-snapshot stores (`MemoryStore`); a delta store (`SqliteStore`) and txs
-//! with container operations or order changes are answered `Ineligible` and keep using the `O(k)`
-//! two-phase path ([`crate::compiler_pool::RepoCommitter::two_phase_commit`]).
+//! A batch of `K` txs costs at most `2K - 1` deterministic passes (`bisect_passes`), and exactly
+//! one when green. Group commit runs on full-snapshot stores (`MemoryStore`); a delta store
+//! (`SqliteStore`) and txs with container operations or order changes are answered `Ineligible`
+//! and keep using the `O(k)` two-phase path ([`crate::compiler_pool::RepoCommitter::two_phase_commit`]).
 
 use crate::compiler_pool::{CompilerPool, CompilerPoolError, SharedStore};
-use sace_engine::commit::{ContainerOps, apply_overlay_full, reanalyze_tx};
-use sace_engine::{
-    CommitEngine, CommitError, CommitMeta, LanguageAdapter, ObjectStore, StoreError, TxHandle,
-};
+use sace_engine::commit::apply_overlay_full;
+use sace_engine::{CommitError, CommitMeta, LanguageAdapter, ObjectStore, StoreError, TxHandle};
 use sace_model::{Commit, CommitId, Diagnostic, Snapshot, SymbolId, SymbolVersion};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
@@ -37,6 +40,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::oneshot;
+
+mod bisect;
+mod failover;
+
+pub use failover::{TransientFaultKind, ValidationFault, classify_commit_error};
 
 /// Default `--group-commit-window-ms`: `0` arms no batching timer, so a lone commit never waits
 /// (zero light-load lag); submissions that queue up behind a running batch still group into the
@@ -46,13 +54,18 @@ pub const DEFAULT_GROUP_COMMIT_WINDOW_MS: u64 = 0;
 /// Default `--group-commit-max-batch` (`K` of Model 28).
 pub const DEFAULT_GROUP_COMMIT_MAX_BATCH: usize = 16;
 
+/// Default bounded failover retry limit when a [`CompilerPool`] worker crashes, times out, or
+/// reports [`VALIDATOR_UNAVAILABLE_SYMBOL_ID`].
+pub const DEFAULT_GROUP_COMMIT_MAX_WORKER_RETRIES: usize = 2;
+
 /// `Diagnostic::symbol_id` a validator reports when it could not run at all (e.g. every remote
 /// compiler worker is unreachable). A failed pass made only of such diagnostics is an outage, not
-/// a verdict: the group committer stops with [`GroupTxOutcome::Unavailable`] instead of bisecting
-/// valid txs into rejections.
+/// a verdict: after bounded failover retries are exhausted, the group committer stops with
+/// [`GroupTxOutcome::Unavailable`] instead of bisecting valid txs into rejections.
 pub const VALIDATOR_UNAVAILABLE_SYMBOL_ID: &str = "sace:validator-unavailable";
 
 /// `true` when `diagnostics` is a validator outage (see [`VALIDATOR_UNAVAILABLE_SYMBOL_ID`]).
+#[must_use]
 pub fn is_validator_unavailable(diagnostics: &[Diagnostic]) -> bool {
     !diagnostics.is_empty()
         && diagnostics
@@ -94,6 +107,15 @@ pub struct GroupCommitMetrics {
     pub committed_total: AtomicU64,
     /// Txs rejected by a validation pass (`sace_group_commit_rejected_total`).
     pub rejected_total: AtomicU64,
+    /// Worker failover retries after transient crash/timeout/unavailable faults
+    /// (`sace_group_commit_worker_retries_total`).
+    pub worker_retries_total: AtomicU64,
+    /// Failover runs that exhausted retries and failed closed
+    /// (`sace_group_commit_worker_failovers_exhausted_total`).
+    pub worker_failovers_exhausted_total: AtomicU64,
+    /// Parallel bisection waves with `>= 2` concurrent sub-batch validations
+    /// (`sace_group_commit_parallel_bisect_waves_total`).
+    pub parallel_bisect_waves_total: AtomicU64,
 }
 
 impl GroupCommitMetrics {
@@ -105,6 +127,15 @@ impl GroupCommitMetrics {
         add(
             &self.validation_passes_saved,
             report.validation_passes_saved(),
+        );
+        add(&self.worker_retries_total, report.worker_retries);
+        add(
+            &self.worker_failovers_exhausted_total,
+            report.worker_failovers_exhausted,
+        );
+        add(
+            &self.parallel_bisect_waves_total,
+            report.parallel_bisect_waves,
         );
         let count = |pred: fn(&GroupTxOutcome) -> bool| {
             u64::try_from(report.outcomes.iter().filter(|(_, o)| pred(o)).count())
@@ -121,8 +152,9 @@ impl GroupCommitMetrics {
     }
 
     /// Prometheus text exposition of every counter.
+    #[must_use]
     pub fn render_prometheus(&self) -> String {
-        let rows: [(&str, &str, &AtomicU64); 6] = [
+        let rows: [(&str, &str, &AtomicU64); 9] = [
             (
                 "sace_group_commit_batches_total",
                 "Group-commit batches formed by the MVCC pre-filter.",
@@ -152,6 +184,21 @@ impl GroupCommitMetrics {
                 "sace_group_commit_rejected_total",
                 "Transactions rejected by a group-commit validation pass.",
                 &self.rejected_total,
+            ),
+            (
+                "sace_group_commit_worker_retries_total",
+                "Failover retries after transient worker crash, timeout, or outage.",
+                &self.worker_retries_total,
+            ),
+            (
+                "sace_group_commit_worker_failovers_exhausted_total",
+                "Group-commit runs that exhausted worker retries and failed closed.",
+                &self.worker_failovers_exhausted_total,
+            ),
+            (
+                "sace_group_commit_parallel_bisect_waves_total",
+                "Bisection waves validating two or more sub-batches concurrently.",
+                &self.parallel_bisect_waves_total,
             ),
         ];
         let mut out = String::new();
@@ -197,7 +244,7 @@ pub enum GroupTxOutcome {
     Unavailable { reason: String },
 }
 
-/// Result of one [`GroupCommitter::commit_batch`] run.
+/// Result of one [`GroupCommitter::commit_batch`] or [`GroupCommitter::commit_batch_async`] run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GroupCommitReport {
     /// One `(tx_id, outcome)` per submitted tx, in submission order.
@@ -212,10 +259,19 @@ pub struct GroupCommitReport {
     pub validated_txs: u64,
     /// Every `HEAD` this run published, in order: ONE ref move per green (sub-)batch.
     pub published_heads: Vec<CommitId>,
+    /// Failover retries executed after transient worker crash/timeout/unavailable faults.
+    pub worker_retries: u64,
+    /// Failover waves/runs where retries were exhausted and group commit failed closed.
+    pub worker_failovers_exhausted: u64,
+    /// Bisection waves that validated `>= 2` sub-batches concurrently across worker slots.
+    pub parallel_bisect_waves: u64,
+    /// Peak number of sub-batch validations dispatched concurrently in a single wave.
+    pub max_concurrent_validations: u64,
 }
 
 impl GroupCommitReport {
     /// The outcome of `tx_id`, if it was part of this run.
+    #[must_use]
     pub fn outcome(&self, tx_id: u64) -> Option<&GroupTxOutcome> {
         self.outcomes
             .iter()
@@ -224,20 +280,21 @@ impl GroupCommitReport {
     }
 
     /// Passes saved against validating every decided tx alone (`validated_txs - passes`).
+    #[must_use]
     pub fn validation_passes_saved(&self) -> u64 {
         self.validated_txs.saturating_sub(self.validation_passes)
     }
 }
 
 /// A batch member after re-analysis against `HEAD`, with its submission index.
-struct Prepared {
-    index: usize,
-    tx: TxHandle,
-    meta: CommitMeta,
+pub(super) struct Prepared {
+    pub(super) index: usize,
+    pub(super) tx: TxHandle,
+    pub(super) meta: CommitMeta,
 }
 
 /// How landing a green (sub-)batch ended.
-enum Landing {
+pub(super) enum Landing {
     /// The chain is stored and the ref moved `HEAD -> tip` (one commit per tx, in order).
     Published { commits: Vec<Commit>, tip: CommitId },
     /// Per-tx derived writes along the chain differ from the union's: the green pass does not
@@ -247,30 +304,41 @@ enum Landing {
     RefMoved { head_commit: CommitId },
 }
 
-/// Mutable state of one [`GroupCommitter::commit_batch`] run.
-struct RunState {
+/// Mutable state of one group-commit run.
+pub(super) struct RunState {
     outcomes: Vec<Option<GroupTxOutcome>>,
-    report: GroupCommitReport,
-    /// Set once a pass reported a validator outage: later batches are not validated.
-    validator_down: Option<String>,
+    pub(super) report: GroupCommitReport,
+    /// Set once retries are exhausted on a validator outage: later batches are not validated.
+    pub(super) validator_down: Option<String>,
+    /// Worker pool slots that recently suffered a transient crash/timeout/outage in this run.
+    pub(super) suspect_slots: BTreeSet<usize>,
 }
 
 impl RunState {
-    fn new(len: usize) -> Self {
+    pub(super) fn new(len: usize) -> Self {
         Self {
             outcomes: vec![None; len],
             report: GroupCommitReport::default(),
             validator_down: None,
+            suspect_slots: BTreeSet::new(),
         }
     }
 
-    fn decide(&mut self, index: usize, outcome: GroupTxOutcome) {
+    pub(super) fn decide(&mut self, index: usize, outcome: GroupTxOutcome) {
         if let Some(slot) = self.outcomes.get_mut(index) {
             *slot = Some(outcome);
         }
     }
 
-    fn finish(self, pending: Vec<PendingCommit>) -> GroupCommitReport {
+    // @sace-calls mark_validator_down
+    pub(super) fn mark_validator_down(&mut self, reason: String) {
+        if self.validator_down.is_none() {
+            self.report.worker_failovers_exhausted += 1;
+            self.validator_down = Some(reason);
+        }
+    }
+
+    pub(super) fn finish(self, pending: Vec<PendingCommit>) -> GroupCommitReport {
         let mut report = self.report;
         report.outcomes = pending
             .into_iter()
@@ -287,7 +355,7 @@ impl RunState {
 }
 
 /// Why `tx` cannot be group-committed (`None` = eligible).
-fn ineligible_reason(tx: &TxHandle, delta_store: bool) -> Option<String> {
+pub(super) fn ineligible_reason(tx: &TxHandle, delta_store: bool) -> Option<String> {
     if delta_store {
         Some("delta store: commit through the O(k) two-phase path".into())
     } else if !tx.container_writes.is_empty() || !tx.deleted_containers.is_empty() {
@@ -327,17 +395,24 @@ struct SubmitQueue {
 /// Per-repo pre-commit bisecting group committer (see the module docs).
 ///
 /// [`Self::commit_batch`] is the synchronous core (the caller serializes it per ref, e.g. under the
-/// repo's commit lock); [`Self::submit`] is the async front end that groups concurrent
-/// submissions, takes the shared commit lock and runs each batch on a pooled compiler worker.
+/// repo's commit lock); [`Self::commit_batch_async`] and [`Self::submit`] use the attached
+/// [`CompilerPool`] for parallel wave bisection and automatic failover retry across worker slots.
 pub struct GroupCommitter {
     store: SharedStore,
-    /// Validator used when no compiler pool is attached.
+    /// Validator used when no compiler pool is attached (and for local re-analysis/derived checks).
     adapter: Arc<dyn LanguageAdapter>,
     pool: Option<CompilerPool>,
     /// Shared with the repo's [`crate::compiler_pool::RepoCommitter`] so the two never move a
     /// ref concurrently.
     commit_lock: Arc<tokio::sync::Mutex<()>>,
     config: GroupCommitConfig,
+    /// Optional explicit override for failover retries; defaults to
+    /// [`DEFAULT_GROUP_COMMIT_MAX_WORKER_RETRIES`] when pooled and `0` when unpooled.
+    max_worker_retries: Option<usize>,
+    /// Optional per-attempt timeout enforced on async validation passes.
+    worker_timeout: Option<Duration>,
+    /// Whether parallel bisection across multiple pool slots is enabled (default `true`).
+    parallel_bisect: bool,
     metrics: Arc<GroupCommitMetrics>,
     queue: Mutex<SubmitQueue>,
 }
@@ -348,6 +423,9 @@ impl fmt::Debug for GroupCommitter {
             .field("config", &self.config)
             .field("metrics", &self.metrics)
             .field("pooled", &self.pool.is_some())
+            .field("max_worker_retries", &self.max_worker_retries())
+            .field("worker_timeout", &self.worker_timeout)
+            .field("parallel_bisect", &self.parallel_bisect_enabled())
             .finish_non_exhaustive()
     }
 }
@@ -386,21 +464,78 @@ impl GroupCommitter {
                 max_batch_size: config.max_batch_size.max(1),
                 ..config
             },
+            max_worker_retries: None,
+            worker_timeout: None,
+            parallel_bisect: true,
             metrics: Arc::new(GroupCommitMetrics::default()),
             queue: Mutex::new(SubmitQueue::default()),
         }
     }
 
+    /// Override the maximum number of failover retries per validation pass on transient worker
+    /// crash/timeout/unavailable errors.
+    #[must_use]
+    pub fn with_max_worker_retries(mut self, max_retries: usize) -> Self {
+        self.max_worker_retries = Some(max_retries);
+        self
+    }
+
+    /// Enforce a per-attempt timeout on async validation passes; timed-out attempts trigger
+    /// failover retry on another worker slot.
+    #[must_use]
+    pub fn with_worker_timeout(mut self, timeout: Duration) -> Self {
+        self.worker_timeout = Some(timeout);
+        self
+    }
+
+    /// Enable or disable concurrent bisection across [`CompilerPool`] worker slots.
+    #[must_use]
+    pub fn with_parallel_bisect(mut self, enabled: bool) -> Self {
+        self.parallel_bisect = enabled;
+        self
+    }
+
+    #[must_use]
     pub fn config(&self) -> GroupCommitConfig {
         self.config
     }
 
+    /// Effective bounded retry limit for transient worker failures.
+    #[must_use]
+    pub fn max_worker_retries(&self) -> usize {
+        self.max_worker_retries.unwrap_or_else(|| {
+            if self.pool.is_some() {
+                DEFAULT_GROUP_COMMIT_MAX_WORKER_RETRIES
+            } else {
+                0
+            }
+        })
+    }
+
+    /// `true` when this committer will dispatch sibling bisection halves concurrently.
+    #[must_use]
+    pub fn parallel_bisect_enabled(&self) -> bool {
+        self.parallel_slots() > 1
+    }
+
+    /// Maximum sub-batches validated concurrently in one bisection wave.
+    // @sace-calls parallel_slots
+    pub(super) fn parallel_slots(&self) -> usize {
+        if !self.parallel_bisect {
+            return 1;
+        }
+        self.pool
+            .as_ref()
+            .map_or(1, |pool| pool.max_workers().max(1))
+    }
+
+    #[must_use]
     pub fn metrics(&self) -> &Arc<GroupCommitMetrics> {
         &self.metrics
     }
 
     /// Run one short synchronous store call under the store mutex.
-    fn with_store<T>(
+    pub(super) fn with_store<T>(
         &self,
         f: impl FnOnce(&mut dyn ObjectStore) -> T,
     ) -> Result<T, CompilerPoolError> {
@@ -412,7 +547,7 @@ impl GroupCommitter {
     }
 
     /// `HEAD` of `target_ref`: commit id, commit record and full snapshot.
-    fn load_head(
+    pub(super) fn load_head(
         &self,
         target_ref: &str,
     ) -> Result<(CommitId, Commit, Snapshot), CompilerPoolError> {
@@ -428,7 +563,7 @@ impl GroupCommitter {
 
     /// Symbols `tx` writes whose version on `head` differs from `tx.base` (`phase2_cas` guard 1,
     /// a concurrent create included): non-empty means stale.
-    fn stale_symbols(
+    pub(super) fn stale_symbols(
         &self,
         tx: &TxHandle,
         head: &Snapshot,
@@ -450,29 +585,21 @@ impl GroupCommitter {
     /// Group-commit `pending` (synchronous core; the caller serializes calls per ref): batches
     /// are formed per target ref by the MVCC pre-filter and each is validated in one pass, then
     /// landed or bisected (see the module docs). Every tx gets exactly one outcome.
+    // @sace-calls land_chain
+    // @sace-calls with_store
+    // @sace-calls load_head
+    // @sace-calls stale_symbols
+    // @sace-calls ineligible_reason
+    // @sace-calls decide
+    // @sace-calls new
+    // @sace-calls finish
     pub fn commit_batch(
         &self,
         adapter: &dyn LanguageAdapter,
         pending: Vec<PendingCommit>,
     ) -> Result<GroupCommitReport, CompilerPoolError> {
         let mut run = RunState::new(pending.len());
-        let delta_store = self.with_store(|s| s.supports_delta_commit())?;
-        let mut by_ref: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (index, p) in pending.iter().enumerate() {
-            if let Some(reason) = ineligible_reason(&p.tx, delta_store) {
-                run.decide(index, GroupTxOutcome::Ineligible { reason });
-            } else if p.tx.writes.is_empty() {
-                run.decide(
-                    index,
-                    GroupTxOutcome::Rejected(CommitError::EmptyTransaction(p.tx.tx_id)),
-                );
-            } else {
-                by_ref
-                    .entry(p.tx.target_ref.clone())
-                    .or_default()
-                    .push(index);
-            }
-        }
+        let by_ref = self.partition_pending(&pending, &mut run)?;
         for (target_ref, indices) in by_ref {
             self.commit_ref(adapter, &target_ref, indices, &pending, &mut run)?;
         }
@@ -481,199 +608,22 @@ impl GroupCommitter {
         Ok(report)
     }
 
-    /// Model 28 `formBatch` + `process` for every eligible tx of one ref, batch after batch.
-    fn commit_ref(
-        &self,
-        adapter: &dyn LanguageAdapter,
-        target_ref: &str,
-        mut remaining: Vec<usize>,
-        pending: &[PendingCommit],
-        run: &mut RunState,
-    ) -> Result<(), CompilerPoolError> {
-        while !remaining.is_empty() {
-            if let Some(reason) = run.validator_down.clone() {
-                for index in remaining.drain(..) {
-                    run.decide(
-                        index,
-                        GroupTxOutcome::Unavailable {
-                            reason: reason.clone(),
-                        },
-                    );
-                }
-                break;
-            }
-            let (head_cid, _, head_snap) = self.load_head(target_ref)?;
-            let mut batch = Vec::new();
-            let mut batch_writes: BTreeSet<SymbolId> = BTreeSet::new();
-            let mut deferred = Vec::new();
-            for index in remaining {
-                let Some(p) = pending.get(index) else {
-                    continue;
-                };
-                let stale = self.stale_symbols(&p.tx, &head_snap)?;
-                if !stale.is_empty() {
-                    run.decide(
-                        index,
-                        GroupTxOutcome::NeedsRebase {
-                            head_commit: head_cid.clone(),
-                            conflicting_symbols: stale,
-                            reason: "written symbols were modified on HEAD after this tx's base"
-                                .into(),
-                        },
-                    );
-                } else if batch.len() >= self.config.max_batch_size
-                    || p.tx.writes.keys().any(|id| batch_writes.contains(id))
-                {
-                    deferred.push(index);
-                } else {
-                    batch_writes.extend(p.tx.writes.keys().cloned());
-                    batch.push(index);
-                }
-            }
-            remaining = deferred;
-            let mut prepared = Vec::with_capacity(batch.len());
-            for index in batch {
-                let Some(p) = pending.get(index) else {
-                    continue;
-                };
-                match reanalyze_tx(adapter, &head_snap, &p.tx) {
-                    Ok(tx) => prepared.push(Prepared {
-                        index,
-                        tx,
-                        meta: p.meta.clone(),
-                    }),
-                    Err(e) => run.decide(index, GroupTxOutcome::Rejected(e)),
-                }
-            }
-            if prepared.is_empty() {
-                continue;
-            }
-            run.report.batches += 1;
-            self.bisect(adapter, target_ref, prepared, run)?;
-        }
-        Ok(())
-    }
-
-    /// ONE validation pass of `batch` against the CURRENT `HEAD` (re-read here, so a right half
-    /// sees the `HEAD` its left half produced), then land / reject / split (`bisect` of
-    /// `GroupCommitBisect.lean`).
-    fn bisect(
-        &self,
-        adapter: &dyn LanguageAdapter,
-        target_ref: &str,
-        mut batch: Vec<Prepared>,
-        run: &mut RunState,
-    ) -> Result<(), CompilerPoolError> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-        if let Some(reason) = run.validator_down.clone() {
-            for p in batch {
-                run.decide(
-                    p.index,
-                    GroupTxOutcome::Unavailable {
-                        reason: reason.clone(),
-                    },
-                );
-            }
-            return Ok(());
-        }
-        let (head_cid, head_commit, head_snap) = self.load_head(target_ref)?;
-        let mut merged: BTreeMap<SymbolId, SymbolVersion> = BTreeMap::new();
-        for p in &batch {
-            merged.extend(p.tx.writes.iter().map(|(id, sv)| (id.clone(), sv.clone())));
-        }
-        run.report.validation_passes += 1;
-        let verdict = CommitEngine::phase1_check_full(
-            adapter,
-            &head_snap,
-            &merged,
-            &BTreeSet::new(),
-            ContainerOps::none(),
-        );
-        let failure = match verdict {
-            Ok(checked) => {
-                match self.land_chain(
-                    adapter,
-                    target_ref,
-                    (&head_cid, &head_commit, &head_snap),
-                    &batch,
-                    &checked.derived_writes,
-                )? {
-                    Landing::Published { commits, tip } => {
-                        run.report.published_heads.push(tip);
-                        run.report.validated_txs += u64::try_from(batch.len()).unwrap_or(u64::MAX);
-                        for (p, commit) in batch.into_iter().zip(commits) {
-                            run.decide(p.index, GroupTxOutcome::Committed { commit });
-                        }
-                        return Ok(());
-                    }
-                    Landing::RefMoved { head_commit } => {
-                        for p in batch {
-                            run.decide(
-                                p.index,
-                                GroupTxOutcome::NeedsRebase {
-                                    head_commit: head_commit.clone(),
-                                    conflicting_symbols: Vec::new(),
-                                    reason: "ref moved outside this repo's commit lock".into(),
-                                },
-                            );
-                        }
-                        return Ok(());
-                    }
-                    Landing::Undecomposable => CommitError::ValidationFailed(
-                        merged
-                            .keys()
-                            .take(1)
-                            .map(|id| Diagnostic {
-                                symbol_id: id.clone(),
-                                line: 1,
-                                message: "derived writes of this tx depend on its batch peers"
-                                    .into(),
-                                suggestion: Some("commit it alone".into()),
-                            })
-                            .collect(),
-                    ),
-                }
-            }
-            Err(e) => e,
-        };
-        if let CommitError::ValidationFailed(diags) = &failure
-            && is_validator_unavailable(diags)
-        {
-            let reason = diags.first().map_or_else(
-                || "validator unavailable".to_string(),
-                |d| d.message.clone(),
-            );
-            run.validator_down = Some(reason.clone());
-            for p in batch {
-                run.decide(
-                    p.index,
-                    GroupTxOutcome::Unavailable {
-                        reason: reason.clone(),
-                    },
-                );
-            }
-            return Ok(());
-        }
-        if batch.len() == 1 {
-            run.report.validated_txs += 1;
-            for p in batch {
-                run.decide(p.index, GroupTxOutcome::Rejected(failure.clone()));
-            }
-            return Ok(());
-        }
-        run.report.bisects += 1;
-        let right = batch.split_off(batch.len() / 2);
-        self.bisect(adapter, target_ref, batch, run)?;
-        self.bisect(adapter, target_ref, right, run)
+    /// Group-commit `pending` asynchronously under the repo's shared commit lock, bisecting
+    /// failing batches concurrently across [`CompilerPool`] slots and failing over transient
+    /// worker crashes/timeouts up to [`Self::max_worker_retries`].
+    pub async fn commit_batch_async(
+        self: &Arc<Self>,
+        pending: Vec<PendingCommit>,
+    ) -> Result<GroupCommitReport, CompilerPoolError> {
+        let _commit_guard = self.commit_lock.lock().await;
+        self.commit_batch_with_pool(pending).await
     }
 
     /// Land a green `batch` validated against `head`: build one commit per tx on a linear chain
     /// (each exactly like `phase2_cas`'s landing block: provisional snapshot, commit, stamped
     /// snapshot; `new_ver = seq`; the tx's own agent and `CommitMeta`), then store the chain and
     /// move the ref ONCE `HEAD -> tip` by CAS, all under one store-lock hold.
-    fn land_chain(
+    pub(super) fn land_chain(
         &self,
         adapter: &dyn LanguageAdapter,
         target_ref: &str,
@@ -821,25 +771,20 @@ impl GroupCommitter {
         }
     }
 
-    /// [`Self::commit_batch`] under the shared commit lock, on a pooled worker when attached.
+    /// Run [`Self::commit_batch_with_pool`] under the shared commit lock.
     async fn run_locked(
         self: &Arc<Self>,
         pending: Vec<PendingCommit>,
     ) -> Result<GroupCommitReport, CompilerPoolError> {
-        let _commit_guard = self.commit_lock.lock().await;
-        let this = Arc::clone(self);
-        if let Some(pool) = &self.pool {
-            let mut lease = pool.acquire().await?;
-            lease
-                .run(move |adapter| this.commit_batch(adapter, pending))
-                .await?
-        } else {
-            tokio::task::spawn_blocking(move || this.commit_batch(this.adapter.as_ref(), pending))
-                .await
-                .map_err(|e| CompilerPoolError::WorkerFailed(e.to_string()))?
-        }
+        self.commit_batch_async(pending).await
     }
 }
+
+#[cfg(test)]
+mod failover_tests;
+
+#[cfg(test)]
+mod test_harness;
 
 #[cfg(test)]
 mod tests;

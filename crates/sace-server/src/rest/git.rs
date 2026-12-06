@@ -131,6 +131,52 @@ impl GitPullRequest {
         }
         Ok(params)
     }
+
+    /// [`Self::resolve_with`] with unset `remote` and `branch` resolved against the Git checkout
+    /// at `repo_root` when present (#319).
+    ///
+    /// # Errors
+    ///
+    /// Same validation errors as [`Self::resolve`].
+    pub fn resolve_with_repo(
+        self,
+        bridge: &GitBridge,
+        repo_root: Option<&std::path::Path>,
+    ) -> Result<GitPullParams, RestError> {
+        let Some(root) = repo_root else {
+            return self.resolve_with(bridge);
+        };
+        let target = bridge.export_target_for_repo(root);
+        let explicit_remote = self.remote.is_some();
+        let explicit_branch = self.branch.is_some();
+        let remote = name_param(self.remote, "remote", &target.remote)?;
+        let branch = name_param(self.branch, "branch", &target.branch)?;
+        let default_tracking = bridge.tracking_ref.clone().unwrap_or_else(|| {
+            if explicit_remote || explicit_branch {
+                format!("{remote}-{branch}")
+            } else {
+                target.tracking_ref
+            }
+        });
+        let params = GitPullParams {
+            remote,
+            branch,
+            tracking_ref: name_param(self.tracking_ref, "tracking_ref", &default_tracking)?,
+            target_ref: name_param(self.target_ref, "target_ref", DEFAULT_TARGET_REF)?,
+            from: self
+                .from
+                .map(|from| name_param(Some(from), "from", ""))
+                .transpose()?,
+            fetch: self.fetch.unwrap_or(true),
+        };
+        if params.tracking_ref == params.target_ref {
+            return Err(RestError::bad_request(format!(
+                "tracking_ref and target_ref must differ (both `{}`)",
+                params.target_ref
+            )));
+        }
+        Ok(params)
+    }
 }
 
 /// A ref / remote / branch / revision name, `default` when absent. Blank, over-long,
@@ -219,8 +265,14 @@ pub(super) async fn git_status<B: RestBackend>(
     let target_ref = name_param(query.target_ref, "target_ref", DEFAULT_TARGET_REF)?;
     let repo = repo_id.clone();
     let status = blocking(backend, move |b| {
-        let bridge = b.git_defaults(&repo)?;
-        let default_tracking = bridge.export_target().tracking_ref;
+        let (bridge, repo_root) = b.git_defaults(&repo)?;
+        let default_tracking = repo_root
+            .as_deref()
+            .map_or_else(
+                || bridge.export_target(),
+                |root| bridge.export_target_for_repo(root),
+            )
+            .tracking_ref;
         let tracking_ref = name_param(query.tracking_ref, "tracking_ref", &default_tracking)?;
         b.git_status(&repo, &target_ref, &tracking_ref)
     })
@@ -248,7 +300,8 @@ pub(super) async fn git_pull<B: RestBackend>(
     let request = parse_body::<GitPullRequest>(&body, true)?;
     let repo = repo_id.clone();
     let report = blocking(backend, move |b| {
-        let params = request.resolve_with(&b.git_defaults(&repo)?)?;
+        let (bridge, repo_root) = b.git_defaults(&repo)?;
+        let params = request.resolve_with_repo(&bridge, repo_root.as_deref())?;
         b.git_pull(&repo, &claims, &params)
     })
     .await?;
@@ -349,14 +402,24 @@ pub(super) fn pull_on_runtime(
             "repo `{repo_id}` has no registered repo_root to pull Git into"
         ))
     })?;
+    let (bridge, _) = state.git_defaults(repo_id)?;
+    let mut remote_branch = params.branch.clone();
     let fetch = if params.fetch {
-        git_fetch(&repo_root, &params.remote, &params.branch).map(Some)
+        let allow_remote_fallback = bridge.branch.is_none()
+            && params.branch == bridge.export_target_for_repo(&repo_root).branch;
+        git_fetch(
+            &repo_root,
+            &params.remote,
+            &mut remote_branch,
+            allow_remote_fallback,
+        )
+        .map(Some)
     } else {
         Ok(None)
     };
     let opts = sace_git::PullOptions {
         remote: &params.remote,
-        remote_branch: &params.branch,
+        remote_branch: &remote_branch,
         tracking_ref: &params.tracking_ref,
         target_ref: &params.target_ref,
         from: params.from.as_deref(),
@@ -407,20 +470,49 @@ pub(super) fn pull_on_runtime(
 }
 
 /// Fetch the configured branch without the writer. A remote transport failure is a 502.
-fn git_fetch(repo_root: &std::path::Path, remote: &str, branch: &str) -> Result<String, RestError> {
-    sace_git::pr::fetch_branch(
-        repo_root,
-        remote,
-        branch,
-        crate::cli::git::configure_daemon_git,
-    )
-    .map_err(|error| {
+fn git_fetch(
+    repo_root: &std::path::Path,
+    remote: &str,
+    branch: &mut String,
+    allow_remote_fallback: bool,
+) -> Result<String, RestError> {
+    let map_err = |error: GitBridgeError| {
         RestError::new(
             StatusCode::BAD_GATEWAY,
             "git_fetch_failed",
             error.to_string(),
         )
-    })
+    };
+    match sace_git::pr::fetch_branch(
+        repo_root,
+        remote,
+        branch,
+        crate::cli::git::configure_daemon_git,
+    ) {
+        Ok(tip) => Ok(tip),
+        Err(error)
+            if allow_remote_fallback
+                && sace_git::is_missing_remote_ref_error(&error.to_string()) =>
+        {
+            if let Ok(Some(remote_default)) = sace_git::detect_remote_default_branch(
+                repo_root,
+                remote,
+                crate::cli::git::configure_daemon_git,
+            ) && remote_default != *branch
+            {
+                *branch = remote_default;
+                return sace_git::pr::fetch_branch(
+                    repo_root,
+                    remote,
+                    branch,
+                    crate::cli::git::configure_daemon_git,
+                )
+                .map_err(map_err);
+            }
+            Err(map_err(error))
+        }
+        Err(error) => Err(map_err(error)),
+    }
 }
 
 /// `pull_from_git` failures: bad input / Git state (unknown revision, missing cursor, clobber
@@ -452,7 +544,8 @@ pub(super) fn export_pr_on_runtime(
     })?;
     // `[bridges.git]` (#142, overlaid by local.toml); an invalid local.toml refuses the export
     // rather than pushing to the built-in branch.
-    let defaults = state.git_defaults(repo_id)?.export_target();
+    let (bridge, _) = state.git_defaults(repo_id)?;
+    let defaults = bridge.export_target_for_repo(root);
     let report = sace_sgp::SgpServer::export_pr_checked(
         &mut crate::cli::git::RepoGitHost(&handle),
         handle.adapter().as_ref(),

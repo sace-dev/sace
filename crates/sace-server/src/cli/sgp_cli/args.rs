@@ -27,6 +27,7 @@ Write (staged in the sticky transaction on `main` by default):
   write-file <path> [--file <p> | stdin] [--overwrite]
   rename <target> <new-name> [--metadata-only]      Rename a symbol and update callers/imports
   move <from> <to> [--dry-run]
+  replace <from> <to> [--preserve-case] [--prefix <p>] [--exclude <glob>] [--dry-run] [--limit <n>]
 Review and land:
   diff [<from>..<to> | <commit>] [--seam-signals] [--prefix <p>]
   preview                                           Diff + full pre-commit validation
@@ -36,7 +37,8 @@ Review and land:
   export-git --out <dir> [--branch <b>] [--surgical]
 Other:
   run [--file <p> | --json <pipeline> | stdin]      Raw JSON SGP pipeline
-  tx [status | abort | rebase]                      The sticky transaction
+  tx [status | list | show <id> | diff <id> | adopt <id> [--force] | export <id> [--out <dir>] | abort [<id>] | rebase]
+  watch [--once] [--interval <secs>]                Live swarm progress, ETA & stall alerts
   hook-guard                                        PreToolUse guard (reads the hook on stdin)
 
 Global options:
@@ -187,6 +189,8 @@ const RUN_OPTS: &[Opt] = &[
     Opt::flag("validate"),
 ];
 
+const TX_OPTS: &[Opt] = &[Opt::flag("force"), Opt::value("out").short('o'), PREFIX];
+
 const COMMANDS: &[Command] = &[
     command("grep", GREP_OPTS, 1, 1),
     command("search", SEARCH_OPTS, 1, 1),
@@ -204,6 +208,7 @@ const COMMANDS: &[Command] = &[
     command("write-file", WRITE_FILE_OPTS, 1, 1),
     command("rename", RENAME_OPTS, 2, 2),
     command("move", MOVE_OPTS, 2, 2),
+    command("replace", REPLACE_OPTS, 2, 2),
     command("diff", DIFF_OPTS, 0, 1),
     command("preview", NO_OPTS, 0, 0),
     Command {
@@ -217,7 +222,13 @@ const COMMANDS: &[Command] = &[
     command("pr", PR_OPTS, 0, 0),
     command("export-git", EXPORT_OPTS, 0, 0),
     command("run", RUN_OPTS, 0, 0),
-    command("tx", NO_OPTS, 0, 1),
+    command("tx", TX_OPTS, 0, 2),
+    command(
+        "watch",
+        &[Opt::flag("once"), Opt::value("interval").short('i')],
+        0,
+        0,
+    ),
 ];
 
 /// A parsed command line.
@@ -443,3 +454,12 @@ impl Global {
         })
     }
 }
+
+const REPLACE_OPTS: &[Opt] = &[
+    Opt::flag("preserve-case"),
+    PREFIX,
+    Opt::value("exclude").repeatable(),
+    Opt::flag("dry-run"),
+    Opt::value("limit").short('n'),
+    Opt::flag("validate"),
+];

@@ -5,7 +5,7 @@ use super::{
     IdempotencyClaim, SgpBackend, SgpEnv, SgpSessionSeen, TxBindingState, required_role, rpc_code,
     sgp_error_response, tool_response,
 };
-use crate::auth::AgentClaims;
+use crate::auth::{AgentClaims, Role};
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -76,10 +76,8 @@ pub(super) fn prepare_sgp_request<E: SgpEnv>(
             return Err(Box::new(sgp_error_response(
                 StatusCode::FORBIDDEN,
                 "forbidden",
-                format!(
-                    "tx {tx_id} is not an open transaction of this session (agent `{}`)",
-                    ctx.claims.agent_id
-                ),
+                // @sace-calls tx_ownership_error
+                tx_ownership_error(ctx, tx_id),
                 None,
             )));
         }
@@ -183,10 +181,8 @@ pub(super) fn prepare_sgp_request<E: SgpEnv>(
             TxAccess::Refused => Some(sgp_error_response(
                 StatusCode::FORBIDDEN,
                 "forbidden",
-                format!(
-                    "tx {tx_id} is not an open transaction of this session (agent `{}`)",
-                    ctx.claims.agent_id
-                ),
+                // @sace-calls tx_ownership_error
+                tx_ownership_error(ctx, tx_id),
                 None,
             )),
         };
@@ -213,6 +209,39 @@ fn replay_stored_response(stored: Value) -> Response {
         return (status, Json(body.clone())).into_response();
     }
     (StatusCode::OK, Json(stored)).into_response()
+}
+
+fn tx_ownership_error<E>(ctx: &SgpCallCtx<E>, tx_id: u64) -> String {
+    let base = format!(
+        "tx {tx_id} is not an open transaction of this session (agent `{}`)",
+        ctx.claims.agent_id
+    );
+    if ctx.claims.role != Role::Admin {
+        return base;
+    }
+    let owner_agent = ctx
+        .table
+        .tx_owner(&ctx.repo_id, tx_id)
+        .map(|owner| owner.agent_id)
+        .or_else(|| {
+            ctx.backend
+                .tx_binding(tx_id)
+                .filter(|binding| binding.state == TxBindingState::Open)
+                .map(|binding| binding.agent_id)
+        });
+    if let Some(owner) = owner_agent {
+        format!(
+            "{base}; owned by agent `{owner}` in another session — inspect with `sgp tx show \
+             {tx_id}` / `sgp tx diff {tx_id}`, adopt ownership with `sgp tx adopt {tx_id}` (add \
+             `--force` if its lease is still active), export with `sgp tx export {tx_id}`, or \
+             abort with `sgp tx abort {tx_id}`"
+        )
+    } else {
+        format!(
+            "{base}; run `sgp tx list` to view open transactions or `sgp tx adopt {tx_id}` to \
+             take over an orphaned transaction"
+        )
+    }
 }
 
 fn tx_access<E>(ctx: &SgpCallCtx<E>, tx_id: u64) -> TxAccess {
@@ -410,10 +439,8 @@ fn run_sgp_step<E: SgpEnv>(
                 TxAccess::Refused => {
                     return step_error(
                         "forbidden",
-                        format!(
-                            "tx {tx_id} is not an open transaction of this session (agent `{}`)",
-                            ctx.claims.agent_id
-                        ),
+                        // @sace-calls tx_ownership_error
+                        tx_ownership_error(ctx, tx_id),
                         None,
                     );
                 }
@@ -544,7 +571,7 @@ fn after_step<E: SgpEnv>(
         }
         _ => {}
     }
-    if matches!(tool, "commit" | "merge_branches")
+    if matches!(tool, "commit" | "merge_branches" | "approve_merge")
         && let Some(commit_id) = result.get("commit_id").and_then(Value::as_str)
     {
         let changed: Vec<String> = result

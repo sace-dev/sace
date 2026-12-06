@@ -202,6 +202,7 @@ impl RustAdapter {
         to_check: &BTreeSet<SymbolId>,
         engine: check::Engine,
         hints: check::ValidateHints,
+        baseline: Option<&check::BaselineScope>,
     ) -> check::Validation {
         let roots = self.roots();
         let mut state = lock(&self.check);
@@ -210,7 +211,9 @@ impl RustAdapter {
                 state.meta.roots.push(root.clone());
             }
         }
-        check::validate_scoped_with_hints(&mut state, snapshot, to_check, engine, hints)
+        check::validate_scoped_with_baseline(
+            &mut state, snapshot, to_check, engine, hints, baseline,
+        )
     }
 }
 
@@ -370,9 +373,14 @@ fn slice_closure<'a>(snapshot: &'a Snapshot, seeds: &BTreeSet<ContainerId>) -> C
 }
 
 /// Closure seeds of a validation: the containers of `to_check`, every container drifted from
-/// the on-disk checkout (`sym_ver > 0`, or an empty new container), every build input and
-/// every container of ANOTHER language (materialized compile-time inputs).
-fn validation_seeds(snapshot: &Snapshot, to_check: &BTreeSet<SymbolId>) -> BTreeSet<ContainerId> {
+/// the on-disk checkout (`sym_ver > 0`, or an empty new container), every build input,
+/// any container named in `baseline_paths`, and every container of ANOTHER language
+/// (materialized compile-time inputs).
+fn validation_seeds(
+    snapshot: &Snapshot,
+    to_check: &BTreeSet<SymbolId>,
+    baseline_paths: Option<&BTreeSet<String>>,
+) -> BTreeSet<ContainerId> {
     let auxiliary: Vec<String> = AUXILIARY_FILES.iter().map(|f| (*f).to_owned()).collect();
     let mut seeds: BTreeSet<ContainerId> = to_check
         .iter()
@@ -397,6 +405,8 @@ fn validation_seeds(snapshot: &Snapshot, to_check: &BTreeSet<SymbolId>) -> BTree
                         &ctr.path_meta,
                         &auxiliary,
                     )
+                    || baseline_paths
+                        .is_some_and(|paths| paths.contains(&check::compiler_path(&ctr.path_meta)))
             })
             .map(|(cid, _)| cid.clone()),
     );
@@ -483,7 +493,7 @@ impl LanguageAdapter for RustAdapter {
         snapshot: &Snapshot,
         to_check: &BTreeSet<SymbolId>,
     ) -> BTreeSet<String> {
-        let sliced = slice_closure(snapshot, &validation_seeds(snapshot, to_check));
+        let sliced = slice_closure(snapshot, &validation_seeds(snapshot, to_check, None));
         let root = check::pick_root(&self.roots(), &sliced);
         let paths = includes::referenced_paths(&sliced, root.as_deref());
         release_spans();
@@ -515,9 +525,17 @@ impl LanguageAdapter for RustAdapter {
                 }]);
             }
         };
+        let baseline = hints.baseline_paths.map(|paths| check::BaselineScope {
+            paths,
+            include_test_targets: hints.include_test_targets,
+        });
         let sliced = slice_closure(
             overlay_snapshot,
-            &validation_seeds(overlay_snapshot, to_check),
+            &validation_seeds(
+                overlay_snapshot,
+                to_check,
+                baseline.as_ref().map(|b| &b.paths),
+            ),
         );
         let report = self.validate(
             &sliced,
@@ -527,6 +545,7 @@ impl LanguageAdapter for RustAdapter {
                 direct_packages_only: hints.direct_packages_only,
                 advisory: hints.advisory,
             },
+            baseline.as_ref(),
         );
         drop(sliced);
         release_spans();
@@ -567,6 +586,19 @@ impl LanguageAdapter for RustAdapter {
                 contract: symbol.contract.clone(),
                 doc: None,
             });
+        }
+        if symbol.kind != "verbatim_file" {
+            let multi = if symbol.parent_id.is_some() {
+                extract::parse_impl_member(&symbol.body).err()
+            } else {
+                extract::parse_single_item(&symbol.body).err()
+            };
+            if let Some((line, message)) = multi
+                && message.contains("must contain exactly one")
+            {
+                release_spans();
+                return Err(format!("line {line}: {message}"));
+            }
         }
         let seeds = BTreeSet::from([symbol.container_id.clone()]);
         let mut sliced = slice_closure(overlay_snapshot, &seeds);
@@ -668,3 +700,113 @@ impl LanguageAdapter for RustAdapter {
 
 #[cfg(test)]
 mod adapter_tests;
+
+/// Parse one associated Rust `impl` member declaration (`create_symbol` with `parent_id`).
+#[must_use]
+pub fn parse_impl_member_symbol(body: &str) -> ParsedSymbol {
+    let parsed = match extract::parse_impl_member(body) {
+        Err((line, message)) => ParsedSymbol {
+            ok: false,
+            syntax_error: Some(SyntaxError { line, message }),
+            ..ParsedSymbol::default()
+        },
+        Ok(item) => {
+            let info = extract::impl_member_info(&item);
+            let surface = extract::impl_member_surface(body, &item);
+            let doc = info.as_ref().map(|(_, attrs)| extract::doc_of(attrs));
+            ParsedSymbol {
+                ok: true,
+                kind: info.as_ref().map(|(i, _)| i.kind.to_owned()),
+                namespace: info.as_ref().map(|(i, _)| i.namespace.to_owned()),
+                display_name: info.as_ref().map(|(i, _)| i.name.clone()),
+                visibility: info.as_ref().map(|(i, _)| i.visibility.clone()),
+                contract: Some(Contract::new(LANGUAGE, surface)),
+                doc,
+                syntax_error: None,
+            }
+        }
+    };
+    release_spans();
+    parsed
+}
+
+/// Normalize indentation of a newly created Rust `impl` member so `project_impl` (which prepends
+/// 4 spaces before line 1) renders byte-cleanly and matches the importer's canonical body layout.
+#[must_use]
+pub fn normalize_impl_member_body(body: &str) -> String {
+    fn literal_cont_lines(stream: proc_macro2::TokenStream, out: &mut BTreeSet<usize>) {
+        for tt in stream {
+            match tt {
+                proc_macro2::TokenTree::Group(group) => {
+                    literal_cont_lines(group.stream(), out);
+                }
+                proc_macro2::TokenTree::Literal(lit) => {
+                    let start = lit.span().start().line;
+                    let end = lit.span().end().line;
+                    if end > start {
+                        for line in (start + 1)..=end {
+                            out.insert(line);
+                        }
+                    }
+                }
+                proc_macro2::TokenTree::Ident(_) | proc_macro2::TokenTree::Punct(_) => {}
+            }
+        }
+    }
+    let trimmed = body.trim_start_matches(['\r', '\n']).trim_end();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    if lines.len() == 1 {
+        return lines[0].trim_start().to_string();
+    }
+    let lead = |line: &str| line.len() - line.trim_start_matches([' ', '\t']).len();
+    let first_indent = lead(lines[0]);
+    if first_indent > 0 {
+        let mut out = String::with_capacity(trimmed.len());
+        out.push_str(&lines[0][first_indent..]);
+        for line in &lines[1..] {
+            out.push('\n');
+            out.push_str(line);
+        }
+        return out;
+    }
+    let min_cont_indent = lines[1..]
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| lead(line))
+        .min()
+        .unwrap_or(0);
+    let cont_tab = lines[1..]
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .all(|line| line.starts_with('\t'));
+    if min_cont_indent >= 4 || cont_tab {
+        return trimmed.to_string();
+    }
+    let mut literal_lines = BTreeSet::new();
+    if let Ok(stream) = trimmed.parse::<proc_macro2::TokenStream>() {
+        literal_cont_lines(stream, &mut literal_lines);
+    }
+    release_spans();
+    let mut out = String::with_capacity(trimmed.len() + lines.len() * 4);
+    out.push_str(lines[0]);
+    for (idx, line) in lines[1..].iter().enumerate() {
+        let line_no = idx + 2;
+        out.push('\n');
+        if !line.trim().is_empty() && !literal_lines.contains(&line_no) {
+            out.push_str("    ");
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// Map a Rust path stem or display name to the importer's deterministic `[A-Za-z0-9_]` slug.
+#[must_use]
+pub fn sanitize_slug(s: &str) -> String {
+    extract::sanitize(s)
+}
+
+pub mod imports;

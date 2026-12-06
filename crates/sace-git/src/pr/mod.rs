@@ -5,7 +5,7 @@ mod stack;
 #[cfg(test)]
 mod tests;
 
-mod transport;
+pub(crate) mod transport;
 
 pub use crate::names::is_plain_git_name;
 pub use pull::{

@@ -190,6 +190,68 @@ impl SgpServer {
         })
     }
 
+    /// Read-only diff of open `tx_id` against its base without mutating the transaction.
+    pub fn diff_tx_readonly(
+        &self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        params: &Value,
+    ) -> Result<Value, String> {
+        // @sace-calls diff_tx
+        self.diff_tx(store, adapter, params)
+    }
+
+    /// Read-only export bundle of open `tx_id`: unified patch plus full projected file contents
+    /// of every created or modified file (and deleted paths) for offline recovery.
+    pub fn export_tx(
+        &self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx_id: u64,
+    ) -> Result<Value, String> {
+        // @sace-calls diff_tx
+        let mut diff = self.diff_tx(store, adapter, &json!({ "tx_id": tx_id }))?;
+        let tx = self
+            .commit_engine
+            .active_tx(tx_id)
+            .ok_or_else(|| format!("tx not found: {tx_id}"))?;
+        let touched = self
+            .commit_engine
+            .tx_touched_containers(store, tx_id)
+            .map_err(|e| e.to_string())?;
+        let staged = self
+            .commit_engine
+            .tx_overlay_closure(store, tx_id, &touched)
+            .map_err(|e| e.to_string())?;
+        let mut projected_by_path: BTreeMap<String, String> = BTreeMap::new();
+        for cid in &touched {
+            if tx.deleted_containers.contains(cid) || !staged.containers.contains_key(cid) {
+                continue;
+            }
+            if let Ok(files) = projected_files(adapter, &staged, cid) {
+                projected_by_path.extend(files);
+            }
+        }
+        let mut export_files = Vec::new();
+        for ctr in diff["containers"].as_array().into_iter().flatten() {
+            for file in ctr["files"].as_array().into_iter().flatten() {
+                let path = file["path"].as_str().unwrap_or_default();
+                let status = file["status"].as_str().unwrap_or("modified");
+                let content = (status != "deleted")
+                    .then(|| projected_by_path.get(path).cloned())
+                    .flatten();
+                export_files.push(json!({
+                    "path": path,
+                    "status": status,
+                    "content": content,
+                    "diff": file["diff"],
+                }));
+            }
+        }
+        diff["files"] = Value::Array(export_files);
+        Ok(diff)
+    }
+
     /// `diff_tx`: see the module docs.
     pub(crate) fn diff_tx(
         &self,

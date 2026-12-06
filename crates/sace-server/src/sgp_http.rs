@@ -30,6 +30,27 @@ const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
 const MAX_SESSION_KEY_LEN: usize = 128;
 const DEFAULT_SESSION_KEY: &str = "default";
 
+/// Canonical server-side session key scoping `(repo_id, agent_id, client_session_key)` so
+/// `POST /v1/repos/{repo}/sgp` and REST `POST /v1/repos/{repo}/tx/{tx_id}/adopt` agree on the
+/// exact session binding stored in `sgp_txs` and [`SgpSessionTable`].
+#[must_use]
+pub fn scoped_session_id(repo_id: &str, agent_id: &str, client_session_key: &str) -> String {
+    format!("sgp:{repo_id}:{agent_id}:{client_session_key}")
+}
+
+/// Validate a client-provided session key (`1..=128` visible ASCII bytes).
+pub fn validate_session_key(raw: &str) -> Result<String, String> {
+    if raw.is_empty()
+        || raw.len() > MAX_SESSION_KEY_LEN
+        || !raw.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(format!(
+            "session_id must be 1..={MAX_SESSION_KEY_LEN} visible ASCII bytes"
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
 /// Role needed to run internal SGP step `tool`.
 #[must_use]
 pub fn required_role(tool: &str) -> Role {
@@ -482,18 +503,14 @@ fn parse_session_key(
     let Some(key) = raw else {
         return Ok(DEFAULT_SESSION_KEY.to_owned());
     };
-    if key.is_empty()
-        || key.len() > MAX_SESSION_KEY_LEN
-        || !key.bytes().all(|b| b.is_ascii_graphic())
-    {
-        return Err(Box::new(sgp_error_response(
+    validate_session_key(key).map_err(|msg| {
+        Box::new(sgp_error_response(
             StatusCode::BAD_REQUEST,
             "invalid_request",
-            format!("session_id must be 1..={MAX_SESSION_KEY_LEN} visible ASCII bytes"),
+            msg,
             None,
-        )));
-    }
-    Ok(key.to_owned())
+        ))
+    })
 }
 
 fn query_repo(query: Option<&str>) -> Option<String> {
@@ -676,7 +693,7 @@ async fn handle_sgp<E: SgpEnv>(
         .or(body_client.as_deref())
         .and_then(crate::session_token::sanitize_client_name);
 
-    let scoped_session_id = format!("sgp:{repo_id}:{}:{client_session_key}", claims.agent_id);
+    let scoped_session_id = scoped_session_id(&repo_id, &claims.agent_id, &client_session_key);
     let session_tag = crate::session_token::session_tag(&scoped_session_id);
 
     let ctx = SgpCallCtx {

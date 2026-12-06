@@ -21,8 +21,8 @@ use super::handlers::{
 use super::healthz;
 use super::new_project;
 use super::types::{
-    AddAdaptersBody, BeginTxRequest, CreateBranchRequest, MAX_AGENT_ID_LEN, MAX_LEASE_MS,
-    RestBackend, RestError, RestResult, TxDiffQuery,
+    AddAdaptersBody, AdoptTxRequest, BeginTxRequest, CreateBranchRequest, MAX_AGENT_ID_LEN,
+    MAX_LEASE_MS, RestBackend, RestError, RestResult, TxDiffQuery,
 };
 
 pub(super) fn tx_body(repo_id: &str, tx: &DurableTxMeta) -> Value {
@@ -69,14 +69,111 @@ pub(super) async fn owned_tx<B: RestBackend>(
     Ok(tx)
 }
 
+/// `GET /v1/repos/{repo}/tx` (`Admin`): list open transactions across sessions.
+pub(super) async fn list_txs<B: RestBackend>(
+    State(backend): State<B>,
+    headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
+) -> RestResult {
+    let Path(repo_id) = path.map_err(|e| path_error(&e))?;
+    let _claims = authorize(&backend, &headers, Role::Admin, Some(&repo_id))?;
+    let repo = repo_id.clone();
+    let txs = blocking(backend, move |b| b.list_txs(&repo)).await?;
+    Ok(ok_json(
+        StatusCode::OK,
+        json!({ "ok": true, "repo_id": repo_id, "count": txs.len(), "txs": txs }),
+    ))
+}
+
 pub(super) async fn get_tx<B: RestBackend>(
     State(backend): State<B>,
     headers: HeaderMap,
     path: Result<Path<(String, String)>, PathRejection>,
 ) -> RestResult {
     let Path((repo_id, tx_id)) = path.map_err(|e| path_error(&e))?;
+    let claims = authorize(&backend, &headers, Role::Commit, Some(&repo_id))?;
+    let (repo, tx_key) = (repo_id.clone(), tx_id.clone());
+    let detail = blocking(backend.clone(), move |b| {
+        b.inspect_tx_detail(&repo, &tx_key)
+    })
+    .await?;
+    if let Some(inspect) = detail {
+        ensure_tx_owner(&claims, &inspect.meta)?;
+        return Ok(ok_json(
+            StatusCode::OK,
+            json!({ "ok": true, "repo_id": repo_id, "tx": inspect }),
+        ));
+    }
     let tx = owned_tx(&backend, &headers, &repo_id, &tx_id).await?;
     Ok(ok_json(StatusCode::OK, tx_body(&repo_id, &tx)))
+}
+
+/// `POST /v1/repos/{repo}/tx/{tx_id}/adopt` (`Admin`): transfer ownership of an orphaned or idle
+/// open transaction to the calling admin agent and session.
+pub(super) async fn adopt_tx<B: RestBackend>(
+    State(backend): State<B>,
+    headers: HeaderMap,
+    path: Result<Path<(String, String)>, PathRejection>,
+    body: Bytes,
+) -> RestResult {
+    let Path((repo_id, tx_id)) = path.map_err(|e| path_error(&e))?;
+    let claims = authorize(&backend, &headers, Role::Admin, Some(&repo_id))?;
+    let request: AdoptTxRequest = parse_body(&body, true)?;
+    let raw_session = match request.session_id.as_deref() {
+        Some(s) => Some(s),
+        None => match headers.get(crate::http_client::SGP_SESSION_HEADER) {
+            Some(val) => Some(val.to_str().map_err(|_| {
+                RestError::bad_request(format!(
+                    "`{}` must be valid visible ASCII",
+                    crate::http_client::SGP_SESSION_HEADER
+                ))
+            })?),
+            None => None,
+        },
+    };
+    let client_session_key = match raw_session {
+        Some(raw) => crate::sgp_http::validate_session_key(raw).map_err(RestError::bad_request)?,
+        None => "default".to_owned(),
+    };
+    let scoped =
+        crate::sgp_http::scoped_session_id(&repo_id, &claims.agent_id, &client_session_key);
+    let repo = repo_id.clone();
+    let force = request.force;
+    let outcome = blocking(backend, move |b| {
+        b.adopt_tx(&repo, &claims, &tx_id, &scoped, force)
+    })
+    .await?;
+    Ok(ok_json(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "repo_id": repo_id,
+            "adopted": true,
+            "client_session_key": client_session_key,
+            "previous_owner": outcome.previous_owner,
+            "tx": outcome.tx,
+        }),
+    ))
+}
+
+/// `GET /v1/repos/{repo}/tx/{tx_id}/export`: read-only recovery export bundle (unified patch
+/// and projected file contents) for the owning agent or an admin.
+pub(super) async fn tx_export<B: RestBackend>(
+    State(backend): State<B>,
+    headers: HeaderMap,
+    path: Result<Path<(String, String)>, PathRejection>,
+) -> RestResult {
+    let Path((repo_id, tx_id)) = path.map_err(|e| path_error(&e))?;
+    let claims = authorize(&backend, &headers, Role::Commit, Some(&repo_id))?;
+    let (repo, tx_key) = (repo_id.clone(), tx_id.clone());
+    let tx = blocking(backend.clone(), move |b| b.get_tx(&repo, &tx_key)).await?;
+    ensure_tx_owner(&claims, &tx)?;
+    let (repo, tx_key) = (repo_id.clone(), tx_id.clone());
+    let export = blocking(backend, move |b| b.export_tx(&repo, &claims, &tx_key)).await?;
+    Ok(ok_json(
+        StatusCode::OK,
+        json!({ "ok": true, "repo_id": repo_id, "tx_id": tx_id, "export": export }),
+    ))
 }
 
 pub(super) async fn heartbeat_tx<B: RestBackend>(
@@ -366,6 +463,7 @@ pub(super) async fn add_adapters<B: RestBackend>(
 
 /// REST routes over any [`RestBackend`] (tests mount it on a fake backend).
 pub fn router<B: RestBackend>() -> Router<B> {
+    // @sace-calls list_txs @sace-calls adopt_tx @sace-calls tx_export
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz::<B>))
@@ -397,7 +495,10 @@ pub fn router<B: RestBackend>() -> Router<B> {
             axum::routing::delete(delete_branch::<B>),
         )
         .route("/v1/repos/{repo}/adapters", post(add_adapters::<B>))
-        .route("/v1/repos/{repo}/tx", post(begin_tx::<B>))
+        .route(
+            "/v1/repos/{repo}/tx",
+            get(list_txs::<B>).post(begin_tx::<B>),
+        )
         .route(
             "/v1/repos/{repo}/tx/{tx_id}",
             get(get_tx::<B>).delete(abort_tx::<B>),
@@ -406,7 +507,9 @@ pub fn router<B: RestBackend>() -> Router<B> {
             "/v1/repos/{repo}/tx/{tx_id}/heartbeat",
             post(heartbeat_tx::<B>),
         )
+        .route("/v1/repos/{repo}/tx/{tx_id}/adopt", post(adopt_tx::<B>))
         .route("/v1/repos/{repo}/tx/{tx_id}/diff", get(tx_diff::<B>))
+        .route("/v1/repos/{repo}/tx/{tx_id}/export", get(tx_export::<B>))
         .route(
             "/v1/repos/{repo}/tx/{tx_id}/preview",
             get(tx_preview::<B>).post(tx_preview::<B>),
