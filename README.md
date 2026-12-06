@@ -66,11 +66,15 @@ The live dashboard is at [localhost:8442](http://127.0.0.1:8442) with `sace up`,
 
 Git forces parallel agents into isolated worktrees and long-lived feature branches because Git merges files by text lines. SACE merges at **symbol granularity** with MVCC (`auto_rebase`), so 10–20+ agents can safely work directly on SACE `main` in parallel — even editing different functions in the same file.
 
-- **Work directly on `main`:** pull only the symbols you need, run affected checks only, and commit small compiling slices (~3–10 symbols) straight to `main`.
-- **Cut clean PRs with `slice_pr` / `sace pr`:** filter out unfinished work and materialize clean, compiling (optionally stacked) Git PRs off `main` without touching a drifted working directory.
-- **Only branch in 4 rare cases:** (1) throwaway experiments / A/B bake-offs, (2) multi-step breaking migrations that should not churn live agents mid-flight, (3) shipped release maintenance (`release/v0.1`), or (4) quarantined / untrusted runs.
+- **Work directly on `main`:** pull only the symbols you need, run affected checks only, and commit small compiling slices (~3–10 symbols) straight to `main`. By default, `[policy.branches]` blocks routine `Role::Commit` branch creation (`policy.main_first`) so agents stay on `main`.
+- **Cut clean PRs with `slice_pr` / `sgp pr`:** filter out unfinished work and materialize clean, compiling (optionally stacked) Git PRs off `main` — or export locally without server Git credentials via `sgp pr --export-dir`.
+- **Only branch in 4 rare cases (`BranchReason`):** `experiment` (throwaway experiments / A/B bake-offs), `breaking_migration` (multi-step breaking migrations that should not churn live agents mid-flight), `release` (shipped release maintenance such as `release/v0.1`), or `quarantine` (quarantined / untrusted runs).
+
+See the [Main-First Workflow Guide](./docs/MAIN_FIRST_WORKFLOW.md) for `[policy.branches]`, cross-platform `sgp hook-guard` setup (Windows, Linux, macOS), and `sgp pr --export-dir`.
+
 ## Documentation
 
+- [Main-first workflow, branch policy, hook-guard, and local PR export](./docs/MAIN_FIRST_WORKFLOW.md)
 - [Architecture](./docs/ARCHITECTURE.md)
 - [Goals, benchmarks, and roadmap](./docs/GOALS_AND_ROADMAP.md) and [test and build speed](./docs/TESTING_AND_SPEED.md)
 - [Quint models and Lean 4 proofs](./docs/VERIFICATION.md)

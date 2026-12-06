@@ -1,6 +1,10 @@
+mod local_export;
 mod publish;
 mod pull;
 mod stack;
+
+#[cfg(test)]
+mod local_export_tests;
 
 #[cfg(test)]
 mod tests;
@@ -8,6 +12,7 @@ mod tests;
 pub(crate) mod transport;
 
 pub use crate::names::is_plain_git_name;
+pub use local_export::{LocalPrManifest, LocalPrManifestSlice, validate_export_rel_path};
 pub use pull::{
     apply_fetched_branch, fetch_branch, import_merge_base, pull_with_host, with_import_baseline,
 };
@@ -60,6 +65,8 @@ pub struct ExportPrRequest {
     pub dry_run: bool,
     pub push: bool,
     pub open_pr: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_dir: Option<String>,
 }
 
 /// Where a PR export fetches its base and pushes: the repo's `[bridges.git]` (built-in
@@ -133,6 +140,10 @@ pub struct ExportPrReport {
     pub pushed: bool,
     pub receipts_recorded: usize,
     pub slices: Vec<ExportedPr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_path: Option<String>,
 }
 
 /// A Git commit with the files and symbols introduced in this layer.
@@ -252,6 +263,18 @@ pub fn export_pr_with_host<T>(
         PrExportRange<'_>,
     ) -> Result<(T, Option<String>), GitBridgeError>,
 ) -> Result<(ExportPrReport, T), GitBridgeError> {
+    if request.export_dir.is_some() {
+        let repo_opt = (!repo.as_os_str().is_empty()).then_some(repo);
+        // @sace-calls export_pr_to_dir
+        return local_export::export_pr_to_dir(
+            host,
+            adapter,
+            repo_opt,
+            request,
+            git_target,
+            prepare_metadata,
+        );
+    }
     git_target.check(repo)?;
     let target_ref = request.target_ref.as_deref().unwrap_or("main");
     if git_target.tracking_ref == target_ref {
@@ -259,47 +282,16 @@ pub fn export_pr_with_host<T>(
             "tracking_ref `{target_ref}` is the ref being exported"
         )));
     }
-    let mode = if request.stack { "stack" } else { "pr" };
     let target_commit_id = host.with_store(|store| store.get_ref(target_ref))?;
-    let exporter = exporter.or(request.agent.as_deref()).unwrap_or("local");
-    let workspace_path = sace_host::canonical_plain(repo)?;
-    let mut owner_bytes = workspace_path.as_os_str().as_encoded_bytes().to_vec();
-    owner_bytes.push(0);
-    owner_bytes.extend_from_slice(exporter.as_bytes());
-    let owner_hash = sace_model::sha256_hex(&owner_bytes);
-    let owner = &owner_hash[..20];
-    let selection = match (&request.commits, &request.agent) {
-        (Some(commits), _) if request.stack => {
-            let commits: BTreeSet<_> = commits.iter().collect();
-            format!("commits:{commits:?}")
-        }
-        (Some(commits), _) => format!("commits:{commits:?}"),
-        (_, Some(agent)) => format!("agent:{agent:?}"),
-        (None, None) if request.stack => format!("ref:{target_ref}"),
-        (None, None) => format!("head:{target_commit_id}"),
-    };
-    // Stack grouping controls the order of PRs, independent of their branch namespace.
-    let identity = export_identity(git_target);
-    let selection_key = if request.stack {
-        format!("{selection}:{identity}")
-    } else {
-        format!("{selection}:{identity}:{:?}", request.groups)
-    };
-    let selection_hash = sace_model::sha256_hex(selection_key.as_bytes());
-    let default_prefix = format!("sace/{mode}/{target_ref}-{owner}-{}", &selection_hash[..20]);
-    let prefix = request.branch_prefix.as_deref().unwrap_or(&default_prefix);
-    if prefix == "main"
-        || prefix == git_target.branch
-        || prefix.starts_with('-')
-        || !prefix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
-        || !git_ok(repo, &["check-ref-format", &format!("refs/heads/{prefix}")])
-    {
-        return Err(GitBridgeError::Invalid(format!(
-            "invalid PR branch prefix `{prefix}`"
-        )));
-    }
+    // @sace-calls resolve_git_pr_prefix
+    let (owner, prefix) = resolve_git_pr_prefix(
+        repo,
+        request,
+        git_target,
+        target_ref,
+        &target_commit_id,
+        exporter,
+    )?;
     if request.groups.is_some() && !request.stack {
         return Err(GitBridgeError::Invalid("groups require stack".into()));
     }
@@ -345,7 +337,7 @@ pub fn export_pr_with_host<T>(
         &mut index,
         &base,
         &plan,
-        (prefix, title, &marker),
+        (&prefix, title, &marker),
         (request.stack, &git_target.branch),
     )?;
     phase("git", start);
@@ -372,6 +364,92 @@ pub fn export_pr_with_host<T>(
         host.with_store(|store| store.record_export_provenance(&receipts))?;
         receipts_recorded = receipts.len();
     }
+    // @sace-calls publish_git_pr_slices
+    publish_git_pr_slices(
+        host,
+        (&work, &index, &fetch_url, &push_url),
+        (request, git_target, title, body_section.as_deref(), pushed),
+        &mut slices,
+    );
+    Ok((
+        ExportPrReport {
+            base_git_sha,
+            base_commit_id,
+            target_commit_id,
+            dry_run: request.dry_run,
+            pushed,
+            receipts_recorded,
+            slices,
+            export_dir: None,
+            manifest_path: None,
+        },
+        metadata,
+    ))
+}
+
+fn resolve_git_pr_prefix(
+    repo: &Path,
+    request: &ExportPrRequest,
+    git_target: &GitTarget,
+    target_ref: &str,
+    target_commit_id: &str,
+    exporter: Option<&str>,
+) -> Result<(String, String), GitBridgeError> {
+    let mode = if request.stack { "stack" } else { "pr" };
+    let exporter = exporter.or(request.agent.as_deref()).unwrap_or("local");
+    let workspace_path = sace_host::canonical_plain(repo)?;
+    let mut owner_bytes = workspace_path.as_os_str().as_encoded_bytes().to_vec();
+    owner_bytes.push(0);
+    owner_bytes.extend_from_slice(exporter.as_bytes());
+    let owner_hash = sace_model::sha256_hex(&owner_bytes);
+    let owner = owner_hash[..20].to_owned();
+    let selection = match (&request.commits, &request.agent) {
+        (Some(commits), _) if request.stack => {
+            let commits: BTreeSet<_> = commits.iter().collect();
+            format!("commits:{commits:?}")
+        }
+        (Some(commits), _) => format!("commits:{commits:?}"),
+        (_, Some(agent)) => format!("agent:{agent:?}"),
+        (None, None) if request.stack => format!("ref:{target_ref}"),
+        (None, None) => format!("head:{target_commit_id}"),
+    };
+    // Stack grouping controls the order of PRs, independent of their branch namespace.
+    let identity = export_identity(git_target);
+    let selection_key = if request.stack {
+        format!("{selection}:{identity}")
+    } else {
+        format!("{selection}:{identity}:{:?}", request.groups)
+    };
+    let selection_hash = sace_model::sha256_hex(selection_key.as_bytes());
+    let default_prefix = format!("sace/{mode}/{target_ref}-{owner}-{}", &selection_hash[..20]);
+    let prefix = request.branch_prefix.as_deref().unwrap_or(&default_prefix);
+    if prefix == "main"
+        || prefix == git_target.branch
+        || prefix.starts_with('-')
+        || !prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+        || !git_ok(repo, &["check-ref-format", &format!("refs/heads/{prefix}")])
+    {
+        return Err(GitBridgeError::Invalid(format!(
+            "invalid PR branch prefix `{prefix}`"
+        )));
+    }
+    Ok((owner, prefix.to_owned()))
+}
+
+fn publish_git_pr_slices(
+    host: &impl PrExportHost,
+    (work, index, fetch_url, push_url): (&Path, &SliceIndex, &str, &str),
+    (request, git_target, title, body_section, pushed): (
+        &ExportPrRequest,
+        &GitTarget,
+        &str,
+        Option<&str>,
+        bool,
+    ),
+    slices: &mut [ExportedPr],
+) {
     let forge_repo = |url: &str| {
         parse_forge_remote(
             url.trim(),
@@ -380,8 +458,8 @@ pub fn export_pr_with_host<T>(
         )
         .ok()
     };
-    let upstream_repo = forge_repo(&fetch_url);
-    let fork_repo = forge_repo(&push_url).filter(|push| {
+    let upstream_repo = forge_repo(fetch_url);
+    let fork_repo = forge_repo(push_url).filter(|push| {
         upstream_repo
             .as_ref()
             .is_some_and(|upstream| !same_repository(upstream, push))
@@ -389,7 +467,7 @@ pub fn export_pr_with_host<T>(
     let configure = |url: &str, command: &mut Command| host.configure_git(url, command);
     let upstream_port = upstream_repo.as_ref().map(|repo| {
         let runner = BridgeRunner {
-            dir: &work,
+            dir: work,
             url: fetch_url.trim_end(),
             configure: &configure,
         };
@@ -397,7 +475,7 @@ pub fn export_pr_with_host<T>(
     });
     let fork_port = fork_repo.as_ref().map(|repo| {
         let runner = BridgeRunner {
-            dir: &work,
+            dir: work,
             url: push_url.trim_end(),
             configure: &configure,
         };
@@ -409,7 +487,7 @@ pub fn export_pr_with_host<T>(
     };
     let open = pushed && request.open_pr;
     let template = if open {
-        discover_git_pr_template(&index)
+        discover_git_pr_template(index)
     } else {
         None
     };
@@ -417,11 +495,11 @@ pub fn export_pr_with_host<T>(
         title,
         draft: request.draft,
         template: template.as_deref(),
-        metadata: body_section.as_deref(),
+        metadata: body_section,
         stack: request.stack,
     };
-    publish_prs(&mut slices, route, &git_target.branch, &text, open);
-    for slice in &mut slices {
+    publish_prs(slices, route, &git_target.branch, &text, open);
+    for slice in slices {
         if slice.pr_url.is_none() && slice.instructions.is_none() {
             slice.instructions = Some(if request.dry_run {
                 "Dry run. Rerun without dry_run to retain or push the listed branches.".into()
@@ -438,18 +516,6 @@ pub fn export_pr_with_host<T>(
             });
         }
     }
-    Ok((
-        ExportPrReport {
-            base_git_sha,
-            base_commit_id,
-            target_commit_id,
-            dry_run: request.dry_run,
-            pushed,
-            receipts_recorded,
-            slices,
-        },
-        metadata,
-    ))
 }
 
 fn load_and_plan_pr(

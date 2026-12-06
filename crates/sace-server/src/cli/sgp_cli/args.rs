@@ -33,7 +33,7 @@ Review and land:
   preview                                           Diff + full pre-commit validation
   test [--suite <s> | -- <cmd>...] [--impacted-only] [--no-cache]
   commit [-m <msg>]
-  pr [--stack] [--draft] [--dry-run] [--title <t>]  Slice & export clean PRs off `main` (`slice_pr`)
+  pr [--stack] [--draft] [--dry-run] [--title <t>] [--export-dir <dir>] [--commits <ids>] [--agent <a>]  Slice & export clean PRs off `main` (`slice_pr`)
   export-git --out <dir> [--branch <b>] [--surgical]
 Other:
   run [--file <p> | --json <pipeline> | stdin]      Raw JSON SGP pipeline
@@ -181,6 +181,9 @@ const PR_OPTS: &[Opt] = &[
     Opt::flag("draft"),
     Opt::flag("dry-run"),
     Opt::value("title"),
+    Opt::value("export-dir"),
+    Opt::value("commits"),
+    Opt::value("agent"),
 ];
 
 const EXPORT_OPTS: &[Opt] = &[

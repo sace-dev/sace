@@ -738,6 +738,8 @@ fn export_report(base: &str, target: &str) -> sace_git::pr::ExportPrReport {
         pushed: false,
         receipts_recorded: 0,
         slices: Vec::new(),
+        export_dir: None,
+        manifest_path: None,
     }
 }
 

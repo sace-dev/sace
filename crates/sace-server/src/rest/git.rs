@@ -321,6 +321,11 @@ pub(super) async fn git_pr<B: RestBackend>(
     let mut request =
         serde_json::from_value::<sace_git::pr::ExportPrRequest>(Value::Object(params))
             .map_err(|e| RestError::bad_request(format!("invalid JSON body: {e}")))?;
+    if request.export_dir.is_some() && claims.role != Role::Admin {
+        return Err(RestError::forbidden(
+            "export_dir writes to the server filesystem and requires Admin role",
+        ));
+    }
     request.authenticated_exporter = Some(claims.agent_id);
     let repo = repo_id.clone();
     let report = blocking(backend, move |b| b.git_pr(&repo, &request)).await?;
@@ -537,15 +542,18 @@ pub(super) fn export_pr_on_runtime(
 ) -> Result<sace_git::pr::ExportPrReport, RestError> {
     let handle = super::repo_handle(state, repo_id)?;
     let entry = handle.entry();
-    let root = entry.repo_root.as_deref().ok_or_else(|| {
-        RestError::conflict(format!(
-            "repo `{repo_id}` has no registered repo_root for PR export"
-        ))
-    })?;
     // `[bridges.git]` (#142, overlaid by local.toml); an invalid local.toml refuses the export
     // rather than pushing to the built-in branch.
     let (bridge, _) = state.git_defaults(repo_id)?;
-    let defaults = bridge.export_target_for_repo(root);
+    let (root, defaults) = match entry.repo_root.as_deref() {
+        Some(root) => (root, bridge.export_target_for_repo(root)),
+        None if request.export_dir.is_some() => (std::path::Path::new(""), bridge.export_target()),
+        None => {
+            return Err(RestError::conflict(format!(
+                "repo `{repo_id}` has no registered repo_root for PR export"
+            )));
+        }
+    };
     let report = sace_sgp::SgpServer::export_pr_checked(
         &mut crate::cli::git::RepoGitHost(&handle),
         handle.adapter().as_ref(),

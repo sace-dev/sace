@@ -156,6 +156,10 @@ impl SgpServer {
                         "dry_run": { "type": "boolean" },
                         "push": { "type": "boolean" },
                         "open_pr": { "type": "boolean" },
+                        "export_dir": {
+                            "type": "string",
+                            "description": "Local directory for offline sliced PR export and sace-pr.json manifest (admin only; local-only)"
+                        },
                         "affected_tests_file": {
                             "type": "string",
                             "description": "Repo-relative JSON output"

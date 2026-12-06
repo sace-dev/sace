@@ -83,6 +83,8 @@ impl Default for GitHarness {
                     pushed: false,
                     receipts_recorded: 0,
                     slices: Vec::new(),
+                    export_dir: None,
+                    manifest_path: None,
                 })
             }));
         });
@@ -702,4 +704,27 @@ fn pull_never_clobbers_uncommitted_edits_in_repo_root() {
     );
     assert_eq!(fx.mirror_head(), fx.sha_a);
     assert_eq!(fx.mirror_lean(), human);
+}
+
+#[tokio::test]
+async fn git_pr_route_requires_admin_for_export_dir() {
+    let fake = GitHarness::default();
+    let app = router::<MockRestBackend>().with_state(fake.backend.clone());
+    let uri = "/v1/repos/alpha/git/pr";
+    let payload = json!({
+        "export_dir": "/tmp/sace-pr-out",
+        "commits": ["c1"],
+    })
+    .to_string();
+
+    let (status, body) = send(&app, "POST", uri, Some("committer-tok"), Some(&payload)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(fake.exports.lock().unwrap().is_empty());
+
+    let (status, body) = send(&app, "POST", uri, Some("admin-tok"), Some(&payload)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let exports = fake.exports.lock().unwrap();
+    assert_eq!(exports.len(), 1);
+    assert_eq!(exports[0].export_dir.as_deref(), Some("/tmp/sace-pr-out"));
+    assert_eq!(exports[0].commits.as_deref(), Some(&["c1".to_string()][..]));
 }
