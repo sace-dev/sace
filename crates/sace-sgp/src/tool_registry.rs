@@ -171,6 +171,7 @@ sgp_tools! {
     WriteSymbol => "write_symbol",
     WriteFile => "write_file",
     ReplaceInSymbol => "replace_in_symbol",
+    ReplaceInGraph => "replace_in_graph",
     RenameSymbol => "rename_symbol",
     MoveSymbol => "move_symbol",
     DeleteSymbol => "delete_symbol",
@@ -178,6 +179,8 @@ sgp_tools! {
     Commit => "commit",
     Abort => "abort",
     MergeBranches => "merge_branches",
+    ProposeMerge => "propose_merge",
+    ApproveMerge => "approve_merge",
     CreateBranch => "create_branch",
     DeleteBranch => "delete_branch",
     CreateContainer => "create_container",
@@ -242,6 +245,7 @@ impl SgpTool {
                 Self::WriteSymbol
                 | Self::WriteFile
                 | Self::ReplaceInSymbol
+                | Self::ReplaceInGraph
                 | Self::RenameSymbol
                 | Self::MoveSymbol
                 | Self::DeleteSymbol
@@ -263,6 +267,7 @@ impl SgpTool {
                 | Self::CreateBranch
                 | Self::DeleteBranch
                 | Self::MergeBranches
+                | Self::ProposeMerge
                 | Self::CleanupRetire => (Commit, FastAst, false, Locked, false),
                 Self::RunTests => (Commit, Test, false, Dedicated, false),
                 // Generators run on a detached tx copy (no runtime lock / writer connection for
@@ -270,6 +275,7 @@ impl SgpTool {
                 Self::RunCodegen => (Commit, Test, true, TxDetached, true),
                 Self::ExportGit => (Admin, FastAst, false, Dedicated, false),
                 Self::CleanupCancel
+                | Self::ApproveMerge
                 | Self::InstallPackages
                 | Self::SyncFromGit
                 | Self::PullFromGit

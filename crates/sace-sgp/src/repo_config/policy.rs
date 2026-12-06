@@ -1,10 +1,52 @@
 //! `[policy]` TOML parsing and `SgpServer` policy-loading helpers.
 
 use super::{ConfigIssue, Value, normalize_rel_path};
-use parser::{check_policy_id, check_required_policy_strings, config_json};
+use parser::{check_policy_id, check_policy_strings, check_required_policy_strings, config_json};
 use sace_adapter_text::pattern::Pattern;
 use sace_model::{CleanupGate, ForbidTermRule};
 use std::collections::BTreeSet;
+
+fn check_boundary_rules<'a>(
+    policy: &'a sace_model::RepoPolicy,
+    ids: &mut BTreeSet<&'a str>,
+    issues: &mut Vec<ConfigIssue>,
+) {
+    // @sace-calls check_optional_reason
+    for (index, rule) in policy.forbid_imports.iter().enumerate() {
+        let key = format!("policy.forbid_imports[{index}]");
+        check_policy_id(&key, &rule.id, ids, issues);
+        check_required_policy_strings(&key, "from", &rule.from, true, issues);
+        check_required_policy_strings(&key, "to", &rule.to, false, issues);
+        check_policy_strings(&format!("{key}.exclude"), &rule.exclude, true, issues);
+    }
+    for (index, rule) in policy.allow_only.iter().enumerate() {
+        let key = format!("policy.allow_only[{index}]");
+        check_policy_id(&key, &rule.id, ids, issues);
+        check_required_policy_strings(&key, "from", &rule.from, true, issues);
+        check_required_policy_strings(&key, "allow", &rule.allow, false, issues);
+        check_policy_strings(&format!("{key}.exclude"), &rule.exclude, true, issues);
+        check_optional_reason(&key, rule.reason.as_deref(), issues);
+    }
+    for (index, rule) in policy.seal_inbound_to.iter().enumerate() {
+        let key = format!("policy.seal_inbound_to[{index}]");
+        check_policy_id(&key, &rule.id, ids, issues);
+        check_required_policy_strings(&key, "target", &rule.target, false, issues);
+        check_required_policy_strings(&key, "allow_from", &rule.allow_from, true, issues);
+        check_policy_strings(&format!("{key}.exclude"), &rule.exclude, true, issues);
+        check_optional_reason(&key, rule.reason.as_deref(), issues);
+    }
+}
+
+fn check_optional_reason(key: &str, reason: Option<&str>, issues: &mut Vec<ConfigIssue>) {
+    if let Some(reason) = reason
+        && (reason.trim().is_empty() || reason.contains('\0'))
+    {
+        issues.push(ConfigIssue::new(
+            format!("{key}.reason"),
+            "must be non-empty and contain no NUL",
+        ));
+    }
+}
 
 fn check_forbid_terms<'a>(
     rules: &'a [ForbidTermRule],
@@ -87,7 +129,9 @@ pub(super) mod parser {
         value: Value,
         issues: &mut Vec<ConfigIssue>,
     ) -> sace_model::RepoPolicy {
+        // @sace-calls check_boundary_rules
         // @sace-calls check_forbid_terms
+        // @sace-calls check_branch_protections
         let policy: sace_model::RepoPolicy = match serde_json::from_value(config_json(value)) {
             Ok(policy) => policy,
             Err(error) => {
@@ -108,12 +152,7 @@ pub(super) mod parser {
             false,
             issues,
         );
-        for (index, rule) in policy.forbid_imports.iter().enumerate() {
-            let key = format!("policy.forbid_imports[{index}]");
-            check_policy_id(&key, &rule.id, &mut ids, issues);
-            check_required_policy_strings(&key, "from", &rule.from, true, issues);
-            check_required_policy_strings(&key, "to", &rule.to, false, issues);
-        }
+        super::check_boundary_rules(&policy, &mut ids, issues);
         for (index, rule) in policy.forbid_patterns.iter().enumerate() {
             let key = format!("policy.forbid_patterns[{index}]");
             check_policy_id(&key, &rule.id, &mut ids, issues);
@@ -129,6 +168,7 @@ pub(super) mod parser {
             check_required_policy_strings(&key, "rules", &rule.rules, false, issues);
             check_policy_strings(&format!("{key}.exclude"), &rule.exclude, true, issues);
         }
+        super::check_branch_protections(&policy.branch_protections, issues);
         for (warn_key, warn, max_key, max) in [
             (
                 "policy.warn_container_lines",
@@ -205,7 +245,7 @@ pub(super) mod parser {
         check_policy_strings(&key, values, glob, issues);
     }
 
-    fn check_policy_strings(
+    pub(super) fn check_policy_strings(
         key: &str,
         values: &[String],
         glob: bool,
@@ -224,6 +264,62 @@ pub(super) mod parser {
             }
         }
     }
+}
+
+pub(crate) fn collect_effective_branch_protections(
+    store: &dyn sace_engine::ObjectStore,
+    target_ref: &str,
+    repo_root: Option<&std::path::Path>,
+) -> Result<Vec<sace_model::BranchProtection>, String> {
+    let mut rules = BTreeSet::new();
+    let mut load_if_present = |ref_name: &str| -> Result<(), String> {
+        match store.get_ref(ref_name) {
+            Ok(head) => {
+                let commit = store.get_commit(&head).map_err(|e| e.to_string())?;
+                let policy = crate::SgpServer::load_repo_policy_at_snapshot(
+                    store,
+                    &commit.snapshot_id,
+                    repo_root,
+                )?;
+                rules.extend(policy.branch_protections);
+                Ok(())
+            }
+            Err(sace_engine::StoreError::RefNotFound(_)) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
+    };
+    load_if_present(target_ref)?;
+    if target_ref != crate::branches::MAIN_REF {
+        load_if_present(crate::branches::MAIN_REF)?;
+    }
+    Ok(rules.into_iter().collect())
+}
+
+pub(crate) fn load_checked_commit_policy(
+    store: &dyn sace_engine::ObjectStore,
+    target_ref: &str,
+    snapshot_id: &str,
+    repo_root: Option<&std::path::Path>,
+) -> Result<sace_model::RepoPolicy, sace_engine::CommitError> {
+    let mut policy = crate::SgpServer::load_repo_policy_at_snapshot(store, snapshot_id, repo_root)
+        .map_err(sace_engine::CommitError::PolicyUnavailable)?;
+    if target_ref != crate::branches::MAIN_REF {
+        let extra = collect_effective_branch_protections(store, target_ref, repo_root)
+            .map_err(sace_engine::CommitError::PolicyUnavailable)?;
+        let merged: BTreeSet<sace_model::BranchProtection> =
+            policy.branch_protections.into_iter().chain(extra).collect();
+        policy.branch_protections = merged.into_iter().collect();
+    }
+    if let Err(err) = sace_engine::review_packet::check_branch_protection(
+        &policy.branch_protections,
+        target_ref,
+        sace_model::BranchAction::DirectWrite,
+    ) {
+        return Err(sace_engine::CommitError::PolicyDenied(Box::new(
+            sace_engine::review_packet::protected_ref_policy_violation(&err),
+        )));
+    }
+    Ok(policy)
 }
 
 mod tools {
@@ -265,6 +361,35 @@ mod tools {
             Self::load_repo_policy_at_snapshot(store, &commit.snapshot_id, repo_root)
         }
 
+        /// Read effective branch protection rules governing `target_ref` (union of `target_ref`
+        /// and `main`, deduplicated and sorted).
+        ///
+        /// # Errors
+        /// Returns a diagnostic if an active policy source cannot be read or parsed.
+        pub fn load_effective_branch_protections(
+            store: &dyn ObjectStore,
+            target_ref: &str,
+            repo_root: Option<&Path>,
+        ) -> Result<Vec<sace_model::BranchProtection>, String> {
+            // @sace-calls collect_effective_branch_protections
+            super::collect_effective_branch_protections(store, target_ref, repo_root)
+        }
+
+        /// Load write policy at `snapshot_id`, merge `main` branch protections, and enforce
+        /// `BranchAction::DirectWrite` for `target_ref`.
+        ///
+        /// # Errors
+        /// Returns `CommitError::PolicyDenied` on protected-ref violation or `PolicyUnavailable`.
+        pub fn load_commit_policy_at_snapshot(
+            store: &dyn ObjectStore,
+            target_ref: &str,
+            snapshot_id: &str,
+            repo_root: Option<&Path>,
+        ) -> Result<sace_model::RepoPolicy, CommitError> {
+            // @sace-calls load_checked_commit_policy
+            super::load_checked_commit_policy(store, target_ref, snapshot_id, repo_root)
+        }
+
         /// Read write policy from the snapshot the commit would replace.
         ///
         /// # Errors
@@ -296,12 +421,33 @@ mod tools {
             }
         }
 
+        /// Actionable `fix_hint` for a multi-item symbol body rejection (#320).
+        pub(crate) fn multi_item_fix_hint(message: &str) -> &'static str {
+            if message.contains("impl member") {
+                "Each symbol holds one Rust impl member. Keep the edited member in `edit`, and use `create` (`create_symbol`) with `parent_id` or `within` to add additional members to the impl block."
+            } else {
+                "Each symbol holds one top-level Rust item. Keep the edited item in `edit`, and use `create` (`create_symbol`) to add each additional top-level item."
+            }
+        }
+
         pub(crate) fn policy_tool_error(detail: &mut Option<Value>, error: &CommitError) -> String {
-            if let CommitError::PolicyDenied(violation) = error {
-                *detail = Some(json!({
-                    "error_code": "POLICY_DENIED",
-                    "policy_violation": violation,
-                }));
+            match error {
+                CommitError::PolicyDenied(violation) => {
+                    *detail = Some(json!({
+                        "error_code": "POLICY_DENIED",
+                        "policy_violation": violation,
+                    }));
+                }
+                CommitError::AnalysisFailed { symbol_id, message }
+                    if message.contains("must contain exactly one") =>
+                {
+                    *detail = Some(json!({
+                        "code": "multi_item_body",
+                        "symbol_id": symbol_id,
+                        "fix_hint": Self::multi_item_fix_hint(message),
+                    }));
+                }
+                _ => {}
             }
             error.to_string()
         }
@@ -320,6 +466,48 @@ mod tools {
                 }
             }
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+fn check_branch_protections(rules: &[sace_model::BranchProtection], issues: &mut Vec<ConfigIssue>) {
+    for (index, rule) in rules.iter().enumerate() {
+        let key = format!("policy.branch_protections[{index}].ref_pattern");
+        let pattern = rule.ref_pattern.as_str();
+        if pattern.is_empty() {
+            issues.push(ConfigIssue::new(key, "must be non-empty"));
+            continue;
+        }
+        if pattern.len() > crate::branches::MAX_BRANCH_NAME_LEN {
+            issues.push(ConfigIssue::new(
+                key,
+                format!("longer than {} bytes", crate::branches::MAX_BRANCH_NAME_LEN),
+            ));
+            continue;
+        }
+        if pattern
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-' | '*' | '?')))
+        {
+            issues.push(ConfigIssue::new(
+                key,
+                "may only contain [A-Za-z0-9._/*?-] characters",
+            ));
+            continue;
+        }
+        if pattern.contains("..") {
+            issues.push(ConfigIssue::new(key, "must not contain `..`"));
+            continue;
+        }
+        if pattern.starts_with('/') || pattern.ends_with('/') {
+            issues.push(ConfigIssue::new(key, "must not start or end with `/`"));
+            continue;
+        }
+        if pattern.contains("//") {
+            issues.push(ConfigIssue::new(key, "must not contain empty `//` segment"));
         }
     }
 }

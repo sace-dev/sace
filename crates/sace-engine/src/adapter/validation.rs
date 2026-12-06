@@ -10,6 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 ///
 /// Defaults to the strictest, fail-closed setting (`direct_packages_only: false`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent boolean validation hints"
+)]
 pub struct ValidationHints {
     /// True ONLY when engine Phase 1 verified that every written symbol existed alive at the
     /// check base with an identical public face/contract, no container or order operations
@@ -33,6 +37,17 @@ pub struct ValidationHints {
     /// deleted containers. If an old path cannot be represented by the overlay,
     /// leave this unset. `None` requires the full overlay.
     pub changed_containers: Option<BTreeSet<ContainerId>>,
+    /// When `Some(paths)`, the caller is computing pre-existing baseline diagnostics on an
+    /// unmodified base snapshot for the given repo-relative untouched container paths that
+    /// produced diagnostics during overlay validation (#317).
+    ///
+    /// Adapters that scope checks by package or target should ensure every path in `paths` is
+    /// included in the checked scope and may safely memoize the baseline diagnostics by snapshot
+    /// content and scope.
+    pub baseline_paths: Option<BTreeSet<String>>,
+    /// With `baseline_paths`, true when the overlay check included test targets so the adapter
+    /// covers test targets in the baseline check as well (#317).
+    pub include_test_targets: bool,
 }
 
 impl ValidationHints {
@@ -42,6 +57,8 @@ impl ValidationHints {
         advisory: true,
         base_matches_checkout: false,
         changed_containers: None,
+        baseline_paths: None,
+        include_test_targets: false,
     };
 }
 

@@ -446,7 +446,7 @@ fn render_diff(result: &Value, out: &mut String) -> bool {
     out.len() > start
 }
 
-fn render_diagnostics(result: &Value, err: &mut String) {
+pub(super) fn render_diagnostics(result: &Value, err: &mut String) {
     for key in ["diagnostics", "head_diagnostics", "advisory_diagnostics"] {
         for item in result[key].as_array().into_iter().flatten() {
             let message = item["message"]
@@ -599,6 +599,8 @@ pub(super) fn render(command: &str, body: &Value, passed: bool, json_output: boo
         "list" => render_list(last, out),
         "read" => render_read(last, out),
         "rename" => render_rename(last, result, out, &mut rendered.stderr),
+        // @sace-calls render_replace
+        "replace" => super::replace::render_replace(last, result, out, &mut rendered.stderr),
         "diff" => {
             if !render_diff(last, out) {
                 rendered.stderr.push_str("no changes\n");

@@ -1733,6 +1733,10 @@ mod read_pool_tests {
                     json!({ "symbol_id": "alpha", "old": "1", "new": "2" }),
                 ),
                 (
+                    "replace_in_graph",
+                    json!({ "from": "alpha", "to": "alpha", "dry_run": true }),
+                ),
+                (
                     "rename_symbol",
                     json!({ "symbol_id": "beta", "new_name": "beta2", "update_references": false }),
                 ),

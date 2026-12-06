@@ -827,3 +827,143 @@ mod blob_store_cli_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod remote_worker_and_group_commit_cli_tests {
+    use super::super::{Args, USAGE, cmd_serve, serve_config};
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+    fn parse_serve(raw: &[&str]) -> Args {
+        let raw: Vec<String> = raw.iter().map(ToString::to_string).collect();
+        Args::parse(
+            &raw,
+            &["insecure-http", "require-pq", "worker-mode"],
+            &[
+                "group-commit-window-ms",
+                "group-commit-max-batch",
+                "remote-workers",
+                "remote-worker-timeout-ms",
+                "worker-token",
+                "worker-ca",
+                "worker-generation",
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn group_commit_flags_are_hidden_from_usage_and_rejected() {
+        assert!(!USAGE.contains("--group-commit-window-ms"));
+        assert!(!USAGE.contains("--group-commit-max-batch"));
+        assert!(USAGE.contains("--worker-ca"));
+        assert!(USAGE.contains("http(s)://"));
+
+        for (raw, flag) in [
+            (
+                &["--group-commit-window-ms", "10"][..],
+                "--group-commit-window-ms",
+            ),
+            (
+                &["--group-commit-window-ms=0"][..],
+                "--group-commit-window-ms",
+            ),
+            (
+                &["--group-commit-max-batch", "16"][..],
+                "--group-commit-max-batch",
+            ),
+            (
+                &["--group-commit-max-batch=1"][..],
+                "--group-commit-max-batch",
+            ),
+        ] {
+            let err = serve_config(&parse_serve(raw)).unwrap_err().to_string();
+            assert!(err.contains(flag), "{err}");
+            assert!(
+                err.contains("not yet supported") && err.contains("group commit live wiring"),
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cmd_serve_rejects_unwired_group_commit_flags() {
+        for (raw, flag) in [
+            (
+                &["--insecure-http", "--group-commit-window-ms", "5"][..],
+                "--group-commit-window-ms",
+            ),
+            (
+                &[
+                    "--worker-mode",
+                    "--insecure-http",
+                    "--group-commit-max-batch=8",
+                ][..],
+                "--group-commit-max-batch",
+            ),
+        ] {
+            let args: Vec<String> = raw.iter().map(ToString::to_string).collect();
+            let err = cmd_serve(&args).await.unwrap_err().to_string();
+            assert!(err.contains(flag), "{err}");
+            assert!(err.contains("not yet supported"), "{err}");
+        }
+    }
+
+    #[test]
+    fn remote_workers_cli_accepts_https_with_worker_ca_and_validates_flags() {
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let scratch = sace_host::ScratchDir::new("sace-cli-worker-ca").unwrap();
+        let ca_pem = scratch.path().join("worker-ca.pem");
+        std::fs::write(&ca_pem, ca_cert.pem()).unwrap();
+        let ca_str = ca_pem.display().to_string();
+
+        let https_cfg = serve_config(&parse_serve(&[
+            "--remote-workers",
+            "https://worker.internal:8444,http://127.0.0.1:8445",
+            "--worker-token",
+            "s3cret",
+            "--worker-ca",
+            &ca_str,
+            "--worker-generation",
+            "4",
+        ]))
+        .unwrap();
+        let pool = https_cfg.remote_workers.unwrap();
+        assert_eq!(
+            pool.endpoints(),
+            &["https://worker.internal:8444", "http://127.0.0.1:8445"]
+        );
+        assert_eq!(pool.generation(), 4);
+
+        let no_workers = serve_config(&parse_serve(&["--worker-ca", &ca_str]))
+            .unwrap_err()
+            .to_string();
+        assert!(no_workers.contains("--worker-ca requires --remote-workers"));
+
+        let empty_ca = serve_config(&parse_serve(&[
+            "--remote-workers",
+            "https://worker.internal:8444",
+            "--worker-token",
+            "s3cret",
+            "--worker-ca=",
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(empty_ca.contains("--worker-ca"));
+
+        let missing = scratch.path().join("missing.pem").display().to_string();
+        let bad_ca = serve_config(&parse_serve(&[
+            "--remote-workers",
+            "https://worker.internal:8444",
+            "--worker-token",
+            "s3cret",
+            "--worker-ca",
+            &missing,
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(bad_ca.contains("tls"), "{bad_ca}");
+    }
+}

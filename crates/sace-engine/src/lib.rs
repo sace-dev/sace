@@ -24,6 +24,7 @@ pub use bloat_guard::{
     BloatCounts, BloatPolicyOptions, BloatReport, BloatSeverity, BloatSignal, BloatSignalKind,
 };
 pub use commit::DeferredStageGuard;
+pub use commit::PREEXISTING_BASE_DIAGNOSTIC_CODE;
 pub use commit::{
     CheckedDeltaTx, DeltaCheckSlice, Phase2DeltaOutcome, load_check_slice_delta,
     load_reanalysis_slice_delta, phase1_check_delta, phase1_check_delta_on_slice, phase2_cas_delta,
@@ -48,6 +49,11 @@ pub use merge::{
 };
 pub use policy::PolicyContext;
 pub use rename::rename_identifier_in_code;
+pub use review_packet::{
+    ReviewPacketInput, canonical_resolution_digest, check_branch_protection,
+    compute_merge_proposal, compute_review_packet, diff_changed_symbols,
+    matching_branch_protections, ref_pattern_matches, verify_bound_approval,
+};
 pub use router::{PathFilter, RouterAdapter, scope_snapshot};
 pub use search::{ScoredSymbol, SearchFilter};
 pub use slice::{MemberIndex, PrSlice, SliceError, SlicePlan};
@@ -72,6 +78,7 @@ pub mod merge3;
 pub mod overlay;
 pub mod policy;
 pub mod rename;
+pub mod review_packet;
 pub mod router;
 pub mod search;
 pub mod slice;

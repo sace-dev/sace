@@ -1,7 +1,7 @@
 //! Crash-durable SGP transaction ids, `(agent, session)` bindings and staged state (`sgp_txs`,
 //! `sgp_tx_seq`).
 
-use super::{from_sql_int, to_sql_int};
+use super::{ActiveTxRow, from_sql_int, select_active_tx, to_sql_int};
 use crate::{SqliteStore, backend};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use sace_engine::StoreError;
@@ -61,6 +61,34 @@ pub struct SgpTxRow {
     pub staged_version: u64,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+/// Outcome of [`SqliteStore::adopt_sgp_tx`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdoptSgpTxOutcome {
+    /// Ownership was transferred atomically in both `sgp_txs` and `active_txs`.
+    Adopted {
+        previous_agent_id: String,
+        previous_session_id: String,
+        row: Box<SgpTxRow>,
+        lease: Box<ActiveTxRow>,
+    },
+    /// No `sgp_txs` row exists for this id.
+    NotFound,
+    /// The `sgp_txs` row is currently `committing`.
+    Busy,
+    /// The `sgp_txs` row is already closed (`committed`, `aborted`, `expired`).
+    Closed(SgpTxState),
+    /// The linked `active_txs` lease is missing or expired (`lease_expires_at_ms <= now_ms`).
+    LeaseExpired { lease_expires_at_ms: Option<u64> },
+    /// The transaction still has an active lease held by another owner and `force` was `false`.
+    ActiveLease {
+        agent_id: String,
+        session_id: String,
+        lease_expires_at_ms: u64,
+        remaining_ms: u64,
+        idle_ms: u64,
+    },
 }
 
 const SGP_TX_COLUMNS: &str = "engine_tx_id, agent_id, session_id, ref_name, base_snapshot_id, \
@@ -217,6 +245,116 @@ impl SqliteStore {
     /// The binding row of `engine_tx_id` (any state).
     pub fn get_sgp_tx(&self, engine_tx_id: u64) -> Result<Option<SgpTxRow>, StoreError> {
         select_sgp_tx(&self.conn(), engine_tx_id)
+    }
+
+    /// The binding row linked to `durable_tx_id` (any state).
+    pub fn get_sgp_tx_by_durable_id(
+        &self,
+        durable_tx_id: &str,
+    ) -> Result<Option<SgpTxRow>, StoreError> {
+        self.conn()
+            .query_row(
+                &format!("SELECT {SGP_TX_COLUMNS} FROM sgp_txs WHERE durable_tx_id = ?1"),
+                params![durable_tx_id],
+                RawSgpTx::from_row,
+            )
+            .optional()
+            .map_err(backend)?
+            .map(RawSgpTx::decode)
+            .transpose()
+    }
+
+    /// Atomically transfer ownership of an `Open` `sgp_txs` row and its linked `active_txs`
+    /// lease row to `(new_agent_id, new_session_id)`, persisting `staged_tx` and renewing the
+    /// lease to `now_ms + row.lease_ms`.
+    ///
+    /// Refuses an actively leased transaction held by a different `(agent_id, session_id)`
+    /// (`remaining_ms > row.lease_ms / 2`) unless `force` is `true`. Never revives an expired
+    /// lease or interrupts a `Committing` transaction.
+    pub fn adopt_sgp_tx(
+        &self,
+        engine_tx_id: u64,
+        new_agent_id: &str,
+        new_session_id: &str,
+        staged_tx: &[u8],
+        now_ms: u64,
+        force: bool,
+    ) -> Result<AdoptSgpTxOutcome, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        let Some(row) = select_sgp_tx(&tx, engine_tx_id)? else {
+            return Ok(AdoptSgpTxOutcome::NotFound);
+        };
+        match row.state {
+            SgpTxState::Open => {}
+            SgpTxState::Committing => return Ok(AdoptSgpTxOutcome::Busy),
+            closed => return Ok(AdoptSgpTxOutcome::Closed(closed)),
+        }
+        let Some(lease) = select_active_tx(&tx, &row.durable_tx_id)? else {
+            return Ok(AdoptSgpTxOutcome::LeaseExpired {
+                lease_expires_at_ms: None,
+            });
+        };
+        if lease.lease_expires_at_ms <= now_ms {
+            return Ok(AdoptSgpTxOutcome::LeaseExpired {
+                lease_expires_at_ms: Some(lease.lease_expires_at_ms),
+            });
+        }
+        let same_owner = row.agent_id == new_agent_id && row.session_id == new_session_id;
+        let remaining_ms = lease.lease_expires_at_ms.saturating_sub(now_ms);
+        if !same_owner && !force && remaining_ms > row.lease_ms / 2 {
+            let last_activity = row.updated_at_ms.max(lease.updated_at_ms);
+            return Ok(AdoptSgpTxOutcome::ActiveLease {
+                agent_id: row.agent_id,
+                session_id: row.session_id,
+                lease_expires_at_ms: lease.lease_expires_at_ms,
+                remaining_ms,
+                idle_ms: now_ms.saturating_sub(last_activity),
+            });
+        }
+        let new_deadline = now_ms
+            .checked_add(row.lease_ms)
+            .ok_or_else(|| StoreError::Backend("lease deadline overflow".into()))?;
+        let now_sql = to_sql_int(now_ms)?;
+        let deadline_sql = to_sql_int(new_deadline)?;
+        let tx_id_sql = to_sql_int(engine_tx_id)?;
+        let updated_sgp = tx
+            .execute(
+                "UPDATE sgp_txs SET agent_id = ?1, session_id = ?2, staged_tx = ?3, \
+                 staged_version = staged_version + 1, updated_at_ms = ?4 \
+                 WHERE engine_tx_id = ?5 AND state = 'open'",
+                params![new_agent_id, new_session_id, staged_tx, now_sql, tx_id_sql],
+            )
+            .map_err(backend)?;
+        if updated_sgp != 1 {
+            return Ok(AdoptSgpTxOutcome::Busy);
+        }
+        let updated_lease = tx
+            .execute(
+                "UPDATE active_txs SET agent_id = ?1, lease_expires_at_ms = ?2, \
+                 updated_at_ms = ?3 WHERE tx_id = ?4 AND lease_expires_at_ms > ?3",
+                params![new_agent_id, deadline_sql, now_sql, &row.durable_tx_id],
+            )
+            .map_err(backend)?;
+        if updated_lease != 1 {
+            return Ok(AdoptSgpTxOutcome::LeaseExpired {
+                lease_expires_at_ms: Some(lease.lease_expires_at_ms),
+            });
+        }
+        let updated_row = select_sgp_tx(&tx, engine_tx_id)?
+            .ok_or_else(|| StoreError::Backend(format!("sgp tx {engine_tx_id} vanished")))?;
+        let updated_lease = select_active_tx(&tx, &row.durable_tx_id)?.ok_or_else(|| {
+            StoreError::Backend(format!("active tx {} vanished", row.durable_tx_id))
+        })?;
+        tx.commit().map_err(backend)?;
+        Ok(AdoptSgpTxOutcome::Adopted {
+            previous_agent_id: row.agent_id,
+            previous_session_id: row.session_id,
+            row: Box::new(updated_row),
+            lease: Box::new(updated_lease),
+        })
     }
 
     /// Replace the staged tx (and its base) of an OPEN row and bump `staged_version`. `false`

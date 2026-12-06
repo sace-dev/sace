@@ -390,7 +390,7 @@ impl RepoHandle {
                         &mut host,
                         self.adapter().as_ref(),
                         root,
-                        &bridge.export_target(),
+                        &bridge.export_target_for_repo(root),
                         params,
                         agent,
                     )

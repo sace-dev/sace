@@ -43,33 +43,12 @@
 #        ./check.sh test_gate   Model 36: fail-closed transactional test gate for queued run_tests (durable gate, tested-snapshot precondition, atomic clear) (#241)
 #        ./check.sh blob_gc     Model 37: safe GC of content-addressed upload blobs (lease gate vs sweep, grace period, no dangling reference) (#181)
 #        ./check.sh pinned_indexes Model 38: pinned-base SQLite HEAD index lifecycle & overlay reuse (atomic own-pin release, shared pin overlay, prune on unpin) (#284)
+#        ./check.sh bound_review_merge Model 39: protected-branch propose_merge/approve_merge & bound ReviewPacket (#25)
 #        ./check.sh traces     regenerate ITF fixtures and replay them in Rust
 #        ./check.sh itf        fresh unscripted Quint ITF commit traces (random seeds) replayed in Rust (ITF_SEEDS, ITF_STEPS)
-#
-# Check kinds:
-#   holds      exhaustive TLC invariant check (must be [ok])
-#   bug        planted bug check (must be [violation])
-#   obs        reachability witness via --observation (stops on first match)
-#   sim        high-N randomized stress test via `quint run` (must be [ok])
-#
-# Speed (#297):
-#   QUINT_JOBS         worker pool size for tlc/sim/obs checks (default: min(nproc/2, 8), capped at
-#                      one worker per ~1 GiB of available RAM; QUINT_JOBS=1 runs serially).
-#                      Results print in script order whatever order the workers finish in.
-#   QUINT_TLC_HEAP     per-worker TLC heap when QUINT_JOBS > 1 (default 1g). Quint starts TLC with
-#                      `-Xmx8G -workers auto` (and Apalache with `-Xmx4096m`), which override
-#                      JAVA_TOOL_OPTIONS, so the cap and an even share of the CPUs go through
-#                      `quint verify --tlc-config`.
-#   QUINT_PORT_BASE    `quint verify` transpiles through an Apalache server that it starts on
-#                      localhost:8822 unless one already listens there, so parallel workers would
-#                      collide. Worker slot k uses its own port, QUINT_PORT_BASE + k (default: a
-#                      per-run block above 20000, skipping ports that already listen).
-#   logs/.cache/       a pass is cached under a hash of the model sources (and the .qnt files they
-#                      import), the quint/java/TLC versions, the exact quint arguments and the
-#                      expected result; a cached pass prints with "(cached)". Failures are never
-#                      cached. Off with --no-cache or CI=true.
-#   An Apalache-backend check (`quint verify` without `--backend tlc`) still runs alone: it waits
-#   for the pool to drain and holds it until it finishes.
+# Check kinds: holds (TLC [ok]), bug (planted [violation]), obs (reachability witness), sim (randomized [ok]).
+# Speed (#297): QUINT_JOBS (pool size, 1=serial), QUINT_TLC_HEAP (default 1g), QUINT_PORT_BASE (per-slot port),
+# logs/.cache/ (content-hashed pass cache; off with --no-cache or CI=true); Apalache checks run exclusively.
 set -u
 cd "$(dirname "$0")"
 mkdir -p logs _apalache-out/server
@@ -1244,12 +1223,9 @@ check_policy_gate() {
   tlc "$f" "bug: merge_branches skips policy -> denied path lands" policy_gate_merge_bug "DenyPrecedence" violation
   obs "$f" "reachable: a policy-checked merge lands" policy_gate_real "obsMergeLanded"
   obs "$f" "reachable: admin with protected grant deletes a test" policy_gate_real "obsAdminDeletedTest"
-  queue_check verify "$f" "real: adapter enforcement and policy tamper protection" ok "" logs/policy-gate-adapter-real.log \
-    verify "$f" --main adapter_policy_real --backend apalache --max-steps 4 --invariants HardErrorNeverSilenced StrictestRuleWins ErrorBlocksCommitAndWarnAllows PolicyTamperBlocked
-  queue_check verify "$f" "bug: Off suppresses a hard error" violation "" logs/policy-gate-adapter-silence-hard-error.log \
-    verify "$f" --main adapter_policy_bug_silence_hard_error --backend apalache --max-steps 2 --invariant HardErrorNeverSilenced
-  queue_check verify "$f" "bug: first matching Off masks Error" violation "" logs/policy-gate-adapter-first-match.log \
-    verify "$f" --main adapter_policy_bug_first_match --backend apalache --max-steps 2 --invariant StrictestRuleWins
+  queue_check verify "$f" "real: adapter enforcement and policy tamper protection" ok "" logs/policy-gate-adapter-real.log verify "$f" --main adapter_policy_real --backend apalache --max-steps 4 --invariants HardErrorNeverSilenced StrictestRuleWins ErrorBlocksCommitAndWarnAllows PolicyTamperBlocked
+  queue_check verify "$f" "bug: Off suppresses a hard error" violation "" logs/policy-gate-adapter-silence-hard-error.log verify "$f" --main adapter_policy_bug_silence_hard_error --backend apalache --max-steps 2 --invariant HardErrorNeverSilenced
+  queue_check verify "$f" "bug: first matching Off masks Error" violation "" logs/policy-gate-adapter-first-match.log verify "$f" --main adapter_policy_bug_first_match --backend apalache --max-steps 2 --invariant StrictestRuleWins
   obs "$f" "reachable: a rebased advisory at Error is blocked" adapter_policy_real obsRebasedAdvisoryBlocked
   obs "$f" "reachable: a merge publishes with an advisory at Warn" adapter_policy_real obsMergeWarningPublished
   obs "$f" "reachable: a non-admin policy removal is rejected" adapter_policy_real obsNonAdminRemovalBlocked
@@ -1257,6 +1233,7 @@ check_policy_gate() {
   tlc cleanup_merge_gate.qnt "bug: a merge skips the cleanup gate" cleanup_merge_bug "UnfinishedCleanupsPreserved" violation
   tlc cleanup_merge_gate.qnt "real: multiline cleanup counts each match once" cleanup_boundary_real "CountsEachOccurrence" ok
   tlc cleanup_merge_gate.qnt "bug: symbol-only scanning loses boundary matches" cleanup_boundary_bug "CountsEachOccurrence" violation
+  local f=boundary_policy_gate.qnt; source ./check_policy_boundary.sh
 }
 
 check_sgp_pipeline() {
@@ -1397,6 +1374,25 @@ check_git_export_safety() {
   echo
 }
 
+check_bound_review_merge() {
+  local f=bound_review_merge.qnt
+  local D="NoDirectWriteToProtected" S="NoStaleApprovalLands" A="AdminOnlyApproval"
+  echo "#### Model 39: protected-branch propose_merge / approve_merge & bound ReviewPacket (#25) ($f)"
+  tlc "$f" "real: all 3 invariants (exhaustive)" bound_review_merge_real "invAll" ok
+  tlc "$f" "bug: skip digest re-verify -> stale approval lands" bound_review_merge_bug "$S" violation
+  tlc "$f" "bug: skip digest re-verify -> D A intact" bound_review_merge_bug "$D $A" ok
+  tlc "$f" "bug: allow direct write -> protected main written" bound_review_merge_bug_direct_write "$D" violation
+  tlc "$f" "bug: allow direct write -> S A intact" bound_review_merge_bug_direct_write "$S $A" ok
+  tlc "$f" "bug: skip admin check -> non-admin approves" bound_review_merge_bug_skip_admin "$A" violation
+  tlc "$f" "bug: skip admin check -> D S intact" bound_review_merge_bug_skip_admin "$D $S" ok
+  tlc "$f" "reachable: admin approval lands" bound_review_merge_real "not(obsApprovedLanded)" violation
+  tlc "$f" "reachable: head_moved rejected" bound_review_merge_real "not(obsRejectedHeadMoved)" violation
+  tlc "$f" "reachable: stale_source rejected" bound_review_merge_real "not(obsRejectedStaleSource)" violation
+  tlc "$f" "reachable: stale_policy rejected" bound_review_merge_real "not(obsRejectedStalePolicy)" violation
+  tlc "$f" "reachable: replay rejected" bound_review_merge_real "not(obsRejectedReplay)" violation
+  echo
+}
+
 # Run each requested model through the dispatch table below (kept one `<model>) check_<fn> ;;`
 # per line: CI shards models by parsing those lines), then wait for the worker pool.
 run_models() {
@@ -1447,15 +1443,15 @@ case "$which" in
   blob_gc)   check_blob_gc ;;
   pinned_indexes) check_pinned_indexes ;;
   git_export_safety) check_git_export_safety ;;
-  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_scratch_gc; check_blob_gc; check_pinned_indexes; check_test_gate; check_git_export_safety; check_merge; check_commit; check_warnings; check_itf ;;
-  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, scratch_gc, blob_gc, pinned_indexes, test_gate, git_export_safety, merge, commit, warnings, traces, itf or all)"; exit 2 ;;
+  bound_review_merge) check_bound_review_merge ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_scratch_gc; check_blob_gc; check_pinned_indexes; check_test_gate; check_git_export_safety; check_bound_review_merge; check_merge; check_commit; check_warnings; check_itf ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, scratch_gc, blob_gc, pinned_indexes, test_gate, git_export_safety, bound_review_merge, merge, commit, warnings, traces, itf or all)"; exit 2 ;;
 esac
     [ "$failed" -eq 0 ] || status=1
   done
   wait
   return "$status"
 }
-
 # ---- main --------------------------------------------------------------------------------------
 want_changed=0 use_cache=1
 models=()

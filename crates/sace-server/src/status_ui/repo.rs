@@ -285,7 +285,10 @@ fn resolved_git_target(
         Ok(bridge) => (bridge, None),
         Err(error) => (sace_sgp::repo_config::GitBridge::default(), Some(error)),
     };
-    let target = bridge.export_target();
+    let target = entry.repo_root.as_deref().map_or_else(
+        || bridge.export_target(),
+        |root| bridge.export_target_for_repo(root),
+    );
     ResolvedGitTarget {
         remote: target.remote,
         branch: target.branch,

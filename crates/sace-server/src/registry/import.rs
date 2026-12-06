@@ -57,11 +57,10 @@ impl RepoRegistry {
         self.pin_entry(&mut entry)?;
         // `sace.toml` (#142) shapes the import: read through the config adapter, validated first.
         let layout = RepoLayout::for_import(repo_root).map_err(RegistryError::Adapter)?;
-        let target = layout
-            .config()
-            .map_or_else(sace_git::pr::GitTarget::default, |config| {
-                config.git.export_target()
-            });
+        let target = layout.config().map_or_else(
+            || sace_sgp::repo_config::GitBridge::default().export_target_for_repo(repo_root),
+            |config| config.git.export_target_for_repo(repo_root),
+        );
         let (snapshot, git_sha) =
             sace_git::pr::with_import_baseline(repo_root, &target, |import_root, git_sha| {
                 let layout = RepoLayout::for_import(import_root).map_err(RegistryError::Adapter)?;
@@ -206,11 +205,14 @@ impl RepoRegistry {
         };
         // Associate a clean Git import with its configured tracking ref and cursor.
         let layout = RepoLayout::at_ref(&store, "main", &entry.repo_id);
-        let target = layout
+        let bridge = layout
             .config()
-            .map_or_else(sace_git::pr::GitTarget::default, |config| {
-                config.git.export_target()
-            });
+            .map(|config| config.git.clone())
+            .unwrap_or_default();
+        let target = entry.repo_root.as_deref().map_or_else(
+            || bridge.export_target(),
+            |root| bridge.export_target_for_repo(root),
+        );
         if let Some(sha) = git_sha {
             store.record_git_sha(sha, &commit_id).map_err(store_err)?;
             if let Some(prefix) = entry

@@ -30,6 +30,7 @@ import SACE.GroupCommitBisect
 import SACE.RebaseTxRankShift
 import SACE.AdapterResidency
 import SACE.PolicyGate
+import SACE.BoundaryPolicyGate
 import SACE.CleanupMerge
 import SACE.SgpPipeline
 import SACE.ScratchGC
@@ -37,3 +38,4 @@ import SACE.BlobGC
 import SACE.TestGate
 import SACE.GitExportSafety
 import SACE.PinnedIndexes
+import SACE.BoundReviewMerge

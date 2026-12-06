@@ -94,6 +94,18 @@ fn resolve_and_extract(adapter: &RustAdapter, params: &Value) -> Result<Value, S
             "contract": symbol.contract,
         }));
     }
+    if symbol.kind != "verbatim_file" {
+        let multi = if symbol.parent_id.is_some() {
+            extract::parse_impl_member(&symbol.body).err()
+        } else {
+            extract::parse_single_item(&symbol.body).err()
+        };
+        if let Some((line, message)) = multi
+            && message.contains("must contain exactly one")
+        {
+            return Err(format!("line {line}: {message}"));
+        }
+    }
     snap.symbols
         .insert(symbol.symbol_id.clone(), symbol.clone());
     let analyzed = adapter.analyze(&snap, &symbol);
@@ -159,6 +171,17 @@ pub(crate) fn handle(adapter: &RustAdapter, method: &str, params: &Value) -> Res
             let to_check: BTreeSet<String> = decode(params, "to_check")?;
             let engine = check::Engine::select(params.get("engine").and_then(Value::as_str))?;
             let flag = |name: &str| params.get(name).and_then(Value::as_bool).unwrap_or(false);
+            let baseline = params
+                .get("baseline_paths")
+                .and_then(Value::as_array)
+                .map(|arr| check::BaselineScope {
+                    paths: arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect(),
+                    include_test_targets: flag("include_test_targets"),
+                });
             Ok(adapter
                 .validate(
                     &snap,
@@ -168,6 +191,7 @@ pub(crate) fn handle(adapter: &RustAdapter, method: &str, params: &Value) -> Res
                         direct_packages_only: flag("direct_packages_only"),
                         advisory: flag("advisory"),
                     },
+                    baseline.as_ref(),
                 )
                 .to_json())
         }

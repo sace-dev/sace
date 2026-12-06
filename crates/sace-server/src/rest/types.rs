@@ -1,7 +1,7 @@
 use crate::auth::AgentClaims;
 use crate::git_clone::GitToken;
 use crate::registry::{AddAdaptersOutcome, AddAdaptersRequest};
-use crate::repo_backend::{ImportSummary, ImportTracker};
+use crate::repo_backend::{AdoptedTxResult, ImportSummary, ImportTracker, TxInspect, TxSummary};
 use crate::tx_store::DurableTxMeta;
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -209,6 +209,17 @@ pub struct BeginTxRequest {
     pub lease_ms: Option<u64>,
 }
 
+/// Request body of `POST /v1/repos/{repo}/tx/{tx_id}/adopt`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdoptTxRequest {
+    /// Override active-lease protection for a genuinely abandoned transaction.
+    #[serde(default)]
+    pub force: bool,
+    /// Client session key to bind the adopted transaction to (else `X-Sace-Session` or `default`).
+    pub session_id: Option<String>,
+}
+
 /// `POST /v1/repos/{repo}/branches` body.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -235,7 +246,58 @@ pub const MAX_AGENT_ID_LEN: usize = 128;
 /// Everything the REST layer needs from the server, so handlers stay testable with a fake.
 ///
 /// Methods are synchronous (`SQLite`-backed); handlers run tool and tx calls on the blocking pool.
-pub trait RestBackend: Clone + Send + Sync + 'static {
+/// Cross-session transaction inspection, export, and admin ownership handoff (#318).
+pub trait TxAdminBackend: Send + Sync + 'static {
+    /// List open or committing transactions in `repo_id` (admin inspection).
+    fn list_txs(&self, _repo_id: &str) -> Result<Vec<TxSummary>, RestError> {
+        Err(RestError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_implemented",
+            "tx listing is not supported by this backend",
+        ))
+    }
+
+    /// Rich inspection view of one transaction, or `None` to fall back to [`RestBackend::get_tx`].
+    fn inspect_tx_detail(
+        &self,
+        _repo_id: &str,
+        _tx_id: &str,
+    ) -> Result<Option<TxInspect>, RestError> {
+        Ok(None)
+    }
+
+    /// Admin-only ownership transfer of an open transaction (`POST /v1/repos/{repo}/tx/{tx_id}/adopt`).
+    fn adopt_tx(
+        &self,
+        _repo_id: &str,
+        _claims: &AgentClaims,
+        _tx_id: &str,
+        _scoped_session_id: &str,
+        _force: bool,
+    ) -> Result<AdoptedTxResult, RestError> {
+        Err(RestError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_implemented",
+            "tx adoption is not supported by this backend",
+        ))
+    }
+
+    /// Read-only recovery export bundle of an open transaction (`GET /v1/repos/{repo}/tx/{tx_id}/export`).
+    fn export_tx(
+        &self,
+        _repo_id: &str,
+        _claims: &AgentClaims,
+        _tx_id: &str,
+    ) -> Result<Value, RestError> {
+        Err(RestError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_implemented",
+            "tx export is not supported by this backend",
+        ))
+    }
+}
+
+pub trait RestBackend: TxAdminBackend + Clone + Send + Sync + 'static {
     /// Verify a raw Bearer secret; `None` when unknown, revoked or expired.
     fn authenticate(&self, bearer_token: &str) -> Option<AgentClaims>;
 
@@ -340,8 +402,13 @@ pub trait RestBackend: Clone + Send + Sync + 'static {
     /// Extend the lease; an expired lease must be `410`.
     fn heartbeat_tx(&self, repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError>;
 
-    /// Abort the transaction and release its GC pin.
-    fn abort_tx(&self, repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError>;
+    /// Abort the transaction and release its GC pin (re-verifying `claims` ownership).
+    fn abort_tx(
+        &self,
+        repo_id: &str,
+        claims: &AgentClaims,
+        tx_id: &str,
+    ) -> Result<DurableTxMeta, RestError>;
 
     /// Git sync status of `target_ref` against the mirror `tracking_ref`
     /// (`GET /v1/repos/{repo}/git/status`). A missing `target_ref` must be `404`; a missing
@@ -362,8 +429,11 @@ pub trait RestBackend: Clone + Send + Sync + 'static {
     /// The repo's `[bridges.git]` defaults (#142: `main`'s `sace.toml` overlaid by its
     /// `local.toml`) for `git/status` and `git/pull` fields the request omits. Default: none
     /// (the built-in `origin` / `main` / `origin-main`).
-    fn git_defaults(&self, _repo_id: &str) -> Result<sace_sgp::repo_config::GitBridge, RestError> {
-        Ok(sace_sgp::repo_config::GitBridge::default())
+    fn git_defaults(
+        &self,
+        _repo_id: &str,
+    ) -> Result<(sace_sgp::repo_config::GitBridge, Option<PathBuf>), RestError> {
+        Ok((sace_sgp::repo_config::GitBridge::default(), None))
     }
 
     /// Run `sace_git::pull_from_git` as `claims.agent_id` (`POST /v1/repos/{repo}/git/pull`) and

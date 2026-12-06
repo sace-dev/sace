@@ -139,16 +139,14 @@ pub(super) fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Re
                 put("paths_only", json!(true));
             }
         }
-        "callers" => {
-            put("op", json!("callers"));
+        "callers" | "split" => {
+            put("op", json!(parsed.command));
             put("target", json!(pos(0)));
         }
         // @sace-calls plan_cleanup
         "cleanup" => return plan_cleanup(parsed),
-        "split" => {
-            put("op", json!("split"));
-            put("target", json!(pos(0)));
-        }
+        // @sace-calls plan_replace
+        "replace" => return super::replace::plan_replace(parsed),
         "read" => {
             let targets: Vec<&String> = parsed
                 .positional
@@ -350,7 +348,7 @@ pub(super) fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Re
             }
             other => {
                 return Err(usage(format!(
-                    "`sgp tx` takes status, abort or rebase, not `{other}`"
+                    "`sgp tx` takes status, list, show, diff, adopt, export, abort or rebase, not `{other}`"
                 )));
             }
         },
@@ -359,7 +357,7 @@ pub(super) fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Re
     plan_step(parsed, step)
 }
 
-fn plan_step(parsed: &Parsed, mut step: Map<String, Value>) -> Result<Plan> {
+pub(super) fn plan_step(parsed: &Parsed, mut step: Map<String, Value>) -> Result<Plan> {
     if let Some(limit) = parsed.value("limit") {
         let allow_zero = parsed.command == "cleanup";
         let limit: u64 = limit

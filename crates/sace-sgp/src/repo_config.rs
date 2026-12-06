@@ -221,6 +221,25 @@ impl GitBridge {
         }
     }
 
+    /// [`Self::export_target`] with unset `remote` and `branch` resolved against the Git checkout
+    /// at `repo` (#319). Explicit `[bridges.git]` fields are honored verbatim; `tracking_ref`
+    /// keeps [`Self::export_target`]'s value so it matches the import cursor (#219).
+    #[must_use]
+    pub fn export_target_for_repo(&self, repo: &std::path::Path) -> sace_git::pr::GitTarget {
+        let mut target = self.export_target();
+        if self.remote.is_none()
+            && let Some(detected_remote) = sace_git::detect_default_remote(repo)
+        {
+            target.remote = detected_remote;
+        }
+        if self.branch.is_none()
+            && let Some(detected_branch) = sace_git::detect_default_branch(repo, &target.remote)
+        {
+            target.branch = detected_branch;
+        }
+        target
+    }
+
     /// `self`, with each field `local` sets replaced.
     #[must_use]
     pub fn overlaid(&self, local: &Self) -> Self {
@@ -707,36 +726,9 @@ pub fn run_hosted_pull(
             .filter(|value| !value.is_empty())
     };
     let repo = std::path::Path::new(argument("repo").ok_or("repo is required")?);
-    let remote = argument("remote")
-        .or(bridge.remote.as_deref())
-        .unwrap_or("origin");
-    let remote_branch = argument("remote_branch")
-        .or(bridge.branch.as_deref())
-        .unwrap_or("main");
-    let default_tracking = format!("{remote}-{remote_branch}");
-    let tracking_ref = argument("tracking_ref")
-        .or(bridge.tracking_ref.as_deref())
-        .unwrap_or(&default_tracking);
-    let opts = sace_git::PullOptions {
-        remote,
-        remote_branch,
-        tracking_ref,
-        target_ref: argument("target_ref").unwrap_or("main"),
-        from: argument("from"),
-        fetch: params
-            .get("fetch")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true),
-        agent,
-        max_cas_retries: params
-            .get("max_cas_retries")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|count| usize::try_from(count).ok())
-            .unwrap_or(8),
-    };
     // #223 / #234: pull_from_git only ever pulls into the server's registered checkout. A server
     // without one fails closed: an unregistered server must not become a way to run `git` on an
-    // arbitrary host path.
+    // arbitrary host path. Validate before touching `repo` with any `git` helper.
     let Some(root) = repo_root else {
         return Err(format!(
             "pull_from_git needs a registered repo_root; this server has none, so it refuses \
@@ -754,8 +746,58 @@ pub fn run_hosted_pull(
             root.display()
         ));
     }
-    let report = sace_git::pr::pull_with_host(host, adapter, repo, &opts, Some("main"))
-        .map_err(|error| error.to_string())?;
+    let defaults = bridge.export_target_for_repo(repo);
+    let explicit_remote = argument("remote");
+    let explicit_branch = argument("remote_branch");
+    let remote = explicit_remote.unwrap_or(&defaults.remote);
+    let resolved_branch = explicit_branch.map_or_else(|| defaults.branch.clone(), str::to_owned);
+    let custom_tracking = format!("{remote}-{resolved_branch}");
+    let tracking_ref = argument("tracking_ref")
+        .or(bridge.tracking_ref.as_deref())
+        .unwrap_or(if explicit_remote.is_some() || explicit_branch.is_some() {
+            &custom_tracking
+        } else {
+            &defaults.tracking_ref
+        });
+    let fetch = params
+        .get("fetch")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let target_ref = argument("target_ref").unwrap_or("main");
+    let from = argument("from");
+    let max_cas_retries = params
+        .get("max_cas_retries")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|count| usize::try_from(count).ok())
+        .unwrap_or(8);
+    let mut opts = sace_git::PullOptions {
+        remote,
+        remote_branch: &resolved_branch,
+        tracking_ref,
+        target_ref,
+        from,
+        fetch,
+        agent,
+        max_cas_retries,
+    };
+    let mut attempt = sace_git::pr::pull_with_host(host, adapter, repo, &opts, Some("main"));
+    let fallback_branch;
+    if let Err(error) = &attempt
+        && fetch
+        && explicit_branch.is_none()
+        && bridge.branch.is_none()
+        && sace_git::is_missing_remote_ref_error(&error.to_string())
+        && let Ok(Some(remote_default)) =
+            sace_git::detect_remote_default_branch(repo, remote, |url, command| {
+                host.configure_git(url, command)
+            })
+        && remote_default != resolved_branch
+    {
+        fallback_branch = remote_default;
+        opts.remote_branch = &fallback_branch;
+        attempt = sace_git::pr::pull_with_host(host, adapter, repo, &opts, Some("main"));
+    }
+    let report = attempt.map_err(|error| error.to_string())?;
     serde_json::to_value(report).map_err(|error| error.to_string())
 }
 

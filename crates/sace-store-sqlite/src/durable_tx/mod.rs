@@ -14,7 +14,7 @@ mod sgp_tx;
 #[cfg(test)]
 mod sgp_tx_tests;
 
-pub use sgp_tx::{SgpTxRow, SgpTxState};
+pub use sgp_tx::{AdoptSgpTxOutcome, SgpTxRow, SgpTxState};
 
 use crate::{SqliteStore, backend};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -44,6 +44,26 @@ pub struct ExpiredTx {
     pub agent_id: String,
     pub base_snapshot_id: String,
     pub lease_expires_at_ms: u64,
+}
+
+/// Outcome of [`SqliteStore::adopt_active_tx`] on a standalone `active_txs` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdoptActiveTxOutcome {
+    /// Ownership was transferred and the lease was renewed.
+    Adopted {
+        previous_agent_id: String,
+        row: Box<ActiveTxRow>,
+    },
+    NotFound,
+    LeaseExpired {
+        lease_expires_at_ms: u64,
+    },
+    ActiveLease {
+        agent_id: String,
+        lease_expires_at_ms: u64,
+        remaining_ms: u64,
+        idle_ms: u64,
+    },
 }
 
 /// Result of a conditional (owner / version / lease checked) `active_txs` update.
@@ -483,6 +503,64 @@ impl SqliteStore {
         SqliteStore::prune_pinned_indexes_in_tx(&tx)?;
         tx.commit().map_err(backend)?;
         Ok(expired)
+    }
+
+    /// Transfer ownership of a live `active_txs` row to `new_agent_id` and renew its lease to
+    /// `now_ms + lease_ms`. Refuses an active lease (`remaining > lease_ms / 2`) held by another
+    /// agent unless `force` is `true`. Never revives an expired lease.
+    pub fn adopt_active_tx(
+        &self,
+        tx_id: &str,
+        new_agent_id: &str,
+        lease_ms: u64,
+        now_ms: u64,
+        force: bool,
+    ) -> Result<AdoptActiveTxOutcome, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        let Some(row) = select_active_tx(&tx, tx_id)? else {
+            return Ok(AdoptActiveTxOutcome::NotFound);
+        };
+        if row.lease_expires_at_ms <= now_ms {
+            return Ok(AdoptActiveTxOutcome::LeaseExpired {
+                lease_expires_at_ms: row.lease_expires_at_ms,
+            });
+        }
+        let remaining_ms = row.lease_expires_at_ms.saturating_sub(now_ms);
+        if row.agent_id != new_agent_id && !force && remaining_ms > lease_ms / 2 {
+            return Ok(AdoptActiveTxOutcome::ActiveLease {
+                agent_id: row.agent_id,
+                lease_expires_at_ms: row.lease_expires_at_ms,
+                remaining_ms,
+                idle_ms: now_ms.saturating_sub(row.updated_at_ms),
+            });
+        }
+        let new_deadline = now_ms
+            .checked_add(lease_ms)
+            .ok_or_else(|| StoreError::Backend("lease deadline overflow".into()))?;
+        let now_sql = to_sql_int(now_ms)?;
+        let deadline_sql = to_sql_int(new_deadline)?;
+        let changed = tx
+            .execute(
+                "UPDATE active_txs SET agent_id = ?1, lease_expires_at_ms = ?2, \
+                 updated_at_ms = ?3 WHERE tx_id = ?4 AND lease_expires_at_ms > ?3",
+                params![new_agent_id, deadline_sql, now_sql, tx_id],
+            )
+            .map_err(backend)?;
+        if changed != 1 {
+            return Ok(AdoptActiveTxOutcome::LeaseExpired {
+                lease_expires_at_ms: row.lease_expires_at_ms,
+            });
+        }
+        let updated = select_active_tx(&tx, tx_id)?
+            .ok_or_else(|| StoreError::Backend(format!("active tx {tx_id} vanished")))?;
+        tx.commit().map_err(backend)?;
+        Ok(AdoptActiveTxOutcome::Adopted {
+            previous_agent_id: row.agent_id,
+            row: Box::new(updated),
+        })
     }
 
     /// Every tx row (optionally one agent's), oldest first.

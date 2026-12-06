@@ -24,6 +24,7 @@ fn repo_policy() -> RepoPolicy {
         forbid_imports: vec![ForbidImportRule {
             id: "engine-storage-boundary".into(),
             from: vec!["crates/sace-engine/**".into()],
+            exclude: Vec::new(),
             to: vec!["rusqlite".into()],
         }],
         forbid_patterns: vec![ForbidPatternRule {
@@ -509,4 +510,442 @@ fn sqlite_policy_rejects_an_occurrence_added_between_adjacent_symbols() {
     });
     assert_denied(result, "cleanup_ratchet", "legacy", TESTS, "split match");
     fixture.assert_head(&before, "split match must leave main intact");
+}
+
+fn boundary_policy_rules() -> RepoPolicy {
+    use sace_model::{AllowOnlyRule, SealInboundRule};
+
+    RepoPolicy {
+        forbid_imports: vec![ForbidImportRule {
+            id: "no-infra".into(),
+            from: vec!["src/domain/**".into()],
+            exclude: vec!["src/domain/tests/**".into()],
+            to: vec!["infra".into()],
+        }],
+        allow_only: vec![AllowOnlyRule {
+            id: "domain-purity".into(),
+            from: vec!["src/domain/**".into()],
+            allow: vec!["std".into(), "crate::domain".into()],
+            exclude: vec!["src/domain/tests/**".into()],
+            reason: Some("domain layer stays pure".into()),
+        }],
+        seal_inbound_to: vec![SealInboundRule {
+            id: "seal-storage".into(),
+            target: vec![
+                "crate::storage_internal".into(),
+                "storage::secret_pool".into(),
+            ],
+            allow_from: vec!["src/adapters/**".into()],
+            exclude: vec!["**/tests/**".into()],
+            reason: Some("only adapters may touch storage internals".into()),
+        }],
+        ..RepoPolicy::default()
+    }
+}
+
+fn boundary_fixture(
+    entries: &[(&str, &str, &str)],
+    policy: RepoPolicy,
+    sace_toml: Option<&str>,
+) -> (CommitEngine, SqliteStore, MockAdapter) {
+    let mut containers = BTreeMap::new();
+    let mut symbols = BTreeMap::new();
+    if let Some(config) = sace_toml {
+        let (ctr, syms) = sace_adapter_text::TextAdapter::build_file("sace.toml", config, "config");
+        containers.insert(ctr.container_id.clone(), ctr);
+        symbols.extend(syms.into_iter().map(|s| (s.symbol_id.clone(), s)));
+    }
+    for (cid, path, sid) in entries {
+        containers.insert((*cid).into(), container(cid, path));
+        let mut sym = make_symbol(sid, sid, "value", cid, "1.0", &MockBody::default(), 0, None);
+        sym.body = format!("fn {sid}() {{ check(); }}");
+        sym.rehash();
+        symbols.insert((*sid).into(), sym);
+    }
+    let mut store = SqliteStore::open_in_memory(0).unwrap();
+    store
+        .ensure_root(Snapshot::from_maps(symbols, containers), "main")
+        .unwrap();
+    let mut engine = CommitEngine::new(3).with_policy(policy);
+    engine.set_caller_policy_scope(CallerPolicyScope {
+        agent_id: "boundary-agent".into(),
+        ..CallerPolicyScope::default()
+    });
+    (engine, store, MockAdapter::sound())
+}
+
+fn assert_boundary_denied<T: std::fmt::Debug>(
+    result: Result<T, CommitError>,
+    code: &str,
+    rule: &str,
+    path: &str,
+    target: &str,
+    context: &str,
+) {
+    let Err(CommitError::PolicyDenied(v)) = result else {
+        panic!("{context}: expected policy denial, got {result:?}");
+    };
+    assert_eq!(
+        (v.code.as_str(), v.rule_id.as_str(), v.path.as_str()),
+        (code, rule, path),
+        "{context}"
+    );
+    assert!(
+        v.reason.contains(target),
+        "{context}: expected `{target}` in `{}`",
+        v.reason
+    );
+    assert!(!v.fix_hint.is_empty(), "{context}");
+}
+
+fn commit_imports(
+    engine: &mut CommitEngine,
+    store: &mut SqliteStore,
+    adapter: &MockAdapter,
+    branch: &str,
+    cid: &str,
+    imports: &[&str],
+) -> Result<(), CommitError> {
+    let tx = engine.begin_tx(store, "boundary-agent", branch).unwrap();
+    let lines = imports.iter().map(|s| (*s).to_string()).collect();
+    match engine.stage_update_container_imports(store, adapter, tx, cid.into(), lines) {
+        Ok(_) => engine.commit(store, adapter, tx).map(|_| ()),
+        Err(err) => {
+            engine.abort(store, tx).unwrap();
+            Err(err)
+        }
+    }
+}
+
+fn verify_boundary_rebase_and_merge(seed: u64, rng: &mut SplitMix64, policy: &RepoPolicy) {
+    use sace_engine::{MergeConflict, MergeEngine, PolicyContext};
+
+    let entries = [
+        ("domain", "src/domain/order.rs", "order_fn"),
+        ("adapter", "src/adapters/repo.rs", "repo_fn"),
+        ("api", "src/api/routes.rs", "routes_fn"),
+    ];
+    let (mut engine, mut store, adapter) = boundary_fixture(&entries, RepoPolicy::default(), None);
+    let pending = engine
+        .begin_tx(&mut store, "boundary-agent", "main")
+        .unwrap();
+    let line = vec!["use reqwest::Client;".into()];
+    engine
+        .stage_update_container_imports(&store, &adapter, pending, "domain".into(), line)
+        .unwrap();
+    commit_imports(
+        &mut engine,
+        &mut store,
+        &adapter,
+        "main",
+        "adapter",
+        &["use std::fmt;"],
+    )
+    .unwrap();
+    let head = store.get_ref("main").unwrap();
+    engine.set_policy(policy.clone());
+    let ctx = format!("seed {seed}: rebase tightening");
+    assert_boundary_denied(
+        engine.rebase_tx(&mut store, &adapter, pending),
+        "import_not_allowed",
+        "domain-purity",
+        "src/domain/order.rs",
+        "reqwest::Client",
+        &ctx,
+    );
+    assert_boundary_denied(
+        engine.commit(&mut store, &adapter, pending),
+        "import_not_allowed",
+        "domain-purity",
+        "src/domain/order.rs",
+        "reqwest::Client",
+        &ctx,
+    );
+    engine.abort(&mut store, pending).unwrap();
+    assert_eq!(store.get_ref("main").unwrap(), head);
+
+    store.cas_ref("peer", None, head.clone()).unwrap();
+    let mut relaxed = CommitEngine::new(3);
+    let (ctr, imp, code, target) = if rng.gen_bool() {
+        (
+            "api",
+            "use crate::storage_internal::Pool;",
+            "sealed_inbound_import",
+            "crate::storage_internal::Pool",
+        )
+    } else {
+        (
+            "domain",
+            "use reqwest::Client;",
+            "import_not_allowed",
+            "reqwest::Client",
+        )
+    };
+    let ptx = relaxed.begin_tx(&mut store, "peer", "peer").unwrap();
+    relaxed
+        .stage_update_container_imports(&store, &adapter, ptx, ctr.into(), vec![imp.into()])
+        .unwrap();
+    let incoming = relaxed.commit(&mut store, &adapter, ptx).unwrap();
+    let scope = CallerPolicyScope::default();
+    let pctx = PolicyContext::caller(policy, &scope);
+    let conflicts = MergeEngine::merge_into_ref(
+        &mut store,
+        &adapter,
+        &[incoming.commit_id],
+        "main",
+        "merger",
+        &pctx,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(&conflicts[..], [MergeConflict::PolicyDenied(v)] if v.code == code && v.reason.contains(target)),
+        "seed {seed}: {conflicts:?}"
+    );
+    assert_eq!(store.get_ref("main").unwrap(), head);
+}
+
+#[test]
+fn boundary_rules_seeded_dst_enforces_allow_only_and_seal_inbound_across_commit_rebase_and_merge() {
+    let entries = [
+        ("domain", "src/domain/order.rs", "order_fn"),
+        (
+            "domain_test",
+            "src/domain/tests/order_test.rs",
+            "order_test_fn",
+        ),
+        ("adapter", "src/adapters/repo.rs", "repo_fn"),
+        ("api", "src/api/routes.rs", "routes_fn"),
+        ("api_test", "src/api/tests/routes_test.rs", "routes_test_fn"),
+    ];
+    let policy = boundary_policy_rules();
+    let allowed_ops: [(&str, &[&str]); 4] = [
+        ("domain", &["use std::fmt;", "use crate::domain::Entity;"]),
+        ("domain_test", &["use reqwest::Client;"]),
+        ("adapter", &["use crate::storage_internal::Pool;"]),
+        ("api_test", &["use storage::secret_pool::Conn;"]),
+    ];
+    let denied_ops = [
+        (
+            "domain",
+            "use crate::{domain::Order, infra::db::Pool};",
+            "import_not_allowed",
+            "domain-purity",
+            "src/domain/order.rs",
+            "crate::infra::db::Pool",
+        ),
+        (
+            "api",
+            "use crate::storage_internal::Pool;",
+            "sealed_inbound_import",
+            "seal-storage",
+            "src/api/routes.rs",
+            "crate::storage_internal::Pool",
+        ),
+    ];
+    for seed in 0..24u64 {
+        let mut rng = SplitMix64::new(seed + 10_000);
+        let (mut engine, mut store, adapter) = boundary_fixture(&entries, policy.clone(), None);
+        let mut ops = [0usize, 1, 2, 3, 4, 5];
+        for i in (1..ops.len()).rev() {
+            ops.swap(i, rng.gen_range(i + 1));
+        }
+        for op in ops {
+            let head = store.get_ref("main").unwrap();
+            if op < 4 {
+                let (cid, lines) = allowed_ops[op];
+                commit_imports(&mut engine, &mut store, &adapter, "main", cid, lines).unwrap();
+            } else {
+                let (cid, line, code, rule, path, target) = denied_ops[op - 4];
+                let res = commit_imports(&mut engine, &mut store, &adapter, "main", cid, &[line]);
+                assert_boundary_denied(
+                    res,
+                    code,
+                    rule,
+                    path,
+                    target,
+                    &format!("seed {seed} op {op}"),
+                );
+                assert_eq!(store.get_ref("main").unwrap(), head);
+            }
+        }
+        verify_boundary_rebase_and_merge(seed, &mut rng, &policy);
+    }
+}
+
+#[test]
+fn polyglot_boundary_e2e_enforces_rust_ts_python_and_php_import_rules() {
+    let config = r#"
+[[policy.forbid_import]]
+id = "no-infra"
+from = ["rs/domain/**", "php/domain/**"]
+exclude = ["**/tests/**"]
+to = ["infra", "App\\Infra"]
+
+[[policy.allow_only]]
+id = "domain-allowlist"
+from = ["rs/domain/**", "web/domain/**"]
+allow = ["std", "crate::domain", "infrastructure"]
+exclude = ["**/*.test.ts"]
+reason = "domain packages must stay isolated"
+
+[[policy.seal_inbound_to]]
+id = "seal-storage"
+target = ["web/storage_internal", "app.storage_internal"]
+allow_from = ["app/adapters/**"]
+exclude = ["**/*.test.ts"]
+reason = "storage internals are sealed"
+"#;
+    let entries = [
+        ("rs_domain", "rs/domain/order.rs", "rs_order"),
+        ("ts_ui", "web/ui/page.ts", "ts_page"),
+        ("ts_test", "web/domain/order.test.ts", "ts_order_test"),
+        ("py_api", "app/api/routes.py", "py_routes"),
+        ("py_adapter", "app/adapters/repo.py", "py_repo"),
+        ("php_domain", "php/domain/Order.php", "php_order"),
+    ];
+    let (mut engine, mut store, adapter) =
+        boundary_fixture(&entries, RepoPolicy::default(), Some(config));
+    let policy = sace_sgp::SgpServer::load_repo_policy(&store, "main").unwrap();
+    engine.set_policy(policy);
+    for (cid, line) in [
+        ("rs_domain", "use infrastructure::Logger;"),
+        ("ts_test", "import axios from \"axios\";"),
+        ("py_adapter", "from app.storage_internal import secret_repo"),
+        ("php_domain", "use App\\Infrastructure\\Logger;"),
+    ] {
+        commit_imports(&mut engine, &mut store, &adapter, "main", cid, &[line]).unwrap();
+    }
+    for (cid, line, code, rule, path, target, label) in [
+        (
+            "rs_domain",
+            "use crate::{domain::Order, db::Pool};",
+            "import_not_allowed",
+            "domain-allowlist",
+            "rs/domain/order.rs",
+            "crate::db::Pool",
+            "rust grouped",
+        ),
+        (
+            "ts_ui",
+            "import { pool } from \"../storage_internal/pool\";",
+            "sealed_inbound_import",
+            "seal-storage",
+            "web/ui/page.ts",
+            "../storage_internal/pool",
+            "ts sealed",
+        ),
+        (
+            "py_api",
+            "from app.storage_internal import secret_repo",
+            "sealed_inbound_import",
+            "seal-storage",
+            "app/api/routes.py",
+            "app.storage_internal.secret_repo",
+            "py sealed",
+        ),
+        (
+            "php_domain",
+            "use App\\Infra\\DbClient;",
+            "forbidden_import",
+            "no-infra",
+            "php/domain/Order.php",
+            "App\\Infra\\DbClient",
+            "php forbid",
+        ),
+    ] {
+        let res = commit_imports(&mut engine, &mut store, &adapter, "main", cid, &[line]);
+        assert_boundary_denied(res, code, rule, path, target, label);
+    }
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "benchmark timing for < 5 ms policy evaluation overhead check"
+)]
+fn boundary_policy_evaluation_overhead_stays_under_five_milliseconds() {
+    use sace_engine::MemoryStore;
+    use sace_model::{AllowOnlyRule, SealInboundRule};
+    use std::time::{Duration, Instant};
+
+    let mut policy = RepoPolicy::default();
+    for i in 0..8 {
+        policy.forbid_imports.push(ForbidImportRule {
+            id: format!("forbid-{i}"),
+            from: vec![format!("src/layer{i}/**"), "src/domain/**".into()],
+            exclude: vec!["**/tests/**".into()],
+            to: vec![format!("forbidden_dep_{i}"), "rusqlite".into()],
+        });
+        policy.allow_only.push(AllowOnlyRule {
+            id: format!("allow-{i}"),
+            from: vec!["src/domain/**".into()],
+            allow: vec!["std".into(), "crate::domain".into(), format!("pkg_{i}")],
+            exclude: vec!["**/tests/**".into()],
+            reason: None,
+        });
+        policy.seal_inbound_to.push(SealInboundRule {
+            id: format!("seal-{i}"),
+            target: vec![format!("internal::sealed_{i}")],
+            allow_from: vec![format!("src/adapter_{i}/**")],
+            exclude: vec!["**/tests/**".into()],
+            reason: None,
+        });
+    }
+    let mut containers = BTreeMap::new();
+    containers.insert("domain".into(), container("domain", "src/domain/order.rs"));
+    let mut sym = make_symbol(
+        "order",
+        "order",
+        "value",
+        "domain",
+        "1.0",
+        &MockBody::default(),
+        0,
+        None,
+    );
+    sym.body = "fn order() { check(); }".into();
+    sym.refs.insert(DependencyEdge {
+        to: "crate::domain::Model".into(),
+        kind: EdgeKind::Unresolved,
+    });
+    sym.rehash();
+    let root = Snapshot::from_maps(BTreeMap::from([("order".into(), sym)]), containers);
+    let imports: Vec<String> = (0..12)
+        .map(|i| format!("use crate::domain::item_{i};"))
+        .collect();
+    let adapter = MockAdapter::sound();
+
+    let measure = |pol: RepoPolicy| -> Duration {
+        let (mut store, _) = MemoryStore::init_with_root(root.clone(), "main");
+        let mut engine = CommitEngine::new(3).with_policy(pol);
+        engine.set_caller_policy_scope(CallerPolicyScope {
+            agent_id: "bench".into(),
+            ..CallerPolicyScope::default()
+        });
+        let mut stage_once = || {
+            let tx = engine.begin_tx(&mut store, "bench", "main").unwrap();
+            let lines = imports.clone();
+            engine
+                .stage_update_container_imports(&store, &adapter, tx, "domain".into(), lines)
+                .unwrap();
+            engine.abort(&mut store, tx).unwrap();
+        };
+        for _ in 0..4 {
+            stage_once();
+        }
+        let start = Instant::now();
+        for _ in 0..64 {
+            stage_once();
+        }
+        start.elapsed()
+    };
+
+    let baseline = measure(RepoPolicy::default());
+    let with_policy = measure(policy);
+    let overhead_per_eval = with_policy.saturating_sub(baseline) / 64;
+    assert!(
+        overhead_per_eval < Duration::from_millis(5),
+        "policy overhead {overhead_per_eval:?} exceeded 5ms (base={baseline:?}, policy={with_policy:?})"
+    );
 }

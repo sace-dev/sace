@@ -82,6 +82,7 @@ impl SgpServer {
         store: &mut dyn ObjectStore,
         tool: &str,
         params: &Value,
+        failure_detail: &mut Option<Value>,
     ) -> Result<Value, String> {
         let name = || {
             params
@@ -129,6 +130,18 @@ impl SgpServer {
             }
             "delete_branch" => {
                 let name = name()?;
+                let protections = Self::load_effective_branch_protections(
+                    store,
+                    name,
+                    self.repo_root.as_deref(),
+                )?;
+                if let Err(err) = sace_engine::review_packet::check_branch_protection(
+                    &protections,
+                    name,
+                    sace_model::BranchAction::Delete,
+                ) {
+                    return crate::review_merge::record_review_error(failure_detail, &err);
+                }
                 // The guard (protected `main`, no open tx on the ref) lives in the engine
                 // (issue #256): `CommitEngine::delete_ref` is the only way to delete a branch.
                 let previous_snapshot_id = store

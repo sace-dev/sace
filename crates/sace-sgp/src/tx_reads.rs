@@ -222,6 +222,7 @@ impl SgpServer {
                 Self::tx_read_container(store, adapter, tx, target, reads)
             }),
             "callers" => Self::tx_callers(store, adapter, tx, params, reads),
+            "grep_graph" => crate::server_tools::grep::grep_graph_in_tx(store, adapter, tx, params),
             other => Err(format!("`{other}` does not accept tx_id")),
         }?;
         if let Value::Object(o) = &mut out {

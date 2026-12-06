@@ -592,6 +592,21 @@ impl CrateIndex {
                 && let Some((path, _)) = &i.trait_
             {
                 v.record_path(path, Ctx::Implements);
+                if !v
+                    .edges
+                    .iter()
+                    .any(|e| e.kind == crate::model::EdgeKind::Implements)
+                {
+                    let target = self
+                        .impl_owners
+                        .get(&sv.symbol_id)
+                        .unwrap_or(&sv.symbol_id)
+                        .clone();
+                    v.edges.insert(DependencyEdge {
+                        to: target,
+                        kind: crate::model::EdgeKind::TraitImpl,
+                    });
+                }
             }
             v.visit_item(&item);
         }

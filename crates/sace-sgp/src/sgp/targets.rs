@@ -85,7 +85,21 @@ pub(super) fn normalize_targets<D: FnMut(&str, Value) -> ToolResponse>(
     {
         return Err(Failure::input("specify one container selector"));
     }
-    for key in ["symbol_id", "before_symbol_id", "after_symbol_id"] {
+    if tool == "create_symbol"
+        && let Some(within) = args.remove("within")
+    {
+        if args.contains_key("parent_id") {
+            return Err(Failure::input("use within or parent_id"));
+        }
+        args.insert("parent_id".into(), within);
+    }
+    let container_path = args.get("path").and_then(Value::as_str).map(str::to_owned);
+    for key in [
+        "symbol_id",
+        "before_symbol_id",
+        "after_symbol_id",
+        "parent_id",
+    ] {
         // create_symbol accepts a caller-assigned ID as data, not a lookup selector.
         if key == "symbol_id" && tool == "create_symbol" {
             continue;
@@ -94,7 +108,17 @@ pub(super) fn normalize_targets<D: FnMut(&str, Value) -> ToolResponse>(
             let target = value
                 .as_str()
                 .ok_or_else(|| Failure::input(format!("{key} must be a string")))?;
-            *value = json!(pipeline.resolve_symbol(target)?);
+            let resolved = if key == "parent_id"
+                && !target.starts_with("@s")
+                && !target.starts_with("sym_")
+                && !target.contains("::")
+                && let Some(path) = &container_path
+            {
+                pipeline.resolve_symbol(&format!("{path}::{target}"))?
+            } else {
+                pipeline.resolve_symbol(target)?
+            };
+            *value = json!(resolved);
         }
     }
     if let Some(value) = args.get_mut("symbol_ids") {
@@ -551,7 +575,7 @@ pub(super) fn prepare_file_edit<D: FnMut(&str, Value) -> ToolResponse>(
                 .as_str()
                 .and_then(|id| symbols.get(id))
                 .and_then(|symbol| symbol["body"].as_str())
-                .is_some_and(|body| body.contains(old))
+                .is_some_and(|body| crate::line_endings::contains_normalized(body, old))
         })
         .collect();
     match matches.as_slice() {
@@ -624,10 +648,19 @@ pub(super) fn import_replacement(
         .collect::<Option<_>>()?;
     let remove: Vec<_> = old.lines().collect();
     let add: Vec<_> = new.lines().collect();
-    let mut matches = imports
+    let norm_imports: Vec<String> = imports
+        .iter()
+        .map(|line| line.replace("\r\n", "\n"))
+        .collect();
+    let mut matches = norm_imports
         .windows(remove.len())
         .enumerate()
-        .filter(|(_, lines)| *lines == remove);
+        .filter(|(_, lines)| {
+            lines
+                .iter()
+                .zip(remove.iter())
+                .all(|(existing, target)| existing.as_str() == *target)
+        });
     let start = matches.next()?.0;
     if matches.next().is_some() {
         return None;

@@ -141,7 +141,7 @@ enum CheckTarget {
 
 /// A passed Phase 1 run, matching its [`CheckTarget`].
 enum Checked {
-    Full(CheckedTx),
+    Full(Box<CheckedTx>),
     Delta(Box<CheckedDeltaTx>),
 }
 
@@ -419,8 +419,9 @@ impl RepoCommitter {
                             }
                             .into());
                         }
-                        sace_sgp::SgpServer::load_repo_policy_at_snapshot(
+                        sace_sgp::SgpServer::load_commit_policy_at_snapshot(
                             store,
+                            &tx.target_ref,
                             snapshot_id,
                             repo_root,
                         )
@@ -429,7 +430,6 @@ impl RepoCommitter {
                                 sace_sgp::runner_impact::is_test;
                             (policy, classify)
                         })
-                        .map_err(CommitError::PolicyUnavailable)
                     },
                 )
             } else {
@@ -441,9 +441,12 @@ impl RepoCommitter {
         if let (Some((caller, repo_root)), Checked::Full(checked)) = (policy, checked) {
             let head = store.get_ref(&tx.target_ref)?;
             let snapshot_id = store.get_commit(&head)?.snapshot_id;
-            let repo_policy =
-                sace_sgp::SgpServer::load_repo_policy_at_snapshot(store, &snapshot_id, repo_root)
-                    .map_err(CommitError::PolicyUnavailable)?;
+            let repo_policy = sace_sgp::SgpServer::load_commit_policy_at_snapshot(
+                store,
+                &tx.target_ref,
+                &snapshot_id,
+                repo_root,
+            )?;
             if !repo_policy.adapter_rules.is_empty()
                 && checked.check_snapshot.snapshot_id != snapshot_id
             {
@@ -610,7 +613,7 @@ impl RepoCommitter {
                             )
                         })
                         .await?
-                        .map(Checked::Full)
+                        .map(|c| Checked::Full(Box::new(c)))
                 }
                 CheckTarget::Delta(check_snap_id) => {
                     // Close the read snapshot before validating the slice on the worker.

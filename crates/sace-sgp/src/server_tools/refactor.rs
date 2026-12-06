@@ -5,7 +5,7 @@ use crate::{
     SgpServer, ToolRequest, slug, str_param, string_list, test_runner, tx_param, write_file,
 };
 use sace_engine::{LanguageAdapter, ObjectStore, TxHandle};
-use sace_model::{Container, ContainerId, Contract, SymbolId, SymbolVersion};
+use sace_model::{Container, ContainerId, SymbolId, SymbolVersion};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -52,64 +52,6 @@ impl SgpServer {
                 .map(|sv| sv.symbol_id.clone())
         });
         Some((cid, sid))
-    }
-
-    /// Derive authored metadata using the same container context as the importer.
-    pub(crate) fn imported_creation(
-        adapter: &dyn LanguageAdapter,
-        mut overlay: sace_model::Snapshot,
-        mut symbol: SymbolVersion,
-        placement: &sace_engine::commit::SymbolPlacement,
-    ) -> Option<SymbolVersion> {
-        use sace_engine::commit::{SymbolPlacement, placement_ranks};
-
-        let cid = &symbol.container_id;
-        let container = overlay.containers.get_mut(cid)?;
-        let path = container.path_meta.clone();
-        if overlay.symbols.contains_key(&symbol.symbol_id) {
-            return None;
-        }
-        let positioned = match placement {
-            SymbolPlacement::End => None,
-            SymbolPlacement::Before(anchor) => Some((anchor, false)),
-            SymbolPlacement::After(anchor) => Some((anchor, true)),
-        };
-        if let Some((anchor, after)) = positioned {
-            let members = container
-                .members
-                .iter()
-                .filter_map(|id| overlay.symbols.get(id))
-                .filter(|sv| sv.alive)
-                .map(|sv| (sv.symbol_id.clone(), sv.clone()))
-                .collect();
-            let (rank, bumped) = placement_ranks(&members, cid, anchor, after).ok()?;
-            symbol.order_rank = rank;
-            for member in bumped {
-                overlay.symbols.insert(member.symbol_id.clone(), member);
-            }
-        }
-        let id = symbol.symbol_id.clone();
-        container.members.push(id.clone());
-        overlay.symbols.insert(id.clone(), symbol.clone());
-        container.members.sort_by(|a, b| {
-            (overlay.symbols[a].order_rank, a).cmp(&(overlay.symbols[b].order_rank, b))
-        });
-        let projected = adapter.project_container(&overlay, cid).ok()?;
-        for rel in projected.files.keys() {
-            sace_engine::validate_container_path(rel).ok()?;
-        }
-        let imported = write_file::parse_file(adapter, &projected.files, &path).ok()?;
-        let mut matches = imported.symbols.values().filter(|candidate| {
-            candidate.language == symbol.language
-                // Importers can suffix duplicate names to represent existing source.
-                // A create must keep the parsed name so the scope guard can reject it.
-                && candidate.display_name == symbol.display_name
-                && candidate.body == symbol.body
-                && (candidate.symbol_id == id
-                    || !overlay.symbols.contains_key(&candidate.symbol_id))
-        });
-        let candidate = matches.next()?;
-        matches.next().is_none().then(|| candidate.clone())
     }
 
     /// Container `cid` at `tx.base + staged` (`None` when absent or deleted in the tx).
@@ -532,269 +474,126 @@ impl SgpServer {
             }
 
             "update_container_imports" => {
-                let tx_id = tx_param(&req.params);
-                let confirm_clear = req
-                    .params
-                    .get("confirm_clear")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let lists = string_list(&req.params, "external_imports").and_then(|replace| {
-                    let add = string_list(&req.params, "add")?.unwrap_or_default();
-                    let remove = string_list(&req.params, "remove")?.unwrap_or_default();
-                    Ok((replace, add, remove))
-                });
-                lists.and_then(|(replace, add, remove)| {
-                    let (cid, current) = {
-                        let tx = self
-                            .commit_engine
-                            .active_tx(tx_id)
-                            .ok_or_else(|| format!("tx not found: {tx_id}"))?;
-                        let cid = Self::resolve_container_param(store, tx, &req.params)?;
-                        let current =
-                            Self::staged_container(store, tx, &cid)?.map(|c| c.external_imports);
-                        (cid, current)
-                    };
-                    // `external_imports: []` on a container that HAS imports is almost always an
-                    // agent that meant `add` / `remove`: refuse the wipe unless confirmed.
-                    if let (Some(rep), Some(cur)) = (&replace, &current)
-                        && rep.is_empty()
-                        && !cur.is_empty()
-                        && !confirm_clear
-                    {
-                        return Err(format!(
-                            "refusing to clear all {} external_imports of `{cid}` ({}); use `add` / `remove` to edit lines, or pass `confirm_clear: true` to really remove every import",
-                            cur.len(),
-                            cur.join(" | ")
-                        ));
-                    }
-                    let mut imports = replace.or(current).unwrap_or_default();
-                    imports.retain(|line| !remove.iter().any(|r| r.trim() == line.trim()));
-                    for line in add {
-                        if !imports.iter().any(|l| l.trim() == line.trim()) {
-                            imports.push(line);
-                        }
-                    }
-                    let before: BTreeSet<SymbolId> = self
-                        .commit_engine
-                        .active_tx(tx_id)
-                        .map(|tx| tx.writes.keys().cloned().collect())
-                        .unwrap_or_default();
-                    let diags = self
-                        .commit_engine
-                        .stage_update_container_imports(store, adapter, tx_id, cid.clone(), imports.clone())
-                        .map_err(|e| Self::policy_tool_error(failure_detail, &e))?;
-                    let restaged: Vec<String> = self
-                        .commit_engine
-                        .active_tx(tx_id)
-                        .map(|tx| tx.writes.keys().filter(|k| !before.contains(*k)).cloned().collect())
-                        .unwrap_or_default();
-                    Ok(json!({
-                        "staged": true,
-                        "container_id": cid,
-                        "external_imports": imports,
-                        "restaged_symbols": restaged,
-                        "advisory_diagnostics": diags,
-                    }))
-                })
+                // @sace-calls handle_update_container_imports
+                handle_update_container_imports(self, store, adapter, req, failure_detail)
             }
 
             "create_symbol" => {
-                let tx_id = tx_param(&req.params);
-                let placement = sace_engine::commit::SymbolPlacement::from_anchors(
-                    str_param(&req.params, "before_symbol_id"),
-                    str_param(&req.params, "after_symbol_id"),
-                )
-                .map_err(|e| e.to_string());
-                let body = str_param(&req.params, "body")
-                    .unwrap_or_default()
-                    .to_string();
-                self.commit_engine
-                    .active_tx(tx_id)
-                    .ok_or_else(|| format!("tx not found: {tx_id}"))
-                    .and_then(|tx| {
-                        let cid = Self::resolve_container_param(store, tx, &req.params)?;
-                        let language = Self::staged_container(store, tx, &cid)?
-                            .map_or_else(|| adapter.language().to_string(), |c| c.language);
-                        // Adapter parse (falls back to explicit metadata when unsupported).
-                        let parsed = match adapter.parse_symbol_in_language(&language, &body) {
-                            Ok(p) if !p.ok => {
-                                let detail = p.syntax_error.map_or_else(String::new, |e| {
-                                    format!(" (line {}: {})", e.line, e.message)
-                                });
-                                return Err(format!("create_symbol: body is not one parseable declaration{detail}"));
-                            }
-                            Ok(p) => p,
-                            Err(_) => sace_engine::ParsedSymbol::default(),
-                        };
-                        let pick = |key: &str, parsed_v: Option<String>, default: &str| {
-                            str_param(&req.params, key)
-                                .map(ToString::to_string)
-                                .or(parsed_v)
-                                .unwrap_or_else(|| default.to_string())
-                        };
-                        let display_name = pick("display_name", parsed.display_name.clone(), "");
-                        if display_name.is_empty() {
-                            return Err("create_symbol: display_name is required (adapter could not infer it)".into());
-                        }
-                        let kind = pick("kind", parsed.kind.clone(), "symbol");
-                        let namespace = pick("namespace", parsed.namespace.clone(), "value");
-                        let visibility = pick("visibility", parsed.visibility.clone(), "exported");
-                        let fallback_id = || {
-                            let h = sace_model::sha256_hex(
-                                format!(
-                                    "create_symbol\0{}\0{tx_id}\0{}\0{cid}\0{namespace}\0{display_name}",
-                                    tx.agent_id, tx.base_commit
-                                )
-                                .as_bytes(),
-                            );
-                            format!("sym_{}_{}", slug(&display_name), &h[..12])
-                        };
-                        let explicit_scope = str_param(&req.params, "display_name").is_some()
-                            || str_param(&req.params, "namespace").is_some();
-                        let taken = |sid: &str| {
-                            tx.writes.contains_key(sid)
-                                || store
-                                    .get_symbol_in_snapshot(&tx.base_snapshot_id, sid)
-                                    .ok()
-                                    .flatten()
-                                    .is_some()
-                        };
-                        let symbol_id = if let Some(sid) = str_param(&req.params, "symbol_id") {
-                            sid.to_string()
-                        } else if explicit_scope {
-                            fallback_id()
-                        } else {
-                            // Importer-scheme id (matches a later re-import of the file),
-                            // unless that permanent id is already taken (e.g. a tombstone).
-                            let path = Self::staged_container(store, tx, &cid)?
-                                .map(|c| c.path_meta)
-                                .unwrap_or_default();
-                            let parsed_meta = Some((body.as_str(), display_name.as_str(), namespace.as_str()));
-                            Self::importer_ids(adapter, &path, parsed_meta)
-                                .and_then(|(_, sid)| sid)
-                                .filter(|sid| !taken(sid))
-                                .unwrap_or_else(fallback_id)
-                        };
-                        let contract = parsed
-                            .contract
-                            .clone()
-                            .unwrap_or_else(|| Contract::new(language.clone(), body.clone()));
-                        let contract_override = str_param(&req.params, "contract_surface")
-                            .map(|surface| Contract::new(language.clone(), surface));
-                        let order_rank = self
-                            .commit_engine
-                            .next_order_rank(store, tx_id, &cid)
-                            .map_err(|e| e.to_string())?;
-                        let mut sv = SymbolVersion {
-                            symbol_id,
-                            alive: true,
-                            language,
-                            kind,
-                            display_name,
-                            namespace,
-                            container_id: cid,
-                            parent_id: None,
-                            visibility,
-                            body: body.clone(),
-                            // The adapter-parsed doc comment / docstring (same rule as import);
-                            // `stage_create_symbol` re-syncs it from `analyze_symbol_with_doc`.
-                            doc: parsed.doc.clone().unwrap_or_default(),
-                            contract,
-                            refs: BTreeSet::new(),
-                            order_rank,
-                            body_hash: String::new(),
-                            version_hash: String::new(),
-                            body_commit: String::new(),
-                            meta_commit: String::new(),
-                            last_commit: String::new(),
-                            sym_ver: 0,
-                            source_line: None,
-                        };
-                        let mut canonical_rank = None;
-                        if let Ok(placement) = &placement
-                            && let Ok(overlay) = self.commit_engine.tx_overlay_closure(
-                                store, tx_id, &BTreeSet::from([sv.container_id.clone()]),
-                            )
-                            && let Some(imported) = Self::imported_creation(
-                                adapter, overlay, sv.clone(), placement,
-                            )
-                        {
-                            if !explicit_scope && str_param(&req.params, "symbol_id").is_none()
-                                && !taken(&imported.symbol_id)
-                            {
-                                sv.symbol_id = imported.symbol_id;
-                            }
-                            canonical_rank = Some(imported.order_rank);
-                            if str_param(&req.params, "display_name").is_none() {
-                                sv.display_name = imported.display_name;
-                            }
-                            if str_param(&req.params, "kind").is_none() {
-                                sv.kind = imported.kind;
-                            }
-                            if str_param(&req.params, "namespace").is_none() {
-                                sv.namespace = imported.namespace;
-                            }
-                            if str_param(&req.params, "visibility").is_none() {
-                                sv.visibility = imported.visibility;
-                            }
-                            // Some adapters pack structural data into the rank. Keep the
-                            // provisional rank when the importer would move this declaration.
-                            if imported.order_rank >= sv.order_rank {
-                                sv.order_rank = imported.order_rank;
-                            }
-                            sv.parent_id = imported.parent_id;
-                            sv.doc = imported.doc;
-                            sv.contract = imported.contract;
-                        }
-                        sv.rehash();
-                        Ok((sv, contract_override, canonical_rank))
-                    })
-                    .and_then(|(sv, contract_override, canonical_rank)| {
-                        let sid = sv.symbol_id.clone();
-                        let meta = json!({
-                            "symbol_id": sid,
-                            "display_name": sv.display_name,
-                            "kind": sv.kind,
-                            "namespace": sv.namespace,
-                            "visibility": sv.visibility,
-                            "container_id": sv.container_id,
-                            "order_rank": sv.order_rank,
-                        });
-                        let placement = placement?;
-                        let diags = self
-                            .commit_engine
-                            .stage_create_symbol_with_order(
-                                store,
-                                adapter,
-                                tx_id,
-                                sv,
-                                contract_override,
-                                (&placement, canonical_rank),
-                            )
-                            .map_err(|e| Self::policy_tool_error(failure_detail, &e))?;
-                        let mut out = Self::staged_result(
-                            &self.commit_engine,
-                            tx_id,
-                            &sid,
-                            &diags,
-                            include_refs,
-                        );
-                        let staged_rank = self
-                            .commit_engine
-                            .active_tx(tx_id)
-                            .and_then(|tx| tx.writes.get(&sid))
-                            .map(|sv| sv.order_rank);
-                        if let (Value::Object(o), Value::Object(m)) = (&mut out, meta) {
-                            o.extend(m);
-                            if let Some(rank) = staged_rank {
-                                o.insert("order_rank".into(), json!(rank));
-                            }
-                        }
-                        Ok(out)
-                    })
+                self.handle_create_symbol(store, adapter, req, include_refs, failure_detail)
             }
 
             other => Err(format!("unknown container/create tool: {other}")),
         }
     }
+}
+
+fn handle_update_container_imports(
+    server: &mut SgpServer,
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    req: &ToolRequest,
+    failure_detail: &mut Option<Value>,
+) -> Result<Value, String> {
+    let tx_id = tx_param(&req.params);
+    let confirm_clear = req
+        .params
+        .get("confirm_clear")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let replace = string_list(&req.params, "external_imports")?;
+    let add = string_list(&req.params, "add")?.unwrap_or_default();
+    let remove = string_list(&req.params, "remove")?.unwrap_or_default();
+
+    let (cid, ctr, language, members) = {
+        let tx = server
+            .commit_engine
+            .active_tx(tx_id)
+            .ok_or_else(|| format!("tx not found: {tx_id}"))?;
+        let cid = SgpServer::resolve_container_param(store, tx, &req.params)?;
+        let ctr = SgpServer::staged_container(store, tx, &cid)?;
+        let language = ctr
+            .as_ref()
+            .map_or_else(|| adapter.language().to_owned(), |c| c.language.clone());
+        let members = match ctr.as_ref() {
+            Some(c) => crate::replace::live_members(store, &tx.base_snapshot_id, Some(tx), c)?,
+            None => Vec::new(),
+        };
+        (cid, ctr, language, members)
+    };
+    let current = ctr.as_ref().map(|c| c.external_imports.clone());
+    // `external_imports: []` on a container that HAS imports is almost always an
+    // agent that meant `add` / `remove`: refuse the wipe unless confirmed.
+    if let (Some(rep), Some(cur)) = (&replace, &current)
+        && rep.is_empty()
+        && !cur.is_empty()
+        && !confirm_clear
+    {
+        return Err(format!(
+            "refusing to clear all {} external_imports of `{cid}` ({}); use `add` / `remove` to edit lines, or pass `confirm_clear: true` to really remove every import",
+            cur.len(),
+            cur.join(" | ")
+        ));
+    }
+    let style = ctr.as_ref().and_then(|c| {
+        crate::line_endings::detect_container_line_ending(&c.external_imports, &members)
+    });
+    let replace = replace.map(|lines| {
+        lines
+            .into_iter()
+            .map(|line| crate::line_endings::normalize_to_style(&line, style))
+            .collect::<Vec<_>>()
+    });
+    let add: Vec<String> = add
+        .into_iter()
+        .map(|line| crate::line_endings::normalize_to_style(&line, style))
+        .collect();
+    let base = replace.or(current).unwrap_or_default();
+    let imports = if remove.is_empty() && add.is_empty() {
+        base
+    } else if language == sace_adapter_rs::LANGUAGE {
+        sace_adapter_rs::imports::merge_rust_imports(&base, &members, &remove, &add)
+    } else {
+        let norm_trim = |s: &str| s.replace("\r\n", "\n").trim().to_owned();
+        let mut out: Vec<String> = base
+            .into_iter()
+            .filter(|line| {
+                let norm = norm_trim(line);
+                !remove.iter().any(|r| norm_trim(r) == norm)
+            })
+            .collect();
+        for line in add {
+            let norm = norm_trim(&line);
+            if !out.iter().any(|existing| norm_trim(existing) == norm) {
+                out.push(line);
+            }
+        }
+        out
+    };
+    let before: BTreeSet<SymbolId> = server
+        .commit_engine
+        .active_tx(tx_id)
+        .map(|tx| tx.writes.keys().cloned().collect())
+        .unwrap_or_default();
+    let diags = server
+        .commit_engine
+        .stage_update_container_imports(store, adapter, tx_id, cid.clone(), imports.clone())
+        .map_err(|e| SgpServer::policy_tool_error(failure_detail, &e))?;
+    let restaged: Vec<String> = server
+        .commit_engine
+        .active_tx(tx_id)
+        .map(|tx| {
+            tx.writes
+                .keys()
+                .filter(|k| !before.contains(*k))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(json!({
+        "staged": true,
+        "container_id": cid,
+        "external_imports": imports,
+        "restaged_symbols": restaged,
+        "advisory_diagnostics": diags,
+    }))
 }

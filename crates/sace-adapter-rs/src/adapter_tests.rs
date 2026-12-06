@@ -113,3 +113,109 @@ fn per_slot_scratch_and_target_dirs_are_kept_absolute() {
     drop(check);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// #320: multi-item Rust bodies are rejected immediately at parse and analysis time with an
+/// actionable hint, while single-item syntax errors remain advisory for `validate_scoped`.
+#[test]
+fn multi_item_body_rejected_by_parse_and_analyze_while_syntax_errors_stay_advisory() {
+    let dir = fixture("multi_item_320");
+    let adapter = RustAdapter::new(Some(&dir), None, None);
+    let snapshot = adapter.import_repo(&repo(&dir)).unwrap();
+
+    let parsed = adapter
+        .parse_symbol("static X: u32 = 1;\npub fn f() -> u32 { X }")
+        .unwrap();
+    assert!(!parsed.ok);
+    let err = parsed.syntax_error.expect("multi-item syntax error");
+    assert_eq!(err.line, 2);
+    assert!(
+        err.message
+            .contains("must contain exactly one top-level Rust item"),
+        "{}",
+        err.message
+    );
+    assert!(err.message.contains("create"), "{}", err.message);
+
+    let member_ok = crate::parse_impl_member_symbol("pub fn inc(&mut self) { self.0 += 1; }");
+    assert!(member_ok.ok, "{member_ok:?}");
+    assert_eq!(member_ok.display_name.as_deref(), Some("inc"));
+    assert_eq!(member_ok.kind.as_deref(), Some("function"));
+
+    let member_multi = crate::parse_impl_member_symbol("fn a(&self) {}\nfn b(&self) {}");
+    assert!(!member_multi.ok);
+    let err = member_multi.syntax_error.expect("multi-member error");
+    assert_eq!(err.line, 2);
+    assert!(
+        err.message
+            .contains("must contain exactly one Rust impl member"),
+        "{}",
+        err.message
+    );
+    assert!(err.message.contains("parent_id"), "{}", err.message);
+
+    let member_struct = crate::parse_impl_member_symbol("pub struct NotAnImplMember;");
+    assert!(!member_struct.ok);
+
+    let mut top = snapshot
+        .symbols
+        .values()
+        .find(|sv| sv.display_name == "top")
+        .unwrap()
+        .clone();
+    top.body = "static X: u32 = 1;\npub fn top() -> u32 { X }".into();
+    let err = adapter
+        .analyze_symbol_with_doc(&snapshot, &top)
+        .expect_err("multi-item edit must fail at analysis/stage time");
+    assert!(
+        err.contains("must contain exactly one top-level Rust item"),
+        "{err}"
+    );
+    assert!(err.contains("create"), "{err}");
+
+    // Impl child edited to contain two methods is also rejected at analysis/stage time.
+    let mut child = top.clone();
+    child.parent_id = Some("sym_fake_impl".into());
+    child.body = "pub fn a(&self) {}\npub fn b(&self) {}".into();
+    let err = adapter
+        .analyze_symbol_with_doc(&snapshot, &child)
+        .expect_err("multi-member edit must fail at analysis/stage time");
+    assert!(
+        err.contains("must contain exactly one Rust impl member"),
+        "{err}"
+    );
+
+    // Single-item syntax error still stays advisory (does not hard-fail analysis).
+    top.body = "pub fn top( {".into();
+    assert!(adapter.analyze_symbol_with_doc(&snapshot, &top).is_ok());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// #320: `normalize_impl_member_body` aligns newly created multi-line methods to the importer's
+/// canonical indentation without corrupting multiline string literals.
+#[test]
+fn normalize_impl_member_body_preserves_literals_and_aligns_continuations() {
+    assert_eq!(
+        crate::normalize_impl_member_body("    pub fn one(&self) {}\n"),
+        "pub fn one(&self) {}"
+    );
+    assert_eq!(
+        crate::normalize_impl_member_body(
+            "/// Doc.\npub fn inc(&mut self) {\n    self.0 += 1;\n}\n"
+        ),
+        "/// Doc.\n    pub fn inc(&mut self) {\n        self.0 += 1;\n    }"
+    );
+    assert_eq!(
+        crate::normalize_impl_member_body(
+            "    pub fn inc(&mut self) {\n        self.0 += 1;\n    }"
+        ),
+        "pub fn inc(&mut self) {\n        self.0 += 1;\n    }"
+    );
+    let canonical = "pub fn inc(&mut self) {\n        self.0 += 1;\n    }";
+    assert_eq!(crate::normalize_impl_member_body(canonical), canonical);
+
+    let with_multiline_str = "pub fn msg(&self) -> &'static str {\n    \"line1\nline2\"\n}";
+    assert_eq!(
+        crate::normalize_impl_member_body(with_multiline_str),
+        "pub fn msg(&self) -> &'static str {\n        \"line1\nline2\"\n    }"
+    );
+}

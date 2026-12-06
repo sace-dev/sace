@@ -230,8 +230,14 @@ impl RestBackend for MockRestBackend {
         })
     }
 
-    fn abort_tx(&self, repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError> {
-        self.get_tx(repo_id, tx_id)?;
+    fn abort_tx(
+        &self,
+        repo_id: &str,
+        claims: &AgentClaims,
+        tx_id: &str,
+    ) -> Result<DurableTxMeta, RestError> {
+        let tx = self.get_tx(repo_id, tx_id)?;
+        super::handlers::ensure_tx_owner(claims, &tx)?;
         self.with(|s| Ok(s.txs.remove(tx_id).unwrap()))
     }
 
@@ -300,5 +306,103 @@ impl RestBackend for MockRestBackend {
                 "runtime adapter promotion is not supported by this backend",
             )),
         }
+    }
+}
+
+impl super::types::TxAdminBackend for MockRestBackend {
+    fn list_txs(&self, _repo_id: &str) -> Result<Vec<crate::repo_backend::TxSummary>, RestError> {
+        self.with(|s| {
+            let now = s.now_ms;
+            Ok(s.txs
+                .values()
+                .map(|tx| crate::repo_backend::TxSummary {
+                    tx_id: tx.tx_id.clone(),
+                    engine_tx_id: None,
+                    agent_id: tx.agent_id.clone(),
+                    session_id: None,
+                    ref_name: Some("main".to_owned()),
+                    base_commit: None,
+                    base_snapshot_id: tx.base_snapshot_id.clone(),
+                    state: "open".to_owned(),
+                    tx_version: tx.tx_version,
+                    lease_ms: Some(1_000),
+                    lease_expires_at_ms: tx.lease_expires_at_ms,
+                    lease_remaining_ms: tx.lease_expires_at_ms.saturating_sub(now),
+                    lease_expired: s.expired.contains(&tx.tx_id) || tx.lease_expires_at_ms <= now,
+                    idle_ms: 0,
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                    staged_symbols_count: 0,
+                    staged_containers_count: 0,
+                })
+                .collect())
+        })
+    }
+
+    fn adopt_tx(
+        &self,
+        repo_id: &str,
+        claims: &AgentClaims,
+        tx_id: &str,
+        scoped_session_id: &str,
+        force: bool,
+    ) -> Result<crate::repo_backend::AdoptedTxResult, RestError> {
+        let current = self.get_tx(repo_id, tx_id)?;
+        self.with(|s| {
+            let now = s.now_ms;
+            let remaining = current.lease_expires_at_ms.saturating_sub(now);
+            if current.agent_id != claims.agent_id && !force && remaining > 500 {
+                return Err(RestError::new(
+                    StatusCode::CONFLICT,
+                    "active_lease",
+                    format!("transaction `{tx_id}` still has an active lease"),
+                ));
+            }
+            let tx = s
+                .txs
+                .get_mut(tx_id)
+                .ok_or_else(|| RestError::not_found(format!("transaction not found: {tx_id}")))?;
+            let previous_agent_id = tx.agent_id.clone();
+            tx.agent_id = claims.agent_id.clone();
+            tx.lease_expires_at_ms = now + 5_000;
+            let meta = tx.clone();
+            Ok(crate::repo_backend::AdoptedTxResult {
+                previous_owner: crate::repo_backend::TxPreviousOwner {
+                    agent_id: previous_agent_id,
+                    session_id: None,
+                },
+                tx: crate::repo_backend::TxInspect {
+                    meta,
+                    engine_tx_id: None,
+                    session_id: Some(scoped_session_id.to_owned()),
+                    ref_name: Some("main".to_owned()),
+                    base_commit: None,
+                    state: "open".to_owned(),
+                    lease_ms: Some(5_000),
+                    lease_remaining_ms: 5_000,
+                    idle_ms: 0,
+                    created_at_ms: Some(0),
+                    updated_at_ms: Some(now),
+                    staged_symbols: Vec::new(),
+                    staged_containers: Vec::new(),
+                },
+            })
+        })
+    }
+
+    fn export_tx(
+        &self,
+        repo_id: &str,
+        _claims: &AgentClaims,
+        tx_id: &str,
+    ) -> Result<Value, RestError> {
+        let tx = self.get_tx(repo_id, tx_id)?;
+        Ok(json!({
+            "durable_tx_id": tx.tx_id,
+            "agent_id": tx.agent_id,
+            "base_snapshot_id": tx.base_snapshot_id,
+            "unified_diff": "",
+            "files": [],
+        }))
     }
 }

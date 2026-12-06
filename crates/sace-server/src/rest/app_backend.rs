@@ -4,7 +4,9 @@ use crate::git_clone::GitToken;
 use crate::registry::{
     AddAdaptersOutcome, AddAdaptersRequest, RegistryError, RepoEntry, RepoHandle,
 };
-use crate::repo_backend::{ImportSummary, ImportTracker};
+use crate::repo_backend::{
+    AdoptedTxResult, ImportSummary, ImportTracker, TxHandoffError, TxInspect, TxSummary,
+};
 use crate::tx_store::{DurableTxMeta, TxStoreError};
 use axum::http::StatusCode;
 use sace_engine::ObjectStore;
@@ -21,6 +23,7 @@ use super::new_project;
 use super::tx_handlers::promotion_error;
 use super::types::{
     BeginTxRequest, Readiness, RegisterRepoRequest, RepoSummary, RestBackend, RestError,
+    TxAdminBackend,
 };
 
 /// Production binding over the shared [`AppState`].
@@ -212,11 +215,17 @@ impl RestBackend for AppState {
         params: &Value,
     ) -> Result<Value, RestError> {
         let handle = repo_handle(self, repo_id)?;
+        if tool == "diff_tx" {
+            return handle
+                .diff_tx_readonly(tx_id, params)
+                .map_err(|e| tx_handoff_error(&e));
+        }
+        let parsed_engine = tx_id.parse::<u64>().ok();
         let engine_tx = handle
             .sgp()
             .leases_snapshot()
             .into_iter()
-            .find(|(_, link)| link.durable_tx_id == tx_id)
+            .find(|(id, link)| parsed_engine == Some(*id) || link.durable_tx_id == tx_id)
             .map(|(engine_tx, _)| engine_tx)
             .ok_or_else(|| {
                 RestError::conflict(format!(
@@ -291,33 +300,51 @@ impl RestBackend for AppState {
 
     fn get_tx(&self, repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError> {
         let handle = repo_handle(self, repo_id)?;
-        find_tx(&handle, tx_id)
+        handle
+            .inspect_tx(tx_id)
+            .map(|inspect| inspect.meta)
+            .map_err(|e| tx_handoff_error(&e))
     }
 
     fn heartbeat_tx(&self, repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError> {
         let handle = repo_handle(self, repo_id)?;
-        let owner = find_tx(&handle, tx_id)?.agent_id;
+        let meta = handle
+            .inspect_tx(tx_id)
+            .map(|inspect| inspect.meta)
+            .map_err(|e| tx_handoff_error(&e))?;
         let tx_store = handle.tx_store();
         tx_store
-            .heartbeat(tx_id, &owner, tx_store.default_lease_ms())
+            .heartbeat(&meta.tx_id, &meta.agent_id, tx_store.default_lease_ms())
             .map_err(|e| tx_store_error(&e))
     }
 
-    fn abort_tx(&self, repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError> {
+    fn abort_tx(
+        &self,
+        repo_id: &str,
+        claims: &AgentClaims,
+        tx_id: &str,
+    ) -> Result<DurableTxMeta, RestError> {
         let handle = repo_handle(self, repo_id)?;
-        let owner = find_tx(&handle, tx_id)?.agent_id;
         handle
-            .tx_store()
-            .abort_tx(tx_id, &owner)
-            .map_err(|e| tx_store_error(&e))
+            .abort_tx_full(
+                tx_id,
+                &claims.agent_id,
+                claims.role == crate::auth::Role::Admin,
+                &self.sgp_sessions,
+            )
+            .map_err(|e| tx_handoff_error(&e))
     }
 
-    fn git_defaults(&self, repo_id: &str) -> Result<sace_sgp::repo_config::GitBridge, RestError> {
+    fn git_defaults(
+        &self,
+        repo_id: &str,
+    ) -> Result<(sace_sgp::repo_config::GitBridge, Option<PathBuf>), RestError> {
         let handle = repo_handle(self, repo_id)?;
-        handle
+        let bridge = handle
             .sgp()
             .git_bridge_strict(handle.store().as_ref())
-            .map_err(RestError::conflict)
+            .map_err(RestError::conflict)?;
+        Ok((bridge, handle.entry().repo_root))
     }
 
     fn git_status(
@@ -473,6 +500,28 @@ pub(super) fn branch_tool_on_runtime(
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("tool call failed");
+        let code = result
+            .get("error_code")
+            .and_then(Value::as_str)
+            .or_else(|| result.get("code").and_then(Value::as_str))
+            .unwrap_or("");
+        if matches!(code, "ProtectedRefViolation" | "protected_ref_violation") {
+            let detail: serde_json::Map<String, Value> = result
+                .as_object()
+                .map(|obj| {
+                    obj.iter()
+                        .filter(|(k, _)| !matches!(k.as_str(), "error" | "code" | "error_code"))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let err = RestError::new(StatusCode::FORBIDDEN, "ProtectedRefViolation", message);
+            return Err(if detail.is_empty() {
+                err
+            } else {
+                err.with_detail(detail)
+            });
+        }
         Err(RestError::from_tool_error(message))
     }
 }
@@ -487,17 +536,78 @@ pub(super) fn resolve_snapshot(store: &SqliteStore, git_ref: &str) -> Result<Str
     Ok(commit.snapshot_id)
 }
 
-/// Authoritative tx metadata (an expired lease is `410`), whoever owns it.
-pub(super) fn find_tx(handle: &RepoHandle, tx_id: &str) -> Result<DurableTxMeta, RestError> {
-    let tx_store = handle.tx_store();
-    let owner = tx_store
-        .list_active(None)
-        .map_err(|e| tx_store_error(&e))?
-        .into_iter()
-        .find(|meta| meta.tx_id == tx_id)
-        .ok_or_else(|| RestError::not_found(format!("transaction not found: {tx_id}")))?;
-    tx_store
-        .load_tx(tx_id, &owner.agent_id)
-        .map(|tx| tx.meta)
-        .map_err(|e| tx_store_error(&e))
+impl TxAdminBackend for AppState {
+    fn list_txs(&self, repo_id: &str) -> Result<Vec<TxSummary>, RestError> {
+        let handle = repo_handle(self, repo_id)?;
+        handle.list_open_txs().map_err(|e| tx_handoff_error(&e))
+    }
+
+    fn inspect_tx_detail(
+        &self,
+        repo_id: &str,
+        tx_id: &str,
+    ) -> Result<Option<TxInspect>, RestError> {
+        let handle = repo_handle(self, repo_id)?;
+        handle
+            .inspect_tx(tx_id)
+            .map(Some)
+            .map_err(|e| tx_handoff_error(&e))
+    }
+
+    fn adopt_tx(
+        &self,
+        repo_id: &str,
+        claims: &AgentClaims,
+        tx_id: &str,
+        scoped_session_id: &str,
+        force: bool,
+    ) -> Result<AdoptedTxResult, RestError> {
+        let handle = repo_handle(self, repo_id)?;
+        handle
+            .adopt_tx(
+                tx_id,
+                &claims.agent_id,
+                scoped_session_id,
+                force,
+                &self.sgp_sessions,
+            )
+            .map_err(|e| tx_handoff_error(&e))
+    }
+
+    fn export_tx(
+        &self,
+        repo_id: &str,
+        _claims: &AgentClaims,
+        tx_id: &str,
+    ) -> Result<Value, RestError> {
+        let handle = repo_handle(self, repo_id)?;
+        handle
+            .export_tx_readonly(tx_id)
+            .map_err(|e| tx_handoff_error(&e))
+    }
+}
+
+pub(super) fn tx_handoff_error(err: &TxHandoffError) -> RestError {
+    match err {
+        TxHandoffError::NotFound(msg) => RestError::not_found(msg),
+        TxHandoffError::LeaseExpired(msg) => RestError::lease_expired(msg),
+        TxHandoffError::Busy(msg) => RestError::new(StatusCode::CONFLICT, "tx_busy", msg),
+        TxHandoffError::ActiveLease {
+            message,
+            agent_id,
+            lease_expires_at_ms,
+            remaining_ms,
+            idle_ms,
+        } => {
+            let mut detail = serde_json::Map::new();
+            detail.insert("agent_id".into(), Value::String(agent_id.clone()));
+            detail.insert("lease_expires_at_ms".into(), json!(lease_expires_at_ms));
+            detail.insert("remaining_ms".into(), json!(remaining_ms));
+            detail.insert("idle_ms".into(), json!(idle_ms));
+            RestError::new(StatusCode::CONFLICT, "active_lease", message).with_detail(detail)
+        }
+        TxHandoffError::Forbidden(msg) => RestError::forbidden(msg),
+        TxHandoffError::Conflict(msg) => RestError::conflict(msg),
+        TxHandoffError::Internal(msg) => RestError::internal(msg),
+    }
 }

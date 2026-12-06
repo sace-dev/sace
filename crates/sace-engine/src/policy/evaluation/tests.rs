@@ -227,6 +227,7 @@ fn import_rules_see_headers_refs_and_resolved_paths() {
     let rule = ForbidImportRule {
         id: "dependency-boundary".into(),
         from: vec!["core/**".into()],
+        exclude: Vec::new(),
         to: vec!["db::".into(), "db/".into()],
     };
     let policy = RepoPolicy {
@@ -333,6 +334,7 @@ fn test_edit<'a>(
         after,
         imports: &[],
         dependency_paths: &[],
+        resolved_refs: &[],
     }
 }
 

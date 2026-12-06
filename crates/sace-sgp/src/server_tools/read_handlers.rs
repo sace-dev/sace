@@ -64,33 +64,8 @@ impl SgpServer {
         ctr: &Container,
         sids: &BTreeSet<&str>,
     ) -> Result<BTreeMap<SymbolId, (usize, usize)>, String> {
-        let mut members = store
-            .container_members_in_snapshot(snap_id, &ctr.container_id)
-            .map_err(|e| e.to_string())?;
-        members.sort_by(|a, b| (a.order_rank, &a.symbol_id).cmp(&(b.order_rank, &b.symbol_id)));
-        let all_imported = tx_reads::imported_lines(ctr, &members)
-            .is_some_and(|git| sids.iter().all(|sid| git.contains_key(*sid)));
-        let exact = if all_imported {
-            None
-        } else {
-            tx_reads::project_members(store, adapter, snap_id, None, ctr, &members)
-                .ok()
-                .map(|proj| Self::projected_lines(&proj))
-        };
-        let exact = tx_reads::location_lines(ctr, &members, exact, false);
-        let mut fallback_line = 1usize;
-        if !ctr.external_imports.is_empty() {
-            fallback_line += ctr.external_imports.len() + 1;
-        }
-        let mut out = BTreeMap::new();
-        for (i, sv) in members.iter().enumerate() {
-            if sids.contains(sv.symbol_id.as_str()) {
-                let line = exact.get(&sv.symbol_id).copied().unwrap_or(fallback_line);
-                out.insert(sv.symbol_id.clone(), (i, line));
-            }
-            fallback_line += sv.body.lines().count().max(1) + 1;
-        }
-        Ok(out)
+        // @sace-calls member_positions_with_tx
+        member_positions_with_tx(store, adapter, snap_id, None, ctr, sids)
     }
 
     /// Location fields (`path`, `member_index`, `source_line`) for hits in `snap_id`.
@@ -100,30 +75,8 @@ impl SgpServer {
         snap_id: &str,
         hits: &[&SymbolVersion],
     ) -> Result<BTreeMap<SymbolId, HitLocation>, String> {
-        let ctrs = Self::containers_of(
-            store,
-            snap_id,
-            hits.iter().map(|sv| sv.container_id.clone()),
-        )?;
-        let mut by_ctr: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for sv in hits {
-            by_ctr
-                .entry(sv.container_id.as_str())
-                .or_default()
-                .insert(sv.symbol_id.as_str());
-        }
-        let mut out = BTreeMap::new();
-        for (cid, sids) in by_ctr {
-            let Some(ctr) = ctrs.get(cid) else { continue };
-            let pos = Self::member_positions(store, adapter, snap_id, ctr, &sids)?;
-            for sid in sids {
-                out.insert(
-                    sid.to_string(),
-                    (ctr.path_meta.clone(), pos.get(sid).copied()),
-                );
-            }
-        }
-        Ok(out)
+        // @sace-calls hit_locations_with_tx
+        hit_locations_with_tx(store, adapter, snap_id, None, hits)
     }
 
     /// One `search_symbols` hit.
@@ -716,159 +669,87 @@ impl SgpServer {
     }
 }
 
-fn grep_candidates(
-    store: &dyn ObjectStore,
-    snap_id: &str,
-    pattern: &str,
-    path_prefix: Option<&str>,
-    limit: usize,
-) -> Result<Vec<SymbolVersion>, String> {
-    store
-        .grep_filtered_in_snapshot(snap_id, pattern, path_prefix.unwrap_or_default(), limit)
-        .map_err(|e| e.to_string())
-}
-
-fn grep_hits(
-    matched: &[SymbolVersion],
-    locs: &BTreeMap<SymbolId, HitLocation>,
-    pattern: &str,
-    path_prefix: Option<&str>,
-    limit: usize,
-) -> Vec<Value> {
-    matched
-        .iter()
-        .filter_map(|sv| {
-            let loc = locs.get(&sv.symbol_id);
-            if let Some(prefix) = path_prefix
-                && !loc.is_some_and(|l| l.0.starts_with(prefix))
-            {
-                return None;
-            }
-            let start = loc.and_then(|l| l.1).map(|p| p.1);
-            let lines: Vec<Value> = sv
-                .body
-                .lines()
-                .enumerate()
-                .filter(|(_, line)| line.contains(pattern))
-                .map(|(i, line)| {
-                    json!({
-                        "line": i + 1,
-                        "file_line": start.map(|s| s + i),
-                        "text": line,
-                    })
-                })
-                .collect();
-            (!lines.is_empty()).then(|| {
-                json!({
-                    "symbol_id": sv.symbol_id,
-                    "name": sv.display_name,
-                    "container_id": sv.container_id,
-                    "path": loc.map(|l| &l.0),
-                    "source_line": start,
-                    "lines": lines,
-                })
-            })
-        })
-        .take(limit)
-        .collect()
-}
-
 /// Hard ceiling on decoded symbols for `count_results` scans (bounds memory/decompression).
-const MAX_COUNT_SCAN: usize = 500;
+pub(super) const MAX_COUNT_SCAN: usize = 500;
 
 /// Hard ceiling on a single `search_symbols` / `grep_graph` response limit.
-const MAX_RESULT_LIMIT: usize = 2_000;
+pub(super) const MAX_RESULT_LIMIT: usize = 2_000;
 
-pub(crate) fn grep_graph_at(
+pub(super) fn member_positions_with_tx(
     store: &dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
-    ref_name: &str,
-    params: &Value,
-) -> Result<Value, String> {
-    let batch = batch_strings(params, "patterns")?;
-    if batch.is_some() && params.get("pattern").is_some() {
-        return Err("`pattern` and `patterns` are mutually exclusive".into());
-    }
-    let path_prefix = str_param(params, "path_prefix").map(|p| p.trim_start_matches("./"));
-    let limit = params.get("limit").and_then(Value::as_u64).map(usize_param);
-    let snap_id = SgpServer::head_snapshot_id(store, ref_name)?;
-    let Some(patterns) = batch else {
-        let pattern = str_param(params, "pattern").unwrap_or_default();
-        let limit = limit.unwrap_or(100).min(MAX_RESULT_LIMIT);
-        let count_results = params["count_results"] == true;
-        let count_cap = limit.max(MAX_COUNT_SCAN);
-        let fetch_limit = if count_results {
-            count_cap.saturating_add(1)
-        } else {
-            limit
-        };
-        let mut matched = grep_candidates(store, &snap_id, pattern, path_prefix, fetch_limit)?;
-        if count_results {
-            matched.retain(|symbol| symbol.body.lines().any(|line| line.contains(pattern)));
-        }
-        let total_capped = count_results && matched.len() > count_cap;
-        let total = matched.len().min(count_cap);
-        matched.truncate(limit);
-        let refs: Vec<&SymbolVersion> = matched.iter().collect();
-        let locs = SgpServer::hit_locations(store, adapter, &snap_id, &refs)?;
-        let hits = grep_hits(&matched, &locs, pattern, path_prefix, limit);
-        let mut result = json!({ "hits": hits });
-        if count_results {
-            result["returned"] = json!(hits.len());
-            result["total"] = json!(total);
-            result["truncated"] = json!(total_capped || hits.len() < total);
-            if total_capped {
-                result["total_capped"] = json!(true);
-            }
-        }
-        return Ok(result);
+    snap_id: &str,
+    tx: Option<&sace_engine::TxHandle>,
+    ctr: &Container,
+    sids: &BTreeSet<&str>,
+) -> Result<BTreeMap<SymbolId, (usize, usize)>, String> {
+    let members = crate::replace::live_members(store, snap_id, tx, ctr)?;
+    let edited = tx.is_some_and(|t| tx_reads::tx_edits_container(t, &ctr.container_id));
+    let all_imported = !edited
+        && tx_reads::imported_lines(ctr, &members)
+            .is_some_and(|git| sids.iter().all(|sid| git.contains_key(*sid)));
+    let exact = if all_imported {
+        None
+    } else {
+        tx_reads::project_members(store, adapter, snap_id, tx, ctr, &members)
+            .ok()
+            .map(|proj| SgpServer::projected_lines(&proj))
     };
+    let exact = tx_reads::location_lines(ctr, &members, exact, edited);
+    let mut fallback_line = 1usize;
+    if !ctr.external_imports.is_empty() {
+        fallback_line += ctr.external_imports.len() + 1;
+    }
+    let mut out = BTreeMap::new();
+    for (i, sv) in members.iter().enumerate() {
+        if sids.contains(sv.symbol_id.as_str()) {
+            let line = exact.get(&sv.symbol_id).copied().unwrap_or(fallback_line);
+            out.insert(sv.symbol_id.clone(), (i, line));
+        }
+        fallback_line += sv.body.lines().count().max(1) + 1;
+    }
+    Ok(out)
+}
 
-    let mut remaining = limit.unwrap_or(usize::MAX);
-    let per_pattern = params
-        .get("max_matches_per_pattern")
-        .and_then(Value::as_u64)
-        .map_or(100, usize_param);
-    let mut groups = Vec::with_capacity(patterns.len());
-    let mut symbols = serde_json::Map::new();
-    for pattern in patterns {
-        let count = remaining.min(per_pattern);
-        let mut hits = Vec::new();
-        if count > 0 {
-            let matched = grep_candidates(store, &snap_id, pattern, path_prefix, count)?;
-            let refs: Vec<&SymbolVersion> = matched.iter().collect();
-            let locs = SgpServer::hit_locations(store, adapter, &snap_id, &refs)?;
-            for mut hit in grep_hits(&matched, &locs, pattern, path_prefix, count) {
-                let Some(obj) = hit.as_object_mut() else {
-                    continue;
-                };
-                let Some(id) = obj
-                    .get("symbol_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                else {
-                    continue;
-                };
-                let mut meta = serde_json::Map::new();
-                for key in ["name", "path", "source_line"] {
-                    if let Some(value) = obj.remove(key).filter(|value| !value.is_null()) {
-                        meta.insert(key.into(), value);
-                    }
-                }
-                symbols.entry(id).or_insert(Value::Object(meta));
-                obj.remove("container_id");
-                if let Some(Value::Array(lines)) = obj.get_mut("lines") {
-                    for line in lines {
-                        if let Some(line) = line.as_object_mut() {
-                            line.retain(|_, value| !value.is_null());
-                        }
-                    }
-                }
-                hits.push(hit);
+pub(super) fn hit_locations_with_tx(
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    snap_id: &str,
+    tx: Option<&sace_engine::TxHandle>,
+    hits: &[&SymbolVersion],
+) -> Result<BTreeMap<SymbolId, HitLocation>, String> {
+    let mut by_ctr: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for sv in hits {
+        by_ctr
+            .entry(sv.container_id.as_str())
+            .or_default()
+            .insert(sv.symbol_id.as_str());
+    }
+    let ctrs = if let Some(tx) = tx {
+        let mut map = BTreeMap::new();
+        for cid in by_ctr.keys() {
+            if let Some(ctr) = SgpServer::staged_container(store, tx, cid)? {
+                map.insert((*cid).to_owned(), ctr);
             }
         }
-        remaining -= hits.len();
-        groups.push(json!({ "pattern": pattern, "hits": hits }));
+        map
+    } else {
+        SgpServer::containers_of(
+            store,
+            snap_id,
+            hits.iter().map(|sv| sv.container_id.clone()),
+        )?
+    };
+    let mut out = BTreeMap::new();
+    for (cid, sids) in by_ctr {
+        let Some(ctr) = ctrs.get(cid) else { continue };
+        let pos = member_positions_with_tx(store, adapter, snap_id, tx, ctr, &sids)?;
+        for sid in sids {
+            out.insert(
+                sid.to_string(),
+                (ctr.path_meta.clone(), pos.get(sid).copied()),
+            );
+        }
     }
-    Ok(json!({ "groups": groups, "symbols": symbols }))
+    Ok(out)
 }

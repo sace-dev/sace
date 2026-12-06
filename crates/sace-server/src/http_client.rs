@@ -376,6 +376,16 @@ impl HttpClient {
         Ok((status, parsed))
     }
 
+    /// `DELETE` a plain JSON REST resource at `target`.
+    pub async fn delete_json(&self, target: &str) -> Result<(StatusCode, Value), HttpClientError> {
+        let target = self.endpoint.resolve(target)?;
+        let response = self
+            .execute(&Method::DELETE, &target, &Bytes::new(), None, None, None)
+            .await?;
+        let parsed = parse_json_response(&target, &response)?;
+        Ok((response.status, parsed))
+    }
+
     async fn execute(
         &self,
         method: &Method,

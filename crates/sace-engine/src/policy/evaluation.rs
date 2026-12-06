@@ -66,7 +66,7 @@ fn component_matches(pattern: &str, part: &str) -> bool {
     matched[chars.len()]
 }
 
-fn any_glob(patterns: &[String], path: &str) -> bool {
+pub(super) fn any_glob(patterns: &[String], path: &str) -> bool {
     patterns
         .iter()
         .any(|pattern| policy_glob_matches(pattern, path))
@@ -96,6 +96,7 @@ pub(crate) struct PolicyEdit<'a> {
     pub(crate) after: Option<&'a SymbolVersion>,
     pub(crate) imports: &'a [String],
     pub(crate) dependency_paths: &'a [String],
+    pub(crate) resolved_refs: &'a [String],
 }
 
 /// Checks a single change before it is admitted to the transaction.
@@ -118,7 +119,7 @@ pub(crate) fn evaluate_stage_policy(
     check_imports(policy, edit, &path)
 }
 
-fn violation(
+pub(super) fn violation(
     edit: &PolicyEdit<'_>,
     rule_id: &str,
     code: &str,
@@ -272,37 +273,8 @@ fn check_imports(
     edit: &PolicyEdit<'_>,
     path: &str,
 ) -> Result<(), Box<PolicyViolation>> {
-    for rule in &policy.forbid_imports {
-        if !any_glob(&rule.from, path) {
-            continue;
-        }
-        let refs = edit
-            .after
-            .filter(|symbol| symbol.alive)
-            .into_iter()
-            .flat_map(|symbol| symbol.refs.iter().map(|edge| edge.to.as_str()));
-        let imports = edit
-            .imports
-            .iter()
-            .flat_map(|line| line.split(|c: char| !(c.is_alphanumeric() || "_-.:/@".contains(c))));
-        let dependencies = edit.dependency_paths.iter().map(String::as_str);
-        if let Some(prefix) = rule.to.iter().find(|prefix| {
-            imports
-                .clone()
-                .chain(refs.clone())
-                .chain(dependencies.clone())
-                .any(|name| name.starts_with(prefix.as_str()))
-        }) {
-            return Err(violation(
-                edit,
-                &rule.id,
-                "forbidden_import",
-                format!("import or reference matches prohibited prefix {prefix:?}"),
-                "Remove the import or reference, or use a dependency allowed at this path.",
-            ));
-        }
-    }
-    Ok(())
+    // @sace-calls check_import_boundaries
+    super::boundaries::check_import_boundaries(policy, edit, path)
 }
 
 /// Re-evaluates the writes that would be landed by the commit.
@@ -323,10 +295,11 @@ pub(crate) fn is_active(policy: &RepoPolicy, caller: &CallerPolicyScope) -> bool
         || !policy.protected_paths.is_empty()
         || !policy.deny_delete_symbol_kinds.is_empty()
         || policy.deny_test_weakening
-        || !policy.forbid_imports.is_empty()
+        || super::boundaries::has_import_boundary_rules(policy)
         || !policy.forbid_patterns.is_empty()
         || !policy.forbid_terms.is_empty()
         || !policy.cleanups.is_empty()
+        || !policy.branch_protections.is_empty()
         || !caller.allow_paths.is_empty()
         || !caller.deny_paths.is_empty()
 }
@@ -375,6 +348,7 @@ pub(crate) fn check_path(
         after: None,
         imports: &[],
         dependency_paths: &[],
+        resolved_refs: &[],
     };
     let normalized = normalize_policy_path(path).map_err(|reason| {
         denied(violation(
@@ -394,7 +368,7 @@ fn denied(violation: Box<PolicyViolation>) -> crate::CommitError {
 
 /// Evaluate every explicit and adapter-derived write against the supplied snapshot.
 /// `adapter`, when given, reports each live write's module requests
-/// ([`crate::LanguageAdapter::module_requests`]) for the `forbid_import` rules.
+/// ([`crate::LanguageAdapter::module_requests`]) for import boundary rules.
 #[expect(
     clippy::too_many_arguments,
     reason = "the commit-policy inputs plus the optional adapter hook; a struct would only rename them"
@@ -415,7 +389,7 @@ pub(crate) fn check_tx(
     if !is_active(policy, caller) {
         return Ok(());
     }
-    // Read both faces of writes, and resolve dependency IDs into repository-relative paths.
+    let has_import_rules = super::boundaries::has_import_boundary_rules(policy);
     let writes: BTreeMap<_, _> = derived.iter().chain(&tx.writes).collect();
     let mut symbol_ids: BTreeSet<_> = writes.keys().map(|id| (*id).clone()).collect();
     for symbol in writes.values() {
@@ -439,18 +413,19 @@ pub(crate) fn check_tx(
         }
         let next = after_container(&after.container_id)
             .ok_or_else(|| CommitError::ContainerNotFound(after.container_id.clone()))?;
-        let mut dep_paths = Vec::new();
-        if !policy.forbid_imports.is_empty() && after.alive {
-            for id in after.resolved_deps() {
+        let (mut dep_paths, mut resolved_refs) = (Vec::new(), Vec::new());
+        if has_import_rules && after.alive {
+            for dep_id in after.resolved_deps() {
                 let target = tx
                     .writes
-                    .get(&id)
-                    .or_else(|| derived.get(&id))
-                    .or_else(|| base_symbols.get(&id));
+                    .get(&dep_id)
+                    .or_else(|| derived.get(&dep_id))
+                    .or_else(|| base_symbols.get(&dep_id));
                 if let Some(target) = target
                     && let Some(container) = after_container(&target.container_id)
                 {
                     dep_paths.push(container.path_meta.clone());
+                    resolved_refs.push(dep_id);
                 }
             }
         }
@@ -465,6 +440,7 @@ pub(crate) fn check_tx(
                 after: Some(after),
                 imports: &[],
                 dependency_paths: &[],
+                resolved_refs: &[],
             };
             let path = normalize_policy_path(source.path).map_err(|reason| {
                 CommitError::PolicyDenied(violation(
@@ -476,7 +452,6 @@ pub(crate) fn check_tx(
                 ))
             })?;
             check_scope(policy, caller, &source, &path).map_err(denied)?;
-            // A move keeps the test's old classification for weakening checks.
             check_test_weakening(
                 policy,
                 &source,
@@ -485,10 +460,8 @@ pub(crate) fn check_tx(
             )
             .map_err(denied)?;
         }
-        // Container import lines plus the module requests the adapter reads from the body
-        // (languages such as TypeScript keep imports as symbols, not container imports).
         let mut imports = Vec::new();
-        if after.alive && !policy.forbid_imports.is_empty() {
+        if after.alive && has_import_rules {
             imports.clone_from(&next.external_imports);
             if let Some(adapter) = adapter {
                 imports.extend(adapter.module_requests(after));
@@ -502,6 +475,7 @@ pub(crate) fn check_tx(
             after: Some(after),
             imports: &imports,
             dependency_paths: &dep_paths,
+            resolved_refs: &resolved_refs,
         };
         evaluate_stage_policy(policy, caller, &edit).map_err(denied)?;
         if next.kind.eq_ignore_ascii_case("test") {
@@ -522,6 +496,7 @@ pub(crate) fn check_tx(
                 after: None,
                 imports: &[],
                 dependency_paths: &[],
+                resolved_refs: &[],
             };
             evaluate_stage_policy(policy, caller, &edit).map_err(denied)?;
         }
@@ -534,7 +509,7 @@ pub(crate) fn check_tx(
         } else {
             &[]
         };
-        let dep_paths = if changed {
+        let dep_paths: Vec<String> = if changed {
             after
                 .dep_order
                 .iter()
@@ -552,6 +527,7 @@ pub(crate) fn check_tx(
             after: None,
             imports,
             dependency_paths: &dep_paths,
+            resolved_refs: &[],
         };
         evaluate_commit_policy(policy, caller, [edit]).map_err(denied)?;
     }
@@ -586,6 +562,7 @@ pub(crate) fn check_snapshot_change(
     if !is_active(policy, caller) {
         return Ok(());
     }
+    let has_import_rules = super::boundaries::has_import_boundary_rules(policy);
     check_term_policy_change(before, after, policy)?;
     let container_after = |id: &str| {
         after
@@ -597,7 +574,6 @@ pub(crate) fn check_snapshot_change(
     for id in ids {
         let old = before.symbols.get(id).filter(|sv| sv.alive);
         let Some(new) = after.symbols.get(id) else {
-            // Vanished outright (not tombstoned): a deletion at its old path.
             if let Some(old) = old
                 && let Some(container) = before.containers.get(&old.container_id)
             {
@@ -609,6 +585,7 @@ pub(crate) fn check_snapshot_change(
                     after: None,
                     imports: &[],
                     dependency_paths: &[],
+                    resolved_refs: &[],
                 };
                 evaluate_stage_policy(policy, caller, &edit)?;
             }
@@ -620,13 +597,9 @@ pub(crate) fn check_snapshot_change(
         if old.is_some_and(|old| {
             same_content(old, new)
                 && (old.order_rank == new.order_rank
-                    || !before
-                        .containers
-                        .get(&old.container_id)
-                        .is_some_and(|container| {
-                            normalize_policy_path(&container.path_meta).as_deref()
-                                == Ok("sace.toml")
-                        }))
+                    || before.containers.get(&old.container_id).is_none_or(|c| {
+                        normalize_policy_path(&c.path_meta).as_deref() != Ok("sace.toml")
+                    }))
         }) {
             continue;
         }
@@ -654,6 +627,7 @@ pub(crate) fn check_snapshot_change(
                 after: Some(new),
                 imports: &[],
                 dependency_paths: &[],
+                resolved_refs: &[],
             };
             let path = normalize_policy_path(source.path).map_err(|reason| {
                 violation(
@@ -672,28 +646,30 @@ pub(crate) fn check_snapshot_change(
                 prev.kind.eq_ignore_ascii_case("test"),
             )?;
         }
-        let dep_paths: Vec<String> = if new.alive && !policy.forbid_imports.is_empty() {
-            new.resolved_deps()
-                .iter()
-                .filter_map(|dep| after.symbols.get(dep))
-                .filter_map(|dep| container_after(&dep.container_id))
-                .map(|c| c.path_meta.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let (mut dep_paths, mut resolved_refs, mut imports) = (Vec::new(), Vec::new(), Vec::new());
+        if new.alive && has_import_rules {
+            for dep_id in new.resolved_deps() {
+                if let Some(dep) = after.symbols.get(&dep_id)
+                    && let Some(c) = container_after(&dep.container_id)
+                {
+                    dep_paths.push(c.path_meta.clone());
+                    resolved_refs.push(dep_id);
+                }
+            }
+            imports.clone_from(&next.external_imports);
+            if let Some(adapter) = adapter {
+                imports.extend(adapter.module_requests(new));
+            }
+        }
         let edit = PolicyEdit {
             classify,
             adapter,
             path: &next.path_meta,
             before: old,
             after: Some(new),
-            imports: if new.alive && !policy.forbid_imports.is_empty() {
-                &next.external_imports
-            } else {
-                &[]
-            },
+            imports: &imports,
             dependency_paths: &dep_paths,
+            resolved_refs: &resolved_refs,
         };
         evaluate_stage_policy(policy, caller, &edit)?;
         if next.kind.eq_ignore_ascii_case("test") {
@@ -724,6 +700,7 @@ pub(crate) fn check_snapshot_change(
                 after: None,
                 imports: &[],
                 dependency_paths: &[],
+                resolved_refs: &[],
             };
             evaluate_stage_policy(policy, caller, &edit)?;
         }
@@ -744,6 +721,7 @@ pub(crate) fn check_snapshot_change(
             after: None,
             imports: &new.external_imports,
             dependency_paths: &dep_paths,
+            resolved_refs: &[],
         };
         evaluate_stage_policy(policy, caller, &edit)?;
     }

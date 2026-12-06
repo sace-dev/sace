@@ -149,7 +149,8 @@ pub(super) fn fresh_request_id() -> u64 {
 #[derive(Debug, Clone)]
 enum Endpoint {
     Local {
-        token: String,
+        token: client::ResolvedToken,
+        home: PathBuf,
         repo: String,
     },
     Remote {
@@ -162,7 +163,11 @@ enum Endpoint {
 impl Endpoint {
     pub(super) fn client(&self) -> Result<LocalDaemonClient> {
         match self {
-            Self::Local { token, repo } => LocalDaemonClient::local_with_token(token, Some(repo)),
+            Self::Local { token, home, repo } => Ok(LocalDaemonClient::local_with_token(
+                &token.token,
+                Some(repo),
+            )?
+            .with_token_origin(home, token)),
             Self::Remote { url, token, ca } => {
                 Ok(LocalDaemonClient::remote(url, token, ca.clone())?.with_token_file_hint())
             }
@@ -178,22 +183,63 @@ pub(super) struct Target {
     pub(super) repo: String,
 }
 
+impl Target {
+    /// REST API client pointing at this target's server origin with the resolved token.
+    pub(super) fn api_client(&self) -> Result<LocalDaemonClient> {
+        match &self.endpoint {
+            Endpoint::Local { token, home, .. } => {
+                Ok(LocalDaemonClient::local_with_token(&token.token, None)?
+                    .with_token_origin(home, token))
+            }
+            Endpoint::Remote { token, ca, .. } => {
+                Ok(LocalDaemonClient::remote(&self.origin, token, ca.clone())?
+                    .with_token_file_hint())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(origin: String, repo: String, token: String) -> Self {
+        Self {
+            endpoint: Endpoint::Remote {
+                url: format!("{origin}/v1/repos/{repo}/sgp"),
+                token,
+                ca: None,
+            },
+            origin,
+            repo,
+        }
+    }
+}
+
 /// `--token`, else `--token-file`, else a non-empty `$SACE_TOKEN`.
-fn explicit_token(global: &Global) -> Result<Option<String>> {
+pub(super) fn explicit_token(
+    global: &Global,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<client::ResolvedToken>> {
     if let Some(token) = &global.token {
         let token = token.trim();
         if token.is_empty() {
             return Err(usage("--token is empty"));
         }
-        return Ok(Some(token.to_string()));
+        return Ok(Some(client::ResolvedToken {
+            token: token.to_string(),
+            origin: client::TokenOrigin::Flag,
+        }));
     }
     if let Some(path) = &global.token_file {
-        return Ok(Some(client::read_token_file(Path::new(path))?));
+        return Ok(Some(client::ResolvedToken {
+            token: client::read_token_file(Path::new(path))?,
+            origin: client::TokenOrigin::TokenFile,
+        }));
     }
-    Ok(std::env::var(client::TOKEN_ENV)
-        .ok()
+    Ok(env(client::TOKEN_ENV)
         .map(|token| token.trim().to_string())
-        .filter(|token| !token.is_empty()))
+        .filter(|token| !token.is_empty())
+        .map(|token| client::ResolvedToken {
+            token,
+            origin: client::TokenOrigin::Env,
+        }))
 }
 
 /// `scheme://authority` of `server`, and the repository named by a `/v1/repos/<id>/sgp` path.
@@ -227,10 +273,11 @@ pub(super) fn split_server(server: &str) -> Result<(String, Option<String>)> {
 /// Resolve where this invocation goes. Without `--server`, the local daemon is started first
 /// when it is down; a remote `--server` is never started.
 pub(super) async fn resolve_target(home: &Path, global: &Global) -> Result<Target> {
-    let token = explicit_token(global)?;
+    let token = explicit_token(global, |name| std::env::var(name).ok())?;
     if let Some(server) = &global.server {
-        let token =
-            token.ok_or_else(|| usage("--server needs --token, --token-file or $SACE_TOKEN"))?;
+        let token = token
+            .ok_or_else(|| usage("--server needs --token, --token-file or $SACE_TOKEN"))?
+            .token;
         let (origin, url_repo) = split_server(server)?;
         let ca = std::env::var_os("SACE_CA_PEM").map(PathBuf::from);
         if let (Some(url_repo), Some(repo)) = (&url_repo, &global.repo)
@@ -265,12 +312,16 @@ pub(super) async fn resolve_target(home: &Path, global: &Global) -> Result<Targe
     };
     crate::registry::validate_repo_id(&repo)?;
     let token = match token {
-        Some(token) => token,
-        None => client::read_admin_token(home)?,
+        Some(resolved) => resolved,
+        None => client::ResolvedToken {
+            token: client::read_admin_token(home)?,
+            origin: client::TokenOrigin::LocalAdmin,
+        },
     };
     Ok(Target {
         endpoint: Endpoint::Local {
             token,
+            home: home.to_path_buf(),
             repo: repo.clone(),
         },
         origin: format!("http://{}", client::bind()?),
@@ -413,6 +464,7 @@ pub(super) fn can_retry_after_tx_loss(parsed: &Parsed) -> bool {
         "read" => parsed.positional.iter().all(|arg| !arg.starts_with('@')),
         "diff" => !parsed.positional.is_empty(),
         "cleanup" => parsed.positional.is_empty(),
+        "replace" => parsed.flag("dry-run"),
         _ => false,
     }
 }

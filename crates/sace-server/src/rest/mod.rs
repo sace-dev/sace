@@ -26,14 +26,17 @@ mod upload_stream;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod tx_handoff_tests;
+
 pub use git::{GitPullParams, GitPullRequest, GitStatus, GitStatusQuery};
 pub use handlers::can_access;
 pub use tx_handlers::{promotion_error, router};
 pub use types::{
-    AddAdaptersBody, BeginTxRequest, CallersQuery, CommitsQuery, CreateBranchRequest,
-    GraphHealthQuery, GrepQuery, MAX_AGENT_ID_LEN, MAX_LEASE_MS, Readiness, RefQuery,
-    RegisterRepoRequest, RepoSummary, RestBackend, RestError, SearchQuery, SymbolQuery,
-    TxDiffQuery, UnresolvedQuery,
+    AddAdaptersBody, AdoptTxRequest, BeginTxRequest, CallersQuery, CommitsQuery,
+    CreateBranchRequest, GraphHealthQuery, GrepQuery, MAX_AGENT_ID_LEN, MAX_LEASE_MS, Readiness,
+    RefQuery, RegisterRepoRequest, RepoSummary, RestBackend, RestError, SearchQuery, SymbolQuery,
+    TxAdminBackend, TxDiffQuery, UnresolvedQuery,
 };
 
 #[cfg(test)]
@@ -91,4 +94,14 @@ pub fn routes() -> Router<AppState> {
             "/v1/repos/{repo}/branches/diff",
             get(resolve::branch_diff).delete(delete_diff_branch),
         )
+        .route(
+            "/v1/repos/{repo}/merge/propose",
+            post(review_merge::propose_merge),
+        )
+        .route(
+            "/v1/repos/{repo}/merge/approve",
+            post(review_merge::approve_merge),
+        )
 }
+
+mod review_merge;

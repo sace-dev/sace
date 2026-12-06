@@ -7,9 +7,14 @@
 //! and content hashing are 100% deterministic across runs, machines, and DST replays.
 
 pub use policy::{
-    CallerPolicyScope, CleanupGate, CleanupItemReport, CleanupReport, CleanupViolation,
-    ForbidImportRule, ForbidPatternRule, ForbidTermRule, PolicyEnforcement, PolicyViolation,
-    RepoPolicy, TermScope,
+    AllowOnlyRule, CallerPolicyScope, CleanupGate, CleanupItemReport, CleanupReport,
+    CleanupViolation, ForbidImportRule, ForbidPatternRule, ForbidTermRule, PolicyEnforcement,
+    PolicyViolation, RepoPolicy, SealInboundRule, TermScope,
+};
+pub use review_packet::{
+    BranchAction, BranchProtection, CanonicalEncoder, ChangedSymbolEntry, MergeProposal,
+    ProposalId, ResolvedConflictEntry, ReviewApprovalError, ReviewDigest, ReviewPacket,
+    canonical_protection_bytes, canonical_protection_hash,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -549,3 +554,4 @@ pub struct ProjectedContainer {
 }
 
 pub mod policy;
+pub mod review_packet;

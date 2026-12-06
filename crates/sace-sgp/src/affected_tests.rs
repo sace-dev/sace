@@ -284,7 +284,9 @@ pub(crate) fn export_pr_tool(
     let root = server
         .repo_root()
         .ok_or("export_pr requires a configured repo root")?;
-    let target = server.git_bridge_strict(store)?.export_target();
+    let target = server
+        .git_bridge_strict(store)?
+        .export_target_for_repo(root);
     SgpServer::hosted_export_pr(&mut store, adapter, root, &target, params, Some(exporter))
 }
 

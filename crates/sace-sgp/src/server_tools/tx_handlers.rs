@@ -92,116 +92,14 @@ impl SgpServer {
             }
 
             "write_symbol" => {
-                let tx_id = req.params.get("tx_id").and_then(Value::as_u64).unwrap_or(0);
-                let sid = req
-                    .params
-                    .get("symbol_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let new_body = req
-                    .params
-                    .get("body")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let new_contract = req.params.get("contract_surface").and_then(Value::as_str);
-
-                self.commit_engine
-                    .active_tx(tx_id)
-                    .ok_or_else(|| format!("tx not found: {tx_id}"))
-                    .and_then(|tx| {
-                        let mut sv = match tx.writes.get(sid).cloned() {
-                            Some(staged) => staged,
-                            None => store
-                                .get_symbol_in_snapshot(&tx.base_snapshot_id, sid)
-                                .map_err(|e| e.to_string())?
-                                .ok_or_else(|| format!("symbol not found: {sid}"))?,
-                        };
-                        sv.body = new_body.to_string();
-                        // `refs` and `contract` are re-extracted from the new body inside
-                        // `stage_write_with_contract`; an explicit `contract_surface` overrides
-                        // only the contract.
-                        let contract_override =
-                            new_contract.map(|surface| Contract::new(sv.language.clone(), surface));
-                        sv.rehash();
-                        Ok((sv, contract_override))
-                    })
-                    .and_then(|(sv, contract_override)| {
-                        self.commit_engine
-                            .stage_write_with_contract(
-                                store,
-                                adapter,
-                                tx_id,
-                                sv,
-                                BTreeSet::new(),
-                                contract_override,
-                            )
-                            .map(|diags| {
-                                Self::staged_result(
-                                    &self.commit_engine,
-                                    tx_id,
-                                    sid,
-                                    &diags,
-                                    include_refs,
-                                )
-                            })
-                            .map_err(|e| Self::policy_tool_error(failure_detail, &e))
-                    })
+                // @sace-calls handle_write_symbol
+                // @sace-calls staged_result
+                handle_write_symbol(self, store, adapter, req, include_refs, failure_detail)
             }
 
             "replace_in_symbol" => {
-                let tx_id = req.params.get("tx_id").and_then(Value::as_u64).unwrap_or(0);
-                let sid = req
-                    .params
-                    .get("symbol_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let old = req
-                    .params
-                    .get("old")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let new = req
-                    .params
-                    .get("new")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-
-                self.commit_engine
-                    .active_tx(tx_id)
-                    .ok_or_else(|| format!("tx not found: {tx_id}"))
-                    .and_then(|tx| {
-                        let mut sv = match tx.writes.get(sid).cloned() {
-                            Some(staged) => staged,
-                            None => store
-                                .get_symbol_in_snapshot(&tx.base_snapshot_id, sid)
-                                .map_err(|e| e.to_string())?
-                                .ok_or_else(|| format!("symbol not found: {sid}"))?,
-                        };
-                        let matches = sv.body.matches(old).count();
-                        if matches != 1 {
-                            return Err(format!(
-                                "replace_in_symbol requires exactly 1 match for `old` inside `{sid}`, found {matches}"
-                            ));
-                        }
-                        sv.body = sv.body.replacen(old, new, 1);
-                        sv.rehash();
-                        Ok(sv)
-                    })
-                    .and_then(|sv| {
-                        // `stage_write` re-extracts `refs` and `contract` from the edited body.
-                        self.commit_engine
-                            .stage_write(store, adapter, tx_id, sv, BTreeSet::new())
-                            .map(|diags| {
-                                Self::staged_result(
-                                    &self.commit_engine,
-                                    tx_id,
-                                    sid,
-                                    &diags,
-                                    include_refs,
-                                )
-                            })
-                            .map_err(|e| Self::policy_tool_error(failure_detail, &e))
-                    })
+                // @sace-calls handle_replace_in_symbol
+                handle_replace_in_symbol(self, store, adapter, req, include_refs, failure_detail)
             }
 
             "rename_symbol" => {
@@ -531,7 +429,9 @@ impl SgpServer {
 /// `{"external_imports": [...], "dep_order": [{"container_id", "side_effect_only"}]}` (either
 /// field optional). `Ok(empty)` when absent or `null`; `Err` when it is not an object, a key is
 /// empty, or a value has none of these shapes.
-fn resolutions_param(params: &Value) -> Result<BTreeMap<SymbolId, MergeResolution>, String> {
+pub(crate) fn resolutions_param(
+    params: &Value,
+) -> Result<BTreeMap<SymbolId, MergeResolution>, String> {
     match params.get("resolutions") {
         None | Some(Value::Null) => Ok(BTreeMap::new()),
         Some(Value::Object(map)) => map
@@ -615,4 +515,139 @@ pub(crate) fn batch_strings<'a>(
         }
     }
     Ok(Some(strings))
+}
+
+fn handle_write_symbol(
+    server: &mut SgpServer,
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    req: &ToolRequest,
+    include_refs: bool,
+    failure_detail: &mut Option<Value>,
+) -> Result<Value, String> {
+    // @sace-calls container_line_ending
+    let tx_id = req.params.get("tx_id").and_then(Value::as_u64).unwrap_or(0);
+    let sid = req
+        .params
+        .get("symbol_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let new_body = req
+        .params
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let new_contract = req.params.get("contract_surface").and_then(Value::as_str);
+
+    let (sv, contract_override) = server
+        .commit_engine
+        .active_tx(tx_id)
+        .ok_or_else(|| format!("tx not found: {tx_id}"))
+        .and_then(|tx| {
+            let mut sv = match tx.writes.get(sid).cloned() {
+                Some(staged) => staged,
+                None => store
+                    .get_symbol_in_snapshot(&tx.base_snapshot_id, sid)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("symbol not found: {sid}"))?,
+            };
+            let target_style = crate::line_endings::detect_line_ending(&sv.body)
+                .or_else(|| container_line_ending(store, tx, &sv.container_id));
+            sv.body = crate::line_endings::normalize_to_style(new_body, target_style);
+            let contract_override =
+                new_contract.map(|surface| Contract::new(sv.language.clone(), surface));
+            sv.rehash();
+            Ok((sv, contract_override))
+        })?;
+    server
+        .commit_engine
+        .stage_write_with_contract(
+            store,
+            adapter,
+            tx_id,
+            sv,
+            BTreeSet::new(),
+            contract_override,
+        )
+        .map(|diags| {
+            SgpServer::staged_result(&server.commit_engine, tx_id, sid, &diags, include_refs)
+        })
+        .map_err(|e| SgpServer::policy_tool_error(failure_detail, &e))
+}
+
+fn handle_replace_in_symbol(
+    server: &mut SgpServer,
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    req: &ToolRequest,
+    include_refs: bool,
+    failure_detail: &mut Option<Value>,
+) -> Result<Value, String> {
+    // @sace-calls container_line_ending
+    let tx_id = req.params.get("tx_id").and_then(Value::as_u64).unwrap_or(0);
+    let sid = req
+        .params
+        .get("symbol_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let old = req
+        .params
+        .get("old")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let new = req
+        .params
+        .get("new")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    let sv = server
+        .commit_engine
+        .active_tx(tx_id)
+        .ok_or_else(|| format!("tx not found: {tx_id}"))
+        .and_then(|tx| {
+            let mut sv = match tx.writes.get(sid).cloned() {
+                Some(staged) => staged,
+                None => store
+                    .get_symbol_in_snapshot(&tx.base_snapshot_id, sid)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("symbol not found: {sid}"))?,
+            };
+            let fallback_style = if crate::line_endings::detect_line_ending(&sv.body).is_some() {
+                None
+            } else {
+                container_line_ending(store, tx, &sv.container_id)
+            };
+            sv.body = crate::line_endings::replace_unique_preserving_eol(
+                &sv.body,
+                old,
+                new,
+                fallback_style,
+            )
+            .map_err(|matches| {
+                format!(
+                    "replace_in_symbol requires exactly 1 match for `old` inside `{sid}`, found {matches}"
+                )
+            })?;
+            sv.rehash();
+            Ok(sv)
+        })?;
+    server
+        .commit_engine
+        .stage_write(store, adapter, tx_id, sv, BTreeSet::new())
+        .map(|diags| {
+            SgpServer::staged_result(&server.commit_engine, tx_id, sid, &diags, include_refs)
+        })
+        .map_err(|e| SgpServer::policy_tool_error(failure_detail, &e))
+}
+
+fn container_line_ending(
+    store: &dyn ObjectStore,
+    tx: &sace_engine::TxHandle,
+    cid: &str,
+) -> Option<crate::line_endings::LineEnding> {
+    let ctr = SgpServer::staged_container(store, tx, cid).ok()??;
+    let members = crate::replace::live_members(store, &tx.base_snapshot_id, Some(tx), &ctr)
+        .unwrap_or_default();
+    crate::line_endings::detect_container_line_ending(&ctr.external_imports, &members)
 }

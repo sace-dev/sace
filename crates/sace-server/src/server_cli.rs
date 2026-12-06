@@ -76,12 +76,11 @@ Commands:
                  [--tool-profile <ignored>]: deprecated no-op (server serves direct POST /v1/sgp).
                    per request with ?profile=. Under core|full|graph, hidden tools stay
                    callable; role checks are unchanged
-                 [--group-commit-window-ms <ms> (0)] [--group-commit-max-batch <n> (16)]:
-                   GroupCommitter config (RepoCommitter::group_committer); SqliteStore repos are
-                   Ineligible and keep committing through the O(k) two-phase path
-                 [--remote-workers <http://host:port,...> (--worker-token <tok> | $SACE_WORKER_TOKEN)
-                   [--worker-generation <n> (1)] [--remote-worker-timeout-ms <ms> (300000)]]:
-                   run every Phase 1 validation on stateless remote workers (fail-closed)
+                 [--remote-workers <http(s)://host:port,...> (--worker-token <tok> | $SACE_WORKER_TOKEN)
+                   [--worker-ca <pem>] [--worker-generation <n> (1)]
+                   [--remote-worker-timeout-ms <ms> (300000)]]:
+                   run every Phase 1 validation on stateless remote workers (fail-closed; https:// uses
+                   --worker-ca or system CA roots)
                  [--blob-store local|s3 (local, $SACE_BLOB_STORE)]: content-addressed store for
                    large / binary uploads, checked at startup (unreachable = startup fails)
                    local: [--blob-dir <dir> (<data-dir>/blobs, $SACE_BLOB_DIR)]
@@ -95,8 +94,8 @@ Commands:
                           [--s3-create-bucket ($SACE_S3_CREATE_BUCKET=1|true)]
                serve --worker-mode --adapter <spec>... (--worker-token <tok> | $SACE_WORKER_TOKEN)
                  [--root <path>] [--bind <addr:port> (127.0.0.1:8444)] [--worker-generation <n> (1)]
-                 [--cert <pem> --key <pem>]: stateless remote compiler worker
-                   (POST /v1/worker/validate, GET /v1/worker/health)
+                 (--cert <pem> --key <pem> [--client-ca <pem>] [--require-pq] | --insecure-http):
+                   stateless remote compiler worker (POST /v1/worker/validate, GET /v1/worker/health)
   token        Mint, list, or revoke scoped Bearer tokens
                  token create --data-dir <dir> --agent <id> --role read|commit|admin --repo <id|*>...
                    [--allow-path <GLOB>]... [--deny-path <GLOB>]... [--allow-protected]
@@ -344,6 +343,14 @@ fn tls_from_args(args: &Args) -> Result<Option<TlsConfig>, CliError> {
 /// [`crate::default_compiler_workers`], and Cargo `run_tests` slots by
 /// [`crate::default_test_slots`].
 fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
+    for flag in ["group-commit-window-ms", "group-commit-max-batch"] {
+        if args.opt(flag).is_some() {
+            return err(format!(
+                "--{flag} is not yet supported: group commit live wiring is not yet enabled on \
+                 `sace-server serve` (see issue #102)"
+            ));
+        }
+    }
     let defaults = ServerConfig::default();
     let lease_ms: u64 = args.parsed("lease-ms", defaults.default_lease_ms)?;
     let workers: usize = args.parsed("workers", defaults.compiler_workers_per_repo)?;
@@ -370,12 +377,8 @@ fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
             }
         },
     };
-    let group_commit_max_batch: usize =
-        args.parsed("group-commit-max-batch", defaults.group_commit_max_batch)?;
-    if lease_ms == 0 || workers == 0 || test_slots == 0 || group_commit_max_batch == 0 {
-        return err(
-            "--lease-ms, --workers, --test-slots and --group-commit-max-batch must be greater than zero",
-        );
+    if lease_ms == 0 || workers == 0 || test_slots == 0 {
+        return err("--lease-ms, --workers and --test-slots must be greater than zero");
     }
     if let Some(profile) = args.opt("tool-profile") {
         eprintln!(
@@ -394,6 +397,16 @@ fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
         .filter(|u| !u.is_empty())
         .map(str::to_string)
         .collect();
+    let worker_ca = match args.opt("worker-ca") {
+        Some(raw) if raw.trim().is_empty() => {
+            return err("--worker-ca must be a non-empty path to a PEM CA bundle");
+        }
+        Some(raw) => Some(PathBuf::from(raw)),
+        None => None,
+    };
+    if worker_ca.is_some() && remote_urls.is_empty() {
+        return err("--worker-ca requires --remote-workers");
+    }
     let remote_workers = if remote_urls.is_empty() {
         None
     } else {
@@ -401,11 +414,12 @@ fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
             "remote-worker-timeout-ms",
             crate::remote_worker::DEFAULT_REMOTE_WORKER_TIMEOUT_MS,
         )?;
-        Some(Arc::new(crate::remote_worker::RemoteWorkerPool::new(
+        Some(Arc::new(crate::remote_worker::RemoteWorkerPool::with_ca(
             &remote_urls,
             worker_token_arg(args)?,
             args.parsed("worker-generation", 1u64)?,
             Duration::from_millis(timeout_ms),
+            worker_ca.as_deref(),
         )?))
     };
     let data_dir = args.data_dir();
@@ -421,9 +435,6 @@ fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
         tx_warn_threshold: args.parsed("tx-warn-threshold", defaults.tx_warn_threshold)?,
         test_slots_per_repo: test_slots,
         memory_budget_mb,
-        group_commit_window_ms: args
-            .parsed("group-commit-window-ms", defaults.group_commit_window_ms)?,
-        group_commit_max_batch,
         remote_workers,
         blob_store: Some(blob_store),
         ..defaults
@@ -607,6 +618,7 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
         "remote-workers",
         "remote-worker-timeout-ms",
         "worker-token",
+        "worker-ca",
         "worker-generation",
         "adapter",
         "root",
@@ -625,6 +637,13 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
         &value_opts,
     )?;
     args.no_positional("serve")?;
+    for flag in ["group-commit-window-ms", "group-commit-max-batch"] {
+        if args.opt(flag).is_some() {
+            return err(format!(
+                "--{flag} is not yet supported: group commit live wiring is not yet enabled on `sace-server serve` (see issue #102)"
+            ));
+        }
+    }
     let tls = tls_from_args(&args)?;
     if args.flag("worker-mode") {
         return cmd_worker(&args, tls.as_ref()).await;

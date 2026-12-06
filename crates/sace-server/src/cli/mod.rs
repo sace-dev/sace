@@ -321,7 +321,7 @@ async fn local_pr(
         // `[bridges.git]` overlaid by local.toml; either file being invalid refuses the export.
         let defaults =
             crate::repo_layout::git_bridge_strict(&store, &registry.config().data_dir, &repo)?
-                .export_target();
+                .export_target_for_repo(root);
         let mut host: &mut dyn sace_engine::ObjectStore = &mut store;
         let (report, ()) = sace_sgp::SgpServer::export_pr_checked(
             &mut host,
