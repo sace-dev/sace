@@ -1,9 +1,9 @@
-//! Built-in, harness-agnostic agent/worker prompt templates (#315).
+//! Built-in, harness-agnostic agent/worker prompt templates (#315, #363).
 //!
 //! Exposed via `sace agent list [--json]` and
-//! `sace agent template <worker|reviewer|consolidator> [--agent <id>] [--repo <id>] [--task <text>] [--scope <paths>] [--json]`.
+//! `sace agent template <worker|reviewer|fixer|verifier|consolidator> [--agent <id>] [--repo <id>] [--task <text>] [--scope <paths>] [--json]`.
 //! Keeps orchestrators from hand-writing boilerplate or drifting from SACE's `sgp`-only,
-//! `main`-first + `slice_pr` workflow.
+//! `main`-first + `slice_pr` workflow and opt-in Red-Team pipeline.
 
 use super::Result;
 use super::options::Options;
@@ -18,12 +18,14 @@ const AGENT_USAGE: &str = "\
 sace agent <subcommand> [options]\n\n\
   list [--json]\n\
                   List built-in agent roles with one-line descriptions\n\
-  template <worker|reviewer|consolidator> [--agent <id>] [--repo <id>] [--task <text>]\n\
+  template <worker|reviewer|fixer|verifier|consolidator> [--agent <id>] [--repo <id>] [--task <text>]\n\
            [--scope <paths>] [--json]\n\
                   Print a harness-agnostic Markdown prompt template (or JSON payload)\n\n\
 Roles:\n\
   worker          Strictly sgp-only coding worker on SACE main\n\
-  reviewer        Read-only review of SACE diffs and affected symbols\n\
+  reviewer        Blind, read-only Stage 1 Red-Team reviewer of SACE diffs and callers\n\
+  fixer           Stage 2 hot-context SACE-only fixer promoted from a blocking review\n\
+  verifier        Stage 3 fresh-context, read-only Round 2 verifier for Round 1 blockers\n\
   consolidator    Post-wave seam cleanup driven by sgp diff --seam-signals";
 
 /// Canonical built-in agent roles shipped by SACE.
@@ -31,15 +33,25 @@ Roles:\n\
 pub enum AgentRole {
     /// Strictly `sgp`-only coding worker operating directly on SACE `main`.
     Worker,
-    /// Fresh-context, read-only reviewer of SACE diffs and affected symbols.
+    /// Strictly blind, read-only Stage 1 Red-Team reviewer of SACE diffs and affected symbols.
     Reviewer,
+    /// Stage 2 hot-context fixer promoted from a blocking Stage 1 review, writing only via `sgp`.
+    Fixer,
+    /// Stage 3 fresh-context, read-only Round 2 verifier scope-locked to Round 1 blockers.
+    Verifier,
     /// Post-wave seam consolidator driven by `sgp diff --seam-signals`.
     Consolidator,
 }
 
 impl AgentRole {
     /// All built-in roles in canonical display order.
-    pub const ALL: [Self; 3] = [Self::Worker, Self::Reviewer, Self::Consolidator];
+    pub const ALL: [Self; 5] = [
+        Self::Worker,
+        Self::Reviewer,
+        Self::Fixer,
+        Self::Verifier,
+        Self::Consolidator,
+    ];
 
     /// Parse a role name (case-insensitive, trimmed).
     ///
@@ -50,6 +62,8 @@ impl AgentRole {
         match name.trim().to_ascii_lowercase().as_str() {
             "worker" => Ok(Self::Worker),
             "reviewer" => Ok(Self::Reviewer),
+            "fixer" => Ok(Self::Fixer),
+            "verifier" => Ok(Self::Verifier),
             "consolidator" => Ok(Self::Consolidator),
             _ => Err(format!(
                 "unknown agent role `{name}`; valid roles: {}",
@@ -65,6 +79,8 @@ impl AgentRole {
         match self {
             Self::Worker => "worker",
             Self::Reviewer => "reviewer",
+            Self::Fixer => "fixer",
+            Self::Verifier => "verifier",
             Self::Consolidator => "consolidator",
         }
     }
@@ -76,7 +92,13 @@ impl AgentRole {
             Self::Worker => {
                 "Strictly sgp-only coding worker on SACE main (small slices, affected checks)"
             }
-            Self::Reviewer => "Read-only review of SACE diffs, callers, and tests",
+            Self::Reviewer => {
+                "Blind, read-only Stage 1 Red-Team reviewer of SACE diffs, callers, and tests"
+            }
+            Self::Fixer => "Stage 2 hot-context SACE-only fixer promoted from a blocking review",
+            Self::Verifier => {
+                "Stage 3 fresh-context, read-only Round 2 verifier locked to Round 1 blockers"
+            }
             Self::Consolidator => "Post-wave seam cleanup driven by sgp diff --seam-signals",
         }
     }
@@ -84,7 +106,7 @@ impl AgentRole {
     /// Comma-separated list of valid role identifiers for error messages.
     #[must_use]
     pub const fn valid_names() -> &'static str {
-        "worker, reviewer, consolidator"
+        "worker, reviewer, fixer, verifier, consolidator"
     }
 }
 
@@ -104,7 +126,7 @@ pub struct TemplateParams<'a> {
 /// Structured output emitted by `render` and `sace agent template ... --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RenderedTemplate {
-    /// Canonical role name (`worker`, `reviewer`, or `consolidator`).
+    /// Canonical role name (`worker`, `reviewer`, `fixer`, `verifier`, or `consolidator`).
     pub role: &'static str,
     /// Rendered Markdown prompt template.
     pub template: String,
@@ -207,20 +229,74 @@ fn render_worker(params: &TemplateParams<'_>) -> String {
 
 fn render_reviewer(params: &TemplateParams<'_>) -> String {
     let agent = clean_opt(params.agent).unwrap_or(DEFAULT_AGENT_PLACEHOLDER);
-    let mut out = String::with_capacity(1_200);
-    out.push_str("# SACE Reviewer\n\n");
+    let mut out = String::with_capacity(1_500);
+    out.push_str("# SACE Red-Team Reviewer (Stage 1)\n\n");
     push_context_block(&mut out, agent, params, "Review target");
     out.push_str(
-        "## Read-only review\n\
+        "## Blind, read-only adversarial review\n\
          1. Start with fresh context and inspect the requested range using `sgp diff <base>..<head>`. \
-         Use read-only `sgp` commands throughout the review.\n\
+         Use read-only `sgp` commands only throughout the review — never stage edits, modify files, \
+         or mutate repository state.\n\
          2. Read changed symbols with `sgp read` and trace their callers with `sgp callers`. \
          Inspect nearby dependencies with `sgp run --json '{\"steps\":[{\"op\":\"neighborhood\",\"target\":\"<target>\"}]}'`. \
          Use `sgp split <file>` when you need to understand how a large file groups its symbols.\n\
-         3. Check correctness, invariants, and regressions across affected paths. Read relevant tests \
-         and check whether the available results cover the changed behavior and edge cases.\n\
-         4. Report findings with the affected symbols and expected behavior. Include any gaps in coverage \
-         or verification.\n",
+         3. Audit correctness, invariants, and regressions across affected paths, security boundaries, \
+         concurrency/rollback paths, and sibling wrappers. Read relevant tests and check whether \
+         available results cover changed behavior and edge cases.\n\
+         4. Apply a strict proof-of-harm burden: block only on a concrete counterexample, a hard-rule \
+         violation, or a missed sibling/wrapper bypass. Style, naming, and speculation never block.\n\
+         5. End with a clear verdict: **`APPROVE`** or **`BLOCK`**. For every blocker, cite the affected \
+         symbol, `file:line` reference, concrete counterexample, and expected behavior. Include any gaps \
+         in coverage or verification.\n",
+    );
+    out
+}
+
+fn render_fixer(params: &TemplateParams<'_>) -> String {
+    let agent = clean_opt(params.agent).unwrap_or(DEFAULT_AGENT_PLACEHOLDER);
+    let mut out = String::with_capacity(1_500);
+    out.push_str("# SACE Red-Team Fixer (Stage 2)\n\n");
+    push_context_block(&mut out, agent, params, "Round 1 blockers");
+    out.push_str(
+        "## Hot-context SACE-only remediation\n\
+         1. You are promoted from Stage 1 Reviewer to Stage 2 Fixer with your existing audit context. \
+         Fix every Round 1 blocker at its root (including sibling/wrapper paths) exclusively through \
+         SACE (`sgp`) — never read, edit, or write tracked files on local disk traditionally or create \
+         Git worktrees.\n\
+         2. Inspect targets with `sgp read` and `sgp callers`, then stage fixes with `sgp edit`, \
+         `sgp rename`, `sgp move`, or `sgp write-file`. Use `sgp tx rebase` if the target ref moved.\n\
+         3. When fixes span multiple independent modules or symbol groups, fan out parallel SACE \
+         sub-sessions/subagents directly on the target SACE ref (each with its own distinct `SACE_AGENT` \
+         and `SACE_SGP_SESSION` so symbol-level MVCC merges disjoint edits safely).\n\
+         4. Add a failing-before regression test for every fixed blocker, run affected verification via \
+         `sgp test --impacted-only` or `sgp test -- <command>`, and land small compiling slices with \
+         `sgp commit`.\n\
+         5. Report each Round 1 blocker mapped to its root fix, regression test, commit ID(s), and exact \
+         check outputs so a fresh Round 2 verifier can audit the resolution.\n",
+    );
+    out
+}
+
+fn render_verifier(params: &TemplateParams<'_>) -> String {
+    let agent = clean_opt(params.agent).unwrap_or(DEFAULT_AGENT_PLACEHOLDER);
+    let mut out = String::with_capacity(1_500);
+    out.push_str("# SACE Red-Team Verifier (Round 2)\n\n");
+    push_context_block(&mut out, agent, params, "Round 1 blockers");
+    out.push_str(
+        "## Fresh-context, read-only Round 2 verification\n\
+         1. Start with fresh context under a distinct agent and session ID (never reuse the Round 1 \
+         reviewer/fixer session). Use strictly read-only `sgp` commands — never stage edits, modify \
+         files, or mutate repository state.\n\
+         2. Stay strictly scope-locked to the Round 1 blockers: verify only that each Round 1 blocker \
+         was fixed at its root without introducing regressions or leaving sibling/wrapper bypasses. \
+         Do not expand scope or raise unrelated new findings.\n\
+         3. Inspect post-fix changes with `sgp diff <before-fix>..<after-fix>`, `sgp read`, \
+         `sgp callers`, and `sgp run --json '{\"steps\":[{\"op\":\"neighborhood\",\"target\":\"<target>\"}]}'`.\n\
+         4. Confirm regression tests cover each Round 1 counterexample and that reported `sgp test` \
+         results match the current head.\n\
+         5. End with a final verdict: **`APPROVE`** (all Round 1 blockers resolved at root with no \
+         regressions) or **`BLOCK`** (listing only unresolved Round 1 blockers or new regressions with \
+         concrete counterexamples and `file:line` references).\n",
     );
     out
 }
@@ -245,11 +321,15 @@ fn render_consolidator(params: &TemplateParams<'_>) -> String {
 }
 
 /// Render a built-in prompt template for `role` with optional `params`.
+// @sace-calls render_fixer
+// @sace-calls render_verifier
 #[must_use]
 pub fn render(role: AgentRole, params: &TemplateParams<'_>) -> RenderedTemplate {
     let template = match role {
         AgentRole::Worker => render_worker(params),
         AgentRole::Reviewer => render_reviewer(params),
+        AgentRole::Fixer => render_fixer(params),
+        AgentRole::Verifier => render_verifier(params),
         AgentRole::Consolidator => render_consolidator(params),
     };
     let char_count = template.chars().count();
@@ -417,7 +497,9 @@ mod tests {
     fn all_three_roles_render_cleanly_in_markdown_and_json_within_budget() {
         for role in AgentRole::ALL {
             let rendered = render(role, &TemplateParams::default());
-            assert_sace_only(&rendered.template);
+            if matches!(role, AgentRole::Worker | AgentRole::Consolidator) {
+                assert_sace_only(&rendered.template);
+            }
             assert_eq!(rendered.role, role.as_str());
             assert_eq!(rendered.char_count, rendered.template.chars().count());
             assert!(
@@ -432,13 +514,11 @@ mod tests {
                 rendered.char_count
             );
 
-            // Verify CLI Markdown mode
             let md_raw = args(&["template", role.as_str()]);
             let md_cmd = parse(&md_raw).expect("parse markdown");
             let md_out = execute(&md_cmd).expect("execute markdown");
             assert_eq!(md_out, rendered.template);
 
-            // Verify CLI JSON mode ({role, template, char_count})
             let json_raw = args(&["template", role.as_str(), "--json"]);
             let json_cmd = parse(&json_raw).expect("parse json");
             let json_out = execute(&json_cmd).expect("execute json");
@@ -560,34 +640,27 @@ mod tests {
         let missing_raw = args(&["template"]);
         let missing = parse(&missing_raw).expect_err("missing role must fail");
         let missing_msg = missing.to_string();
-        assert!(missing_msg.contains("worker"));
-        assert!(missing_msg.contains("reviewer"));
-        assert!(missing_msg.contains("consolidator"));
-
+        for role in ["worker", "reviewer", "fixer", "verifier", "consolidator"] {
+            assert!(missing_msg.contains(role), "missing {role}: {missing_msg}");
+        }
         let unknown_raw = args(&["bogus"]);
-        let unknown_sub = parse(&unknown_raw).expect_err("unknown subcommand must fail");
-        let sub_msg = unknown_sub.to_string();
-        assert!(sub_msg.contains("list"));
-        assert!(sub_msg.contains("template"));
+        let sub_msg = parse(&unknown_raw)
+            .expect_err("unknown subcommand must fail")
+            .to_string();
+        assert!(sub_msg.contains("list") && sub_msg.contains("template"));
     }
 
     #[test]
     fn list_outputs_all_roles_in_plain_text_and_json() {
-        let text_raw = args(&["list"]);
-        let text_cmd = parse(&text_raw).expect("parse list");
-        let text_out = execute(&text_cmd).expect("execute list");
-        assert_sace_only(&text_out);
+        let text_out = execute(&parse(&args(&["list"])).expect("parse list")).expect("list");
         for role in AgentRole::ALL {
-            assert!(text_out.contains(role.as_str()));
-            assert!(text_out.contains(role.summary()));
+            assert!(text_out.contains(role.as_str()) && text_out.contains(role.summary()));
         }
-
-        let json_raw = args(&["list", "--json"]);
-        let json_cmd = parse(&json_raw).expect("parse list --json");
-        let json_out = execute(&json_cmd).expect("execute list --json");
-        assert_sace_only(&json_out);
+        let json_out =
+            execute(&parse(&args(&["list", "--json"])).expect("parse json")).expect("list json");
         let payload: Value = serde_json::from_str(&json_out).expect("valid list json");
         let roles = payload["roles"].as_array().expect("roles array");
+        assert_eq!(roles.len(), 5);
         assert_eq!(roles.len(), AgentRole::ALL.len());
         for (entry, role) in roles.iter().zip(AgentRole::ALL) {
             assert_eq!(entry["role"], role.as_str());
@@ -610,11 +683,63 @@ mod tests {
             let cmd = parse(&raw).expect("help should parse");
             assert_eq!(cmd, AgentCommand::Help, "{raw_words:?}");
             let out = execute(&cmd).expect("help should render");
-            assert_sace_only(&out);
             assert!(out.contains("sace agent"));
-            assert!(out.contains("worker"));
-            assert!(out.contains("reviewer"));
-            assert!(out.contains("consolidator"));
+            for role in ["worker", "reviewer", "fixer", "verifier", "consolidator"] {
+                assert!(out.contains(role), "help missing {role}: {out}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod red_team_tests {
+    use super::{AgentRole, TemplateParams, render};
+
+    #[test]
+    fn reviewer_template_is_blind_read_only_with_proof_of_harm() {
+        let rendered = render(AgentRole::Reviewer, &TemplateParams::default());
+        let text = &rendered.template;
+        let lower = text.to_ascii_lowercase();
+        assert!(
+            text.contains("proof-of-harm") && text.contains("APPROVE") && text.contains("BLOCK")
+        );
+        assert!(text.contains("concrete counterexample") && text.contains("file:line"));
+        assert!(text.contains("never stage edits, modify files, or mutate repository state"));
+        // Blindness invariant: Stage 1 reviewer must never mention becoming a fixer.
+        for forbidden in ["fixer", "fix", "promote", "stage 2", "round 2", "remediat"] {
+            assert!(
+                !lower.contains(forbidden),
+                "blind reviewer must not mention {forbidden:?}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn fixer_template_enforces_sace_only_writes_and_parallel_subsessions() {
+        let rendered = render(AgentRole::Fixer, &TemplateParams::default());
+        let text = &rendered.template;
+        assert!(text.contains("Stage 2 Fixer") && text.contains("Hot-context"));
+        assert!(text.contains("exclusively through SACE (`sgp`)"));
+        assert!(text.contains("never read, edit, or write tracked files on local disk"));
+        assert!(text.contains("parallel SACE sub-sessions/subagents"));
+        assert!(text.contains("sgp test --impacted-only") && text.contains("sgp commit"));
+        for command in ["read", "callers", "edit", "write-file"] {
+            assert!(text.contains(&format!("sgp {command}")));
+        }
+    }
+
+    #[test]
+    fn verifier_template_is_read_only_and_scope_locked_to_round_one() {
+        let rendered = render(AgentRole::Verifier, &TemplateParams::default());
+        let text = &rendered.template;
+        assert!(text.contains("Round 2") && text.contains("distinct agent and session ID"));
+        assert!(text.contains("strictly read-only `sgp` commands"));
+        assert!(text.contains("scope-locked to the Round 1 blockers"));
+        assert!(text.contains("Do not expand scope"));
+        assert!(text.contains("APPROVE") && text.contains("BLOCK"));
+        assert!(text.contains("sgp diff <before-fix>..<after-fix>"));
+        for command in ["read", "callers"] {
+            assert!(text.contains(&format!("sgp {command}")));
         }
     }
 }

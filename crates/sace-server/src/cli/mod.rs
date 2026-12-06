@@ -86,7 +86,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 
 const USAGE: &str = "\
 sace <command> [options]\n\n\
-  up [path-or-url] [--no-agent-md]\n\
+  up [path-or-url] [--no-agent-md] [--red-team]\n\
                   Start the daemon and register a Git checkout or remote\n\
   new <name> [--template empty|typescript|react|nextjs|angular|rust|python] [--description <text>]\n\
                   [--init-git] [--url <url>] [--token <tok>] [--json]  Create a zero-Git project\n\
@@ -94,10 +94,10 @@ sace <command> [options]\n\n\
                   [--url <url>] [--token <tok>] [--json]  Manage dependencies as SACE commits\n\
   share [--repo <id>]  Print an invitation for another computer\n\
   join <invite>   Connect this project to a shared repository and install agent setup\n\
-  connect [--repo <id>] [--no-agent-md]\n\
+  connect [--repo <id>] [--no-agent-md] [--red-team]\n\
                   Install repo-scoped sgp hooks, agent rules, and onboarding skills\n\
-                  --no-agent-md skips writing agent rule files.\n\
-  agent list | agent template <worker|reviewer|consolidator> [--agent <id>] [--repo <id>]\n\
+                  --no-agent-md skips writing agent rule files; --red-team adds the opt-in Red-Team Gate.\n\
+  agent list | agent template <worker|reviewer|fixer|verifier|consolidator> [--agent <id>] [--repo <id>]\n\
                   [--task <text>] [--scope <paths>] [--json]  Built-in agent prompt templates\n\
   sgp [--file <path> | --json <str>] [--server <url>] [--repo <id>] [--token-file <path>]\n\
                   Run an SGP pipeline (uses stdin by default)\n\
@@ -129,7 +129,7 @@ async fn run(command: &str, args: &[String]) -> Result<()> {
         "up" | "init" => {
             let options = Options::parse(
                 args,
-                &["prompt", "json", "no-agent-md"],
+                &["prompt", "json", "no-agent-md", "red-team"],
                 &["repo", "token", "token-env", "username", "auto-sync-secs"],
                 1,
             )?;

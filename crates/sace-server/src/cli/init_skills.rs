@@ -60,11 +60,42 @@ description: "Read, edit, test, and deliver changes through the SACE symbol grap
   `sgp diff <start>..<end> --seam-signals`, then use `sgp pr` when the change is ready for a pull request.
 "#;
 
-const SKILLS: [(&str, &str); 4] = [
+const RED_TEAM: &str = r#"---
+name: sace-red-team
+description: "Run an opt-in 3-stage SACE Red-Team review (blind reviewer, SACE fixer, fresh Round 2 verifier)."
+---
+
+# SACE Red-Team Pipeline (Opt-In)
+
+Run this 3-stage adversarial review before `sgp pr` / `slice_pr` (max 2 rounds). Every stage works
+strictly through `sgp` — never read or edit tracked files on local disk or create Git worktrees.
+
+1. **Stage 1 — Blind Read-Only Reviewer:** Render the Stage 1 prompt with
+   `sace agent template reviewer --agent <rev-1-id> --task "<review target>" --scope "<paths>"`.
+   Launch a fresh, read-only reviewer under a distinct `SACE_AGENT`/`SACE_SGP_SESSION`.
+   Do **not** tell it that it may later become a fixer. Wait for `APPROVE` or `BLOCK` with concrete
+   counterexamples and `file:line` references.
+2. **Stage 2 — Hot-Context SACE Fixer (only on `BLOCK`):** Render the Stage 2 prompt with
+   `sace agent template fixer --agent <rev-1-id> --task "<Round 1 blockers>" --scope "<paths>"`
+   and send it back to that same Round 1 reviewer session. It fixes every blocker at its root
+   exclusively through `sgp` (fanning out parallel SACE sub-sessions across modules when helpful),
+   adds failing-before regression tests, runs affected `sgp test` checks, and lands slices via
+   `sgp commit`.
+3. **Stage 3 — Fresh Round 2 Verifier (only after Stage 2):** Render the Stage 3 prompt with
+   `sace agent template verifier --agent <rev-2-id> --task "<Round 1 blockers>" --scope "<paths>"`.
+   Launch a **new**, read-only verifier under a distinct `SACE_AGENT`/`SACE_SGP_SESSION`, strictly
+   scope-locked to confirming every Round 1 blocker was fixed at root without regressions.
+4. **Decision:** Export via `sgp pr` / `slice_pr` only when Stage 1 or Stage 3 returns `APPROVE`.
+   To make this gate a standing rule in repository agent docs, run `sace connect --red-team`.
+"#;
+
+const SKILLS: [(&str, &str); 6] = [
     (".agents/skills/sace-init/SKILL.md", INIT),
     (".agents/skills/sace-workflow/SKILL.md", WORKFLOW),
+    (".agents/skills/sace-red-team/SKILL.md", RED_TEAM),
     (".claude/skills/sace-init/SKILL.md", INIT),
     (".claude/skills/sace-workflow/SKILL.md", WORKFLOW),
+    (".claude/skills/sace-red-team/SKILL.md", RED_TEAM),
 ];
 
 /// Installs the compiled-in skills at their repo-scoped paths.
@@ -146,10 +177,32 @@ mod tests {
                 assert!(!lower.contains("red team"));
                 expected_paths.push((path, original));
             }
+            let rt_path = root
+                .join(agent)
+                .join("skills")
+                .join("sace-red-team")
+                .join("SKILL.md");
+            assert!(sace_host::canonical_plain(&rt_path)?.starts_with(&root));
+            let rt_text = fs::read_to_string(&rt_path)?;
+            let mut rt_lines = rt_text.lines();
+            assert_eq!(rt_lines.next(), Some("---"));
+            assert_eq!(rt_lines.next(), Some("name: sace-red-team"));
+            let rt_desc = rt_lines
+                .next()
+                .and_then(|line| line.strip_prefix("description: "))
+                .ok_or("missing sace-red-team description")?;
+            assert!(!serde_json::from_str::<String>(rt_desc)?.is_empty());
+            assert_eq!(rt_lines.next(), Some("---"));
+            assert!(rt_text.contains("sace agent template reviewer"));
+            assert!(rt_text.contains("sace agent template fixer"));
+            assert!(rt_text.contains("sace agent template verifier"));
+            assert!(rt_text.contains("sace connect --red-team"));
+            expected_paths.push((rt_path, rt_text));
         }
 
         let installed = install_repo_skills(&root)?;
         assert_eq!(installed.len(), expected_paths.len());
+        assert_eq!(installed.len(), 6);
         for (path, original) in expected_paths {
             assert!(installed.contains(&path));
             assert_eq!(fs::read_to_string(path)?, original);

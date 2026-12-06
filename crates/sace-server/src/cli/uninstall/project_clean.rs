@@ -1,7 +1,7 @@
 //! Repo-scoped SACE cleanup for `sace uninstall --project <path>`.
 //!
 //! Strips ONLY SACE-managed hooks, managed `<!-- sace:begin -->` .. `<!-- sace:end -->` rule
-//! blocks, bundled `/sace-init` + `/sace-workflow` skill files, and `.sace/` project metadata,
+//! blocks, bundled `/sace-init` + `/sace-workflow` + `/sace-red-team` skill files, and `.sace/` project metadata,
 //! preserving all user-authored hooks and non-SACE markdown content.
 
 use std::fs;
@@ -30,17 +30,21 @@ const AGENT_RULE_FILES: &[&str] = &[
 const BUNDLED_SKILLS: &[&str] = &[
     ".agents/skills/sace-init/SKILL.md",
     ".agents/skills/sace-workflow/SKILL.md",
+    ".agents/skills/sace-red-team/SKILL.md",
     ".claude/skills/sace-init/SKILL.md",
     ".claude/skills/sace-workflow/SKILL.md",
+    ".claude/skills/sace-red-team/SKILL.md",
 ];
 
 const PRUNE_DIRS: &[&str] = &[
     ".agents/skills/sace-init",
     ".agents/skills/sace-workflow",
+    ".agents/skills/sace-red-team",
     ".agents/skills",
     ".agents",
     ".claude/skills/sace-init",
     ".claude/skills/sace-workflow",
+    ".claude/skills/sace-red-team",
     ".claude/skills",
     ".claude",
     ".cursor/rules",

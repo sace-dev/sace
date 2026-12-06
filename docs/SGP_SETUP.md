@@ -353,6 +353,8 @@ Add the [SACE agent template](./SACE_AGENT_TEMPLATE.md) to your project's `AGENT
 
 Give each agent a distinct set of symbols directly on `main`. Each agent opens its own sticky transaction on first write, stages and runs impacted tests, rebases when needed, and commits small compiling slices straight to `main`. Dependent agents read the latest `main` after a commit lands.
 
+To opt a repository into SACE's 3-stage **Blind Red-Team → Hot-Context SACE Fixer → Fresh Round 2 Verifier** pipeline ([`REVIEW.md`](../REVIEW.md) §2), run `sace connect --red-team` (adds the opt-in Red-Team rule block to repo agent instruction files and installs the `/sace-red-team` skill) and generate stage prompts with `sace agent template reviewer`, `sace agent template fixer`, and `sace agent template verifier`.
+
 ## Optional `sgp hook-guard` for Claude Code
 
 This step is optional. `sgp hook-guard` is a Claude Code `PreToolUse` hook that steers agents to `sgp` inside SACE-managed repositories. It runs as a short-lived process (no resident memory), reads only local files (no network, daemon or subprocess calls), and finishes in about a millisecond. Add it to `.claude/settings.json` (project) or `~/.claude/settings.json` (user):

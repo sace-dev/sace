@@ -33,6 +33,11 @@ async fn wait_import(api: &LocalDaemonClient, repo: &str) -> Result<()> {
 }
 
 pub(super) async fn up(home: &Path, args: &Options<'_>) -> Result<()> {
+    let configure_options = project::ConfigureOptions {
+        write_agent_md: !args.flag("no-agent-md"),
+        red_team: args.flag("red-team"),
+    };
+    configure_options.validate()?;
     let _lock = daemon::lock(home)?;
     let target = args.positional.first().copied().unwrap_or(".");
     let repo = args.value("repo");
@@ -105,7 +110,7 @@ pub(super) async fn up(home: &Path, args: &Options<'_>) -> Result<()> {
         api.post("/v1/repos", &request).await?;
         wait_import(&api, &repo).await?;
     }
-    connect(home, &root, &repo, !args.flag("no-agent-md"))?;
+    connect_with_options(home, &root, &repo, configure_options)?;
     if args.flag("json") {
         println!("{}", json!({ "repo_id": repo, "repo_root": root }));
     } else {
@@ -123,8 +128,14 @@ pub(super) async fn up(home: &Path, args: &Options<'_>) -> Result<()> {
     Ok(())
 }
 
+// @sace-calls connect_with_options
 pub(super) async fn connect_registered(home: &Path, args: &[String]) -> Result<()> {
-    let options = Options::parse(args, &["no-agent-md"], &["repo"], 1)?;
+    let options = Options::parse(args, &["no-agent-md", "red-team"], &["repo"], 1)?;
+    let configure_options = project::ConfigureOptions {
+        write_agent_md: !options.flag("no-agent-md"),
+        red_team: options.flag("red-team"),
+    };
+    configure_options.validate()?;
     let _lock = daemon::lock(home)?;
     let status = daemon::status(home).await?;
     let repo = super::select_repo(&status, options.value("repo"))?;
@@ -136,14 +147,93 @@ pub(super) async fn connect_registered(home: &Path, args: &[String]) -> Result<(
         })
         .and_then(|row| row["repo_root"].as_str())
         .ok_or("registered repo has no checkout")?;
-    connect(home, Path::new(root), repo, !options.flag("no-agent-md"))
+    connect_with_options(home, Path::new(root), repo, configure_options)
 }
 
+#[cfg(test)]
+// @sace-calls connect_with_options
 pub(super) fn connect(home: &Path, root: &Path, repo: &str, write_agent_md: bool) -> Result<()> {
+    connect_with_options(
+        home,
+        root,
+        repo,
+        project::ConfigureOptions {
+            write_agent_md,
+            red_team: false,
+        },
+    )
+}
+
+pub(super) fn connect_with_options(
+    home: &Path,
+    root: &Path,
+    repo: &str,
+    options: project::ConfigureOptions,
+) -> Result<()> {
     let path = project_token(home, repo)?;
     if !path.is_file() {
         let token = daemon::mint(home, "sace-local-agent", Role::Commit, repo)?;
         write_private(&path, token.as_bytes())?;
     }
-    project::configure(root, write_agent_md)
+    project::configure_with_options(root, options)
+}
+
+#[cfg(test)]
+mod red_team_tests {
+    use super::{Options, Result, connect_registered, project, up};
+    use sace_host::ScratchDir;
+
+    fn assert_conflict_error(err: &dyn std::fmt::Display) {
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--red-team") && msg.contains("--no-agent-md"),
+            "expected flag conflict error, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_red_team_combined_with_no_agent_md_across_all_entrypoints() -> Result<()> {
+        let root = ScratchDir::new("red-team-conflict-root")?;
+        let conflicting = project::ConfigureOptions {
+            write_agent_md: false,
+            red_team: true,
+        };
+        let err = project::configure_with_options(root.path(), conflicting)
+            .expect_err("configure_with_options must reject --red-team + --no-agent-md");
+        assert_conflict_error(err.as_ref());
+        for untouched in ["AGENTS.md", ".agents", ".claude", ".cursor"] {
+            assert!(
+                !root.path().join(untouched).exists(),
+                "rejected configure_with_options must not create {untouched}"
+            );
+        }
+
+        let home = ScratchDir::new("red-team-conflict-home")?;
+        let connect_args: Vec<String> = ["--no-agent-md", "--red-team"]
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+        let err = connect_registered(home.path(), &connect_args)
+            .await
+            .expect_err("sace connect must reject --red-team + --no-agent-md before daemon call");
+        assert_conflict_error(err.as_ref());
+        assert_eq!(std::fs::read_dir(home.path())?.count(), 0);
+
+        let up_args: Vec<String> = ["--no-agent-md", "--red-team"]
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+        let parsed = Options::parse(
+            &up_args,
+            &["prompt", "json", "no-agent-md", "red-team"],
+            &["repo", "token", "token-env", "username", "auto-sync-secs"],
+            1,
+        )?;
+        let err = up(home.path(), &parsed)
+            .await
+            .expect_err("sace up must reject --red-team + --no-agent-md before daemon start");
+        assert_conflict_error(err.as_ref());
+        assert_eq!(std::fs::read_dir(home.path())?.count(), 0);
+        Ok(())
+    }
 }

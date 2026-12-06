@@ -98,6 +98,7 @@ async fn dry_run_deletes_zero_files_or_dirs() {
     assert!(repo.join("AGENTS.md").exists());
     assert!(repo.join(".agents/hooks.json").exists());
     assert!(repo.join(".agents/skills/sace-init/SKILL.md").exists());
+    assert!(repo.join(".agents/skills/sace-red-team/SKILL.md").exists());
 }
 
 #[tokio::test]
@@ -438,7 +439,7 @@ async fn project_cleanup_strips_sace_hooks_rules_skills_and_metadata_preserving_
     let cleaned = report.project.expect("project report present");
     assert!(!cleaned.hooks.is_empty());
     assert!(!cleaned.rules.is_empty());
-    assert_eq!(cleaned.skills.len(), 4);
+    assert_eq!(cleaned.skills.len(), 6);
     assert_eq!(cleaned.metadata.len(), 1);
 
     let agents_md = fs::read_to_string(repo.join("AGENTS.md")).expect("read AGENTS.md");
@@ -455,6 +456,8 @@ async fn project_cleanup_strips_sace_hooks_rules_skills_and_metadata_preserving_
     assert!(!repo.join(".agents/skills/sace-workflow/SKILL.md").exists());
     assert!(!repo.join(".claude/skills/sace-init/SKILL.md").exists());
     assert!(!repo.join(".claude/skills/sace-workflow/SKILL.md").exists());
+    assert!(!repo.join(".agents/skills/sace-red-team/SKILL.md").exists());
+    assert!(!repo.join(".claude/skills/sace-red-team/SKILL.md").exists());
     assert!(!repo.join(".sace").exists());
 
     assert!(repo.join(".agents/skills/user-skill/SKILL.md").exists());
