@@ -1507,7 +1507,7 @@ class AwsScriptTests(unittest.TestCase):
         text = self.SCRIPT.read_text(encoding="utf-8")
         self.assertTrue(text.startswith("#!/usr/bin/env bash"))
         self.assertIn("set -euo pipefail", text)
-        for needle in ("/mnt/nvme", "BENCH_SCRATCH", "-p sace-server --bins", "adapters/rs",
+        for needle in ("/mnt/nvme", "BENCH_SCRATCH", "-p sace-server --features hammer --bins", "target/release/sgp", "adapters/rs",
                        "--prepare-repos", "--export-eval-doc", "results.json"):
             self.assertIn(needle, text)
         bad = subprocess.run(["bash", str(self.SCRIPT), "phase9"], capture_output=True, text=True, check=False)

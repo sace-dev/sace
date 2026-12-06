@@ -196,7 +196,7 @@ def _hammer_fixture(root: Path) -> Path:
 
 def run_hammer(agents: int, *, mock: bool, hammer_bin: str | None = None,
                server_bin: str | None = None, rust_adapter_bin: str | None = None,
-               duration_s: int = 60, mode: str = "mixed") -> dict[str, Any]:
+               duration_s: int = 60, mode: str = "mixed", allow_stale: bool = False) -> dict[str, Any]:
     """Run sace-hammer once at one agent count and return its condensed result row."""
     if mock:
         report = mock_hammer_report(agents)
@@ -205,17 +205,21 @@ def run_hammer(agents: int, *, mock: bool, hammer_bin: str | None = None,
                                   disk_delta_kb=landed * 6.5, reachable_commits=landed)
         return {**result, "synthetic": True}
 
-    from .runners import HostSampler, _binary, boot_sace, disk_usage_mb, run_process
+    from .runners import (
+        HostSampler, _binary, boot_sace, disk_usage_mb, ensure_fresh_binary,
+        run_process, server_source_roots,
+    )
 
     root = Path(__file__).resolve().parents[2]
     binary = _binary("sace-hammer", hammer_bin or os.environ.get("SACE_BENCH_HAMMER_BIN"), (
         root / "target/release/sace-hammer", root / "target/debug/sace-hammer",
     ))
+    ensure_fresh_binary(binary, root, source_roots=server_source_roots(root), allow_stale=allow_stale)
     branch = f"hammer-bench-{agents}a"
     with tempfile.TemporaryDirectory(prefix="bench-hammer-") as temporary:
         workspace = _hammer_fixture(Path(temporary))
         with boot_sace(workspace, TrackKind.SACE_SGP, {}, server_bin=server_bin,
-                       rust_adapter_bin=rust_adapter_bin) as endpoint:
+                       rust_adapter_bin=rust_adapter_bin, allow_stale=allow_stale) as endpoint:
             data = [endpoint.data_dir] if endpoint.data_dir else []
             before_mb = disk_usage_mb(data)
             sampler = HostSampler(worktree_paths=data, interval_s=0.25,
@@ -245,13 +249,15 @@ def run_hammer(agents: int, *, mock: bool, hammer_bin: str | None = None,
 
 def run_hammer_suite(agent_counts: Sequence[int], *, mock: bool, hammer_bin: str | None = None,
                      server_bin: str | None = None, rust_adapter_bin: str | None = None,
-                     duration_s: int = 60, mode: str = "mixed") -> list[dict[str, Any]]:
+                     duration_s: int = 60, mode: str = "mixed",
+                     allow_stale: bool = False) -> list[dict[str, Any]]:
     """Run sace-hammer at each agent count. Live failures become error rows, not crashes."""
     results = []
     for agents in agent_counts:
         try:
             results.append(run_hammer(agents, mock=mock, hammer_bin=hammer_bin, server_bin=server_bin,
-                                      rust_adapter_bin=rust_adapter_bin, duration_s=duration_s, mode=mode))
+                                      rust_adapter_bin=rust_adapter_bin, duration_s=duration_s,
+                                      mode=mode, allow_stale=allow_stale))
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             if mock:
                 raise

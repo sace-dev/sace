@@ -222,9 +222,9 @@ write_files:
           runuser -u bench-build --preserve-environment -- rustup show
           runuser -u bench-build --preserve-environment -- cargo install --locked cargo-nextest --version 0.9.114
           runuser -u bench-build --preserve-environment -- cargo build --locked --release -p sace-server \
-              --bin sace --bin sgp --bin sace-server
+              --features hammer --bin sace --bin sgp --bin sace-server --bin sace-hammer
       )
-      install -m 0755 "$base/src/target/release/"{sace,sgp,sace-server} "$CARGO_HOME/bin/cargo-nextest" /usr/local/bin/
+      install -m 0755 "$base/src/target/release/"{sace,sgp,sace-server,sace-hammer} "$CARGO_HOME/bin/cargo-nextest" /usr/local/bin/
       # Set a shared default for calls made from generated fixtures outside the source checkout.
       toolchain=$(sed -nE 's/^channel = "([^"]+)".*/\1/p' "$base/src/rust-toolchain.toml")
       runuser -u bench-build --preserve-environment -- env HOME=/home/bench-build rustup default "$toolchain"

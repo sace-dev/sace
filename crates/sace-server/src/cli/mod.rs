@@ -15,6 +15,7 @@ mod new_cmd;
 use std::path::Path;
 
 mod options;
+mod uninstall;
 mod up;
 
 use options::Options;
@@ -50,7 +51,8 @@ pub async fn entry(args: &[String]) -> ExitCode {
         "impacted-tests" => return impacted::entry(args.to_vec()).await,
         "down" if args.is_empty() => {}
         "doctor" | "status" | "stats" | "up" | "init" | "connect" | "pr" | "diff" | "share"
-        | "join" | "service" | "new" | "deps" | "ui" | "dashboard" | "sgp" | "agent" => {}
+        | "join" | "service" | "uninstall" | "new" | "deps" | "ui" | "dashboard" | "sgp"
+        | "agent" => {}
         _ => {
             eprintln!("sace: unknown command or arguments. See sace --help.");
             return ExitCode::from(2);
@@ -112,6 +114,7 @@ sace <command> [options]\n\n\
                   Summarize local tool activity\n\
   down            Stop the managed daemon\n\
   service         Manage the per-user server\n\
+  uninstall       Remove SACE services, binaries, sessions, and optional data/project setup\n\
   server          Run the low-level server commands";
 
 async fn run(command: &str, args: &[String]) -> Result<()> {
@@ -121,6 +124,8 @@ async fn run(command: &str, args: &[String]) -> Result<()> {
     let home = home()?;
     match command {
         "service" => crate::service::run(args)?,
+        // @sace-calls run
+        "uninstall" => uninstall::run(&home, args).await?,
         "up" | "init" => {
             let options = Options::parse(
                 args,
