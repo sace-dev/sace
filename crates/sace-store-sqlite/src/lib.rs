@@ -48,7 +48,9 @@ pub use migrations::{
     validate_migrations_table,
 };
 pub(crate) use read_pool::{ReadConn, ReadPool};
-pub use test_cache::{CachedTestResult, MAX_TEST_CACHE_ENTRIES};
+pub use test_cache::{
+    CachedTestResult, MAX_TEST_CACHE_ENTRIES, sidecar_path_for, test_cache_config_from_env,
+};
 pub use test_gate::TestGateCheck;
 
 /// Default RAM byte budget for [`BoundedSnapshotCache`] (32 MiB, issue #301).
@@ -189,6 +191,8 @@ pub struct SqliteStore {
     pub(crate) cache: Mutex<BoundedSnapshotCache>,
     /// Pooled read-only WAL connections for concurrent reads (empty: reads use `conn`).
     pub(crate) readers: ReadPool,
+    /// Dedicated sibling `<repo>.test-cache.db` WAL store (#359), independent of `conn`.
+    pub(crate) test_cache: Mutex<test_cache::TestCacheSidecar>,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -210,6 +214,10 @@ impl SqliteStore {
 
     pub(crate) fn cache(&self) -> MutexGuard<'_, BoundedSnapshotCache> {
         lock(&self.cache)
+    }
+
+    pub(crate) fn test_cache(&self) -> MutexGuard<'_, test_cache::TestCacheSidecar> {
+        lock(&self.test_cache)
     }
 
     /// Lease a connection for one read-only call: a pooled read-only WAL connection inside a
@@ -258,8 +266,16 @@ impl SqliteStore {
             Connection::open(path).map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
         let mut store = Self::init_conn(conn, cache_cap)?;
         let private_db = path.as_os_str().is_empty() || path == Path::new(":memory:");
-        if read_pool_size > 0 && !private_db {
-            store.readers = ReadPool::open(path, read_pool_size)?;
+        if !private_db {
+            let cfg = test_cache_config_from_env(None);
+            let sidecar = {
+                let main_conn = store.conn();
+                test_cache::TestCacheSidecar::open_file(path, &main_conn, cfg)
+            };
+            store.test_cache = Mutex::new(sidecar);
+            if read_pool_size > 0 {
+                store.readers = ReadPool::open(path, read_pool_size)?;
+            }
         }
         Ok(store)
     }
@@ -636,6 +652,14 @@ impl ObjectStore for SqliteStore {
         cache_key: &str,
     ) -> Result<Option<CachedTestResult>, StoreError> {
         self.os_get_cached_test_result(cache_key)
+    }
+
+    fn get_cached_test_result_at(
+        &self,
+        cache_key: &str,
+        now_ms: u64,
+    ) -> Result<Option<CachedTestResult>, StoreError> {
+        self.os_get_cached_test_result_at(cache_key, now_ms)
     }
 
     fn put_cached_test_result(

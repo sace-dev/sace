@@ -397,13 +397,16 @@ pub(super) fn clear_initial_import_marker(
 
 pub(super) fn remove_initial_db(db: &Path) -> Result<(), RegistryError> {
     let mut failure = None;
-    for suffix in ["-wal", "-shm", "-journal", ""] {
-        let mut path = db.as_os_str().to_os_string();
-        path.push(suffix);
-        if let Err(error) = fs::remove_file(&path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            failure = Some(import_io(Path::new(&path), error));
+    let sidecar = sace_store_sqlite::sidecar_path_for(db);
+    for base in [db, sidecar.as_path()] {
+        for suffix in ["-wal", "-shm", "-journal", ""] {
+            let mut path = base.as_os_str().to_os_string();
+            path.push(suffix);
+            if let Err(error) = fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                failure = Some(import_io(Path::new(&path), error));
+            }
         }
     }
     if let Some(dir) = db.parent() {

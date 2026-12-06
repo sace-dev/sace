@@ -161,15 +161,23 @@ impl ExportProvenance {
 }
 
 mod delta;
+mod test_cache;
 mod trait_def;
 
 pub use delta::{
     SnapshotDelta, commit_snapshot_onto, commit_snapshot_onto_recording_git, snapshot_delta,
 };
+pub use test_cache::{
+    DEFAULT_TEST_CACHE_MAX_BYTES, DEFAULT_TEST_CACHE_TTL_MS, EPOCH_MS_THRESHOLD,
+    MAX_AUTO_TEST_CACHE_BYTES, MIN_AUTO_TEST_CACHE_BYTES, TEST_CACHE_ROW_OVERHEAD_BYTES,
+    TEST_CACHE_TOUCH_DEBOUNCE_MS, TestCacheConfig, TestCacheExportEntry, TestCachePruneOptions,
+    TestCachePruneReport, TestCacheStats, TestCacheStore, cached_test_raw_bytes,
+    is_cache_entry_expired, parse_byte_size, parse_duration_ms,
+};
 
-/// Maximum number of passing test results retained in the bounded LRU test cache
-/// (`models/test_cache.qnt`).
-pub const MAX_TEST_CACHE_ENTRIES: usize = 1_000;
+/// Safety ceiling on retained entries in the byte-budgeted LRU test cache
+/// (`models/test_cache.qnt`, #359); primary cap is [`TestCacheConfig::max_bytes`].
+pub const MAX_TEST_CACHE_ENTRIES: usize = 100_000;
 
 /// One cached passing test result keyed by its content-addressed execution key
 /// (`models/test_cache.qnt`, `proofs/SACE/TestCache.lean`).
@@ -215,11 +223,18 @@ pub struct MemoryStore {
     export_receipts: BTreeMap<(SymbolId, VersionHash), ExportProvenance>,
     /// Bounded LRU content-addressed test result cache (`models/test_cache.qnt`).
     test_result_cache: BTreeMap<String, CachedTestResult>,
+    /// Budget and freshness policy for `test_result_cache`.
+    test_cache_config: TestCacheConfig,
 }
 
 impl MemoryStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Override the test-cache byte budget, entry ceiling, and freshness TTL (for tests/DST).
+    pub const fn set_test_cache_config(&mut self, config: TestCacheConfig) {
+        self.test_cache_config = config;
     }
 
     /// Initialize a repository with an initial root snapshot and a `main` ref.
@@ -389,10 +404,26 @@ impl ObjectStore for MemoryStore {
         &self,
         cache_key: &str,
     ) -> Result<Option<CachedTestResult>, StoreError> {
+        self.get_cached_test_result_at(cache_key, 0)
+    }
+
+    fn get_cached_test_result_at(
+        &self,
+        cache_key: &str,
+        now_ms: u64,
+    ) -> Result<Option<CachedTestResult>, StoreError> {
         Ok(self
             .test_result_cache
             .get(cache_key)
-            .filter(|entry| entry.exit_code == 0)
+            .filter(|entry| {
+                entry.exit_code == 0
+                    && (now_ms == 0
+                        || !is_cache_entry_expired(
+                            entry.last_used_at,
+                            now_ms,
+                            self.test_cache_config.ttl_ms,
+                        ))
+            })
             .cloned())
     }
 
@@ -401,33 +432,20 @@ impl ObjectStore for MemoryStore {
         cache_key: &str,
         entry: &CachedTestResult,
     ) -> Result<(), StoreError> {
-        if entry.exit_code != 0 {
-            return Err(StoreError::Backend(format!(
-                "test_result_cache refuses non-zero exit_code {}",
-                entry.exit_code
-            )));
+        check_cacheable_test_result(entry)?;
+        let size = cached_test_raw_bytes(cache_key, entry);
+        if self.test_cache_config.max_entries == 0 || size > self.test_cache_config.max_bytes {
+            return Ok(());
         }
         self.test_result_cache
             .insert(cache_key.to_string(), entry.clone());
-        while self.test_result_cache.len() > MAX_TEST_CACHE_ENTRIES {
-            let oldest = self
-                .test_result_cache
-                .iter()
-                .min_by(|(k1, e1), (k2, e2)| {
-                    (e1.last_used_at, e1.created_at, k1.as_str()).cmp(&(
-                        e2.last_used_at,
-                        e2.created_at,
-                        k2.as_str(),
-                    ))
-                })
-                .map(|(k, _)| k.clone());
-            match oldest {
-                Some(key) => {
-                    self.test_result_cache.remove(&key);
-                }
-                None => break,
-            }
-        }
+        let _ = self.prune_test_cache(
+            entry.last_used_at,
+            TestCachePruneOptions {
+                max_age_ms: Some(self.test_cache_config.ttl_ms),
+                max_bytes: Some(self.test_cache_config.max_bytes),
+            },
+        )?;
         Ok(())
     }
 
@@ -568,6 +586,142 @@ impl ObjectStore for MemoryStore {
         let before = self.snapshots.len();
         self.snapshots.retain(|sid, _| roots.contains(sid));
         before - self.snapshots.len()
+    }
+}
+
+impl TestCacheStore for MemoryStore {
+    fn test_cache_stats(&self) -> Result<TestCacheStats, StoreError> {
+        let mut raw_bytes = 0u64;
+        let mut oldest: Option<u64> = None;
+        let mut newest: Option<u64> = None;
+        for (key, entry) in &self.test_result_cache {
+            raw_bytes = raw_bytes.saturating_add(cached_test_raw_bytes(key, entry));
+            oldest = Some(oldest.map_or(entry.last_used_at, |cur| cur.min(entry.last_used_at)));
+            newest = Some(newest.map_or(entry.last_used_at, |cur| cur.max(entry.last_used_at)));
+        }
+        Ok(TestCacheStats {
+            entries: self.test_result_cache.len(),
+            stored_bytes: raw_bytes,
+            raw_bytes,
+            max_bytes: self.test_cache_config.max_bytes,
+            max_entries: self.test_cache_config.max_entries,
+            ttl_ms: self.test_cache_config.ttl_ms,
+            oldest_used_at: oldest,
+            newest_used_at: newest,
+            db_file_bytes: 0,
+        })
+    }
+
+    fn clear_test_cache(&mut self) -> Result<usize, StoreError> {
+        let count = self.test_result_cache.len();
+        self.test_result_cache.clear();
+        Ok(count)
+    }
+
+    fn prune_test_cache(
+        &mut self,
+        now_ms: u64,
+        options: TestCachePruneOptions,
+    ) -> Result<TestCachePruneReport, StoreError> {
+        let ttl = options.max_age_ms.unwrap_or(self.test_cache_config.ttl_ms);
+        let budget = options
+            .max_bytes
+            .unwrap_or(self.test_cache_config.max_bytes);
+        let mut evicted_expired = 0usize;
+        let mut evicted_lru = 0usize;
+        let mut freed_bytes = 0u64;
+        if now_ms > 0 && ttl > 0 {
+            let expired: Vec<(String, u64)> = self
+                .test_result_cache
+                .iter()
+                .filter(|(_, e)| is_cache_entry_expired(e.last_used_at, now_ms, ttl))
+                .map(|(k, e)| (k.clone(), cached_test_raw_bytes(k, e)))
+                .collect();
+            for (key, bytes) in expired {
+                if self.test_result_cache.remove(&key).is_some() {
+                    evicted_expired += 1;
+                    freed_bytes = freed_bytes.saturating_add(bytes);
+                }
+            }
+        }
+        let mut total_bytes: u64 = self
+            .test_result_cache
+            .iter()
+            .map(|(k, e)| cached_test_raw_bytes(k, e))
+            .fold(0u64, u64::saturating_add);
+        while self.test_result_cache.len() > self.test_cache_config.max_entries
+            || total_bytes > budget
+        {
+            let oldest = self
+                .test_result_cache
+                .iter()
+                .min_by(|(k1, e1), (k2, e2)| {
+                    (e1.last_used_at, e1.created_at, k1.as_str()).cmp(&(
+                        e2.last_used_at,
+                        e2.created_at,
+                        k2.as_str(),
+                    ))
+                })
+                .map(|(k, e)| (k.clone(), cached_test_raw_bytes(k, e)));
+            match oldest {
+                Some((key, bytes)) => {
+                    self.test_result_cache.remove(&key);
+                    evicted_lru += 1;
+                    freed_bytes = freed_bytes.saturating_add(bytes);
+                    total_bytes = total_bytes.saturating_sub(bytes);
+                }
+                None => break,
+            }
+        }
+        Ok(TestCachePruneReport {
+            evicted_expired,
+            evicted_lru,
+            freed_bytes,
+            remaining_entries: self.test_result_cache.len(),
+            remaining_bytes: total_bytes,
+        })
+    }
+
+    fn export_test_cache_entries(&self) -> Result<Vec<TestCacheExportEntry>, StoreError> {
+        Ok(self
+            .test_result_cache
+            .iter()
+            .filter(|(_, e)| e.exit_code == 0)
+            .map(|(k, e)| TestCacheExportEntry {
+                cache_key: k.clone(),
+                entry: e.clone(),
+            })
+            .collect())
+    }
+
+    fn import_test_cache_entries(
+        &mut self,
+        entries: &[TestCacheExportEntry],
+    ) -> Result<usize, StoreError> {
+        for item in entries {
+            check_cacheable_test_result(&item.entry)?;
+        }
+        if self.test_cache_config.max_bytes == 0 || self.test_cache_config.max_entries == 0 {
+            return Ok(0);
+        }
+        let mut imported = 0usize;
+        for item in entries {
+            let size = cached_test_raw_bytes(&item.cache_key, &item.entry);
+            if size > self.test_cache_config.max_bytes {
+                continue;
+            }
+            self.test_result_cache
+                .insert(item.cache_key.clone(), item.entry.clone());
+            imported += 1;
+        }
+        let _ = self.prune_test_cache(
+            0,
+            TestCachePruneOptions {
+                max_age_ms: Some(0),
+                max_bytes: Some(self.test_cache_config.max_bytes),
+            },
+        )?;
+        Ok(imported)
     }
 }
 

@@ -20,6 +20,9 @@ impl SqliteStore {
             conn: Mutex::new(conn),
             cache: Mutex::new(BoundedSnapshotCache::new(1)),
             readers: ReadPool::disabled(),
+            test_cache: Mutex::new(crate::test_cache::TestCacheSidecar::open_in_memory(
+                sace_engine::TestCacheConfig::default(),
+            )),
         })
     }
 

@@ -943,3 +943,5 @@ fn seeded_dst_trace_preserves_all_test_cache_invariants() {
         }
     }
 }
+
+mod sidecar_budget;

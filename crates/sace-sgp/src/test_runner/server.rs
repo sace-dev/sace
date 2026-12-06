@@ -400,7 +400,8 @@ impl SgpServer {
             toolchain_digest,
         );
         let key = ctx.cache_key(&closure);
-        if let Ok(Some(entry)) = store.get_cached_test_result(&key) {
+        let now_ms = self.clock.0.now_ms();
+        if let Ok(Some(entry)) = store.get_cached_test_result_at(&key, now_ms) {
             let lookup_ms = super::exec::elapsed_ms(started);
             let report =
                 TestCacheCodec::report_from_entry(&entry, effective_snapshot_id, tx_id, lookup_ms);
