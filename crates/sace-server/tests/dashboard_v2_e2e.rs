@@ -407,15 +407,15 @@ async fn git_resolve_use_git_creates_backup_and_clears_conflicts() {
 #[tokio::test]
 async fn status_reports_branch_diff_stats_and_branch_diff_endpoint() {
     let server = TestServer::new();
-    let committer = server.token("branch-committer", Role::Commit);
+    let admin = server.token("branch-admin", Role::Admin);
     let reader = server.token("branch-reader", Role::Read);
     let (mut store, symbol) = server.seed_repo();
     let created = server
         .request(
             Method::POST,
             "/v1/repos/fixture/branches",
-            Some(&committer),
-            Some(json!({ "name": "feature", "from_ref": "main" })),
+            Some(&admin),
+            Some(json!({ "name": "feature", "from_ref": "main", "reason": "experiment" })),
         )
         .await;
     json_response(created, StatusCode::CREATED).await;
@@ -439,6 +439,22 @@ async fn status_reports_branch_diff_stats_and_branch_diff_endpoint() {
     assert_eq!(feature["symbols_added"], 1, "{feature}");
     assert_eq!(feature["symbols_modified"], 1, "{feature}");
     assert_eq!(feature["commits_ahead"], 1, "{feature}");
+    assert_eq!(feature["reason"], "experiment", "{feature}");
+    assert_eq!(feature["created_by"], "rest:branch-admin", "{feature}");
+    let warning = status["branch_warnings"]
+        .as_array()
+        .expect("branch_warnings array")
+        .iter()
+        .find(|item| item["branch"] == "feature")
+        .expect("non-main warning for feature");
+    assert_eq!(warning["reason"], "experiment", "{warning}");
+    assert!(
+        warning["warning"]
+            .as_str()
+            .expect("warning text")
+            .contains("main-first"),
+        "{warning}"
+    );
 
     let response = server
         .request(

@@ -46,6 +46,7 @@
 #        ./check.sh pinned_indexes Model 38: pinned-base SQLite HEAD index lifecycle & overlay reuse (atomic own-pin release, shared pin overlay, prune on unpin) (#284)
 #        ./check.sh bound_review_merge Model 39: protected-branch propose_merge/approve_merge & bound ReviewPacket (#25)
 #        ./check.sh test_cache  Model 40: content-addressed test result cache soundness & post-rebase gating
+#        ./check.sh branch_policy Model 41: main-first branch creation policy, typed reasons & audit trail (#367)
 #        ./check.sh traces     regenerate ITF fixtures and replay them in Rust
 #        ./check.sh itf        fresh unscripted Quint ITF commit traces (random seeds) replayed in Rust (ITF_SEEDS, ITF_STEPS)
 # Check kinds: holds (TLC [ok]), bug (planted [violation]), obs (reachability witness), sim (randomized [ok]).
@@ -1073,9 +1074,6 @@ check_sgp_pipeline() {
   tlc $f "reachable: eviction then a fresh index" sgp_session_real "not(obsEvictedThenReissued)" violation
   echo
 }
-
-
-
 check_warm_sandbox_pool() {
   local f=warm_sandbox_pool.qnt
   echo "#### Model 33: shared warm sandbox pool, dynamic slot cap, eviction and delta-reset isolation ($f)"
@@ -1089,7 +1087,6 @@ check_warm_sandbox_pool() {
   tlc "$f" "reachable: idle eviction then reopen" warm_sandbox_pool_real "not(obsEvictThenReopen)" violation
   echo
 }
-
 check_test_gate() {
   local f=test_gate.qnt
   echo "#### Model 36: fail-closed transactional test gate ($f)"
@@ -1214,6 +1211,8 @@ check_test_cache_eviction() { local f=test_cache_eviction.qnt; source ./check_te
 }
 check_test_cache_scale() { local f=test_cache_scale.qnt; source ./check_test_cache_scale.sh
 }
+check_branch_policy() { local f=branch_policy.qnt; source ./check_branch_policy.sh
+}
 # Run each requested model through the dispatch table below (kept one `<model>) check_<fn> ;;`
 # per line: CI shards models by parsing those lines), then wait for the worker pool.
 run_models() {
@@ -1268,8 +1267,9 @@ case "$which" in
   test_cache) check_test_cache ;;
   test_cache_eviction) check_test_cache_eviction ;;
   test_cache_scale) check_test_cache_scale ;;
-  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_scratch_gc; check_blob_gc; check_pinned_indexes; check_test_gate; check_git_export_safety; check_bound_review_merge; check_test_cache; check_test_cache_eviction; check_test_cache_scale; check_merge; check_commit; check_warnings; check_itf ;;
-  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, scratch_gc, blob_gc, pinned_indexes, test_gate, git_export_safety, bound_review_merge, test_cache, test_cache_eviction, test_cache_scale, merge, commit, warnings, traces, itf or all)"; exit 2 ;;
+  branch_policy) check_branch_policy ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_scratch_gc; check_blob_gc; check_pinned_indexes; check_test_gate; check_git_export_safety; check_bound_review_merge; check_test_cache; check_test_cache_eviction; check_test_cache_scale; check_branch_policy; check_merge; check_commit; check_warnings; check_itf ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, scratch_gc, blob_gc, pinned_indexes, test_gate, git_export_safety, bound_review_merge, test_cache, test_cache_eviction, test_cache_scale, branch_policy, merge, commit, warnings, traces, itf or all)"; exit 2 ;;
 esac
     [ "$failed" -eq 0 ] || status=1
   done

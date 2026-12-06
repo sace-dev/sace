@@ -7,9 +7,9 @@
 //! and content hashing are 100% deterministic across runs, machines, and DST replays.
 
 pub use policy::{
-    AllowOnlyRule, CallerPolicyScope, CleanupGate, CleanupItemReport, CleanupReport,
-    CleanupViolation, ForbidImportRule, ForbidPatternRule, ForbidTermRule, PolicyEnforcement,
-    PolicyViolation, RepoPolicy, SealInboundRule, TermScope,
+    AllowOnlyRule, BranchAuditRecord, BranchPolicy, BranchReason, CallerPolicyScope, CleanupGate,
+    CleanupItemReport, CleanupReport, CleanupViolation, ForbidImportRule, ForbidPatternRule,
+    ForbidTermRule, PolicyEnforcement, PolicyViolation, RepoPolicy, SealInboundRule, TermScope,
 };
 pub use review_packet::{
     BranchAction, BranchProtection, CanonicalEncoder, ChangedSymbolEntry, MergeProposal,

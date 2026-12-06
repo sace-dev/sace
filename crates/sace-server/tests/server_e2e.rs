@@ -2110,36 +2110,33 @@ async fn branches_over_rest_and_sgp_share_one_runtime_and_enforce_roles() {
     let client = &server.client;
     let reader = server.token("br-reader", auth::Role::Read, &["repo-a"]);
     let alice = server.token("br-alice", auth::Role::Commit, &["repo-a"]);
+    let admin = server.token("br-admin", auth::Role::Admin, &["repo-a"]);
     let base = "/v1/repos/repo-a/branches";
     let ro = server.sgp("repo-a", &reader).await;
     let main_head = head_commit(&ro).await;
 
-    // REST create: Read -> 403, Commit -> 201, duplicate -> 409, bad name -> 400.
-    let body = json!({ "name": "proto/experiment" });
-    let denied = client
-        .request(Method::POST, base, Some(&reader), &[], Some(&body))
-        .await;
-    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
-    let created = client
+    // REST create: Read -> 403, Commit -> 403 policy_denied, Admin -> 201, dup -> 409, bad -> 400.
+    let body = json!({ "name": "proto/experiment", "reason": "experiment" });
+    let bad_body = json!({ "name": "a..b" });
+    let r = client.request(Method::POST, base, Some(&reader), &[], Some(&body));
+    assert_eq!(r.await.status, StatusCode::FORBIDDEN);
+    let c = client
         .request(Method::POST, base, Some(&alice), &[], Some(&body))
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
-    assert_eq!(created.json()["result"]["commit_id"], json!(main_head));
-    assert_eq!(created.json()["result"]["from_ref"], json!("main"));
-    let dup = client
-        .request(Method::POST, base, Some(&alice), &[], Some(&body))
+    assert_eq!(c.status, StatusCode::FORBIDDEN);
+    assert_eq!(c.json()["error"]["code"], "policy_denied");
+    assert_eq!(c.json()["error"]["rule_id"], "policy.main_first");
+    let ok = client
+        .request(Method::POST, base, Some(&admin), &[], Some(&body))
         .await;
-    assert_eq!(dup.status, StatusCode::CONFLICT, "{}", dup.text());
-    let bad = client
-        .request(
-            Method::POST,
-            base,
-            Some(&alice),
-            &[],
-            Some(&json!({ "name": "a..b" })),
-        )
-        .await;
-    assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.text());
+    assert_eq!(ok.status, StatusCode::CREATED, "{}", ok.text());
+    assert_eq!(ok.json()["result"]["commit_id"], json!(main_head));
+    assert_eq!(ok.json()["result"]["from_ref"], json!("main"));
+    assert_eq!(ok.json()["result"]["reason"], json!("experiment"));
+    let d = client.request(Method::POST, base, Some(&admin), &[], Some(&body));
+    assert_eq!(d.await.status, StatusCode::CONFLICT);
+    let b = client.request(Method::POST, base, Some(&admin), &[], Some(&bad_body));
+    assert_eq!(b.await.status, StatusCode::BAD_REQUEST);
 
     // REST list (Read).
     let listed = client.get(base, Some(&reader)).await;

@@ -505,6 +505,29 @@ pub(super) fn branch_tool_on_runtime(
             .and_then(Value::as_str)
             .or_else(|| result.get("code").and_then(Value::as_str))
             .unwrap_or("");
+        if matches!(code, "POLICY_DENIED" | "policy_denied")
+            || result.get("policy_violation").is_some()
+        {
+            let detail = result
+                .get("policy_violation")
+                .and_then(Value::as_object)
+                .cloned()
+                .or_else(|| {
+                    result.as_object().map(|obj| {
+                        obj.iter()
+                            .filter(|(k, _)| !matches!(k.as_str(), "error" | "code" | "error_code"))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect()
+                    })
+                })
+                .unwrap_or_default();
+            let err = RestError::new(StatusCode::FORBIDDEN, "policy_denied", message);
+            return Err(if detail.is_empty() {
+                err
+            } else {
+                err.with_detail(detail)
+            });
+        }
         if matches!(code, "ProtectedRefViolation" | "protected_ref_violation") {
             let detail: serde_json::Map<String, Value> = result
                 .as_object()

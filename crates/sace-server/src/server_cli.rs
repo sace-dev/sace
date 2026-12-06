@@ -99,9 +99,10 @@ Commands:
   token        Mint, list, or revoke scoped Bearer tokens
                  token create --data-dir <dir> --agent <id> --role read|commit|admin --repo <id|*>...
                    [--allow-path <GLOB>]... [--deny-path <GLOB>]... [--allow-protected]
-                   read: graph queries; commit (alias agent): + stage, commit, branches,
-                   run_tests, PR export, REST git pull; admin: + host-path tools (pull_from_git, export_git,
-                   sync_from_git, slice_pr, gc_sweep) and repo / adapter administration
+                   read: graph queries; commit (alias agent): + stage, commit, run_tests, PR export,
+                   REST git pull (branch creation requires admin or [policy.branches] opt-in);
+                   admin: + branches, host-path tools (pull_from_git, export_git, sync_from_git,
+                   slice_pr, gc_sweep) and repo / adapter administration
                  token list   --data-dir <dir>
                  token revoke --data-dir <dir> <token_id>
   repo         Register, list, inspect, pin, or add adapters to repositories

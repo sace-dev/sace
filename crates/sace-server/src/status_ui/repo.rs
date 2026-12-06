@@ -1,4 +1,4 @@
-use super::graph::GraphStatus;
+use super::graph::{BranchStatus, GraphStatus};
 use super::runtime::StatusRuntime;
 use super::{ClientSeen, TARGET_REF};
 use crate::AppState;
@@ -28,6 +28,7 @@ pub(super) fn repo_status(
     state: &AppState,
     entry: &RepoEntry,
     live_adapters: Option<Vec<Value>>,
+    branch_audit: &BTreeMap<String, sace_model::BranchAuditRecord>,
     now_ms: u64,
 ) -> Value {
     let (db_bytes, db_missing) = match std::fs::metadata(&entry.db_path) {
@@ -111,6 +112,15 @@ pub(super) fn repo_status(
                 .map(|machine| (agent, machine))
         })
         .collect();
+    // @sace-calls enrich_branches
+    // @sace-calls non_main_branch_warnings
+    let branches = enrich_branches(
+        graph
+            .as_ref()
+            .map_or(&[][..], |value| value.branches.as_slice()),
+        branch_audit,
+    );
+    let branch_warnings = non_main_branch_warnings(&branches);
     json!({
         "repo_id": entry.repo_id,
         "db_health": db_health,
@@ -123,7 +133,8 @@ pub(super) fn repo_status(
         "adapters": live_adapters.unwrap_or_else(|| adapter_status(state, entry, None)),
         "git_sync": git_sync,
         "policy": policy,
-        "branches": graph.as_ref().map_or(&[][..], |value| value.branches.as_slice()),
+        "branches": branches,
+        "branch_warnings": branch_warnings,
         "recent_commits": graph.as_ref().map_or(&[][..], |value| value.recent_commits.as_slice()),
         "merges_count": graph.as_ref().map_or(0, |value| value.merges_count),
         "active_agents": active_agents,
@@ -384,6 +395,8 @@ struct RepoPolicySummary {
     protected_paths: Vec<String>,
     deny_delete_symbol_kinds: Vec<String>,
     deny_test_weakening: bool,
+    #[serde(skip_serializing_if = "sace_model::BranchPolicy::is_default")]
+    branches: sace_model::BranchPolicy,
     rules: Vec<RepoPolicyRule>,
 }
 
@@ -396,6 +409,7 @@ fn repo_policy_summary(store: &SqliteStore) -> Option<RepoPolicySummary> {
         protected_paths: policy.protected_paths,
         deny_delete_symbol_kinds: policy.deny_delete_symbol_kinds,
         deny_test_weakening: policy.deny_test_weakening,
+        branches: policy.branches,
         rules: policy
             .forbid_imports
             .into_iter()
@@ -408,4 +422,50 @@ fn repo_policy_summary(store: &SqliteStore) -> Option<RepoPolicySummary> {
             )
             .collect(),
     })
+}
+
+fn enrich_branches(
+    branches: &[BranchStatus],
+    audit: &BTreeMap<String, sace_model::BranchAuditRecord>,
+) -> Vec<BranchStatus> {
+    branches
+        .iter()
+        .cloned()
+        .map(|mut branch| {
+            if let Some(record) = audit.get(&branch.name) {
+                branch.reason = record.reason;
+                branch.created_by = Some(record.created_by.clone());
+            }
+            branch
+        })
+        .collect()
+}
+
+fn non_main_branch_warnings(branches: &[BranchStatus]) -> Vec<Value> {
+    branches
+        .iter()
+        .filter(|branch| !branch.is_default && !branch.is_tracking)
+        .map(|branch| {
+            let reason_note = branch.reason.map_or_else(
+                || "no recorded BranchReason".to_owned(),
+                |reason| format!("reason `{reason}`"),
+            );
+            let mut warning = json!({
+                "branch": branch.name,
+                "warning": format!(
+                    "non-main branch `{}` ({reason_note}): SACE is main-first; land work via `sgp pr` / `slice_pr` and delete temporary branches when finished",
+                    branch.name
+                ),
+            });
+            if let Some(obj) = warning.as_object_mut() {
+                if let Some(reason) = branch.reason {
+                    obj.insert("reason".to_owned(), json!(reason));
+                }
+                if let Some(created_by) = &branch.created_by {
+                    obj.insert("created_by".to_owned(), json!(created_by));
+                }
+            }
+            warning
+        })
+        .collect()
 }

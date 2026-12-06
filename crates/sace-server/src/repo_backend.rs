@@ -202,6 +202,8 @@ pub struct SgpRuntime {
     readers: Mutex<Vec<SgpServer>>,
     /// ONE read-only dependency-index cache shared by the stateful server and every reader.
     dep_cache: SharedDepCache,
+    /// Branch creation audit metadata shared by the stateful server and every pooled reader (#367).
+    branch_audit: sace_sgp::branches::SharedBranchAudit,
     /// Held for a whole off-lock `export_git`, and ONLY by it: exports of this repo never
     /// interleave their file writes (they used to serialize on `inner`), while every other
     /// call proceeds.
@@ -360,11 +362,13 @@ impl SgpRuntime {
         let store = Arc::new(Mutex::new(open(SGP_STORE_CACHE_CAP)?));
         let commit_store: SharedStore = store.clone();
         let dep_cache = SharedDepCache::new();
+        let branch_audit = sace_sgp::branches::new_shared_branch_audit();
         let server = sgp_server(
             clock,
             entry.repo_root.as_ref(),
             tx_warn_threshold,
             &dep_cache,
+            &branch_audit,
         );
         let committer = RepoCommitter::new(
             commit_store,
@@ -388,6 +392,7 @@ impl SgpRuntime {
             cursors: Mutex::new(BTreeMap::new()),
             readers: Mutex::new(Vec::new()),
             dep_cache,
+            branch_audit,
             export_slot: Mutex::new(()),
             repo_root: entry.repo_root.clone(),
             tx_warn_threshold,
@@ -839,6 +844,7 @@ impl SgpRuntime {
                 self.repo_root.as_ref(),
                 self.tx_warn_threshold,
                 &self.dep_cache,
+                &self.branch_audit,
             )
             .with_scratch_gc(self.scratch_gc.clone())
         })
@@ -875,6 +881,16 @@ impl SgpRuntime {
         self.export_slot
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Snapshot of recorded branch audit metadata (`create_branch`, #367).
+    /// Acquires only the dedicated `branch_audit` map mutex so `/status` never contends with the
+    /// runtime lock.
+    pub fn branch_audit_snapshot(&self) -> BTreeMap<String, sace_model::BranchAuditRecord> {
+        self.branch_audit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Return `reader` to the idle pool (dropped beyond `SGP_MAX_IDLE_READERS`).

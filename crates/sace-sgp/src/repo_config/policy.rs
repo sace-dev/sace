@@ -132,6 +132,7 @@ pub(super) mod parser {
         // @sace-calls check_boundary_rules
         // @sace-calls check_forbid_terms
         // @sace-calls check_branch_protections
+        // @sace-calls check_branch_policy
         let policy: sace_model::RepoPolicy = match serde_json::from_value(config_json(value)) {
             Ok(policy) => policy,
             Err(error) => {
@@ -169,6 +170,7 @@ pub(super) mod parser {
             check_policy_strings(&format!("{key}.exclude"), &rule.exclude, true, issues);
         }
         super::check_branch_protections(&policy.branch_protections, issues);
+        super::check_branch_policy(&policy.branches, issues);
         for (warn_key, warn, max_key, max) in [
             (
                 "policy.warn_container_lines",
@@ -509,5 +511,40 @@ fn check_branch_protections(rules: &[sace_model::BranchProtection], issues: &mut
         if pattern.contains("//") {
             issues.push(ConfigIssue::new(key, "must not contain empty `//` segment"));
         }
+    }
+}
+
+impl crate::SgpServer {
+    /// Load effective repo-wide policy: prefers `main` when present so older refs cannot bypass
+    /// `main` policy, falling back to `target_ref`, and failing closed if `sace.toml` is invalid.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if an active policy source cannot be read or parsed.
+    pub fn load_effective_repo_policy(
+        store: &dyn sace_engine::ObjectStore,
+        target_ref: &str,
+        repo_root: Option<&std::path::Path>,
+    ) -> Result<sace_model::RepoPolicy, String> {
+        match store.get_ref(crate::branches::MAIN_REF) {
+            Ok(head) => {
+                let commit = store.get_commit(&head).map_err(|error| error.to_string())?;
+                Self::load_repo_policy_at_snapshot(store, &commit.snapshot_id, repo_root)
+            }
+            Err(sace_engine::StoreError::RefNotFound(_)) => {
+                Self::load_repo_policy_with_root(store, target_ref, repo_root)
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
+fn check_branch_policy(policy: &sace_model::BranchPolicy, issues: &mut Vec<ConfigIssue>) {
+    if (policy.allow_agent_create || policy.require_reason_for_admin)
+        && policy.allowed_reasons.is_empty()
+    {
+        issues.push(ConfigIssue::new(
+            "policy.branches.allowed_reasons",
+            "must contain at least one reason when branch creation requires a reason",
+        ));
     }
 }
