@@ -96,7 +96,6 @@ model_for_qnt() {
   return 1
 }
 
-# Append the models whose .qnt changed vs origin/main (called once the check functions exist).
 select_changed_models() {
   local base qnt model total
   local -a changed_models=()
@@ -107,6 +106,7 @@ select_changed_models() {
   base=$(git merge-base origin/main HEAD 2>/dev/null || echo origin/main)
   while read -r qnt; do
     [ -f "$qnt" ] || continue
+    if command -v python3 >/dev/null 2>&1 && ! python3 ./qnt_code_changed.py "$base" "$qnt"; then continue; fi
     if model=$(model_for_qnt "$qnt"); then
       case " ${models[*]:-} ${changed_models[*]:-} " in *" $model "*) ;; *) changed_models+=("$model") ;; esac
     else
