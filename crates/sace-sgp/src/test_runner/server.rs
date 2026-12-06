@@ -294,7 +294,9 @@ impl SgpServer {
         };
         let mut run = prepare_tests(store, self.repo_root(), target, spec)?
             .with_impact(impact)
-            .with_cache_key(cache_key);
+            .with_cache_key(cache_key.clone())
+            .with_coalescer(cache_key.is_some().then(|| self.test_coalescer.clone()))
+            .with_remote_cache(cache_key.as_ref().and_then(|_| self.remote_cache.clone()));
         run.batch = batch;
         Ok(run)
     }
@@ -365,7 +367,7 @@ impl SgpServer {
                     .map_err(|e| e.to_string())?,
             };
             let has_runtime_edges = store.runtime_edge_count().unwrap_or(0) != 0;
-            let closure = ClosureDigest::compute_with_head(
+            let closure = self.closure_cache.compute_with_head(
                 &snapshot,
                 has_runtime_edges,
                 self.repo_root(),

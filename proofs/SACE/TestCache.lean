@@ -1,6 +1,7 @@
 -- Unbounded soundness proofs for SACE's content-addressed test result cache (Model 40).
 import SACE.TestCache.Defs
 import SACE.TestCache.Eviction
+import SACE.TestCache.Scale
 
 namespace SACE.TestCache
 open Classical
