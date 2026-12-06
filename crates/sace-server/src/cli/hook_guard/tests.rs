@@ -51,6 +51,7 @@ impl Fixture {
     fn env(&self) -> GuardEnv {
         GuardEnv {
             bypass: false,
+            allow_branch: false,
             guard_reads: true,
             strict_git: false,
             homes: vec![self.home.clone()],

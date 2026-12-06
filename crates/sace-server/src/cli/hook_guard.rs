@@ -10,8 +10,12 @@
 //! Malformed or unexpected input fails open (allow plus a stderr warning), so a hook payload
 //! change never wedges an agent session. `SACE_BYPASS_GUARD=1` disables the guard entirely.
 
-use sace_adapter_config::toml;
 use serde_json::{Value, json};
+use sgp_guard::{check_sgp, is_absolute_any_os, normalize_path_str, resolve_cross_platform};
+use shell::{
+    MAX_WRAPPER_DEPTH, SEARCH_VALUE_FLAGS, Segment, extract_chdir_target, is_device,
+    parse_tool_args, program_name, split_command, strip_command_prefixes, unwrap_shell_wrapper,
+};
 use std::cell::OnceCell;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -42,7 +46,7 @@ const READABLE_EXTENSIONS: &[&str] = &["log"];
 const MUTATION_HINT: &str = "Use `sgp edit` / `sgp write-file` instead of raw file writes in this SACE repo (set SACE_BYPASS_GUARD=1 to bypass).";
 const SHELL_WRITE_HINT: &str = "Use `sgp edit` / `sgp write-file` instead of shell writes (`sed -i`, `tee`, `>` redirects) to SACE-tracked files in this SACE repo (set SACE_BYPASS_GUARD=1 to bypass).";
 const READ_HINT: &str = "Use `sgp read` / `sgp grep` / `sgp list` instead of raw reads and searches of SACE-tracked source in this SACE repo (set SACE_GUARD_READS=0 or pass --mutations-only to allow reads, SACE_BYPASS_GUARD=1 to bypass).";
-const WORKTREE_HINT: &str = "Use a SACE branch (the SGP `branch` op, e.g. `{\"op\":\"branch\",\"action\":\"create\",\"name\":\"<name>\",\"from_ref\":\"origin-main\"}`) instead of `git worktree` in this SACE repo; parallel agents can share one SACE branch (set SACE_BYPASS_GUARD=1 to bypass).";
+const WORKTREE_HINT: &str = "Work directly on SACE `main` (symbol-level MVCC lets parallel agents share `main` with distinct `--session` keys) and cut clean PRs with `sgp pr` / `slice_pr` instead of `git worktree` or routine feature branches (set SACE_BYPASS_GUARD=1 to bypass).";
 const OPEN_TX_HINT: &str = "An `sgp` session holds an open SACE transaction for this repo: run `sgp commit -m \"...\"` and then `sgp export-git` / `sgp pr` before `git commit` / `git rebase` / `git push`, so staged SACE work is not bypassed or lost (set SACE_BYPASS_GUARD=1 to bypass).";
 const STRICT_GIT_HINT: &str = "Use SACE for repository changes while strict Git mode is enabled: stage with sgp edit, commit with sgp commit, and publish with sgp pr (set SACE_BYPASS_GUARD=1 to bypass).";
 
@@ -66,9 +70,15 @@ enum HookOutput {
 
 /// Everything the guard takes from the process environment, injected so tests stay hermetic.
 #[derive(Debug, Clone, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors four independent SACE_* boolean environment flags"
+)]
 pub(crate) struct GuardEnv {
     /// `SACE_BYPASS_GUARD` is set: allow everything.
     pub(crate) bypass: bool,
+    /// `SACE_ALLOW_BRANCH` is set: allow SACE branch creation and non-`main` ref mutations.
+    pub(crate) allow_branch: bool,
     /// Raw reads and searches of tracked source are denied (`SACE_GUARD_READS`, default on).
     pub(crate) guard_reads: bool,
     /// Local Git mutations are denied without an open transaction (`SACE_GUARD_STRICT_GIT`).
@@ -96,6 +106,7 @@ impl GuardEnv {
         }
         Self {
             bypass: env_flag("SACE_BYPASS_GUARD").unwrap_or(false),
+            allow_branch: env_flag("SACE_ALLOW_BRANCH").unwrap_or(false),
             guard_reads: env_flag("SACE_GUARD_READS").unwrap_or(true),
             strict_git: env_flag("SACE_GUARD_STRICT_GIT").unwrap_or(false),
             homes,
@@ -341,6 +352,8 @@ struct Guard<'a> {
 
 impl Guard<'_> {
     /// Local registry and remote checkout roots, loaded once per hook run.
+    // @sace-calls is_absolute_any_os
+    // @sace-calls normalize_path_str
     fn registry(&self) -> &[SaceRepo] {
         self.registry.get_or_init(|| {
             let mut repos = Vec::new();
@@ -359,7 +372,7 @@ impl Guard<'_> {
                         continue;
                     };
                     repos.push(SaceRepo {
-                        root: canonical_best_effort(&lexical(Path::new(root))),
+                        root: normalize_path_str(root),
                         repo_id: entry
                             .get("repo_id")
                             .and_then(Value::as_str)
@@ -375,11 +388,10 @@ impl Guard<'_> {
                     continue;
                 };
                 for (key, value) in remotes {
-                    let root = Path::new(&key);
                     // Legacy invite hashes have no checkout path and cannot scope the guard.
-                    if root.is_absolute() && matches!(value, toml::Value::String(_)) {
+                    if is_absolute_any_os(&key) && matches!(value, toml::Value::String(_)) {
                         repos.push(SaceRepo {
-                            root: canonical_best_effort(&lexical(root)),
+                            root: normalize_path_str(&key),
                             repo_id: None,
                         });
                     }
@@ -455,52 +467,97 @@ impl Guard<'_> {
         })
     }
 
+    // @sace-calls program_name
+    // @sace-calls unwrap_shell_wrapper
+    // @sace-calls extract_chdir_target
+    // @sace-calls check_sgp
+    // @sace-calls check_sace_sgp
     fn bash(&self, command: &str) -> Decision {
-        let mut cwd = self.cwd.clone();
-        for segment in split_command(command) {
-            for target in &segment.redirects {
-                if !is_device(target)
-                    && resolve_opt(cwd.as_deref(), target).is_some_and(|p| self.is_tracked(&p))
-                {
-                    return Decision::deny(SHELL_WRITE_HINT);
-                }
-            }
-            let words = strip_command_prefixes(&segment.words);
-            let Some((program, args)) = words.split_first() else {
-                continue;
-            };
-            let prog = program_name(program);
-            let decision = match prog {
-                "cd" => {
-                    if let Some(dir) = args.first()
-                        && let Some(next) = resolve_opt(cwd.as_deref(), dir)
+        fn eval_segments(
+            guard: &Guard<'_>,
+            segments: &[Segment],
+            cwd: &mut Option<PathBuf>,
+            depth: usize,
+        ) -> Decision {
+            for segment in segments {
+                for target in &segment.redirects {
+                    if !is_device(target)
+                        && resolve_opt(cwd.as_deref(), target).is_some_and(|p| guard.is_tracked(&p))
                     {
-                        cwd = Some(next);
+                        return Decision::deny(SHELL_WRITE_HINT);
                     }
-                    Decision::Allow
                 }
-                "git" => self.git(cwd.as_deref(), args),
-                "rg" | "ag" | "ack" if self.reads => {
-                    self.search(cwd.as_deref(), args, segment.piped, true)
+                let words = strip_command_prefixes(&segment.words);
+                let Some((program, args)) = words.split_first() else {
+                    continue;
+                };
+                let prog = program_name(program);
+                if depth < MAX_WRAPPER_DEPTH
+                    && let Some(unwrapped) = unwrap_shell_wrapper(&prog, args)
+                {
+                    let mut inner_cwd = match unwrapped.chdir.as_deref() {
+                        Some(dir) => resolve_opt(cwd.as_deref(), dir).or_else(|| cwd.clone()),
+                        None => cwd.clone(),
+                    };
+                    let decision =
+                        eval_segments(guard, &unwrapped.segments, &mut inner_cwd, depth + 1);
+                    if decision != Decision::Allow {
+                        return decision;
+                    }
+                    continue;
                 }
-                "grep" | "egrep" | "fgrep" if self.reads => {
-                    self.search(cwd.as_deref(), args, segment.piped, false)
+                let decision = match prog.as_str() {
+                    "cd" | "chdir" | "set-location" | "sl" => {
+                        if let Some(dir) = extract_chdir_target(&prog, args)
+                            && let Some(next) = resolve_opt(cwd.as_deref(), dir)
+                        {
+                            *cwd = Some(next);
+                        }
+                        Decision::Allow
+                    }
+                    "git" => guard.git(cwd.as_deref(), args),
+                    "sgp" => cwd
+                        .as_deref()
+                        .and_then(|dir| guard.repo_for(dir))
+                        .map_or(Decision::Allow, |repo| {
+                            check_sgp(&repo.root, cwd.as_deref(), args, guard.env.allow_branch)
+                        }),
+                    "sace" if args.first().map(String::as_str) == Some("sgp") => cwd
+                        .as_deref()
+                        .and_then(|dir| guard.repo_for(dir))
+                        .map_or(Decision::Allow, |repo| {
+                            sgp_guard::check_sace_sgp(
+                                &repo.root,
+                                cwd.as_deref(),
+                                &args[1..],
+                                guard.env.allow_branch,
+                            )
+                        }),
+                    "rg" | "ag" | "ack" if guard.reads => {
+                        guard.search(cwd.as_deref(), args, segment.piped, true)
+                    }
+                    "grep" | "egrep" | "fgrep" if guard.reads => {
+                        guard.search(cwd.as_deref(), args, segment.piped, false)
+                    }
+                    "cat" | "head" | "tail" | "nl" | "bat" if guard.reads => {
+                        read_tracked_files(guard, cwd.as_deref(), &prog, args)
+                    }
+                    "sed" => guard.sed(cwd.as_deref(), args),
+                    "tee" => guard.any_tracked(
+                        cwd.as_deref(),
+                        args.iter().filter(|arg| !arg.starts_with('-')),
+                    ),
+                    _ => Decision::Allow,
+                };
+                if decision != Decision::Allow {
+                    return decision;
                 }
-                "cat" | "head" | "tail" | "nl" | "bat" if self.reads => {
-                    read_tracked_files(self, cwd.as_deref(), prog, args)
-                }
-                "sed" => self.sed(cwd.as_deref(), args),
-                "tee" => self.any_tracked(
-                    cwd.as_deref(),
-                    args.iter().filter(|arg| !arg.starts_with('-')),
-                ),
-                _ => Decision::Allow,
-            };
-            if decision != Decision::Allow {
-                return decision;
             }
+            Decision::Allow
         }
-        Decision::Allow
+
+        let mut cwd = self.cwd.clone();
+        eval_segments(self, &split_command(command), &mut cwd, 0)
     }
 
     fn any_tracked<'a>(
@@ -737,6 +794,7 @@ fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
 }
 
 /// Whether the sticky `sgp` session file at `path` holds an open transaction for `repo`.
+// @sace-calls normalize_path_str
 fn session_has_open_tx(path: &Path, repo: &SaceRepo) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
@@ -757,7 +815,7 @@ fn session_has_open_tx(path: &Path, repo: &SaceRepo) -> bool {
     let roots = field(&["repo_root", "root", "cwd"]);
     if roots
         .iter()
-        .any(|root| canonical_best_effort(&lexical(Path::new(root))).starts_with(&repo.root))
+        .any(|root| normalize_path_str(root).starts_with(&repo.root))
     {
         return true;
     }
@@ -771,14 +829,10 @@ fn session_has_open_tx(path: &Path, repo: &SaceRepo) -> bool {
 }
 
 /// `raw` resolved against `base`, normalized, and canonicalized as far as it exists.
+// @sace-calls resolve_cross_platform
 fn resolve(base: &Path, raw: &str) -> PathBuf {
-    let path = Path::new(raw);
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    };
-    canonical_best_effort(&lexical(&joined))
+    resolve_cross_platform(Some(base), raw)
+        .unwrap_or_else(|| canonical_best_effort(&lexical(&base.join(raw))))
 }
 
 /// Folds `.` and `..` components without touching the file system.
@@ -838,13 +892,9 @@ fn git_add_is_dry_run(args: &[String]) -> bool {
     dry_run
 }
 
+// @sace-calls resolve_cross_platform
 fn resolve_opt(base: Option<&Path>, raw: &str) -> Option<PathBuf> {
-    let path = Path::new(raw);
-    if path.is_absolute() {
-        Some(canonical_best_effort(&lexical(path)))
-    } else {
-        base.map(|cwd| resolve(cwd, raw))
-    }
+    resolve_cross_platform(base, raw)
 }
 
 /// `cat`/`head`/`tail`/`nl`/`bat`: deny direct disk reads of SACE-tracked source files.
@@ -900,11 +950,13 @@ mod shell;
 #[cfg(test)]
 mod tests;
 
+mod sgp_guard;
+
+#[cfg(test)]
+mod main_first_tests;
+
 use payload::{
     ActionKind, COMMAND_KEYS, classify_action, extract_cwd, extract_input, extract_tool_name,
     input_paths, is_sace_tool,
 };
-use shell::{
-    SEARCH_VALUE_FLAGS, is_device, parse_tool_args, program_name, split_command,
-    strip_command_prefixes,
-};
+use sace_adapter_config::toml;
