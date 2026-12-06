@@ -40,6 +40,13 @@ impl fmt::Display for WipeRefusal {
 
 impl std::error::Error for WipeRefusal {}
 
+/// Strip trailing path separators (and trailing `.` segments) while preserving filesystem roots
+/// such as `/` or `C:\`, so `fs::symlink_metadata` inspects a symlink itself rather than
+/// following it.
+pub(super) fn strip_trailing_separators(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
 fn has_parent_traversal(path: &Path) -> bool {
     if path
         .components()
@@ -119,32 +126,34 @@ fn check_lexical_safety(path: &Path, homes: &[PathBuf]) -> std::result::Result<(
     Ok(())
 }
 
+// @sace-calls strip_trailing_separators
 fn check_target_metadata(abs: &Path) -> std::result::Result<(), WipeRefusal> {
-    let meta = match fs::symlink_metadata(abs) {
+    let inspect = strip_trailing_separators(abs);
+    let meta = match fs::symlink_metadata(&inspect) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => {
             return Err(WipeRefusal::Missing(format!(
                 "SACE data directory does not exist: {}",
-                abs.display()
+                inspect.display()
             )));
         }
         Err(err) => {
             return Err(WipeRefusal::Dangerous(format!(
                 "cannot inspect wipe target {}: {err}",
-                abs.display()
+                inspect.display()
             )));
         }
     };
     if meta.file_type().is_symlink() {
         return Err(WipeRefusal::Dangerous(format!(
             "refusing to wipe symlink target: {}",
-            abs.display()
+            inspect.display()
         )));
     }
     if !meta.is_dir() {
         return Err(WipeRefusal::Dangerous(format!(
             "refusing to wipe non-directory path: {}",
-            abs.display()
+            inspect.display()
         )));
     }
     Ok(())
@@ -219,6 +228,7 @@ fn user_home_dirs() -> Vec<PathBuf> {
 
 /// Pure testable core of [`validate_wipe_target`] with explicit home directories.
 // @sace-calls check_lexical_safety
+// @sace-calls strip_trailing_separators
 // @sace-calls is_filesystem_root
 // @sace-calls check_target_metadata
 // @sace-calls reject_home_or_ancestor
@@ -234,6 +244,7 @@ pub(super) fn validate_wipe_target_with_homes(
             path.display()
         ))
     })?;
+    let abs = strip_trailing_separators(&abs);
     if is_filesystem_root(&abs) {
         return Err(WipeRefusal::Dangerous(format!(
             "refusing to wipe filesystem root: {}",
@@ -281,14 +292,34 @@ pub(super) fn validate_wipe_target(path: &Path) -> std::result::Result<PathBuf, 
     validate_wipe_target_with_homes(path, &homes)
 }
 
-/// Reject empty, flag-like, path-like, or control-character `--service` names.
+/// Reject empty, flag-like, path-like, shell-metacharacter, control-character, or
+/// leading/trailing/repeated-whitespace `--service` names. Internal single ASCII spaces
+/// (such as Windows `"SACE Server"`) are permitted.
 pub(super) fn validate_service_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.starts_with('-')
+        || name.starts_with(char::is_whitespace)
+        || name.ends_with(char::is_whitespace)
+        || name.contains("  ")
         || name.chars().any(|ch| {
             ch.is_control()
-                || ch.is_whitespace()
-                || matches!(ch, '/' | '\\' | '"' | '\'' | ';' | '&' | '|')
+                || (ch.is_whitespace() && ch != ' ')
+                || matches!(
+                    ch,
+                    '/' | '\\'
+                        | '"'
+                        | '\''
+                        | ';'
+                        | '&'
+                        | '|'
+                        | '$'
+                        | '`'
+                        | '<'
+                        | '>'
+                        | '^'
+                        | '%'
+                        | '!'
+                )
         })
     {
         return Err(format!("invalid --service name `{name}`").into());
@@ -334,14 +365,13 @@ pub(super) fn build_windows_self_delete_args(exe_path: &Path) -> Result<Vec<Stri
     ])
 }
 
-/// Spawn the detached `cmd.exe` self-delete helper on Windows right before returning `Ok`.
+/// Spawn the hidden `cmd.exe` self-delete helper on Windows right before returning `Ok`.
 #[cfg(windows)]
 // @sace-calls build_windows_self_delete_args
 pub(super) fn spawn_windows_self_delete(exe_path: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
 
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let args = build_windows_self_delete_args(exe_path)?;
@@ -355,7 +385,7 @@ pub(super) fn spawn_windows_self_delete(exe_path: &Path) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+        .creation_flags(CREATE_NO_WINDOW);
     let _child = command.spawn()?;
     Ok(())
 }

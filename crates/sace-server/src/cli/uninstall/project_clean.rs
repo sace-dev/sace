@@ -172,8 +172,8 @@ fn compute_rule_update(text: &str, is_cursor_rule: bool) -> Result<Option<RuleUp
     match (text.find(BEGIN), text.find(END)) {
         (None, None) => Ok(None),
         (Some(start), Some(stop)) if stop >= start => {
-            let before = text[..start].trim_end_matches('\n');
-            let after = text[stop + END.len()..].trim_start_matches('\n');
+            let before = text[..start].trim_end_matches(['\r', '\n']);
+            let after = text[stop + END.len()..].trim_start_matches(['\r', '\n']);
             let mut remainder = match (before.is_empty(), after.is_empty()) {
                 (true, true) => String::new(),
                 (true, false) => after.to_owned(),
@@ -183,8 +183,9 @@ fn compute_rule_update(text: &str, is_cursor_rule: bool) -> Result<Option<RuleUp
             if !remainder.is_empty() && !remainder.ends_with('\n') {
                 remainder.push('\n');
             }
-            if remainder.trim().is_empty()
-                || (is_cursor_rule && remainder.trim() == CURSOR_RULE_HEADER)
+            let normalized = remainder.replace("\r\n", "\n");
+            if normalized.trim().is_empty()
+                || (is_cursor_rule && normalized.trim() == CURSOR_RULE_HEADER)
             {
                 Ok(Some(RuleUpdate::Delete))
             } else {
@@ -289,7 +290,8 @@ fn prune_empty_dirs(root: &Path) {
 // @sace-calls remove_project_metadata
 // @sace-calls prune_empty_dirs
 pub(super) fn clean_project(project_root: &Path, dry_run: bool) -> Result<ProjectCleanupReport> {
-    let root_meta = fs::symlink_metadata(project_root)
+    let inspect_root = super::safety::strip_trailing_separators(project_root);
+    let root_meta = fs::symlink_metadata(&inspect_root)
         .map_err(|err| format!("cannot inspect --project {}: {err}", project_root.display()))?;
     if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
         return Err(format!(
@@ -298,7 +300,7 @@ pub(super) fn clean_project(project_root: &Path, dry_run: bool) -> Result<Projec
         )
         .into());
     }
-    let root = sace_host::canonical_plain(project_root)?;
+    let root = sace_host::canonical_plain(&inspect_root)?;
     let mut hooks = Vec::new();
     for (rel, group_key, events, drop_version_only) in [
         (

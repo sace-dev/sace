@@ -7,23 +7,25 @@
 //! files from `--bin-dir`, and optionally cleans `<SACE_HOME>/sgp-sessions/*.json`.
 
 mod report;
-#[cfg(test)]
-mod tests;
 
 #[cfg(test)]
-pub(crate) use report::extract_json_top_level_string;
-use report::{default_bin_dir_from, write_install_manifest};
-pub(crate) use report::{
-    format_report_human, format_report_json, parse_args, plan_session_cleanup,
-};
+mod tests;
 
 use std::collections::BTreeSet;
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{BufReader, Read as _};
+use std::io::{BufReader, ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use report::{
+    BinarySpec, INSTALL_HELP, InstallReport, InstalledBinary, json_escape, profile_str, short_sha,
+};
+pub(crate) use report::{
+    InstallArgs, InstallContext, Profile, default_bin_dir_from, extract_json_top_level_string,
+    format_report_human, format_report_json, parse_args,
+};
 
 use crate::{Result, repo_root};
 
@@ -34,88 +36,6 @@ const ROLLBACK_DIR: &str = ".sace-rollback";
 const SESSIONS_DIR: &str = "sgp-sessions";
 const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-/// Cargo build profile for `cargo xtask install`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Profile {
-    #[default]
-    Release,
-    Debug,
-}
-
-fn profile_str(profile: Profile) -> &'static str {
-    match profile {
-        Profile::Release => "release",
-        Profile::Debug => "debug",
-    }
-}
-
-/// Parsed CLI options for `cargo xtask install`.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "CLI flag struct directly mirrors cargo xtask install boolean switches"
-)]
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct InstallArgs {
-    pub(crate) bin_dir: Option<PathBuf>,
-    pub(crate) profile: Profile,
-    pub(crate) with_adapters: bool,
-    pub(crate) service: Option<String>,
-    pub(crate) data_dir: Option<PathBuf>,
-    pub(crate) origin: Option<String>,
-    pub(crate) clean_sessions: bool,
-    pub(crate) no_build: bool,
-    pub(crate) dry_run: bool,
-    pub(crate) json: bool,
-    pub(crate) help: bool,
-}
-
-/// Injectable environment context so tests run deterministically without mutating host state.
-#[derive(Debug, Clone)]
-pub(crate) struct InstallContext {
-    pub(crate) repo_root: PathBuf,
-    pub(crate) target_dir: Option<PathBuf>,
-    pub(crate) sace_home: PathBuf,
-    pub(crate) epoch_s: u64,
-    pub(crate) git_sha: String,
-}
-
-/// One binary scheduled to be installed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BinarySpec {
-    pub(crate) name: String,
-    pub(crate) file_name: String,
-    pub(crate) source: PathBuf,
-    pub(crate) destination: PathBuf,
-}
-
-/// One installed binary recorded in `.sace-install.json` and the install summary.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct InstalledBinary {
-    pub(crate) name: String,
-    pub(crate) file_name: String,
-    pub(crate) source: PathBuf,
-    pub(crate) destination: PathBuf,
-    pub(crate) size_bytes: u64,
-    pub(crate) fnv1a_64: String,
-}
-
-/// Structured summary of an install run (or dry-run plan).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct InstallReport {
-    pub(crate) dry_run: bool,
-    pub(crate) profile: Profile,
-    pub(crate) git_sha: String,
-    pub(crate) bin_dir: PathBuf,
-    pub(crate) built_commands: Vec<String>,
-    pub(crate) installed: Vec<InstalledBinary>,
-    pub(crate) target_orphans: Vec<PathBuf>,
-    pub(crate) bin_dir_leftovers: Vec<PathBuf>,
-    pub(crate) backup_dir: Option<PathBuf>,
-    pub(crate) backed_up_files: Vec<String>,
-    pub(crate) service: Option<String>,
-    pub(crate) sessions_removed: Vec<PathBuf>,
-}
 
 /// System service lifecycle hook (mocked in tests for deterministic rollback verification).
 pub(crate) trait ServiceControl {
@@ -172,9 +92,11 @@ impl ServiceControl for SystemdUserService {
     fn stop(&mut self, unit: &str) -> Result {
         run_systemctl(&["--user", "stop", unit], unit).map(|_| ())
     }
+
     fn start(&mut self, unit: &str) -> Result {
         run_systemctl(&["--user", "start", unit], unit).map(|_| ())
     }
+
     fn is_active(&mut self, unit: &str) -> Result<bool> {
         #[cfg(target_os = "linux")]
         {
@@ -191,19 +113,6 @@ impl ServiceControl for SystemdUserService {
                 env::consts::OS
             ))
         }
-    }
-}
-
-fn short_sha(sha: &str) -> String {
-    let clean: String = sha
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .take(12)
-        .collect();
-    if clean.is_empty() {
-        "unknown".to_string()
-    } else {
-        clean
     }
 }
 
@@ -373,7 +282,7 @@ pub(crate) fn find_bin_dir_leftovers(bin_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Compute `(byte_len, fnv1a_64_hex)` streaming in 64 KiB chunks.
+/// Compute `(byte_len, fnv1a_64_hex)` streaming in 8 KiB chunks.
 pub(crate) fn hash_file_fnv1a(path: &Path) -> Result<(u64, String)> {
     let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let mut reader = BufReader::new(file);
@@ -394,6 +303,7 @@ pub(crate) fn hash_file_fnv1a(path: &Path) -> Result<(u64, String)> {
     Ok((total, format!("{hash:016x}")))
 }
 
+// @sace-calls short_sha
 fn plan_data_backup(
     data_dir: &Path,
     epoch_s: u64,
@@ -445,6 +355,7 @@ fn execute_data_backup(data_dir: &Path, backup_dir: &Path, files: &[String]) -> 
     Ok(())
 }
 
+// @sace-calls profile_str
 fn build_specs(
     args: &InstallArgs,
     ctx: &InstallContext,
@@ -615,10 +526,12 @@ fn stage_rollback(bin_dir: &Path, specs: &[BinarySpec]) -> Result<(PathBuf, Vec<
     {
         let current = bin_dir.join(file_name);
         let existed = current.is_file();
-        if existed {
-            fs::copy(&current, rollback_dir.join(file_name)).map_err(|e| {
-                format!("failed saving rollback copy of {}: {e}", current.display())
-            })?;
+        if existed && let Err(e) = fs::copy(&current, rollback_dir.join(file_name)) {
+            let _ = fs::remove_dir_all(&rollback_dir);
+            return Err(format!(
+                "failed saving rollback copy of {}: {e}",
+                current.display()
+            ));
         }
         items.push(RollbackItem {
             file_name: file_name.to_string(),
@@ -627,6 +540,20 @@ fn stage_rollback(bin_dir: &Path, specs: &[BinarySpec]) -> Result<(PathBuf, Vec<
         });
     }
     Ok((rollback_dir, items))
+}
+
+fn restart_service_on_prep_err(
+    unit: Option<&str>,
+    service: &mut dyn ServiceControl,
+    cause: &str,
+) -> String {
+    match unit {
+        None => cause.to_string(),
+        Some(u) => match service.start(u) {
+            Ok(()) => format!("{cause}; restarted service `{u}`"),
+            Err(e) => format!("{cause}; service restart after failure also failed ({e})"),
+        },
+    }
 }
 
 fn abort_with_rollback(
@@ -676,6 +603,48 @@ fn abort_with_rollback(
     Err(msg)
 }
 
+// @sace-calls json_escape
+// @sace-calls profile_str
+fn write_install_manifest(
+    bin_dir: &Path,
+    ctx: &InstallContext,
+    profile: Profile,
+    installed: &[InstalledBinary],
+) -> Result {
+    let bins: Vec<String> = installed
+        .iter()
+        .map(|b| {
+            format!(
+                "    {{\"name\": {}, \"file_name\": {}, \"size_bytes\": {}, \"fnv1a_64\": {}}}",
+                json_escape(&b.name),
+                json_escape(&b.file_name),
+                b.size_bytes,
+                json_escape(&b.fnv1a_64)
+            )
+        })
+        .collect();
+    let body = format!(
+        "{{\n  \"git_sha\": {},\n  \"profile\": {},\n  \"installed_at_epoch_s\": {},\n  \"binaries\": [\n{}\n  ]\n}}\n",
+        json_escape(&ctx.git_sha),
+        json_escape(profile_str(profile)),
+        ctx.epoch_s,
+        bins.join(",\n")
+    );
+    let manifest_path = bin_dir.join(MANIFEST_FILE);
+    let staging = sibling_with_suffix(&manifest_path, ".new");
+    fs::write(&staging, body).map_err(|e| format!("cannot write {}: {e}", staging.display()))?;
+    if let Err(e) = replace_file_atomic(&staging, &manifest_path) {
+        let _ = fs::remove_file(&staging);
+        return Err(e);
+    }
+    Ok(())
+}
+
+// @sace-calls restart_service_on_prep_err
+// @sace-calls stage_rollback
+// @sace-calls install_file_atomic
+// @sace-calls write_install_manifest
+// @sace-calls abort_with_rollback
 fn swap_and_verify(
     args: &InstallArgs,
     ctx: &InstallContext,
@@ -684,47 +653,47 @@ fn swap_and_verify(
     specs: &[BinarySpec],
     installed: &[InstalledBinary],
 ) -> Result {
-    fs::create_dir_all(bin_dir)
-        .map_err(|e| format!("cannot create --bin-dir {}: {e}", bin_dir.display()))?;
-    let (rollback_dir, rollback_items) = stage_rollback(bin_dir, specs)?;
+    let unit = args.service.as_deref();
+    if let Err(err) = fs::create_dir_all(bin_dir)
+        .map_err(|e| format!("cannot create --bin-dir {}: {e}", bin_dir.display()))
+    {
+        return Err(restart_service_on_prep_err(unit, service, &err));
+    }
+    let (rollback_dir, rollback_items) = match stage_rollback(bin_dir, specs) {
+        Ok(staged) => staged,
+        Err(err) => return Err(restart_service_on_prep_err(unit, service, &err)),
+    };
     for spec in specs {
         if let Err(err) = install_file_atomic(&spec.source, &spec.destination, true) {
             return abort_with_rollback(
                 bin_dir,
                 &rollback_dir,
                 &rollback_items,
-                args.service.as_deref(),
+                unit,
                 service,
                 &err,
             );
         }
     }
     if let Err(err) = write_install_manifest(bin_dir, ctx, args.profile, installed) {
-        return abort_with_rollback(
-            bin_dir,
-            &rollback_dir,
-            &rollback_items,
-            args.service.as_deref(),
-            service,
-            &err,
-        );
+        return abort_with_rollback(bin_dir, &rollback_dir, &rollback_items, unit, service, &err);
     }
-    if let Some(unit) = args.service.as_deref() {
-        let verify_err = match service.start(unit) {
+    if let Some(u) = unit {
+        let verify_err = match service.start(u) {
             Err(e) => Some(e),
-            Ok(()) => match service.is_active(unit) {
+            Ok(()) => match service.is_active(u) {
                 Ok(true) => None,
-                Ok(false) => Some(format!("service `{unit}` is not active after start")),
+                Ok(false) => Some(format!("service `{u}` is not active after start")),
                 Err(e) => Some(e),
             },
         };
         if let Some(err) = verify_err {
-            let _ = service.stop(unit);
+            let _ = service.stop(u);
             return abort_with_rollback(
                 bin_dir,
                 &rollback_dir,
                 &rollback_items,
-                Some(unit),
+                Some(u),
                 service,
                 &err,
             );
@@ -732,6 +701,42 @@ fn swap_and_verify(
     }
     let _ = fs::remove_dir_all(&rollback_dir);
     Ok(())
+}
+
+/// Plan sticky-session files to remove from `<sace_home>/sgp-sessions/*.json`.
+// @sace-calls extract_json_top_level_string
+pub(crate) fn plan_session_cleanup(
+    sace_home: &Path,
+    origin_filter: Option<&str>,
+) -> Result<Vec<PathBuf>> {
+    let dir = sace_home.join(SESSIONS_DIR);
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let normalized = origin_filter.map(|o| o.trim().trim_end_matches('/'));
+    let mut out = Vec::new();
+    for entry in fs::read_dir(&dir)
+        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+        .flatten()
+    {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|ft| ft.is_file())
+            && path.extension().and_then(|e| e.to_str()) == Some("json")
+        {
+            let matches = match normalized {
+                None => true,
+                Some(target) => fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|t| extract_json_top_level_string(&t, "origin"))
+                    .is_some_and(|actual| actual.trim().trim_end_matches('/') == target),
+            };
+            if matches {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
 }
 
 fn verify_source_binaries(specs: &[BinarySpec]) -> Result<Vec<InstalledBinary>> {
@@ -757,6 +762,12 @@ fn verify_source_binaries(specs: &[BinarySpec]) -> Result<Vec<InstalledBinary>> 
     Ok(out)
 }
 
+fn is_old_leftover(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("old"))
+}
+
 fn remove_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut removed = Vec::with_capacity(paths.len());
     for path in paths {
@@ -768,7 +779,48 @@ fn remove_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(removed)
 }
 
+/// Remove post-swap leftovers in `--bin-dir`, treating locked/non-removable `*.old` files as
+/// best-effort so Windows in-use binary backups never fail an already-completed install.
+// @sace-calls is_old_leftover
+pub(crate) fn remove_bin_dir_leftovers_with<F>(
+    paths: &[PathBuf],
+    mut remove_fn: F,
+) -> Result<Vec<PathBuf>>
+where
+    F: FnMut(&Path) -> std::io::Result<()>,
+{
+    let mut removed = Vec::with_capacity(paths.len());
+    for path in paths {
+        match remove_fn(path) {
+            Ok(()) => removed.push(path.clone()),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_err) if is_old_leftover(path) => {}
+            Err(err) => return Err(format!("cannot remove {}: {err}", path.display())),
+        }
+    }
+    Ok(removed)
+}
+
+// @sace-calls remove_bin_dir_leftovers_with
+fn remove_bin_dir_leftovers(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    remove_bin_dir_leftovers_with(paths, |path| fs::remove_file(path))
+}
+
 /// Execute `cargo xtask install` with an injectable [`ServiceControl`] and [`InstallContext`].
+// @sace-calls default_bin_dir_from
+// @sace-calls discover_declared_bins
+// @sace-calls build_specs
+// @sace-calls plan_data_backup
+// @sace-calls plan_session_cleanup
+// @sace-calls run_builds
+// @sace-calls verify_source_binaries
+// @sace-calls execute_data_backup
+// @sace-calls restart_service_on_prep_err
+// @sace-calls find_bin_dir_leftovers
+// @sace-calls swap_and_verify
+// @sace-calls remove_bin_dir_leftovers
+// @sace-calls find_target_orphans
+// @sace-calls remove_paths
 pub(crate) fn execute_install(
     args: &InstallArgs,
     ctx: &InstallContext,
@@ -788,7 +840,7 @@ pub(crate) fn execute_install(
         .unwrap_or_else(|| ctx.repo_root.join("target"));
     let active_bins = discover_declared_bins(&ctx.repo_root)?;
     let (specs, built_commands) = build_specs(args, ctx, &bin_dir);
-    let backup_plan = args
+    let preflight_backup = args
         .data_dir
         .as_deref()
         .map(|d| plan_data_backup(d, ctx.epoch_s, &ctx.git_sha))
@@ -824,8 +876,8 @@ pub(crate) fn execute_install(
             bin_dir,
             built_commands,
             installed,
-            backup_dir: backup_plan.as_ref().map(|(d, _)| d.clone()),
-            backed_up_files: backup_plan.map_or_else(Vec::new, |(_, f)| f),
+            backup_dir: preflight_backup.as_ref().map(|(d, _)| d.clone()),
+            backed_up_files: preflight_backup.map_or_else(Vec::new, |(_, f)| f),
             service: args.service.clone(),
             sessions_removed: sessions_plan,
         });
@@ -833,25 +885,44 @@ pub(crate) fn execute_install(
 
     run_builds(args, ctx)?;
     let installed = verify_source_binaries(&specs)?;
-    if let Some(unit) = args.service.as_deref() {
-        service.stop(unit)?;
+    let unit = args.service.as_deref();
+    if let Some(u) = unit {
+        service.stop(u)?;
     }
-    if let (Some(data_dir), Some((backup_dir, files))) = (&args.data_dir, &backup_plan)
-        && let Err(err) = execute_data_backup(data_dir, backup_dir, files)
-    {
-        if let Some(unit) = args.service.as_deref() {
-            let _ = service.start(unit);
+
+    let executed_backup = if let Some(data_dir) = args.data_dir.as_deref() {
+        let res = plan_data_backup(data_dir, ctx.epoch_s, &ctx.git_sha).and_then(
+            |(backup_dir, files)| {
+                execute_data_backup(data_dir, &backup_dir, &files)?;
+                Ok((backup_dir, files))
+            },
+        );
+        match res {
+            Ok(pair) => Some(pair),
+            Err(err) => {
+                let cause = format!("pre-swap backup failed (refusing to swap binaries): {err}");
+                return Err(restart_service_on_prep_err(unit, service, &cause));
+            }
         }
-        return Err(format!(
-            "pre-swap backup failed (refusing to swap binaries): {err}"
-        ));
-    }
-    let pre_leftovers = find_bin_dir_leftovers(&bin_dir)?;
+    } else {
+        None
+    };
+
+    let pre_leftovers = match find_bin_dir_leftovers(&bin_dir) {
+        Ok(found) => found,
+        Err(err) => return Err(restart_service_on_prep_err(unit, service, &err)),
+    };
+
     swap_and_verify(args, ctx, service, &bin_dir, &specs, &installed)?;
-    let mut cleaned_leftovers: BTreeSet<PathBuf> = pre_leftovers.into_iter().collect();
-    for path in remove_paths(&find_bin_dir_leftovers(&bin_dir)?)? {
+
+    let mut cleaned_leftovers: BTreeSet<PathBuf> = pre_leftovers
+        .into_iter()
+        .filter(|path| !path.exists())
+        .collect();
+    for path in remove_bin_dir_leftovers(&find_bin_dir_leftovers(&bin_dir)?)? {
         cleaned_leftovers.insert(path);
     }
+
     Ok(InstallReport {
         dry_run: false,
         profile: args.profile,
@@ -861,33 +932,22 @@ pub(crate) fn execute_install(
         installed,
         target_orphans: remove_paths(&find_target_orphans(&ws_target, &active_bins)?)?,
         bin_dir_leftovers: cleaned_leftovers.into_iter().collect(),
-        backup_dir: backup_plan.as_ref().map(|(d, _)| d.clone()),
-        backed_up_files: backup_plan.map_or_else(Vec::new, |(_, f)| f),
+        backup_dir: executed_backup.as_ref().map(|(d, _)| d.clone()),
+        backed_up_files: executed_backup.map_or_else(Vec::new, |(_, f)| f),
         service: args.service.clone(),
         sessions_removed: remove_paths(&sessions_plan)?,
     })
 }
 
-/// Format [`InstallReport`] as JSON.
 /// Entrypoint for `cargo xtask install`.
+// @sace-calls parse_args
+// @sace-calls execute_install
+// @sace-calls format_report_json
+// @sace-calls format_report_human
 pub(crate) fn install(flags: &[String]) -> Result {
     let args = parse_args(flags)?;
     if args.help {
-        println!(
-            "cargo xtask install [options]\n\n\
-             Options:\n  \
-               --bin-dir <dir>         Target dir (default: ~/.local/bin; Windows: %LOCALAPPDATA%\\sace\\bin or %USERPROFILE%\\.local\\bin)\n  \
-               --profile <p>           Cargo profile: release (default) or debug\n  \
-               --with-adapters         Also build adapters/rs and install sace-adapter-rs\n  \
-               --service <unit>        Stop/start/verify systemd --user unit with auto-rollback\n  \
-               --data-dir <dir>        Back up *.sace.db* and registry.json before swapping binaries\n  \
-               --clean-sessions        Remove <SACE_HOME>/sgp-sessions/*.json after install\n  \
-               --origin <url>          Scope --clean-sessions to sessions matching this origin URL\n  \
-               --no-build              Skip running cargo build (install pre-built binaries)\n  \
-               --dry-run               Print full plan without modifying disk or running commands\n  \
-               --json                  Print summary as JSON\n  \
-               -h, --help              Show this help"
-        );
+        println!("{INSTALL_HELP}");
         return Ok(());
     }
     let root = repo_root();

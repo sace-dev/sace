@@ -249,6 +249,104 @@ fn validate_wipe_target_refuses_roots_homes_traversal_symlinks_and_non_sace_dirs
 }
 
 #[tokio::test]
+async fn trailing_slash_symlinks_are_rejected_for_data_dir_and_project() {
+    let scratch = sace_host::ScratchDir::new("uninstall-trailing-slash-symlink").expect("scratch");
+    let bin_dir = scratch.path().join("bin");
+    let valid_sace = scratch.path().join("sace-home");
+    let real_repo = scratch.path().join("real-repo");
+    fs::create_dir_all(&bin_dir).expect("create bin");
+    fs::create_dir_all(&valid_sace).expect("create sace-home");
+    fs::write(valid_sace.join("tokens.json"), b"{}").expect("write marker");
+    fs::create_dir_all(real_repo.join(".sace")).expect("create repo .sace");
+    fs::write(real_repo.join(".sace/state.json"), b"{}").expect("write state");
+
+    let sace_link = scratch.path().join("sace-link");
+    let repo_link = scratch.path().join("repo-link");
+    sace_host::link_any(&valid_sace, &sace_link).expect("create sace symlink");
+    sace_host::link_any(&real_repo, &repo_link).expect("create repo symlink");
+
+    if fs::symlink_metadata(&sace_link)
+        .expect("sace_link meta")
+        .file_type()
+        .is_symlink()
+    {
+        let sace_link_slash = PathBuf::from(format!("{}/", sace_link.display()));
+        assert!(matches!(
+            validate_wipe_target_with_homes(&sace_link_slash, &[]),
+            Err(WipeRefusal::Dangerous(_))
+        ));
+
+        let mut wipe_cfg = base_config(bin_dir.clone(), sace_link_slash);
+        wipe_cfg.data_action = DataAction::Wipe { confirmed: true };
+        assert!(
+            execute(&wipe_cfg).await.is_err(),
+            "trailing-slash symlink --data-dir must be rejected"
+        );
+        assert!(
+            valid_sace.join("tokens.json").exists(),
+            "target of symlinked --data-dir must remain intact"
+        );
+    }
+
+    if fs::symlink_metadata(&repo_link)
+        .expect("repo_link meta")
+        .file_type()
+        .is_symlink()
+    {
+        let repo_link_slash = PathBuf::from(format!("{}/", repo_link.display()));
+        let mut proj_cfg = base_config(bin_dir, valid_sace);
+        proj_cfg.project = Some(repo_link_slash);
+        assert!(
+            execute(&proj_cfg).await.is_err(),
+            "trailing-slash symlink --project must be rejected"
+        );
+        assert!(
+            real_repo.join(".sace/state.json").exists(),
+            "target of symlinked --project must remain intact"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bin_sweep_preserves_user_directories_named_like_sace_bins() {
+    let scratch = sace_host::ScratchDir::new("uninstall-user-dir").expect("scratch");
+    let bin_dir = scratch.path().join("bin");
+    let data_dir = scratch.path().join("data");
+    fs::create_dir_all(bin_dir.join("sace")).expect("create user dir named sace");
+    fs::create_dir_all(bin_dir.join(".sace-install.json")).expect("create user dir named metadata");
+    fs::create_dir_all(bin_dir.join(".sace-rollback")).expect("create rollback dir");
+    fs::create_dir_all(&data_dir).expect("create data dir");
+
+    fs::write(bin_dir.join("sace/keep.txt"), b"user-data").expect("write keep.txt");
+    fs::write(bin_dir.join(".sace-install.json/keep2.txt"), b"user-meta").expect("write keep2");
+    fs::write(bin_dir.join(".sace-rollback/prev"), b"old").expect("write rollback file");
+    fs::write(bin_dir.join("sgp"), b"stub").expect("write sgp");
+    fs::write(bin_dir.join("sace-server"), b"stub").expect("write sace-server");
+
+    let config = base_config(bin_dir.clone(), data_dir);
+    let report = execute(&config).await.expect("uninstall succeeds");
+    assert_eq!(
+        fs::read_to_string(bin_dir.join("sace/keep.txt")).expect("keep.txt survives"),
+        "user-data"
+    );
+    assert_eq!(
+        fs::read_to_string(bin_dir.join(".sace-install.json/keep2.txt"))
+            .expect("keep2.txt survives"),
+        "user-meta"
+    );
+    assert!(!bin_dir.join("sgp").exists());
+    assert!(!bin_dir.join("sace-server").exists());
+    assert!(!bin_dir.join(".sace-rollback").exists());
+    assert!(
+        !report
+            .binaries
+            .iter()
+            .any(|item| item.target.ends_with("/sace") || item.target.ends_with("\\sace")),
+        "user directory named `sace` must not be planned for removal"
+    );
+}
+
+#[tokio::test]
 async fn multi_instance_isolation_preserves_other_instance_bins_dbs_and_sessions() {
     let scratch = sace_host::ScratchDir::new("uninstall-multi").expect("scratch");
     let bin_a = scratch.path().join("bin-a");
@@ -383,6 +481,35 @@ async fn project_cleanup_strips_sace_hooks_rules_skills_and_metadata_preserving_
     assert!(cursor["hooks"].get("preToolUse").is_none());
 }
 
+#[tokio::test]
+async fn project_cleanup_deletes_crlf_cursor_rule_file_when_empty() {
+    let scratch = sace_host::ScratchDir::new("uninstall-cursor-crlf").expect("scratch");
+    let bin_dir = scratch.path().join("bin");
+    let data_dir = scratch.path().join("data");
+    let repo = scratch.path().join("repo");
+    fs::create_dir_all(&bin_dir).expect("bin");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(repo.join(".cursor/rules")).expect("create .cursor/rules");
+    fs::write(
+        repo.join(".cursor/rules/sace.mdc"),
+        "---\r\nalwaysApply: true\r\n---\r\n\r\n<!-- sace:begin -->\r\nManaged SACE rules\r\n<!-- sace:end -->\r\n",
+    )
+    .expect("write CRLF cursor rule");
+
+    let mut config = base_config(bin_dir, data_dir);
+    config.project = Some(repo.clone());
+    let report = execute(&config)
+        .await
+        .expect("CRLF project cleanup succeeds");
+    let cleaned = report.project.expect("project report present");
+    assert_eq!(cleaned.rules.len(), 1);
+    assert_eq!(cleaned.rules[0].action, "remove_rule_file");
+    assert!(
+        !repo.join(".cursor/rules/sace.mdc").exists(),
+        "CRLF .cursor/rules/sace.mdc should be deleted once only its frontmatter remains"
+    );
+}
+
 #[test]
 fn windows_self_delete_helper_formats_safe_args_and_refuses_unsafe_paths() {
     let args = build_windows_self_delete_args(Path::new(r"\\?\C:\Users\Alice Smith\bin\sace.exe"))
@@ -409,10 +536,27 @@ fn windows_self_delete_helper_formats_safe_args_and_refuses_unsafe_paths() {
         );
     }
 
+    assert!(validate_service_name("SACE Server").is_ok());
     assert!(validate_service_name("sace-standalone.service").is_ok());
-    assert!(validate_service_name("--now").is_err());
-    assert!(validate_service_name("../evil").is_err());
-    assert!(validate_service_name("a; rm -rf /").is_err());
+    assert!(validate_service_name("com.sace.server").is_ok());
+    for bad_service in [
+        "",
+        " SACE",
+        "SACE ",
+        "SACE  Server",
+        "SACE\tServer",
+        "SACE\nServer",
+        "SACE;rm",
+        "--now",
+        "../evil",
+        "a; rm -rf /",
+        "SACE$HOME",
+    ] {
+        assert!(
+            validate_service_name(bad_service).is_err(),
+            "unsafe service name must be refused: {bad_service:?}"
+        );
+    }
 
     assert!(is_sace_bin_entry("sace"));
     assert!(is_sace_bin_entry("sgp.exe"));

@@ -261,8 +261,10 @@ fn handle_explicit_service(
     }
     #[cfg(windows)]
     {
+        let is_managed =
+            unit.eq_ignore_ascii_case("sace") || unit.eq_ignore_ascii_case("SACE Server");
         if !dry_run {
-            if unit.eq_ignore_ascii_case("sace") || unit.eq_ignore_ascii_case("SACE Server") {
+            if is_managed {
                 if let Err(err) = crate::service::run(&["uninstall".to_owned()]) {
                     warnings.push(format!("failed to uninstall Windows service {unit}: {err}"));
                 }
@@ -275,7 +277,7 @@ fn handle_explicit_service(
         vec![ActionItem {
             target: unit.to_owned(),
             action: "uninstall_service".to_owned(),
-            applied: !dry_run,
+            applied: !dry_run && is_managed,
         }]
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

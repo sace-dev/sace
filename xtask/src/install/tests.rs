@@ -1,34 +1,46 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::PathBuf;
 
 use sace_host::ScratchDir;
 
+use super::report::{
+    InstallArgs, Profile, default_bin_dir_from, extract_json_top_level_string, format_report_human,
+    format_report_json, parse_args,
+};
 use super::{
-    InstallArgs, InstallContext, Profile, ServiceControl, default_bin_dir_from,
-    discover_declared_bins, execute_install, extract_json_top_level_string, find_bin_dir_leftovers,
-    find_target_orphans, format_report_human, format_report_json, hash_file_fnv1a, parse_args,
-    parse_manifest_bins, plan_session_cleanup,
+    ServiceControl, discover_declared_bins, execute_install, find_bin_dir_leftovers,
+    find_target_orphans, hash_file_fnv1a, parse_manifest_bins, plan_session_cleanup,
+    remove_bin_dir_leftovers_with,
 };
 use crate::{Result, repo_root};
+
+type StopHook = Box<dyn FnMut(&str)>;
+type ActiveHook = Box<dyn FnMut(&str)>;
 
 // @sace-calls stop
 // @sace-calls start
 // @sace-calls is_active
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct MockService {
     events: Vec<String>,
     fail_first_start: bool,
     inactive_on_check: bool,
     forbid_all_calls: bool,
     starts: usize,
+    on_stop: Option<StopHook>,
+    on_is_active: Option<ActiveHook>,
 }
 
 impl ServiceControl for MockService {
     fn stop(&mut self, unit: &str) -> Result {
         assert!(!self.forbid_all_calls, "service.stop called during dry-run");
         self.events.push(format!("stop:{unit}"));
+        if let Some(hook) = self.on_stop.as_mut() {
+            hook(unit);
+        }
         Ok(())
     }
 
@@ -51,6 +63,9 @@ impl ServiceControl for MockService {
             "service.is_active called during dry-run"
         );
         self.events.push(format!("is-active:{unit}"));
+        if let Some(hook) = self.on_is_active.as_mut() {
+            hook(unit);
+        }
         Ok(!self.inactive_on_check)
     }
 }
@@ -137,8 +152,8 @@ fn write_built_bins(f: &Fixture, profile: &str, version_tag: &str, with_adapter:
     }
 }
 
-fn fixture_ctx(f: &Fixture) -> InstallContext {
-    InstallContext {
+fn fixture_ctx(f: &Fixture) -> super::report::InstallContext {
+    super::report::InstallContext {
         repo_root: f.repo.clone(),
         target_dir: None,
         sace_home: f.sace_home.clone(),
@@ -422,6 +437,195 @@ fn pre_swap_db_backup_verifies_copies_and_leaves_originals_untouched() {
 }
 
 #[test]
+fn backup_enumerates_after_service_stop_handling_unlinked_shm_and_new_db() {
+    let f = new_fixture("xtask-install-backup-post-stop");
+    write_built_bins(&f, "release", "v4", false);
+    fs::write(f.data_dir.join("repo.sace.db"), b"sqlite-main").unwrap();
+    fs::write(f.data_dir.join("repo.sace.db-wal"), b"sqlite-wal").unwrap();
+    fs::write(f.data_dir.join("repo.sace.db-shm"), b"sqlite-shm").unwrap();
+    fs::write(f.data_dir.join("registry.json"), b"{}").unwrap();
+
+    let data_dir_for_hook = f.data_dir.clone();
+    let mut svc = MockService {
+        on_stop: Some(Box::new(move |_| {
+            fs::remove_file(data_dir_for_hook.join("repo.sace.db-shm")).unwrap();
+            fs::write(data_dir_for_hook.join("new.sace.db"), b"new-db-bytes").unwrap();
+        })),
+        ..MockService::default()
+    };
+
+    let args = InstallArgs {
+        bin_dir: Some(f.bin_dir.clone()),
+        data_dir: Some(f.data_dir.clone()),
+        service: Some("sace.service".to_string()),
+        no_build: true,
+        ..InstallArgs::default()
+    };
+    let report = execute_install(&args, &fixture_ctx(&f), &mut svc).unwrap();
+    assert_eq!(
+        report.backed_up_files,
+        vec![
+            "new.sace.db",
+            "registry.json",
+            "repo.sace.db",
+            "repo.sace.db-wal"
+        ]
+    );
+    let backup_dir = report.backup_dir.as_ref().unwrap();
+    assert_eq!(
+        fs::read(backup_dir.join("new.sace.db")).unwrap(),
+        b"new-db-bytes"
+    );
+    assert!(!backup_dir.join("repo.sace.db-shm").exists());
+}
+
+#[test]
+fn pre_swap_prep_failure_after_stop_restarts_service_and_cleans_partial_rollback() {
+    let f1 = new_fixture("xtask-install-stage-rb-fail");
+    write_built_bins(&f1, "release", "v2", false);
+    fs::write(f1.bin_dir.join(".sace-rollback"), b"blocking-file").unwrap();
+
+    let args1 = InstallArgs {
+        bin_dir: Some(f1.bin_dir.clone()),
+        service: Some("sace.service".to_string()),
+        no_build: true,
+        ..InstallArgs::default()
+    };
+    let mut svc1 = MockService::default();
+    let err1 = execute_install(&args1, &fixture_ctx(&f1), &mut svc1).unwrap_err();
+    assert!(
+        err1.contains("restarted service `sace.service`"),
+        "expected service restart on stage_rollback failure: {err1}"
+    );
+    assert_eq!(
+        svc1.events,
+        vec!["stop:sace.service", "start:sace.service#1"]
+    );
+
+    let f2 = new_fixture("xtask-install-bindir-file-fail");
+    write_built_bins(&f2, "release", "v2", false);
+    let bin_dir_for_hook = f2.bin_dir.clone();
+    let mut svc2 = MockService {
+        on_stop: Some(Box::new(move |_| {
+            fs::remove_dir_all(&bin_dir_for_hook).unwrap();
+            fs::write(&bin_dir_for_hook, b"not-a-dir").unwrap();
+        })),
+        ..MockService::default()
+    };
+    let args2 = InstallArgs {
+        bin_dir: Some(f2.bin_dir.clone()),
+        service: Some("sace.service".to_string()),
+        no_build: true,
+        ..InstallArgs::default()
+    };
+    let err2 = execute_install(&args2, &fixture_ctx(&f2), &mut svc2).unwrap_err();
+    assert!(
+        err2.contains("restarted service `sace.service`"),
+        "expected service restart on create_dir_all failure: {err2}"
+    );
+    assert_eq!(svc2.starts, 1);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let f3 = new_fixture("xtask-install-partial-rb-clean");
+        write_built_bins(&f3, "release", "v2", false);
+        fs::write(f3.bin_dir.join(bin_name("sace")), b"old-sace").unwrap();
+        let locked_sgp = f3.bin_dir.join(bin_name("sgp"));
+        fs::write(&locked_sgp, b"old-sgp").unwrap();
+        fs::set_permissions(&locked_sgp, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let unreadable = fs::read(&locked_sgp).is_err();
+        if unreadable {
+            let args3 = InstallArgs {
+                bin_dir: Some(f3.bin_dir.clone()),
+                service: Some("sace.service".to_string()),
+                no_build: true,
+                ..InstallArgs::default()
+            };
+            let mut svc3 = MockService::default();
+            let err3 = execute_install(&args3, &fixture_ctx(&f3), &mut svc3).unwrap_err();
+            assert!(
+                err3.contains("restarted service `sace.service`"),
+                "expected service restart on partial stage_rollback failure: {err3}"
+            );
+            assert_eq!(svc3.starts, 1);
+            assert!(
+                !f3.bin_dir.join(".sace-rollback").exists(),
+                "partial .sace-rollback directory must be cleaned up"
+            );
+        }
+        let _ = fs::set_permissions(&locked_sgp, fs::Permissions::from_mode(0o644));
+    }
+}
+
+#[test]
+fn locked_old_leftovers_are_best_effort_and_do_not_fail_install() {
+    let locked_old = PathBuf::from("/fake/bin/sace.exe.old");
+    let locked_upper = PathBuf::from("/fake/bin/sgp.OLD");
+    let removable = PathBuf::from("/fake/bin/sace-mcp");
+
+    let removed = remove_bin_dir_leftovers_with(
+        &[locked_old.clone(), locked_upper.clone(), removable.clone()],
+        |path| {
+            if path == locked_old || path == locked_upper {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "sharing violation (running binary)",
+                ))
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .expect("locked *.old files must not fail leftover sweep");
+    assert_eq!(removed, vec![removable.clone()]);
+
+    let err = remove_bin_dir_leftovers_with(&[removable], |_| {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot delete retired binary",
+        ))
+    })
+    .unwrap_err();
+    assert!(err.contains("cannot remove"), "{err}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let f = new_fixture("xtask-install-locked-old-e2e");
+        write_built_bins(&f, "release", "v2", false);
+        let old_file = f.bin_dir.join("sgp.old");
+        fs::write(&old_file, b"old-locked").unwrap();
+
+        let bin_dir_for_hook = f.bin_dir.clone();
+        let mut svc = MockService {
+            on_is_active: Some(Box::new(move |_| {
+                let _ = fs::set_permissions(&bin_dir_for_hook, fs::Permissions::from_mode(0o555));
+            })),
+            ..MockService::default()
+        };
+        let args = InstallArgs {
+            bin_dir: Some(f.bin_dir.clone()),
+            service: Some("sace.service".to_string()),
+            no_build: true,
+            ..InstallArgs::default()
+        };
+        let result = execute_install(&args, &fixture_ctx(&f), &mut svc);
+        let _ = fs::set_permissions(&f.bin_dir, fs::Permissions::from_mode(0o755));
+        let report = result.expect("locked sgp.old must not fail completed install");
+        if old_file.exists() {
+            assert!(
+                !report.bin_dir_leftovers.contains(&old_file),
+                "still-present locked sgp.old must not be reported as removed"
+            );
+        }
+    }
+}
+
+#[test]
 fn rolls_back_binaries_and_restarts_service_when_start_or_active_check_fails() {
     for (case, fail_start, inactive) in [("start-err", true, false), ("inactive", false, true)] {
         let f = new_fixture(&format!("xtask-install-rb-{case}"));
@@ -479,13 +683,21 @@ fn origin_scoped_session_cleanup_preserves_other_origins_and_corrupt_files() {
         "{\"origin\": \"https://sace-a.example:8443\", \"tx_id\": 1}",
     )
     .unwrap();
-    fs::write(sess.join("a2.json"), "{\"nested\": {\"origin\": \"https://other\"}, \"origin\": \"https://sace-a.example:8443/\"}").unwrap();
+    fs::write(
+        sess.join("a2.json"),
+        "{\"nested\": {\"origin\": \"https://other\"}, \"origin\": \"https://sace-a.example:8443/\"}",
+    )
+    .unwrap();
     fs::write(
         sess.join("b1.json"),
         "{\"origin\": \"https://sace-b.example:8443\", \"tx_id\": 2}",
     )
     .unwrap();
-    fs::write(sess.join("nested_only.json"), "{\"nested\": {\"origin\": \"https://sace-a.example:8443\"}, \"origin\": \"https://sace-b.example:8443\"}").unwrap();
+    fs::write(
+        sess.join("nested_only.json"),
+        "{\"nested\": {\"origin\": \"https://sace-a.example:8443\"}, \"origin\": \"https://sace-b.example:8443\"}",
+    )
+    .unwrap();
     fs::write(sess.join("corrupt.json"), "{not valid json").unwrap();
 
     let planned = plan_session_cleanup(&f.sace_home, Some("https://sace-a.example:8443")).unwrap();
@@ -608,7 +820,7 @@ fn cli_arg_parsing_and_default_bin_dir_handle_cross_platform_cases() {
         default_bin_dir_from(
             true,
             Some(OsString::from(r"C:\Users\u\AppData\Local")),
-            Some(PathBuf::from(r"C:\Users\u"))
+            Some(PathBuf::from(r"C:\Users\u")),
         )
         .unwrap(),
         PathBuf::from(r"C:\Users\u\AppData\Local")

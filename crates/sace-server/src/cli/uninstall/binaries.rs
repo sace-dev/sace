@@ -20,8 +20,12 @@ const SACE_BIN_STEMS: &[&str] = &[
     "sace-mcp",
 ];
 
+/// Rollback staging directory managed by SACE installers in `--bin-dir`.
+/// This is the ONLY directory name eligible for recursive removal in `--bin-dir`.
+const SACE_ROLLBACK_DIR: &str = ".sace-rollback";
+
 /// Install-metadata files/directories managed by SACE installers in `--bin-dir`.
-const SACE_BIN_EXTRAS: &[&str] = &[".sace-install.json", ".sace-rollback"];
+const SACE_BIN_EXTRAS: &[&str] = &[".sace-install.json", SACE_ROLLBACK_DIR];
 
 /// Sticky-session directory name under `SACE_HOME` / `--data-dir`.
 const SESSIONS_DIR: &str = "sgp-sessions";
@@ -32,6 +36,14 @@ pub(super) struct PlannedBinEntry {
     pub(super) path: PathBuf,
     pub(super) is_dir: bool,
     pub(super) is_current_exe: bool,
+}
+
+fn is_sace_rollback_dir(name: &str) -> bool {
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case(SACE_ROLLBACK_DIR)
+    } else {
+        name == SACE_ROLLBACK_DIR
+    }
 }
 
 fn strip_tail_variant(name: &str) -> &str {
@@ -79,7 +91,11 @@ pub(super) fn is_sace_bin_entry(name: &str) -> bool {
 }
 
 /// Discover all known SACE binary entries inside `bin_dir` in deterministic sorted order.
+///
+/// Only `.sace-rollback` is eligible for directory removal; unrelated user directories that
+/// happen to share a SACE binary or metadata name (e.g. `<bin-dir>/sace/`) are skipped.
 // @sace-calls is_sace_bin_entry
+// @sace-calls is_sace_rollback_dir
 pub(super) fn plan_bin_sweep(
     bin_dir: &Path,
     current_exe: Option<&Path>,
@@ -107,6 +123,9 @@ pub(super) fn plan_bin_sweep(
         let path = entry.path();
         let entry_meta = fs::symlink_metadata(&path)?;
         let is_dir = entry_meta.is_dir() && !entry_meta.file_type().is_symlink();
+        if is_dir && !is_sace_rollback_dir(name_str) {
+            continue;
+        }
         let is_current_exe = !is_dir
             && current_canon.as_ref().is_some_and(|cur| {
                 let path_canon = sace_host::canonical_plain(&path)
@@ -126,6 +145,7 @@ pub(super) fn plan_bin_sweep(
 /// Remove (or preview removing) the planned SACE binaries. On Windows, the running executable is
 /// deferred to a detached `cmd.exe` helper rather than unlinked in place.
 // @sace-calls build_windows_self_delete_args
+// @sace-calls is_sace_rollback_dir
 pub(super) fn remove_bin_entries(
     entries: &[PlannedBinEntry],
     dry_run: bool,
@@ -149,6 +169,14 @@ pub(super) fn remove_bin_entries(
             continue;
         }
         let action = if entry.is_dir {
+            if !entry
+                .path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(is_sace_rollback_dir)
+            {
+                continue;
+            }
             if !dry_run {
                 fs::remove_dir_all(&entry.path)?;
             }
