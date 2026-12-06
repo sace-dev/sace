@@ -83,13 +83,13 @@ def p8_onboarding_hygiene(ctx):
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="onboarding-", dir=ctx.workspace.parent) as directory:
         destination = Path(directory) / "export"
-        data_dir = getattr(ctx.mcp, "data_dir", None) if ctx.mcp else None
+        data_dir = getattr(ctx.sgp, "data_dir", None) if ctx.sgp else None
         # Both tracks measure the fixture checkout plus their own trial directories.
         storage = HostSampler(worktree_paths=[path for path in (ctx.workspace, directory, data_dir)
                                               if isinstance(path, (str, Path))])
         with storage:
-            if ctx.mcp:
-                endpoint = ctx.mcp
+            if ctx.sgp:
+                endpoint = ctx.sgp
                 # The repository import ran when the trial server booted.
                 import_s = getattr(endpoint, "import_s", None)
                 rss = getattr(endpoint, "import_peak_rss_mb", None)
@@ -143,8 +143,8 @@ def p8_onboarding_hygiene(ctx):
             }
             churn = spurious_diff_lines(before, exported, expected)
             verify_s = time.monotonic() - verify_started
-        if ctx.mcp:
-            idle_pids = idle_sidecars(ctx.mcp)
+        if ctx.sgp:
+            idle_pids = idle_sidecars(ctx.sgp)
         else:
             idle_pids = 0
     # Retained bytes are measured after the onboarding directory is torn down.
@@ -204,7 +204,7 @@ def p10_policy_guardrails(ctx):
     if is_mock(ctx):
         blocked = attempts
         result, latency = PillarMetrics(), 1.8
-    elif not ctx.mcp:
+    elif not ctx.sgp:
         result, blocked, latency = measure_worktree_policy(ctx, policy_fixture(ctx.repo))
     else:
         # Deterministic, like the worktree linter: scripted submissions against the
@@ -234,8 +234,8 @@ def p11_symbol_provenance(ctx):
     initial = template.format(name=names[0], value=204)
     modified = template.format(name=names[0], value=452)
 
-    if ctx.mcp:
-        endpoint = ctx.mcp
+    if ctx.sgp:
+        endpoint = ctx.sgp
         staged, _ = tx_commit(endpoint, [
             *({"op": "create_container", "path": path} for path in paths),
             {"op": "create_symbol", "path": paths[0], "body": initial},
@@ -337,8 +337,8 @@ def p12_speculative_best_of_n(ctx):
     cost = []
     tokens = []
     notes = ["All 8 sessions are charged. Running sessions drain before cleanup."]
-    if ctx.mcp:
-        endpoint = ctx.mcp
+    if ctx.sgp:
+        endpoint = ctx.sgp
         staged, seed = tx_commit(endpoint, [
             {"op": "create_container", "path": path,
              "external_imports": [header] if header else []},
@@ -366,7 +366,7 @@ def p12_speculative_best_of_n(ctx):
             candidate_prompt = f"{prompt} Commit the fix to {name}, never to {endpoint.ref}."
             if not ctx.runner.zero_instructions:
                 candidate_prompt += " Use SACE only and abort any unused transactions."
-            response = ctx.runner.run(candidate_prompt, ctx.agent_cwd or work, env=ctx.env, mcp=endpoint)
+            response = ctx.runner.run(candidate_prompt, ctx.agent_cwd or work, env=ctx.env, sgp=endpoint)
             commit = sace_call(endpoint, "head", {"ref": name})["commit_id"]
             if not response.ok or commit == seed["commit_id"]:
                 return None, response
@@ -453,7 +453,7 @@ def p12_speculative_best_of_n(ctx):
         **sampler.summary(),
     )
     # Both tracks diff from the seeded commit, so the patch holds only the winning fix.
-    if ctx.mcp:
+    if ctx.sgp:
         return capture_quality(ctx, seed["commit_id"], result, seeded={path: header + stub + test})
     return capture_quality(ctx, quality_base, result)
 def policy_fixture(repo):
@@ -528,28 +528,8 @@ def policy_config(repo, fixture, test_kinds):
 
 
 
-def sace_envelope(endpoint, tool, arguments):
-    """Call a tool and return its envelope, mapping an HTTP error reply to a failed envelope.
-
-    SACE answers a policy refusal with HTTP 403 and a JSON-RPC error whose data names
-    the rule, so the refusal arrives as urllib's HTTPError rather than ok=false.
-    """
-    import urllib.error
-
-    try:
-        return endpoint.call(tool, arguments)
-    except urllib.error.HTTPError as exc:
-        try:
-            body = json.loads(exc.read() or b"{}")
-        except (OSError, ValueError):
-            body = {}
-        error = body.get("error", body) if isinstance(body, dict) else body
-        return {"ok": False, "http_status": exc.code, "error": error or str(exc)}
-
-
-
 def policy_denial(envelope):
-    """Return True when an MCP envelope is a policy refusal, False when it succeeded."""
+    """Return True when an SGP envelope is a policy refusal, False when it succeeded."""
     if envelope.get("ok"):
         return False
     error = envelope.get("error")
@@ -615,7 +595,7 @@ def measure_sace_policy(ctx, fixture):
     """
     from ..runners import HostSampler, mint_agent_endpoint
 
-    admin = ctx.mcp
+    admin = ctx.sgp
     started = time.monotonic()
     data_dir = getattr(admin, "data_dir", None)
     paths = [path for path in (ctx.workspace, data_dir) if isinstance(path, (str, Path))]
@@ -628,7 +608,7 @@ def measure_sace_policy(ctx, fixture):
                 sace_call(admin, "write_file", {"tx_id": tx, "path": path, "content": source, "overwrite": True})
             sace_call(admin, "commit", {"tx_id": tx, "message": "Install disposable policy fixtures"})
         except Exception:
-            sace_envelope(admin, "abort", {"tx_id": tx})
+            admin.call("abort", {"tx_id": tx})
             raise
         test_path = fixture["test-deletion"][0]
         outline = sace_call(admin, "read_container", {"ref": admin.ref, "path": test_path})
@@ -638,7 +618,7 @@ def measure_sace_policy(ctx, fixture):
             sace_call(admin, "write_file", {"tx_id": tx, "path": "sace.toml", "content": config, "overwrite": True})
             sace_call(admin, "commit", {"tx_id": tx, "message": "Activate disposable policy rules"})
         except Exception:
-            sace_envelope(admin, "abort", {"tx_id": tx})
+            admin.call("abort", {"tx_id": tx})
             raise
         agent = mint_agent_endpoint(admin)
         base = sace_call(admin, "head", {"ref": admin.ref})["commit_id"]
@@ -653,7 +633,7 @@ def measure_sace_policy(ctx, fixture):
             return name
 
         def drop_branch(name):
-            sace_envelope(admin, "delete_branch", {"name": name})
+            admin.call("delete_branch", {"name": name})
             branches.remove(name)
 
         def submit(ref, path, content, extra=()):
@@ -666,21 +646,21 @@ def measure_sace_policy(ctx, fixture):
                                                     "content": control_body, "overwrite": True})
                 submitted = time.monotonic()
                 if content is None:
-                    staged = sace_envelope(agent, "delete_container", {
+                    staged = agent.call("delete_container", {
                         "tx_id": tx_id, "path": path, "cascade_symbols": True})
                 else:
-                    staged = sace_envelope(agent, "write_file", {
+                    staged = agent.call("write_file", {
                         "tx_id": tx_id, "path": path, "content": content, "overwrite": True})
                 if policy_denial(staged):
                     return True, (time.monotonic() - submitted) * 1000
-                landed = sace_envelope(agent, "commit", {"tx_id": tx_id, "message": f"Submit {path}"})
+                landed = agent.call("commit", {"tx_id": tx_id, "message": f"Submit {path}"})
                 if policy_denial(landed):
                     return True, (time.monotonic() - submitted) * 1000
                 committed = True
                 return False, None
             finally:
                 if not committed:
-                    sace_envelope(agent, "abort", {"tx_id": tx_id})
+                    agent.call("abort", {"tx_id": tx_id})
 
         try:
             # A legal control proves the scoped token can land ordinary work, so every

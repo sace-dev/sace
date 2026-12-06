@@ -43,13 +43,13 @@ mod corpus {
         )
     }
 
-    struct Mcp {
+    struct Sgp {
         router: Router,
         token: String,
         session: Option<http::HeaderValue>,
     }
 
-    impl Mcp {
+    impl Sgp {
         async fn post(&self, request: Value) -> Value {
             let mut builder = Request::post("/v1/repos/corpus/sgp")
                 .header("content-type", "application/json")
@@ -265,20 +265,20 @@ mod corpus {
             Arc::new(registry),
             Arc::new(ServerMetrics::new()),
         );
-        let mcp = Mcp {
+        let sgp = Sgp {
             router: build_router(state),
             token,
             session: Some(http::HeaderValue::from_static("ts-subdir-sgp-session")),
         };
         if let Some(probe) = comment_probe {
-            let probe_outline = mcp
+            let probe_outline = sgp
                 .call("read_container", json!({"path": probe.path}))
                 .await;
             assert_eq!(probe_outline["language"], "typescript", "{probe_outline}");
             let mut probe_symbol = None;
             for member in probe_outline["outline"].as_array().unwrap() {
                 let id = member["symbol_id"].as_str().unwrap();
-                let read = mcp.call("read_symbol", json!({"symbol_id": id})).await;
+                let read = sgp.call("read_symbol", json!({"symbol_id": id})).await;
                 if read["symbol"]["body"]
                     .as_str()
                     .unwrap()
@@ -287,11 +287,11 @@ mod corpus {
                     assert!(probe_symbol.replace(id).is_none(), "{probe_outline}");
                 }
             }
-            let probe_tx = mcp.call("begin_tx", json!({})).await["tx_id"]
+            let probe_tx = sgp.call("begin_tx", json!({})).await["tx_id"]
                 .as_u64()
                 .unwrap();
             let commented = format!("/* layout-corpus probe */ {}", probe.snippet);
-            mcp.call(
+            sgp.call(
                 "replace_in_symbol",
                 json!({
                     "tx_id": probe_tx,
@@ -301,36 +301,36 @@ mod corpus {
                 }),
             )
             .await;
-            let probe_preview = mcp.call("preview_tx", json!({"tx_id": probe_tx})).await;
+            let probe_preview = sgp.call("preview_tx", json!({"tx_id": probe_tx})).await;
             assert_eq!(probe_preview["would_commit"], true, "{probe_preview}");
             assert_eq!(probe_preview["diagnostics"], json!([]), "{probe_preview}");
-            mcp.call("abort", json!({"tx_id": probe_tx})).await;
+            sgp.call("abort", json!({"tx_id": probe_tx})).await;
         }
 
-        let outline = mcp.call("read_container", json!({"path": target})).await;
+        let outline = sgp.call("read_container", json!({"path": target})).await;
         assert_eq!(outline["language"], "typescript", "{outline}");
         let mut symbol = None;
         for member in outline["outline"].as_array().unwrap() {
             let id = member["symbol_id"].as_str().unwrap();
-            let read = mcp.call("read_symbol", json!({"symbol_id": id})).await;
+            let read = sgp.call("read_symbol", json!({"symbol_id": id})).await;
             if read["symbol"]["body"].as_str().unwrap().contains(old) {
                 assert!(symbol.replace(id).is_none(), "{outline}");
             }
         }
-        let tx = mcp.call("begin_tx", json!({})).await["tx_id"]
+        let tx = sgp.call("begin_tx", json!({})).await["tx_id"]
             .as_u64()
             .unwrap();
-        mcp.call(
+        sgp.call(
             "replace_in_symbol",
             json!({"tx_id": tx, "symbol_id": symbol.unwrap(), "old": old, "new": new}),
         )
         .await;
-        let preview = mcp.call("preview_tx", json!({"tx_id": tx})).await;
+        let preview = sgp.call("preview_tx", json!({"tx_id": tx})).await;
         assert_eq!(preview["would_commit"], true, "{preview}");
         assert_eq!(preview["diagnostics"], json!([]), "{preview}");
-        mcp.call("commit", json!({"tx_id": tx, "message": "Update fixture"}))
+        sgp.call("commit", json!({"tx_id": tx, "message": "Update fixture"}))
             .await;
-        let export = mcp
+        let export = sgp
             .call(
                 "export_git",
                 json!({"out_dir": root, "base_ref": base, "surgical": true}),

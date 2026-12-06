@@ -161,7 +161,7 @@ impl RestBackend for AppState {
             return Err(RestError::new(
                 StatusCode::NOT_IMPLEMENTED,
                 "not_implemented",
-                "tx_id overlay reads are only available over MCP",
+                "tx_id overlay reads are only available over SGP",
             ));
         }
         let handle = repo_handle(self, repo_id)?;
@@ -213,15 +213,15 @@ impl RestBackend for AppState {
     ) -> Result<Value, RestError> {
         let handle = repo_handle(self, repo_id)?;
         let engine_tx = handle
-            .mcp()
+            .sgp()
             .leases_snapshot()
             .into_iter()
             .find(|(_, link)| link.durable_tx_id == tx_id)
             .map(|(engine_tx, _)| engine_tx)
             .ok_or_else(|| {
                 RestError::conflict(format!(
-                    "transaction `{tx_id}` has no staged MCP transaction: REST `POST /tx` only \
-                     opens a lease; stage edits over MCP (`begin_tx`, `write_symbol`, ...) and \
+                    "transaction `{tx_id}` has no staged SGP transaction: REST `POST /tx` only \
+                     opens a lease; stage edits over SGP (`begin_tx`, `write_symbol`, ...) and \
                      use the durable id it returns (`lease.durable_tx_id`)"
                 ))
             })?;
@@ -315,7 +315,7 @@ impl RestBackend for AppState {
     fn git_defaults(&self, repo_id: &str) -> Result<sace_sgp::repo_config::GitBridge, RestError> {
         let handle = repo_handle(self, repo_id)?;
         handle
-            .mcp()
+            .sgp()
             .git_bridge_strict(handle.store().as_ref())
             .map_err(RestError::conflict)
     }
@@ -429,10 +429,10 @@ pub(super) fn repo_handle(state: &AppState, repo_id: &str) -> Result<Arc<RepoHan
         .map_err(|e| registry_error(&e))
 }
 
-/// Run a branch tool on the repo's shared MCP runtime (its ONE writer connection and the
-/// `CommitEngine` holding every open MCP tx), so `delete_branch` sees in-flight transactions
+/// Run a branch tool on the repo's shared SGP runtime (its ONE writer connection and the
+/// `CommitEngine` holding every open SGP tx), so `delete_branch` sees in-flight transactions
 /// and no second writer races the WAL. The session key is REST-scoped (`rest:<agent>`) so it
-/// never consumes the agent's MCP session warnings.
+/// never consumes the agent's SGP session warnings.
 pub(super) fn branch_tool_on_runtime(
     handle: &RepoHandle,
     claims: &AgentClaims,

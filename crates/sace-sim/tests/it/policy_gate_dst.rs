@@ -476,3 +476,37 @@ fn policy_gate_seeded_schedules_recheck_policy_at_rebase_and_commit() {
     assert!(successfully_rebased > 0 && stale > 0);
     assert_eq!(successfully_rebased + stale, 192);
 }
+
+#[test]
+fn sqlite_policy_rejects_an_occurrence_added_between_adjacent_symbols() {
+    use sace_model::{CleanupGate, TermScope};
+
+    let mut fixture = Fixture::new();
+    fixture.engine.set_policy(RepoPolicy {
+        cleanups: vec![CleanupGate {
+            id: "legacy".into(),
+            forbid: vec!["fn test_case() { check(); }\n// legacy".into()],
+            scopes: vec![TermScope::Contents],
+            paths: vec![TESTS.into()],
+            case_insensitive: false,
+            exclude: Vec::new(),
+            auto_retire: false,
+        }],
+        ..repo_policy()
+    });
+
+    let before = fixture.head();
+    let edited = with_body(
+        &before.symbols["sample"],
+        "// legacy\nfn sample() { check(); }",
+    );
+    let tx = fixture.begin(&caller("agent", "crates/**"));
+    let result = fixture.write(tx, edited).and_then(|()| {
+        fixture
+            .engine
+            .commit(&mut fixture.store, &fixture.adapter, tx)
+            .map(|_| ())
+    });
+    assert_denied(result, "cleanup_ratchet", "legacy", TESTS, "split match");
+    fixture.assert_head(&before, "split match must leave main intact");
+}

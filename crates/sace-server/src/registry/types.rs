@@ -185,13 +185,13 @@ pub struct RegistryConfig {
     pub event_broadcast_capacity: usize,
     /// Adapters used by [`RepoRegistry::import_repo`].
     pub default_adapters: Vec<(String, Vec<String>)>,
-    /// Route MCP `commit` through the pooled two-phase committer (lock-free parallel Phase 1,
+    /// Route SGP `commit` through the pooled two-phase committer (lock-free parallel Phase 1,
     /// serialized Phase 2); `0` uses the engine's single-lock O(k) delta commit instead (for
     /// debugging). On a repo's `SqliteStore` every two-phase step is `O(k)` (closure slices +
     /// [`sace_engine::commit::phase2_cas_delta`]), so the symbol count only caps full-snapshot
     /// stores. Default [`DEFAULT_TWO_PHASE_MAX_SYMBOLS`] (unlimited).
     pub two_phase_max_symbols: usize,
-    /// Soft tx-size advisory threshold of every repo's MCP server (`serve --tx-warn-threshold`,
+    /// Soft tx-size advisory threshold of every repo's SGP server (`serve --tx-warn-threshold`,
     /// `0` = off): staging calls on a tx holding at least this many staged items carry a
     /// non-blocking `result.warnings` advisory. Default
     /// [`sace_sgp::stage_batch::DEFAULT_TX_WARN_THRESHOLD`].
@@ -202,7 +202,7 @@ pub struct RegistryConfig {
     /// overlap without ever sharing a target dir; non-Cargo runs never take one. Default
     /// [`crate::default_test_slots`].
     pub test_slots_per_repo: usize,
-    /// Process-wide 3-lane admission controller (issue #101) shared by every repo's MCP
+    /// Process-wide 3-lane admission controller (issue #101) shared by every repo's SGP
     /// runtime: `run_tests` is the `Test` lane, `commit` / `preview_tx` the `Compile` lane, every
     /// other tool `FastAst`. Default [`crate::scheduler::LaneScheduler::unbounded`] (never
     /// binds); `serve` installs a `--memory-budget-mb` one driven by the pressure loop.
@@ -226,7 +226,7 @@ pub struct RegistryConfig {
     /// Shutdown admission gate of every repo's test target directories, shared with the
     /// server's [`crate::scratch_maintenance::ScratchMaintenance`] (a fresh open gate by default).
     pub test_targets: Arc<crate::scratch_maintenance::TestTargetGate>,
-    /// Opt every repo's MCP servers in to sweeping orphaned scratch dirs on `gc_sweep`
+    /// Opt every repo's SGP servers in to sweeping orphaned scratch dirs on `gc_sweep`
     /// (`sace-server serve`); `None` (the default) for library and test registries.
     pub scratch_gc: Option<sace_sgp::scratch_gc::ScratchGcConfig>,
 }

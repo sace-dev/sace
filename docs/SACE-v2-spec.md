@@ -12,7 +12,7 @@ SACE is a **language-agnostic, symbol-addressed code DAG** — S3-style content-
 
 - **Graph is the only source of truth.** Every function, method, class, struct, interface, trait, type, constant, and initializer is an immutable, content-addressed object with a permanent `symbol_id`.
 - **Files are one-way build artifacts.** Projection emits standard source files + source maps strictly in one direction for compilers, runtimes, IDEs, and Git export. Two-way file sync is permanently out of scope.
-- **Language-agnostic core, pluggable language adapters.** The core DAG, concurrency protocol, N-way merge engine, and agent MCP API know nothing about TypeScript, Go, Python, or Rust. Language rules live behind a formal **`LanguageAdapter`** interface. Cross-language boundaries (e.g., Go API + TS client) connect through shared contract nodes (Protobuf, OpenAPI, GraphQL, etc.).
+- **Language-agnostic core, pluggable language adapters.** The core DAG, concurrency protocol, N-way merge engine, and agent SGP API know nothing about TypeScript, Go, Python, or Rust. Language rules live behind a formal **`LanguageAdapter`** interface. Cross-language boundaries (e.g., Go API + TS client) connect through shared contract nodes (Protobuf, OpenAPI, GraphQL, etc.).
 - **Verification / CI is an optional layer on top.** The core exposes exact facts (changed symbols, dependency edges, named CAS refs) and enforces adapter-level static/structural validity at commit time. Test selection, coverage maps, `green` refs, and auto-revert policies are parked as optional consumers built *on top of* the core (§9).
 - **Formal-first discipline.** No production implementation until the core protocols pass fast, exhaustive **Quint** model checks and unbounded **Lean 4** proofs parameterized over an abstract `LanguageAdapter`. Production implementation will use a deterministic-by-construction **Rust core** verified with DST (`madsim`/`turmoil`), property tests, and model-based trace replay (§8).
 
@@ -37,14 +37,14 @@ The cost of validating, committing, and reasoning about a change scales with **t
 
 ```
   Agents (1..N)                        External CI / Verification (Optional, §9)
-      │  MCP                                     ▲  graph facts, refs, edges
+      │  SGP                                     ▲  graph facts, refs, edges
       ▼                                          │
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ LAYER 1: LANGUAGE-AGNOSTIC CORE (Rust, deterministic-by-construction)  │
 │  • Content-addressed MVCC DAG (symbols, containers, snapshots, commits)│
 │  • Optimistic 2-phase commit + interactive rebase_tx                   │
 │  • N-way causal branch merge (N ≥ 2)                                   │
-│  • Agent MCP API + piggybacked stale warnings + advisory reservations  │
+│  • Agent SGP API + piggybacked stale warnings + advisory reservations  │
 │  • Snapshot pinning & offline GC                                       │
 └───────────────────┬─────────────────────────────────┬──────────────────┘
                     │ LanguageAdapter interface (§3)  │ One-way projection
@@ -228,12 +228,12 @@ The core separates **unconditional core guarantees** (which hold for *every* lan
 
 ---
 
-## 4. Agent API (MCP Server)
+## 4. Agent API (SGP Server)
 
 Agents read and write **plain source text in the target symbol's language**. They never manipulate raw AST JSON.
 
 - **Design rule:** Reads may show container outlines or full container views; **writes are always symbol- or container-op-scoped**. No tool accepts whole-file text edits (which would reintroduce heuristic identity matching).
-- **Plain request/response MCP.** No server-initiated async pushes.
+- **Plain request/response SGP.** Clients submit graph pipelines over HTTP. See [SGP.md](./SGP.md) for the wire format.
 - **Containers sit below the API by default.** Agents never author import blocks; the projection engine derives imports from resolved `refs`.
 - **Every rejection teaches.** Rejections name exact `symbol_id`s, diffs, and actionable next steps.
 
@@ -274,8 +274,8 @@ Agents read and write **plain source text in the target symbol's language**. The
 
 ### 4.3 Piggybacked Invalidation (Fixed Seam with `rebase_tx`)
 
-On every MCP tool call, the server compares the session's read set against `HEAD` of the session's ref and prepends at most `N` (default 10) stale items + `+K more — call changes_since()`.
-- **Delivery invariant:** The session's recorded cursor advances **only for items shown in full**, never for overflow items counted in `+K more`. Runs on **every** tool call including reads.
+On every SGP request, the server compares the session's read set against `HEAD` of the session's ref and prepends at most `N` (default 10) stale items + `+K more — call changes_since()`.
+- **Delivery invariant:** The session's recorded cursor advances **only for items shown in full**, never for overflow items counted in `+K more`. Runs on **every** request including reads.
 - **Adapting an open transaction cleanly:** When a warning reports that a dependency of an open `tx` changed on `HEAD`, the agent calls **`rebase_tx(tx)`** first. `rebase_tx` advances `tx.base` to `HEAD`, so subsequent `write_symbol` advisory diagnostics and Phase 1 `commit(tx)` validate directly against the new `HEAD` instead of rejecting against the stale base.
 
 ---

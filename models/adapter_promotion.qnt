@@ -18,7 +18,7 @@
 ///              candidate changed since validation = conflict, nothing written, journal removed
 ///   persist  : `registry.json` gains the adapter
 ///   swap     : hot-swap the live routers, remove the journal
-///   crash    : restart at any point; open MCP txs are lost; the journal is rolled FORWARD
+///   crash    : restart at any point; open SGP txs are lost; the journal is rolled FORWARD
 ///              (its commit landed) or DISCARDED (it did not)
 ///
 /// Invariants (all exhaustive via TLC):

@@ -28,16 +28,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Methods a route or a call can name; anything else (`ANY`, a non-literal) is `*`.
 const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+
 /// Member calls named after their HTTP method (`axios.get`, `this.http.post<T>`).
 const VERB_CALLS: &[&str] = &["get", "post", "put", "patch", "delete", "head", "options"];
+
 /// Plain calls with `fetch` semantics: `(url, { method })`, `GET` by default.
 const FETCH_CALLS: &[&str] = &["fetch", "$fetch", "ofetch", "useFetch", "ky", "got"];
+
 /// Languages whose bodies are scanned for client calls.
 const CONSUMER_LANGUAGES: &[&str] = &["typescript", "javascript"];
+
 /// Languages whose contract surfaces are prose or data, never a route table.
 const NON_CODE_LANGUAGES: &[&str] = &["markdown", "config", "html", "css", "sql"];
+
 /// Stand-in for one interpolated / parameter part of a URL while it is normalized.
 const PARAM: char = '\u{1}';
+
 /// Nesting bound of `${ `...` }` templates (deeper input is skipped flat, never recursed).
 const MAX_TEMPLATE_DEPTH: usize = 32;
 

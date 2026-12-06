@@ -32,7 +32,7 @@ import type {
  *
  * Usage (one sidecar per SACE language, so the polyglot router can route by `language`):
  *
- *     sace-mcp --adapter 'vue=["node","adapters/sfc/dist/index.js","--dialect","vue"]' \
+ *     sace-sgp --adapter 'vue=["node","adapters/sfc/dist/index.js","--dialect","vue"]' \
  *              --adapter 'svelte=["node","adapters/sfc/dist/index.js","--dialect","svelte"]' \
  *              --adapter 'astro=["node","adapters/sfc/dist/index.js","--dialect","astro"]'
  *

@@ -1,19 +1,36 @@
-//! Project-level SACE setup: managed `AGENTS.md` / `CLAUDE.md` SGP instructions.
+//! Project-level SACE setup: agent rules and harness hooks.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 
 const BEGIN: &str = "<!-- sace:begin -->";
 const END: &str = "<!-- sace:end -->";
+const CURSOR_RULE: &str = ".cursor/rules/sace.mdc";
+const CURSOR_RULE_HEADER: &str = "---\nalwaysApply: true\n---\n";
 
+const AGENT_RULE_FILES: &[&str] = &[
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    ".github/copilot-instructions.md",
+    CURSOR_RULE,
+];
+
+// @sace-calls validate_project_root
 pub(super) fn configure(root: &Path, write_agent_md: bool) -> super::Result<()> {
+    validate_project_root(root)?;
     if write_agent_md {
         write_agent_docs(root)?;
     }
     install_platform_hooks(root)?;
+    super::init_skills::install_repo_skills(root)?;
+    eprintln!(
+        "Connected. Run /sace-init in your agent to tailor sace.toml, policies, and test suites."
+    );
     Ok(())
 }
 
+// @sace-calls cursor_rule_parts
 fn write_agent_docs(root: &Path) -> super::Result<()> {
     let block = format!(
         r#"{BEGIN}
@@ -36,15 +53,45 @@ sgp test -- <cmd> && sgp commit -m ""  # run affected checks and land on SACE ma
 - After a parallel wave, run `sgp diff <from>..<to> --seam-signals` before `sgp pr` / `slice_pr`. If `needs_consolidation` is true, have one agent review and update the flagged symbols and their callers. Export to Git via `sgp pr` / `slice_pr` when opening a pull request.
 {END}"#
     );
-    let paths = [
-        reject_managed_symlink(root, Path::new("AGENTS.md"))?,
-        reject_managed_symlink(root, Path::new("CLAUDE.md"))?,
-    ];
-    for path in paths {
+    let paths = AGENT_RULE_FILES
+        .iter()
+        .map(|relative| reject_managed_symlink(root, Path::new(relative)))
+        .collect::<super::Result<Vec<_>>>()?;
+    for (relative, path) in AGENT_RULE_FILES.iter().zip(paths) {
         let text = read_text(&path)?;
-        super::write_private(&path, replace_block(&text, BEGIN, END, &block)?.as_bytes())?;
+        let (header, body) = if *relative == CURSOR_RULE {
+            cursor_rule_parts(&text)?
+        } else {
+            ("", text.as_str())
+        };
+        let managed = replace_block(body, BEGIN, END, &block)?;
+        let separator = if header.is_empty() || header.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        let updated = format!("{header}{separator}{managed}");
+        if text != updated {
+            super::write_private(&path, updated.as_bytes())?;
+        }
     }
     Ok(())
+}
+
+fn cursor_rule_parts(text: &str) -> super::Result<(&str, &str)> {
+    let mut lines = text.split_inclusive('\n');
+    let Some(opening) = lines.next().filter(|line| line.trim_end() == "---") else {
+        return Ok((CURSOR_RULE_HEADER, text));
+    };
+    let mut header_len = opening.len();
+    for line in lines {
+        header_len += line.len();
+        if line.trim_end() == "---" {
+            let (header, body) = text.split_at(header_len);
+            return Ok((header, body));
+        }
+    }
+    Err(format!("unclosed frontmatter in {CURSOR_RULE}").into())
 }
 
 fn read_text(path: &Path) -> super::Result<String> {
@@ -89,41 +136,97 @@ fn replace_block(text: &str, begin: &str, end: &str, block: &str) -> super::Resu
     Ok(out)
 }
 
+const ANTIGRAVITY_HOOK_GROUP: &str = "sace-guard";
+const ANTIGRAVITY_HOOK_MATCHER: &str = "run_command|read_file|write_file|edit_file";
+const ANTIGRAVITY_HOOK_COMMAND: &str = "sgp hook-guard --antigravity";
 const CLAUDE_HOOK_MATCHER: &str = "Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|Bash";
 const CLAUDE_HOOK_COMMAND: &str = "sgp hook-guard";
 const CURSOR_HOOK_COMMAND: &str = "sgp hook-guard --exit-code";
 const CURSOR_HOOK_EVENTS: &[&str] = &["beforeShellExecution", "beforeReadFile"];
+const CURSOR_PRE_TOOL_MATCHER: &str = "Write|Edit|MultiEdit|Grep|Glob";
+
+/// Rejects global locations before any project files are written.
+pub(super) fn validate_project_root(root: &Path) -> super::Result<()> {
+    let root = match sace_host::canonical_plain(root) {
+        Ok(root) => root,
+        // Setup can create a new project directory. Without parent traversal, a missing
+        // path cannot turn into an existing home directory or filesystem root.
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && !root.components().any(|part| part == Component::ParentDir) =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let is_home = ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter(|path| !path.is_empty())
+        .filter_map(|path| sace_host::canonical_plain(Path::new(&path)).ok())
+        .any(|home| home == root);
+    if root.parent().is_none() || is_home {
+        return Err("run this command inside a repository directory with .git or sace.toml".into());
+    }
+    Ok(())
+}
 
 /// Installs zero-setup `sgp hook-guard` hooks for major agent platforms without clobbering
 /// existing user settings or hooks.
+// @sace-calls install_antigravity_hooks
+// @sace-calls validate_project_root
 pub(super) fn install_platform_hooks(root: &Path) -> super::Result<()> {
+    validate_project_root(root)?;
+    install_antigravity_hooks(root)?;
     install_claude_hooks(root)?;
     install_cursor_hooks(root)?;
     Ok(())
 }
 
-fn install_claude_hooks(root: &Path) -> super::Result<()> {
-    let path = reject_managed_symlink(root, Path::new(".claude/settings.json"))?;
-    let existed = fs::symlink_metadata(&path).is_ok();
+// @sace-calls install_pre_tool_use_hook
+fn install_antigravity_hooks(root: &Path) -> super::Result<()> {
+    let path = reject_managed_symlink(root, Path::new(".agents/hooks.json"))?;
     let mut doc = read_json_object(&path)?;
-    let hooks = ensure_json_object(&mut doc, "hooks", &path)?;
-    let pre_tool = ensure_json_array(hooks, "PreToolUse", &path)?;
-    let already_wired = pre_tool.iter().any(entry_runs_hook_guard);
-    if !already_wired {
-        pre_tool.push(serde_json::json!({
-            "matcher": CLAUDE_HOOK_MATCHER,
-            "hooks": [
-                {
-                    "type": "command",
-                    "command": CLAUDE_HOOK_COMMAND,
-                }
-            ]
-        }));
-    }
-    if !existed || !already_wired {
+    let group = ensure_json_object(&mut doc, ANTIGRAVITY_HOOK_GROUP, &path)?;
+    if install_pre_tool_use_hook(
+        group,
+        &path,
+        ANTIGRAVITY_HOOK_MATCHER,
+        ANTIGRAVITY_HOOK_COMMAND,
+    )? {
         write_pretty_json(&path, &serde_json::Value::Object(doc))?;
     }
     Ok(())
+}
+
+fn install_claude_hooks(root: &Path) -> super::Result<()> {
+    let path = reject_managed_symlink(root, Path::new(".claude/settings.json"))?;
+    let mut doc = read_json_object(&path)?;
+    let hooks = ensure_json_object(&mut doc, "hooks", &path)?;
+    if install_pre_tool_use_hook(hooks, &path, CLAUDE_HOOK_MATCHER, CLAUDE_HOOK_COMMAND)? {
+        write_pretty_json(&path, &serde_json::Value::Object(doc))?;
+    }
+    Ok(())
+}
+
+fn install_pre_tool_use_hook(
+    group: &mut serde_json::Map<String, serde_json::Value>,
+    path: &Path,
+    matcher: &str,
+    command: &str,
+) -> super::Result<bool> {
+    let entries = ensure_json_array(group, "PreToolUse", path)?;
+    if entries
+        .iter()
+        .any(|entry| entry_runs_hook_guard(entry, command))
+    {
+        return Ok(false);
+    }
+    entries.push(serde_json::json!({
+        "matcher": matcher,
+        "hooks": [{"type": "command", "command": command}],
+    }));
+    Ok(true)
 }
 
 fn install_cursor_hooks(root: &Path) -> super::Result<()> {
@@ -138,10 +241,24 @@ fn install_cursor_hooks(root: &Path) -> super::Result<()> {
     let hooks = ensure_json_object(&mut doc, "hooks", &path)?;
     for event in CURSOR_HOOK_EVENTS {
         let entries = ensure_json_array(hooks, event, &path)?;
-        if !entries.iter().any(entry_runs_hook_guard) {
+        if !entries
+            .iter()
+            .any(|entry| entry_runs_hook_guard(entry, CURSOR_HOOK_COMMAND))
+        {
             entries.push(serde_json::json!({ "command": CURSOR_HOOK_COMMAND }));
             changed = true;
         }
+    }
+    let pre_tool = ensure_json_array(hooks, "preToolUse", &path)?;
+    if !pre_tool
+        .iter()
+        .any(|entry| entry_runs_hook_guard(entry, CURSOR_HOOK_COMMAND))
+    {
+        pre_tool.push(serde_json::json!({
+            "command": CURSOR_HOOK_COMMAND,
+            "matcher": CURSOR_PRE_TOOL_MATCHER,
+        }));
+        changed = true;
     }
     if changed {
         write_pretty_json(&path, &serde_json::Value::Object(doc))?;
@@ -149,11 +266,11 @@ fn install_cursor_hooks(root: &Path) -> super::Result<()> {
     Ok(())
 }
 
-fn entry_runs_hook_guard(entry: &serde_json::Value) -> bool {
+fn entry_runs_hook_guard(entry: &serde_json::Value, command: &str) -> bool {
     if entry
         .get("command")
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|cmd| cmd.contains("sgp hook-guard"))
+        .is_some_and(|cmd| cmd == command)
     {
         return true;
     }
@@ -164,7 +281,7 @@ fn entry_runs_hook_guard(entry: &serde_json::Value) -> bool {
             nested.iter().any(|hook| {
                 hook.get("command")
                     .and_then(serde_json::Value::as_str)
-                    .is_some_and(|cmd| cmd.contains("sgp hook-guard"))
+                    .is_some_and(|cmd| cmd == command)
             })
         })
 }
@@ -227,27 +344,36 @@ fn reject_symlink(path: &Path) -> super::Result<()> {
 
 /// Rejects symlinks on every path component below `root` (parent directories and target file)
 /// before any read or write.
-fn reject_managed_symlink(root: &Path, relative: &Path) -> super::Result<std::path::PathBuf> {
+pub(super) fn reject_managed_symlink(
+    root: &Path,
+    relative: &Path,
+) -> super::Result<std::path::PathBuf> {
+    reject_symlink(root)?;
     let mut current = root.to_path_buf();
     for component in relative.components() {
-        current.push(component);
+        let Component::Normal(name) = component else {
+            return Err(format!("invalid project setup path: {}", relative.display()).into());
+        };
+        current.push(name);
         reject_symlink(&current)?;
     }
     Ok(current)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{BEGIN, END, configure, replace_block};
-    use crate::cli::{Result, up};
+use test_support::Scratch;
+
+#[cfg(test)]
+mod test_support {
+    use crate::cli::Result;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct Scratch(PathBuf);
+    pub(super) struct Scratch(pub(super) PathBuf);
 
     impl Scratch {
-        fn new() -> Result<Self> {
+        pub(super) fn new() -> Result<Self> {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir()
@@ -262,14 +388,29 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AGENT_RULE_FILES, BEGIN, CURSOR_RULE, CURSOR_RULE_HEADER, END, Scratch, configure,
+        replace_block,
+    };
+    use crate::cli::{Result, up};
+    use std::fs;
 
     #[test]
     fn managed_docs_use_role_based_sgp_coordination() -> Result<()> {
         let root = Scratch::new()?;
         configure(&root.0, true)?;
-        for file in ["AGENTS.md", "CLAUDE.md"] {
+        for file in AGENT_RULE_FILES {
             let text = fs::read_to_string(root.0.join(file))?;
-            assert!(text.starts_with(BEGIN), "{file} must start with {BEGIN}");
+            let header = if *file == CURSOR_RULE {
+                CURSOR_RULE_HEADER
+            } else {
+                ""
+            };
+            assert!(text.starts_with(&format!("{header}{BEGIN}")));
             assert!(text.contains("read_file"));
             assert!(text.contains("Read"));
             assert!(text.contains("grep"));
@@ -341,8 +482,9 @@ mod tests {
         let token_path2 = up::project_token(&root2.0, "demo")?;
         crate::cli::write_private(&token_path2, b"unused test token")?;
         up::connect(&root2.0, &root2.0, "demo", false)?;
-        assert!(!root2.0.join("AGENTS.md").exists());
-        assert!(!root2.0.join("CLAUDE.md").exists());
+        for file in AGENT_RULE_FILES {
+            assert!(!root2.0.join(file).exists());
+        }
         Ok(())
     }
 
@@ -369,7 +511,6 @@ mod tests {
         let claude_path = root.0.join(".claude/settings.json");
         let cursor_path = root.0.join(".cursor/hooks.json");
 
-        // Pre-populate existing user settings and custom hooks to ensure nothing is overwritten.
         fs::create_dir_all(root.0.join(".claude"))?;
         fs::write(
             &claude_path,
@@ -431,8 +572,13 @@ mod tests {
             .ok_or("missing beforeReadFile")?;
         assert_eq!(read_hooks.len(), 1);
         assert_eq!(read_hooks[0]["command"], "sgp hook-guard --exit-code");
+        let pre_tool = cursor["hooks"]["preToolUse"]
+            .as_array()
+            .ok_or("missing preToolUse")?;
+        assert_eq!(pre_tool.len(), 1);
+        assert_eq!(pre_tool[0]["matcher"], "Write|Edit|MultiEdit|Grep|Glob");
+        assert_eq!(pre_tool[0]["command"], "sgp hook-guard --exit-code");
 
-        // Re-running configure is strictly idempotent and does not duplicate hooks.
         let claude_before = fs::read_to_string(&claude_path)?;
         let cursor_before = fs::read_to_string(&cursor_path)?;
         configure(&root.0, false)?;
@@ -454,7 +600,11 @@ mod tests {
 
     #[test]
     fn rejects_symlinked_hook_parent_dirs_without_touching_outside() -> Result<()> {
-        for (dir_name, file_name) in [(".claude", "settings.json"), (".cursor", "hooks.json")] {
+        for (dir_name, file_name) in [
+            (".agents", "hooks.json"),
+            (".claude", "settings.json"),
+            (".cursor", "hooks.json"),
+        ] {
             let root = Scratch::new()?;
             let outside = Scratch::new()?;
             let outside_file = outside.0.join(file_name);
@@ -479,10 +629,12 @@ mod tests {
     fn rejects_symlinked_hook_and_agent_doc_files_without_reading_or_writing_outside() -> Result<()>
     {
         let hook_cases = [
-            (".claude", "settings.json", "{\"secret\": true}"),
-            (".cursor", "hooks.json", "{\"secret\": true}"),
+            (".agents", "hooks.json"),
+            (".claude", "settings.json"),
+            (".cursor", "hooks.json"),
         ];
-        for (dir_name, file_name, sentinel) in hook_cases {
+        for (dir_name, file_name) in hook_cases {
+            let sentinel = "{\"secret\": true}";
             let root = Scratch::new()?;
             let outside = Scratch::new()?;
             let outside_file = outside.0.join(file_name);
@@ -502,12 +654,13 @@ mod tests {
             assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
         }
 
-        for doc_name in ["AGENTS.md", "CLAUDE.md"] {
+        for doc_name in AGENT_RULE_FILES {
             let root = Scratch::new()?;
             let outside = Scratch::new()?;
-            let outside_file = outside.0.join(doc_name);
+            let outside_file = outside.0.join("rules.md");
             fs::write(&outside_file, "OUTSIDE_SECRET_CONTENT\n")?;
             let link = root.0.join(doc_name);
+            fs::create_dir_all(link.parent().ok_or("rule has no parent directory")?)?;
             sace_host::link_any(&outside_file, &link)?;
             if !fs::symlink_metadata(&link)?.file_type().is_symlink() {
                 continue;
@@ -536,6 +689,197 @@ mod tests {
             assert!(err.to_string().contains("symlink"), "{err}");
             assert!(!missing_outside.exists());
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod installation_tests {
+    use super::{
+        AGENT_RULE_FILES, BEGIN, CURSOR_RULE, CURSOR_RULE_HEADER, END, Scratch, configure,
+    };
+    use crate::cli::{Result, up};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn configure_updates_all_rules_and_preserves_cursor_frontmatter() -> Result<()> {
+        let root = Scratch::new()?;
+        let cursor_header =
+            "---\r\ndescription: Custom project rules\r\nalwaysApply: true\r\n---\r\n";
+        let custom_rules = "## Local rules\n\nKeep these instructions.\n";
+        for file in AGENT_RULE_FILES {
+            let path = root.0.join(file);
+            fs::create_dir_all(path.parent().ok_or("rule has no parent directory")?)?;
+            let header = if *file == CURSOR_RULE {
+                cursor_header
+            } else {
+                ""
+            };
+            fs::write(
+                path,
+                format!("{header}{BEGIN}\nold instructions\n{END}\n\n{custom_rules}"),
+            )?;
+        }
+        configure(&root.0, true)?;
+        let first = read_rules(&root.0)?;
+        for text in &first {
+            assert!(text.ends_with(custom_rules));
+            assert!(!text.contains("old instructions"));
+            assert_eq!(text.matches(BEGIN).count(), 1);
+            assert_eq!(text.matches(END).count(), 1);
+        }
+        assert!(first.iter().any(|text| text.starts_with(cursor_header)));
+        configure(&root.0, true)?;
+        assert_eq!(read_rules(&root.0)?, first);
+        Ok(())
+    }
+
+    fn read_rules(root: &Path) -> Result<Vec<String>> {
+        AGENT_RULE_FILES
+            .iter()
+            .map(|file| fs::read_to_string(root.join(file)).map_err(Into::into))
+            .collect()
+    }
+
+    #[test]
+    fn connect_creates_only_the_three_harness_json_files_in_the_repository() -> Result<()> {
+        let sandbox = Scratch::new()?;
+        let root = sandbox.0.join("repo");
+        let home = sandbox.0.join("home");
+        let token = up::project_token(&home, "demo")?;
+        crate::cli::write_private(&token, b"unused test token")?;
+
+        up::connect(&home, &root, "demo", true)?;
+
+        let mut created = Vec::new();
+        json_files(&sandbox.0, &mut created)?;
+        created.sort_unstable();
+        assert_eq!(
+            created,
+            [
+                root.join(".agents/hooks.json"),
+                root.join(".claude/settings.json"),
+                root.join(".cursor/hooks.json"),
+            ]
+        );
+        assert!(fs::read_to_string(root.join(CURSOR_RULE))?.starts_with(CURSOR_RULE_HEADER));
+        assert_eq!(fs::read_to_string(token)?, "unused test token");
+        Ok(())
+    }
+
+    fn json_files(dir: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                json_files(&path, paths)?;
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                paths.push(path);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_named_hook_group_merges_and_is_idempotent() -> Result<()> {
+        let root = Scratch::new()?;
+        let path = root.0.join(".agents/hooks.json");
+        let custom = serde_json::json!({
+            "custom": { "PostToolUse": [{"matcher": "edit_file", "hooks": [{"command": "format"}]}] },
+            "sace-guard": {
+                "PreToolUse": [{"matcher": "run_command", "hooks": [{"command": "audit"}]}]
+            }
+        });
+        crate::cli::write_private(&path, custom.to_string().as_bytes())?;
+
+        configure(&root.0, false)?;
+        let first = fs::read_to_string(&path)?;
+        let result: serde_json::Value = serde_json::from_str(&first)?;
+        let pre = result["sace-guard"]["PreToolUse"]
+            .as_array()
+            .ok_or("missing Antigravity PreToolUse array")?;
+        assert_eq!(result["custom"], custom["custom"]);
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0], custom["sace-guard"]["PreToolUse"][0]);
+        assert_eq!(
+            pre[1]["matcher"],
+            "run_command|read_file|write_file|edit_file"
+        );
+        assert_eq!(pre[1]["hooks"][0]["type"], "command");
+        assert_eq!(
+            pre[1]["hooks"][0]["command"],
+            "sgp hook-guard --antigravity"
+        );
+
+        configure(&root.0, false)?;
+        assert_eq!(fs::read_to_string(&path)?, first);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod root_tests {
+    use super::{Scratch, configure, install_platform_hooks};
+    use crate::cli::Result;
+
+    #[test]
+    fn project_setup_refuses_to_install_hooks_at_home() -> Result<()> {
+        const MOCK_HOME: &str = "SACE_TEST_PROJECT_SETUP_HOME";
+        if let Some(root) = std::env::var_os(MOCK_HOME) {
+            let root = std::path::PathBuf::from(root);
+            let invite = format!(
+                "sace://127.0.0.1:1/demo?tok={}{}&fp={}",
+                crate::auth::TOKEN_PREFIX,
+                "1".repeat(64),
+                "a".repeat(64),
+            );
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            for result in [
+                configure(&root, true),
+                install_platform_hooks(&root.join(".")),
+                runtime.block_on(crate::cli::share::join(&root, &invite)),
+            ] {
+                let error = result.expect_err("home directory must be refused");
+                assert!(
+                    error.to_string().contains("repository directory"),
+                    "{error}"
+                );
+            }
+            return Ok(());
+        }
+
+        let home = Scratch::new()?;
+        let output = sace_host::command(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "cli::project::root_tests::project_setup_refuses_to_install_hooks_at_home",
+            ])
+            .current_dir(&home.0)
+            .env(MOCK_HOME, &home.0)
+            .env("HOME", &home.0)
+            .env("USERPROFILE", &home.0)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        for file in [
+            ".claude/settings.json",
+            ".agents/hooks.json",
+            ".cursor/hooks.json",
+        ] {
+            assert!(!home.0.join(file).exists(), "{file}");
+        }
+        assert!(!home.0.join("AGENTS.md").exists());
+        assert!(!home.0.join("remotes.toml").exists());
         Ok(())
     }
 }

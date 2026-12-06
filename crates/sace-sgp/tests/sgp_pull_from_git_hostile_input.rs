@@ -286,7 +286,7 @@ fn a_server_without_a_repo_root_refuses_every_pull() {
 
 /// #234: an option-like `from` is refused before `git rev-parse` ever sees it.
 #[test]
-fn option_like_from_is_refused_over_mcp() {
+fn option_like_from_is_refused_by_pull_tool() {
     let base = fixture("from");
     let work = base.join("work");
     let mut h = Harness::new(

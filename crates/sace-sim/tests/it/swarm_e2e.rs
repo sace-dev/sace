@@ -1,8 +1,8 @@
 //! Live 5-agent concurrent swarm end-to-end tests (SACE v3 Workstream 4).
 //!
 //! Every scenario drives the real stack: persistent `SqliteStore` (WAL, on disk) + in-process
-//! `SgpServer` (spoken to through the MCP JSON-RPC 2.0 `tools/call` envelope, one session id per
-//! agent) + the real TypeScript 7 `tsgo` adapter sidecar (`StdioAdapter`).
+//! `SgpServer` (one session ID per agent) + the real TypeScript 7 `tsgo` adapter sidecar
+//! (`StdioAdapter`).
 //!
 //! Scenarios:
 //! 1. Five agents editing concurrently from the same `main` HEAD: same-file parallel edits,
@@ -18,7 +18,7 @@
 use sace_adapter_stdio::StdioAdapter;
 use sace_engine::{LanguageAdapter, SoundnessMode};
 use sace_model::SymbolId;
-use sace_sgp::SgpServer;
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,13 +61,12 @@ fn spawn_tsgo_adapter() -> StdioAdapter {
     .expect("spawn tsgo adapter sidecar")
 }
 
-/// One persistent `SQLite` WAL store + one MCP server + one real `tsgo` adapter, shared by many
-/// agent sessions. Each agent is a distinct MCP `session_id` with its own warning cursor.
+/// One persistent `SQLite` WAL store + one SGP server + one real `tsgo` adapter, shared by many
+/// agent sessions. Each agent is a distinct SGP `session_id` with its own warning cursor.
 struct Swarm {
     server: SgpServer,
     store: SqliteStore,
     adapter: StdioAdapter,
-    next_rpc_id: u64,
 }
 
 impl Swarm {
@@ -93,36 +92,21 @@ impl Swarm {
             server: SgpServer::new(2, 10),
             store,
             adapter,
-            next_rpc_id: 1,
         }
     }
 
-    /// Full MCP JSON-RPC 2.0 `tools/call` round trip; returns the decoded `ToolResponse`.
+    /// Dispatch an SGP tool and return its serialized response for assertions.
     fn call(&mut self, session: &str, tool: &str, arguments: &Value) -> Value {
-        let id = self.next_rpc_id;
-        self.next_rpc_id += 1;
-        let msg = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": { "name": tool, "arguments": arguments }
-        });
-        let reply = self
-            .server
-            .handle_jsonrpc(&mut self.store, &self.adapter, session, &msg)
-            .expect("tools/call must reply");
-        assert_eq!(reply["jsonrpc"], "2.0");
-        assert_eq!(reply["id"], json!(id));
-        assert!(reply.get("error").is_none(), "jsonrpc error: {reply}");
-        let text = reply["result"]["content"][0]["text"]
-            .as_str()
-            .expect("text content");
-        let resp: Value = serde_json::from_str(text).expect("ToolResponse JSON");
-        assert_eq!(
-            reply["result"]["isError"].as_bool().unwrap(),
-            !resp["ok"].as_bool().unwrap()
+        let response = self.server.handle(
+            &mut self.store,
+            &self.adapter,
+            &ToolRequest {
+                session_id: session.into(),
+                tool: tool.into(),
+                params: arguments.clone(),
+            },
         );
-        resp
+        serde_json::to_value(response).expect("encode tool response")
     }
 
     /// Call a tool that must succeed; returns its `result` payload.
@@ -659,7 +643,7 @@ fn swarm_five_concurrent_agents_same_file_edits_rebase_and_stale_rejection() {
         "all 5 txs released their pins"
     );
 
-    // The commit error only carries a diagnostic count over MCP, so recover the exact tsgo
+    // The commit error only carries a diagnostic count over SGP, so recover the exact tsgo
     // `symbol_id:line` by staging the same stale body on the new HEAD (advisory check).
     let probe_tx = sw.begin_tx("agent-5", "main");
     let res = sw.ok(
@@ -697,7 +681,7 @@ fn swarm_four_branch_parallel_work_and_causal_four_way_merge_exports_compiling_t
         "feat/rename-helper",
     ];
     for b in branches {
-        // No MCP tool creates refs: the harness forks each branch from `main` HEAD directly.
+        // The harness forks each branch directly from `main` HEAD.
         sace_engine::ObjectStore::cas_ref(&mut sw.store, b, None, fork_commit.clone()).unwrap();
     }
 
@@ -1016,7 +1000,7 @@ fn swarm_twenty_overlapping_commits_bounded_ram_dedup_storage_and_exact_gc() {
         "only the pinned tx holds a pin: {pre_gc:?}"
     );
 
-    // GC #1 via MCP while the pinned tx is open.
+    // GC #1 via SGP while the pinned tx is open.
     // keep = HEAD (compacted) + pinned snapshot + its delta chain back to the root (commits 0..5).
     let gc1 = sw.ok("gc-operator", "gc_sweep", &json!({}));
     assert_eq!(gc1["active_txs"], 1);

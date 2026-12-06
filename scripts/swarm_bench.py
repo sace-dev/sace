@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Live 5-agent SACE swarm benchmark over real `sace-mcp` processes (MCP JSON-RPC 2.0 on stdio).
+"""Live five-agent swarm benchmark against one release SACE server over direct HTTP SGP.
 
-Spawns FIVE release `sace-mcp` servers (one per agent, so each agent has its own MCP session and
-warning cursor) sharing ONE SQLite WAL database, each with its own real `tsgo` adapter sidecar.
+Each agent has a scoped token, its own session and warning cursor, and shares one SQLite WAL database.
+The server runs TypeScript validation through tsgo.
 
 Phases (fixture mode, the default):
   A. Concurrent swarm from one HEAD: same-file parallel edits, a breaking signature change with
@@ -19,9 +19,9 @@ With `--repo <dir>` the fixture-specific phases A and B are skipped; C and D run
 function symbols picked from that repository.
 
 Usage:
-  cargo build --release -p sace-mcp
+  cargo build --release -p sace-server
   (cd adapters/ts && npm ci && npm run build)
-  python3 scripts/swarm_bench.py [--repo DIR] [--load-commits 50] [--cache-cap 4] [--keep]
+  python3 scripts/swarm_bench.py [--repo DIR] [--load-commits 50] [--workers 5] [--keep]
 
 Stdlib only. Exits non-zero if any correctness check fails.
 """
@@ -32,22 +32,25 @@ import argparse
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from pathlib import Path
+
+if __package__:
+    from .bench_12_pillars.sgp_client import SgpClient
+else:
+    from bench_12_pillars.sgp_client import SgpClient
 
 ROOT = Path(__file__).resolve().parent.parent
 AGENTS = ["agent-1", "agent-2", "agent-3", "agent-4", "agent-5"]
 BRANCHES = ["feat/tax", "feat/discount", "feat/inventory", "feat/rename-helper"]
-REQUIRED_TOOLS = {
-    "head", "list_containers", "search_symbols", "read_symbol", "read_container", "callers",
-    "begin_tx", "write_symbol", "replace_in_symbol", "rename_symbol", "move_symbol", "rebase_tx",
-    "commit", "abort", "merge_branches", "preview_merge", "export_git", "gc_sweep",
-}
+REPO_ID = "swarm"
 
 FIXTURE = {
     "src/types.ts": """export interface Money {
@@ -171,76 +174,30 @@ def check(cond: bool, msg: str) -> None:
         raise CheckFailed(msg)
 
 
-# ───────────────────────────────────────────── MCP client ─────────────────────────────────────────────
+class SgpAgent:
+    """Benchmark counters and assertions for one direct SGP agent."""
 
-
-class McpAgent:
-    """One agent = one `sace-mcp` process = one MCP session (own warning cursor + tsgo sidecar)."""
-
-    def __init__(self, name: str, args: list[str], log_dir: Path):
+    def __init__(self, name: str, url: str, token: str):
         self.name = name
-        self.log = open(log_dir / f"{name}.stderr.log", "w")
-        self.proc = subprocess.Popen(
-            args,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=self.log,
-            text=True,
-            bufsize=1,
-        )
-        self.next_id = 1
+        self.client = SgpClient(url, token, client_name=name)
         self.commit_latencies_ms: list[float] = []
 
-    def rpc(self, method: str, params: dict) -> dict:
-        rid = self.next_id
-        self.next_id += 1
-        msg = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
-        assert self.proc.stdin and self.proc.stdout
-        self.proc.stdin.write(json.dumps(msg) + "\n")
-        self.proc.stdin.flush()
-        line = self.proc.stdout.readline()
-        if not line:
-            raise CheckFailed(f"{self.name}: sace-mcp exited (see {self.log.name})")
-        resp = json.loads(line)
-        check(resp.get("id") == rid, f"{self.name}: response id mismatch: {resp}")
-        check("error" not in resp, f"{self.name}: jsonrpc error: {resp}")
-        return resp["result"]
-
-    def notify(self, method: str, params: dict) -> None:
-        assert self.proc.stdin
-        self.proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": method, "params": params}) + "\n")
-        self.proc.stdin.flush()
-
-    def call(self, tool: str, **arguments) -> dict:
-        """`tools/call` -> decoded ToolResponse {ok, warnings, result}."""
+    def call(self, operation: str, **arguments) -> dict:
         started = time.perf_counter()
-        res = self.rpc("tools/call", {"name": tool, "arguments": arguments})
-        elapsed_ms = (time.perf_counter() - started) * 1000
-        resp = json.loads(res["content"][0]["text"])
-        check(res["isError"] == (not resp["ok"]), f"{self.name}: isError mismatch: {res}")
-        if tool == "commit" and resp["ok"]:
-            self.commit_latencies_ms.append(elapsed_ms)
-        return resp
+        reply = self.client.call(operation, arguments)
+        if operation == "commit" and reply["ok"]:
+            self.commit_latencies_ms.append((time.perf_counter() - started) * 1000)
+        return reply
 
-    def ok(self, tool: str, **arguments) -> dict:
-        resp = self.call(tool, **arguments)
-        check(resp["ok"], f"{self.name}: {tool}({arguments}) failed: {resp}")
-        return resp["result"]
+    def ok(self, operation: str, **arguments) -> dict:
+        reply = self.call(operation, **arguments)
+        check(reply["ok"], f"{self.name}: {operation}({arguments}) failed: {reply}")
+        return reply["result"]
 
-    def write_clean(self, tool: str, **arguments) -> None:
-        res = self.ok(tool, **arguments)
-        diags = res.get("advisory_diagnostics", [])
-        check(not diags, f"{self.name}: unexpected tsgo diagnostics from {tool}: {diags}")
-
-    def close(self) -> None:
-        try:
-            if self.proc.stdin:
-                self.proc.stdin.close()
-            self.proc.wait(timeout=10)
-        except Exception:
-            self.proc.kill()
-            self.proc.wait()
-        self.log.close()
+    def write_clean(self, operation: str, **arguments) -> None:
+        result = self.ok(operation, **arguments)
+        diagnostics = result.get("advisory_diagnostics", [])
+        check(not diagnostics, f"{self.name}: unexpected tsgo diagnostics from {operation}: {diagnostics}")
 
 
 def warned(resp: dict) -> set[str]:
@@ -271,17 +228,15 @@ def rss_kb(pids: list[int]) -> int:
 
 
 class RssSampler(threading.Thread):
-    def __init__(self, agents: list[McpAgent]):
+    def __init__(self, server_pid: int):
         super().__init__(daemon=True)
-        self.agents = agents
+        self.server_pid = server_pid
         self.stop_flag = threading.Event()
         self.peak_total_kb = 0
         self.peak_server_kb = 0
 
     def sample(self) -> tuple[int, int]:
-        servers = [a.proc.pid for a in self.agents]
-        tree = [p for s in servers for p in process_tree(s)]
-        return rss_kb(tree), rss_kb(servers)
+        return rss_kb(process_tree(self.server_pid)), rss_kb([self.server_pid])
 
     def run(self) -> None:
         while not self.stop_flag.is_set():
@@ -351,7 +306,7 @@ def tsgo_compile(dir_: Path, tsgo: Path) -> tuple[bool, str]:
 # ───────────────────────────────────────────── helpers ─────────────────────────────────────────────
 
 
-def sym(agent: McpAgent, name: str) -> str:
+def sym(agent: SgpAgent, name: str) -> str:
     hits = [
         m
         for m in agent.ok("search_symbols", query=name)["matches"]
@@ -361,7 +316,7 @@ def sym(agent: McpAgent, name: str) -> str:
     return hits[0]["symbol_id"]
 
 
-def body(agent: McpAgent, sid: str) -> str:
+def body(agent: SgpAgent, sid: str) -> str:
     return agent.ok("read_symbol", symbol_id=sid)["symbol"]["body"]
 
 
@@ -373,7 +328,7 @@ def revised(original: str, tag: str) -> str:
 # ───────────────────────────────────────────── phases ─────────────────────────────────────────────
 
 
-def phase_a_concurrent_swarm(ag: dict[str, McpAgent], results: list[str]) -> None:
+def phase_a_concurrent_swarm(ag: dict[str, SgpAgent], results: list[str]) -> None:
     a1, a2, a3, a4, a5 = (ag[n] for n in AGENTS)
     line_total, subtotal_id = sym(a1, "lineTotal"), sym(a2, "subtotal")
     calc_tax, order_tax, checkout_total = sym(a3, "calculateTax"), sym(a3, "orderTaxCents"), sym(a3, "checkoutTotal")
@@ -432,10 +387,11 @@ def phase_a_concurrent_swarm(ag: dict[str, McpAgent], results: list[str]) -> Non
     results.append(f"agent-4 warned on an unrelated call, rebase_tx flagged describeTax:3, fixed + landed ({c4[:10]})")
 
     rejected = a5.call("commit", tx_id=tx["agent-5"])
-    check(not rejected["ok"] and "validation failed" in rejected["result"]["error"],
+    check(not rejected["ok"] and "validation failed" in json.dumps(rejected["result"]),
           f"stale call site must be rejected by tsgo: {rejected}")
     check(calc_tax in warned(rejected), "agent-5 was warned and committed anyway")
     check(a1.ok("head")["commit_id"] == c4, "rejected commit must not move main")
+    a5.ok("abort", tx_id=tx["agent-5"])
     probe_tx = a5.ok("begin_tx")["tx_id"]
     diags = a5.ok("write_symbol", tx_id=probe_tx, symbol_id=tax_snapshot, body=stale_body)["advisory_diagnostics"]
     a5.ok("abort", tx_id=probe_tx)
@@ -445,16 +401,11 @@ def phase_a_concurrent_swarm(ag: dict[str, McpAgent], results: list[str]) -> Non
     check(head0 != c4, "main advanced")
 
 
-def phase_b_branch_merge(ag: dict[str, McpAgent], db: Path, work: Path, tsgo: Path, results: list[str]) -> None:
+def phase_b_branch_merge(ag: dict[str, SgpAgent], work: Path, tsgo: Path, results: list[str]) -> None:
     a1, a2, a3, a4, _ = (ag[n] for n in AGENTS)
     fork = a1.ok("head")["commit_id"]
-    # No MCP tool creates refs, so fork the 4 branches from `main` directly in the shared WAL db.
-    con = sqlite3.connect(db, timeout=10)
-    with con:
-        for b in BRANCHES:
-            con.execute("INSERT INTO refs(name, commit_id) SELECT ?, commit_id FROM refs WHERE name = 'main'", (b,))
-    con.close()
     for b in BRANCHES:
+        a1.ok("create_branch", name=b, from_ref=fork)
         check(a1.ok("head", ref=b)["commit_id"] == fork, f"branch {b} must fork from main")
 
     calc_tax, round_cents = sym(a1, "calculateTax"), sym(a1, "roundCents")
@@ -502,12 +453,12 @@ def phase_b_branch_merge(ag: dict[str, McpAgent], db: Path, work: Path, tsgo: Pa
     results.append(f"export_git wrote {len(exp['files_written'])} files; tsgo compile of export: 0 errors")
 
 
-def pick_load_symbols(agent: McpAgent, count: int) -> list[str]:
+def pick_load_symbols(agent: SgpAgent, count: int) -> list[str]:
     """Generic: `{`-terminated top-level functions, round-robin across modules, until `count`."""
     per_module: list[list[str]] = []
-    for ctr in agent.ok("list_containers")["containers"]:
+    for path in agent.ok("list_containers", paths_only=True)["containers"]:
         eligible = []
-        for item in agent.ok("read_container", container_id=ctr["container_id"])["outline"]:
+        for item in agent.ok("read_container", path=path)["outline"]:
             if item["kind"] != "function" or item["namespace"] != "value":
                 continue
             b = body(agent, item["symbol_id"])
@@ -529,7 +480,7 @@ def pick_load_symbols(agent: McpAgent, count: int) -> list[str]:
     return picked[:count]
 
 
-def phase_c_load(ag: dict[str, McpAgent], owned: dict[str, str], n_commits: int) -> dict:
+def phase_c_load(ag: dict[str, SgpAgent], owned: dict[str, str], n_commits: int) -> dict:
     originals = {n: body(ag[n], owned[n]) for n in AGENTS}
     quota = {n: n_commits // len(AGENTS) + (1 if i < n_commits % len(AGENTS) else 0) for i, n in enumerate(AGENTS)}
     stats = {"landed": 0, "failed_attempts": 0, "errors": []}
@@ -548,19 +499,22 @@ def phase_c_load(ag: dict[str, McpAgent], owned: dict[str, str], n_commits: int)
             txid = a.ok("begin_tx")["tx_id"]
             staged = a.ok("write_symbol", tx_id=txid, symbol_id=owned[name],
                           body=revised(originals[name], f"bench load {name} rev {done}"))
-            resp = a.call("commit", tx_id=txid)
-            with lock:
-                if resp["ok"]:
+            response = a.call("commit", tx_id=txid)
+            if response["ok"]:
+                with lock:
                     stats["landed"] += 1
-                    done += 1
-                elif any(m in resp["result"].get("error", "") for m in ("retries exhausted", "CAS failed")):
-                    # Lost the ref CAS race more often than the server's retry budget (2): the
-                    # engine surfaces RetriesExhausted or Store(CasFailed); the agent just retries.
+                done += 1
+                continue
+            a.ok("abort", tx_id=txid)
+            error = json.dumps(response)
+            if any(message in error for message in ("needs_rebase", "retries exhausted", "CAS failed")):
+                with lock:
                     stats["failed_attempts"] += 1
-                else:
-                    advisory = [f"{d['symbol_id']}:{d['line']} {d['message']}" for d in staged["advisory_diagnostics"]]
-                    stats["errors"].append(f"{name}: commit rejected: {resp['result']} advisory={advisory[:3]}")
-                    return
+            else:
+                diagnostics = staged.get("advisory_diagnostics", [])
+                with lock:
+                    stats["errors"].append(f"{name}: commit rejected: {error} advisory={diagnostics[:3]}")
+                return
 
     threads = [threading.Thread(target=worker, args=(n,)) for n in AGENTS]
     started = time.perf_counter()
@@ -574,10 +528,8 @@ def phase_c_load(ag: dict[str, McpAgent], owned: dict[str, str], n_commits: int)
     return stats
 
 
-def phase_d_gc(ag: dict[str, McpAgent], owned: dict[str, str], pin_target: str, db: Path, results: list[str]) -> dict:
+def phase_d_gc(ag: dict[str, SgpAgent], owned: dict[str, str], pin_target: str, db: Path, results: list[str]) -> dict:
     a1, a5 = ag["agent-1"], ag["agent-5"]
-    # Pin keys are `tx:<n>` per process (they collide across processes), so GC runs only while
-    # every other agent is idle and the pinned tx lives in the same process as the commits below.
     holder = a5.ok("begin_tx")["tx_id"]
     pinned_snap = a5.ok("head")["snapshot_id"]
     a5.write_clean("write_symbol", tx_id=holder, symbol_id=pin_target,
@@ -619,18 +571,57 @@ def phase_d_gc(ag: dict[str, McpAgent], owned: dict[str, str], pin_target: str, 
 # ───────────────────────────────────────────── main ─────────────────────────────────────────────
 
 
+def prepare_swarm_agents(server_bin: Path, adapter: Path, data: Path, repo: Path):
+    """Register the fixture and mint identities for five sessions on one server."""
+    def admin(*command: str) -> str:
+        result = subprocess.run([str(server_bin), *command], capture_output=True, text=True)
+        check(result.returncode == 0, f"{command[0]} failed: {result.stderr[-2000:]}")
+        return result.stdout
+
+    started = time.perf_counter()
+    admin("repo", "register", "--data-dir", str(data), "--id", REPO_ID,
+          "--root", str(repo), "--adapter", f"typescript=node,{adapter.resolve()}",
+          "--no-pin", "--import", "--agent", "swarm-import")
+    import_s = time.perf_counter() - started
+    with socket.socket() as bind:
+        bind.bind(("127.0.0.1", 0))
+        port = bind.getsockname()[1]
+    origin = f"http://127.0.0.1:{port}"
+    url = f"{origin}/v1/repos/{REPO_ID}/sgp"
+    agents = {}
+    for name in AGENTS:
+        role = "admin" if name == "agent-1" else "commit"
+        token = json.loads(admin("token", "create", "--data-dir", str(data), "--agent", name,
+                                 "--role", role, "--repo", REPO_ID))["token"]
+        agents[name] = SgpAgent(name, url, token)
+    return port, origin, agents, import_s
+
+
+def wait_for_swarm_server(server: subprocess.Popen, origin: str) -> None:
+    deadline = time.monotonic() + 30
+    while server.poll() is None and time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(f"{origin}/healthz", timeout=1) as response:
+                if response.status == 200:
+                    break
+        except OSError:
+            time.sleep(0.05)
+    else:
+        raise CheckFailed("SACE server did not become healthy")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", type=Path, help="existing TypeScript repo (skips fixture-specific phases A/B)")
-    ap.add_argument("--bin", type=Path, default=ROOT / "target/release/sace-mcp")
+    ap.add_argument("--bin", type=Path, default=ROOT / "target/release/sace-server")
     ap.add_argument("--adapter", type=Path, default=ROOT / "adapters/ts/dist/index.js")
     ap.add_argument("--load-commits", type=int, default=50)
-    ap.add_argument("--cache-cap", type=int, default=4)
+    ap.add_argument("--workers", type=int, default=5)
     ap.add_argument("--keep", action="store_true", help="keep the temp work dir")
     args = ap.parse_args()
 
     tsgo = ROOT / "adapters/ts/node_modules/.bin/tsgo"
-    for p, hint in [(args.bin, "cargo build --release -p sace-mcp"),
+    for p, hint in [(args.bin, "cargo build --release -p sace-server"),
                     (args.adapter, "cd adapters/ts && npm ci && npm run build"),
                     (tsgo, "cd adapters/ts && npm ci")]:
         if not p.exists():
@@ -646,47 +637,37 @@ def main() -> int:
             (repo / rel).write_text(text)
     else:
         repo = args.repo.resolve()
-    db = work / "swarm.sace.db"
+    data = work / "server"
+    db = data / f"{REPO_ID}.sace.db"
     logs = work / "logs"
     logs.mkdir()
 
-    def server_args(first: bool) -> list[str]:
-        a = [str(args.bin), "--db", str(db), "--adapter-cmd", "node", "--adapter-arg", str(args.adapter),
-             "--cache-cap", str(args.cache_cap),
-             # Raw canonical tools: opt out of the enforced default `sgp` profile.
-             "--tool-profile", "full"]
-        return a + (["--import", str(repo)] if first else ["--repo-root", str(repo)])
-
-    agents: dict[str, McpAgent] = {}
     results: list[str] = []
     skipped: list[str] = []
     sampler: RssSampler | None = None
+    server: subprocess.Popen | None = None
     exit_code = 0
     t_start = time.perf_counter()
     try:
-        t0 = time.perf_counter()
-        agents["agent-1"] = McpAgent("agent-1", server_args(True), logs)
-        init = agents["agent-1"].rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
-                                                    "clientInfo": {"name": "swarm-bench", "version": "0.1.0"}})
-        check(init["serverInfo"]["name"] == "sace-mcp", f"bad initialize: {init}")
-        import_s = time.perf_counter() - t0
-        for name in AGENTS[1:]:
-            agents[name] = McpAgent(name, server_args(False), logs)
-        for a in agents.values():
-            if a.name != "agent-1":
-                a.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}})
-            a.notify("notifications/initialized", {})
-            listed = {t["name"] for t in a.rpc("tools/list", {})["tools"]}
-            missing = REQUIRED_TOOLS - listed
-            check(not missing, f"sace-mcp is missing tools: {sorted(missing)}")
-        sampler = RssSampler(list(agents.values()))
+        # @sace-calls prepare_swarm_agents
+        port, origin, agents, import_s = prepare_swarm_agents(args.bin, args.adapter, data, repo)
+        with (logs / "server.log").open("wb") as log:
+            server = subprocess.Popen(
+                [str(args.bin), "serve", "--data-dir", str(data), "--bind", f"127.0.0.1:{port}",
+                 "--insecure-http", "--workers", str(args.workers)],
+                stdout=log, stderr=subprocess.STDOUT,
+            )
+        # @sace-calls wait_for_swarm_server
+        wait_for_swarm_server(server, origin)
+        sampler = RssSampler(server.pid)
         sampler.start()
         n_symbols = db_counts(db)["symbol_blobs"]
-        results.append(f"5 sace-mcp servers up on one WAL db; import {import_s * 1000:.0f} ms ({n_symbols} symbols)")
+        results.append(f"5 SGP agents on one server and WAL db; import {import_s * 1000:.0f} ms "
+                       f"({n_symbols} symbols)")
 
         if fixture_mode:
             phase_a_concurrent_swarm(agents, results)
-            phase_b_branch_merge(agents, db, work, tsgo, results)
+            phase_b_branch_merge(agents, work, tsgo, results)
             owned_names = ["clamp", "roundCents", "available", "loyaltyPct", "isFulfillable"]
             owned = {n: sym(agents[n], s) for n, s in zip(AGENTS, owned_names)}
             pin_target = sym(agents["agent-5"], "subtotal")
@@ -719,7 +700,7 @@ def main() -> int:
         sampler.stop_flag.set()
 
         print()
-        print("SACE live swarm benchmark — 5 x sace-mcp (release) + 5 x tsgo sidecars, one SQLite WAL db")
+        print("SACE live swarm benchmark — 5 SGP sessions, one release server and SQLite WAL db")
         print(f"repo: {'generated 8-module TS fixture' if fixture_mode else repo}   work dir: {work}")
         print()
         for r in results:
@@ -737,8 +718,8 @@ def main() -> int:
             ("commit latency p50 / p95 (load phase)",
              f"{percentile(load_latencies, 50):.1f} ms / {percentile(load_latencies, 95):.1f} ms"),
             ("lost-CAS commit attempts (agent retried)", f"{load['failed_attempts']}"),
-            ("peak RSS: 5 sace-mcp servers", f"{sampler.peak_server_kb / 1024:.1f} MiB"),
-            ("peak RSS: servers + node/tsgo sidecars", f"{sampler.peak_total_kb / 1024:.1f} MiB"),
+            ("peak RSS: sace-server", f"{sampler.peak_server_kb / 1024:.1f} MiB"),
+            ("peak RSS: server + validation processes", f"{sampler.peak_total_kb / 1024:.1f} MiB"),
             ("final RSS: servers / total", f"{final_rss_servers / 1024:.1f} / {final_rss_total / 1024:.1f} MiB"),
             ("DB size before GC (db+wal+shm)", f"{gc['size_before'] / 1024:.0f} KiB "
              f"({gc['before']['snapshots']} snapshots, {gc['before']['symbol_blobs']} blobs)"),
@@ -747,7 +728,7 @@ def main() -> int:
              f"{gc['after']['commits']} commits)"),
             ("SQLite pages freed by GC (reusable, no VACUUM)",
              f"{max(0, gc['after']['free_bytes'] - gc['before']['free_bytes']) / 1024:.0f} KiB"),
-            ("RAM snapshot cache cap per server", f"{args.cache_cap}"),
+            ("server workers", f"{args.workers}"),
         ]
         width = max(len(k) for k, _ in rows)
         print(f"  {'metric'.ljust(width)}  value")
@@ -755,14 +736,19 @@ def main() -> int:
         for k, v in rows:
             print(f"  {k.ljust(width)}  {v}")
         print()
-    except CheckFailed as e:
+    except (CheckFailed, RuntimeError, OSError) as e:
         print(f"\n[FAIL] {e}\n  logs: {logs}", file=sys.stderr)
         exit_code = 1
     finally:
         if sampler:
             sampler.stop_flag.set()
-        for a in agents.values():
-            a.close()
+        if server is not None and server.poll() is None:
+            server.terminate()
+            try:
+                server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
         if not args.keep and exit_code == 0:
             shutil.rmtree(work, ignore_errors=True)
     return exit_code

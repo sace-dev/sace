@@ -1,6 +1,6 @@
 # Rust Language Adapter (`adapters/rs/`)
 
-Adapter #3 implements the same stdio JSON-RPC `LanguageAdapter` protocol as the TypeScript and Python adapters (`adapters/ts/src/protocol.ts`, `crates/sace-core/src/stdio_adapter.rs`), for Rust crates and workspaces. It runs on the unchanged `sace-core` engine and the unchanged `sace-mcp` server.
+Adapter #3 implements the same stdio JSON-RPC `LanguageAdapter` protocol as the TypeScript and Python adapters (`adapters/ts/src/protocol.ts`, `crates/sace-adapter-stdio/src/lib.rs`), for Rust crates and workspaces. It works with `sace-engine` and `sace-server`.
 
 - **Built in (#281):** the adapter lives in the root-workspace crate [`crates/sace-adapter-rs`](../../crates/sace-adapter-rs), which `sace-server` runs **in process** as `RustAdapter` (`Wiring::Rust`, the default for `rust`): every router slot gets its own scratch and target dirs, and parsing / analysis / imports / move planning never wait for a running `cargo check`. Adapter detection registers `rust=builtin`. An explicit `--adapter rust=<path to sace-adapter-rs>` (or `SACE_ADAPTER_RS` for `sace impacted-tests`) keeps the stdio sidecar instead.
 - **Standalone sidecar binary:** `sace-adapter-rs`, built from its own Cargo workspace (`[workspace]` in `adapters/rs/Cargo.toml`; package `sace-adapter-rs-sidecar`). Its `main` only calls `sace_adapter_rs::stdio_main()`, so the sidecar and the built-in adapter share one implementation. Dependencies: `syn` 2 (`full`, `extra-traits`, `visit`), `proc-macro2` (`span-locations`), `quote`, `serde`, `serde_json`, `sha2`.
@@ -15,10 +15,9 @@ cargo build --manifest-path adapters/rs/Cargo.toml
 # Raw sidecar: one JSON request per stdin line, one response per stdout line
 adapters/rs/target/debug/sace-adapter-rs
 
-# Unchanged sace-mcp server on a Rust crate
-sace-mcp --db ./rs.sace.db --language rust \
-         --adapter-cmd adapters/rs/target/debug/sace-adapter-rs \
-         --import ./path/to/crate
+# Register the Rust crate with the standalone sidecar
+sace-server repo register --data-dir ~/.sace/data --id my-rust \
+  --root /path/to/crate --adapter rust=/abs/path/to/sace-adapter-rs --import
 ```
 
 From Rust:
@@ -127,7 +126,7 @@ The original repository is never written to.
 
 - Requests are handled one at a time on the main thread. A reader thread keeps reading stdin while a request runs. After a clean EOF, queued requests are still answered and the process exits normally, so `printf '…' | sace-adapter-rs` works.
 - A watchdog thread checks the parent pid every 100 ms. If the parent dies (the adapter is reparented), it SIGKILLs every descendant process (`cargo`, `rustc`, `rust-analyzer`, found with `ps`, parents first) and exits at once, even in the middle of a long import or validation.
-- Children stay in the adapter's process group, so a signal to the whole group (Ctrl-C on a foreground `sace-mcp`) still reaches a running `cargo check`.
+- Children stay in the adapter's process group, so a signal to the whole group (Ctrl-C on a foreground `sace-server`) still reaches a running `cargo check`.
 - A parent can also stay alive but close both pipes in the middle of a request. Once stdin is at EOF and a request is running, the watchdog probes stdout about once a second by writing one space and flushing, with no `unsafe` and no new dependency. The space is JSON whitespace, so it can only prefix the reply line being produced. A `BrokenPipe` means nobody can read the reply: the watchdog SIGKILLs the children and exits. A failed reply write does the same. With stdin open, or between requests, stdout is never probed.
 
 ### Engines (`SACE_RS_ENGINE`)
@@ -263,7 +262,7 @@ Measured on this repository's `crates/sace-core/src`, debug build: 145 symbols, 
 
 | Variable | Effect |
 | --- | --- |
-| `SACE_REPO_ROOT` | Import root used to locate `Cargo.toml` when this process did not import the repo (set by `sace-mcp --import/--repo-root`). |
+| `SACE_REPO_ROOT` | Import root used to locate `Cargo.toml` when this process did not import the repo (set by `sace-server`). |
 | `SACE_RS_SCRATCH_DIR` | Scratch mirror location. |
 | `SACE_RS_TARGET_DIR` | Root of the per-manifest `CARGO_TARGET_DIR`s used for checks. |
 | `SACE_RS_ALL_TARGETS` | Unset: check all targets only when the call needs it (`cfg(test)`, `#[test]`, `tests/`, `benches/`, `examples/`). `1`: always run `cargo check --all-targets`. `0`: never. |
@@ -298,8 +297,8 @@ Measured on this repository's `crates/sace-core/src`, debug build: 145 symbols, 
    - `cargo check` passing on the projected crate
 2. Concurrent edits to two `pub fn`s in `src/tax.rs`, then a breaking `calculate_tax(i64, f64)` → `calculate_tax(Money, f64)` change racing a stale caller. Real rustc rejects Agent D at `sym_quick_quote:2` with `E0308`.
 3. Dogfooding on `crates/sace-core/src` of this repository:
-   - `search_symbols`, `read_symbol` and `callers` through the in-process `McpServer`
-   - a clean edit staged through `sace-mcp` commits after real `cargo check`
+   - `search_symbols`, `read_symbol` and `callers` through the in-process `SgpServer`
+   - a clean edit staged through SGP commits after real `cargo check`
    - an injected type error is rejected by rustc at the exact `symbol_id:line`
    - the real tree is never modified
 

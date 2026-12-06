@@ -2,7 +2,7 @@
 // SACE v3 — Model 9: re-extraction of `refs` / `contract` on every staged write
 //
 // Mirrors `CommitEngine::stage_write_with_contract` (`crates/sace-core/src/commit.rs`) + the
-// `write_symbol` / `replace_in_symbol` MCP tools, and is proven unbounded in
+// `write_symbol` / `replace_in_symbol` SGP tools, and is proven unbounded in
 // `proofs/SACE/Extract.lean`.
 //
 // A symbol record carries its BODY (what a type checker compiles: here its own signature `sig`

@@ -60,7 +60,7 @@ def coding_task(repo):
 def run_agent(ctx, prompt):
     if ctx.workspace is None:
         raise ValueError("live scenarios require an isolated upstream workspace")
-    return ctx.runner.run(prompt, ctx.agent_cwd or ctx.workspace, env=ctx.env, mcp=ctx.mcp)
+    return ctx.runner.run(prompt, ctx.agent_cwd or ctx.workspace, env=ctx.env, sgp=ctx.sgp)
 
 def numeric(data, field, *, count=False):
     value = data[field]
@@ -195,8 +195,8 @@ def mock_quality(ctx, patch=None):
 
 def quality_baseline(ctx):
     """The landed-result baseline: the trial ref's commit on SACE, HEAD on worktree tracks."""
-    if ctx.mcp is not None:
-        return sace_call(ctx.mcp, "head", {"ref": ctx.mcp.ref})["commit_id"]
+    if ctx.sgp is not None:
+        return sace_call(ctx.sgp, "head", {"ref": ctx.sgp.ref})["commit_id"]
     from .db_pillars import git_trial
 
     return git_trial(ctx.workspace, ctx.env, "rev-parse", "HEAD")
@@ -213,7 +213,7 @@ def capture_quality(ctx, base, result, seeded=None):
     """
     holdout = holdout_for(ctx.pillar, ctx.repo)
     try:
-        if ctx.mcp is not None:
+        if ctx.sgp is not None:
             sace_quality(ctx, base, holdout, result, seeded)
         else:
             worktree_quality(ctx, base, holdout, result)
@@ -266,19 +266,18 @@ def p1_efficiency(ctx):
         worktree_quality(ctx, base, holdout, result)
         return result
 
-    if ctx.mcp is None:
+    if ctx.sgp is None:
         raise ValueError("P1 requires a live SACE endpoint for this track")
     from ..runners import HostSampler
 
     sampler = HostSampler(worktree_paths=sace_trial_paths(ctx))
     started = time.monotonic()
     with sampler:
-        baseline = sace_call(ctx.mcp, "head", {"ref": ctx.mcp.ref})
+        baseline = sace_call(ctx.sgp, "head", {"ref": ctx.sgp.ref})
         prompt = (f"{work}\nRun both checks ({commands}) and commit your edit and tests to "
-                  f"{ctx.mcp.ref} after both pass.")
+                  f"{ctx.sgp.ref} after both pass.")
         if not ctx.runner.zero_instructions:
-            tool = "sgp" if ctx.track is TrackKind.SACE_SGP else "run_tests"
-            prompt += f" Use the configured SACE tools and {tool} with delta projection."
+            prompt += " Use sgp test with delta projection."
         setup_wall = time.monotonic() - started
         agent_started = time.monotonic()
         response = run_agent(ctx, prompt)
@@ -287,11 +286,11 @@ def p1_efficiency(ctx):
         # worktree track's merge.
         integration_wall = sace_integration_s(ctx, baseline.get("commit_id"))
         verify_started = time.monotonic()
-        params = {"ref": ctx.mcp.ref, "projection": "delta"}
-        test_passed = response.ok and sace_call(ctx.mcp, "head", {"ref": ctx.mcp.ref}) != baseline
+        params = {"ref": ctx.sgp.ref, "projection": "delta"}
+        test_passed = response.ok and sace_call(ctx.sgp, "head", {"ref": ctx.sgp.ref}) != baseline
         if test_passed:
             for command, *args in checks:
-                test_passed &= sace_call(ctx.mcp,
+                test_passed &= sace_call(ctx.sgp,
                     "run_tests", {**params, "command": command, "args": args}
                 )["passed"]
         verify_wall = time.monotonic() - verify_started
@@ -316,7 +315,7 @@ def p1_efficiency(ctx):
 
 def sace_trial_paths(ctx):
     """Storage the SACE track is measured on: the fixture checkout plus the server data dir."""
-    data_dir = getattr(ctx.mcp, "data_dir", None)
+    data_dir = getattr(ctx.sgp, "data_dir", None)
     return [path for path in (ctx.workspace, data_dir) if isinstance(path, (str, Path))]
 
 
@@ -329,8 +328,8 @@ def sace_integration_s(ctx, baseline_commit):
         return None
     with tempfile.TemporaryDirectory(prefix="integration-", dir=ctx.workspace.parent) as directory:
         started = time.monotonic()
-        sace_call(ctx.mcp, "export_git", {
-            "ref": ctx.mcp.ref, "out_dir": directory, "surgical": True,
+        sace_call(ctx.sgp, "export_git", {
+            "ref": ctx.sgp.ref, "out_dir": directory, "surgical": True,
             "base_ref": baseline_commit, "base_dir": str(ctx.workspace),
         })
         return time.monotonic() - started
@@ -403,7 +402,7 @@ def exported_diff(workspace, export_dir, seeded=None):
 
 def sace_quality(ctx, baseline_commit, holdout, result, seeded=None):
     """The SACE-track mirror of worktree_quality, evaluated against the trial ref."""
-    endpoint = ctx.mcp
+    endpoint = ctx.sgp
     seeded = seeded or {}
     current = None
     with tempfile.TemporaryDirectory(prefix="quality-", dir=ctx.workspace.parent) as directory:
@@ -502,8 +501,8 @@ def caller_fixture(repo):
     } | {f"{prefix}middleware.{extension}::audit"}
     return prefix + target, {prefix + name: body for name, body in files.items()}, truth
 
-def stage_caller_fixture(mcp, files):
-    tx_id = sace_call(mcp, "begin_tx", {"ref": mcp.ref})["tx_id"]
+def stage_caller_fixture(sgp, files):
+    tx_id = sace_call(sgp, "begin_tx", {"ref": sgp.ref})["tx_id"]
     try:
         operations = []
         for path, (header, declarations) in files.items():
@@ -513,10 +512,10 @@ def stage_caller_fixture(mcp, files):
                 {"op": "create_symbol", "path": path, "body": body + "\n\n"}
                 for body in declarations
             )
-        sace_call(mcp, "stage_batch", {"tx_id": tx_id, "ops": operations})
-        sace_call(mcp, "commit", {"tx_id": tx_id, "message": "Seed caller benchmark fixture"})
+        sace_call(sgp, "stage_batch", {"tx_id": tx_id, "ops": operations})
+        sace_call(sgp, "commit", {"tx_id": tx_id, "message": "Seed caller benchmark fixture"})
     except Exception:
-        sace_call(mcp, "abort", {"tx_id": tx_id})
+        sace_call(sgp, "abort", {"tx_id": tx_id})
         raise
 
 def p2_caller_discovery(ctx):
@@ -536,16 +535,16 @@ def p2_caller_discovery(ctx):
                 "path::fully_qualified_enclosing_symbol) and contract (string "
                 "signature including return type)."
             )
-            if ctx.mcp:
-                prompt += f" Read only from the configured SACE ref {ctx.mcp.ref}."
+            if ctx.sgp:
+                prompt += f" Read only from the configured SACE ref {ctx.sgp.ref}."
             response = run_agent(ctx, prompt)
             if not response.ok:
                 raise RuntimeError("caller discovery agent failed")
             data = response.observation()
             return response.metrics, ids(data, "callers"), contract_matches(ctx.repo, data.get("contract"))
 
-        if ctx.mcp:
-            stage_caller_fixture(ctx.mcp, files)
+        if ctx.sgp:
+            stage_caller_fixture(ctx.sgp, files)
             result, found, contract_ok = ask()
         else:
             created = ctx.workspace / next(iter(files)).rsplit("/", 1)[0]
@@ -590,7 +589,7 @@ def p4_semantic_merge_safety(ctx):
             pass_rate=1.0, notes=[caveat], **mock_quality(ctx),
         )
     fixture = merge_fixture(ctx.repo)
-    runner = merge_queue_sace if ctx.mcp else merge_queue_worktree
+    runner = merge_queue_sace if ctx.sgp else merge_queue_worktree
     base = quality_baseline(ctx)
     result = runner(ctx, *fixture)
     result.notes[:0] = [caveat, "Both tracks use identical, scripted edits and repairs."]
@@ -604,7 +603,7 @@ def p5_impacted_tests(ctx):
         scoped_s, full_suite_s = 2.5, 12.0
         scoped, full, notes = planted, planted, []
     else:
-        measure = measure_impact_sace if ctx.mcp else measure_impact_worktree
+        measure = measure_impact_sace if ctx.sgp else measure_impact_worktree
         scoped_s, full_suite_s, scoped, full, notes, export_s = measure(ctx, *fixture)
     return PillarMetrics(
         scoped_s=scoped_s, full_suite_s=full_suite_s, export_s=export_s,
@@ -709,7 +708,7 @@ def merge_queue_worktree(ctx, files, check_existing, check_added):
 def merge_queue_sace(ctx, files, check_existing, check_added):
     from .db_pillars import tx_commit
 
-    endpoint = ctx.mcp
+    endpoint = ctx.sgp
 
     def create(part):
         path, header, body, _ = files[part]
@@ -851,7 +850,7 @@ def measure_impact_worktree(ctx, files, api, mutations, full, scoped):
 def measure_impact_sace(ctx, files, api, mutations, full, scoped):
     from .db_pillars import tx_commit
 
-    endpoint = ctx.mcp
+    endpoint = ctx.sgp
     operations = []
     for path, (header, bodies) in files.items():
         operations.append({"op": "create_container", "path": path,
@@ -939,11 +938,10 @@ def local_impact_export(ctx):
         git_trial(work, ctx.env, "remote", "add", "origin", str(remote))
         try:
             started = time.monotonic()
-            export = sace_call(ctx.mcp, "export_pr", {
-                "ref": ctx.mcp.ref, "dry_run": True, "push": False, "open_pr": False,
+            export = sace_call(ctx.sgp, "export_pr", {
+                "ref": ctx.sgp.ref, "dry_run": True, "push": False, "open_pr": False,
                 "title": "Benchmark fixture export",
             })
             return export, time.monotonic() - started
         finally:
             git_trial(work, ctx.env, "remote", "remove", "origin")
-

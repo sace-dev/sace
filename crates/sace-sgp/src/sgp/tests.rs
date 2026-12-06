@@ -374,7 +374,7 @@ fn rebase_retries_after_a_real_orthogonal_commit() {
         }),
         |tool, args| {
             // The standalone commit engine retries clean drift internally. Inject the HTTP
-            // dispatcher's retry receipt after landing an actual independent edit through MCP.
+            // dispatcher's retry receipt after landing an actual independent edit through the dispatcher.
             if tool == "commit" && !advanced {
                 advanced = true;
                 let parallel = successful(call(&mut server, &mut store, "begin_tx", json!({})));
@@ -873,29 +873,25 @@ fn pr_and_merge_use_canonical_tools_without_opening_a_transaction() {
             {"op": "pr", "dry_run": true},
             {"op": "merge", "commits": ["source"]},
             {"op": "merge", "target_ref": "specified", "commits": ["source"]},
+            {"op": "merge", "dry_run": true, "commits": ["source"]},
+            {"op": "gc"},
         ]}),
-        |tool, params| {
-            seen.push((tool.to_owned(), params));
-            mock_reply(json!({}))
-        },
+        recording(&mut seen, |_| json!({})),
     ));
-    assert_eq!(
-        seen,
-        [
-            (
-                "export_pr".into(),
-                json!({"ref": "feature", "dry_run": true})
-            ),
-            (
-                "merge_branches".into(),
-                json!({"commits": ["source"], "target_ref": "feature"})
-            ),
-            (
-                "merge_branches".into(),
-                json!({"commits": ["source"], "target_ref": "specified"})
-            ),
-        ]
-    );
+    let expected = [
+        ("export_pr", json!({"ref": "feature", "dry_run": true})),
+        (
+            "merge_branches",
+            json!({"commits": ["source"], "target_ref": "feature"}),
+        ),
+        (
+            "merge_branches",
+            json!({"commits": ["source"], "target_ref": "specified"}),
+        ),
+        ("preview_merge", json!({"commits": ["source"]})),
+        ("gc_sweep", json!({})),
+    ];
+    assert_eq!(seen, expected.map(|(tool, args)| (tool.to_owned(), args)));
 }
 
 #[test]
@@ -1031,6 +1027,7 @@ fn write_file_and_commit_create_a_real_file_on_the_standalone_server() {
     ));
     assert!(listed.to_string().contains("notes/new.txt"), "{listed}");
 }
+
 /// Records every canonical call; `begin_tx` opens tx 7 and `reply` answers the rest.
 fn recording<'a>(
     seen: &'a mut Vec<(String, Value)>,
@@ -1052,10 +1049,7 @@ fn move_routes_dry_run_to_the_plan_tool_and_validates_move_items() {
     let mut seen = Vec::new();
     let planned = successful(run(
         &json!({"steps": [{"op": "move", "moves": moves, "dry_run": true}]}),
-        recording(
-            &mut seen,
-            |_| json!({"dry_run": true, "staged": false, "plan": {}}),
-        ),
+        recording(&mut seen, |_| json!({"staged": false})),
     ));
     assert_eq!(planned["steps"][0]["result"]["staged"], false);
     assert_eq!(planned["tx_alive"], true);
@@ -1073,11 +1067,9 @@ fn move_routes_dry_run_to_the_plan_tool_and_validates_move_items() {
         &json!({"steps": [
             {"op": "move", "moves": moves, "dry_run": false},
             {"op": "move", "moves": moves},
+            {"op": "move", "symbol_id": "sym_example", "container_id": "ctr_example"},
         ]}),
-        recording(
-            &mut seen,
-            |_| json!({"dry_run": false, "staged": true, "plan": {}}),
-        ),
+        recording(&mut seen, |_| json!({})),
     ));
     assert_eq!(
         seen[1],
@@ -1091,6 +1083,14 @@ fn move_routes_dry_run_to_the_plan_tool_and_validates_move_items() {
         (
             "move_containers".into(),
             json!({"tx_id": 7, "moves": moves})
+        )
+    );
+
+    assert_eq!(
+        seen[3],
+        (
+            "move_symbol".into(),
+            json!({"tx_id": 7, "symbol_id": "sym_example", "container_id": "ctr_example", "validate": false})
         )
     );
 

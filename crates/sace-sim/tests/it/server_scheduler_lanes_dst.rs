@@ -11,7 +11,7 @@
 //! * the closed pressure loop with a `FakePressureSampler`: Green -> Yellow -> Red -> Green,
 //!   checking `429` shedding (Test first under Yellow, every heavy request under Red), zero
 //!   `FastAst` refusals, and a smooth AIMD recovery back to the static budget.
-//!   (The real HTTP / MCP 429 gate test lives in `crates/sace-server/tests/scheduler_http_gate.rs`.)
+//!   (The real HTTP 429 gate test lives in `crates/sace-server/tests/scheduler_http_gate.rs`.)
 
 use sace_server::pressure::{
     FakePressureSampler, PressureController, PressureLevel, PressureSample, PressureSampler,

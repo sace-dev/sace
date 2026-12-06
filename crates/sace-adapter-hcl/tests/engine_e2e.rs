@@ -585,7 +585,7 @@ fn undefined_var_and_local_references_are_rejected() {
     repo.commit(tx).unwrap();
 }
 
-/// What the MCP `rename_symbol` tool stages: the definition via `rename_symbol_body(.., true)`
+/// What the SGP `rename_symbol` tool stages: the definition via `rename_symbol_body(.., true)`
 /// plus every referrer via `rename_symbol_body(.., false)`, in one transaction.
 #[test]
 fn rename_symbol_renames_a_variable_and_every_referrer_across_files() {

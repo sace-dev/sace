@@ -7,7 +7,7 @@ namespace Sace\PhpAdapter;
 /**
  * Project class / function names (lower-case FQN) this adapter has seen in any snapshot of a
  * repo, persisted in `<scratch base>/known-<repo_hash>.json` so they survive a restart of
- * `sace-mcp` on an existing database. Used only to say "this name exists" (never to invent a
+ * `sace-server` on an existing database. Used only to say "this name exists" (never to invent a
  * symbol id), so a class created through SACE and not yet exported is not reported as undefined.
  */
 final class KnownNames

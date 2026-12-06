@@ -10,7 +10,7 @@ fn utc_stamp_formats_unix_milliseconds() {
 #[test]
 fn proxy_command_lines_are_recognised_with_quoted_windows_paths() {
     assert!(is_proxy_command(
-        r#""C:\Users\me\.sace\bin\sace-server.exe" proxy --url http://127.0.0.1:8443/v1/repos/r/mcp"#
+        r#""C:\Users\me\.sace\bin\sace-server.exe" proxy --url http://127.0.0.1:8443/v1/repos/r/sgp"#
     ));
     assert!(is_proxy_command(
         "/home/me/.sace/bin/sace-server proxy --url x"
@@ -22,18 +22,18 @@ fn proxy_command_lines_are_recognised_with_quoted_windows_paths() {
 }
 
 #[test]
-fn unified_cli_mcp_bridges_and_server_proxies_are_proxy_commands() {
+fn unified_cli_and_standalone_server_proxy_commands_are_recognised() {
     assert!(is_proxy_command(
-        r#""C:\Program Files\sace\SACE.EXE" mcp --repo r"#
+        r#""C:\Program Files\sace\SACE.EXE" server proxy --auto-repo"#
     ));
-    assert!(is_proxy_command("/usr/local/bin/sace mcp --remote x"));
+    assert!(is_proxy_command("/usr/local/bin/sace server proxy --url x"));
     assert!(is_proxy_command("sace server proxy --url x"));
     assert!(is_proxy_command("/opt/sace-server server proxy --url x"));
     assert!(!is_proxy_command(
         "/usr/local/bin/sace server serve --data-dir d"
     ));
     assert!(!is_proxy_command("/usr/local/bin/sace up ."));
-    assert!(!is_proxy_command("/usr/bin/saced mcp"));
+    assert!(!is_proxy_command("/usr/bin/saced server proxy"));
 }
 
 #[test]
@@ -156,9 +156,9 @@ fn ps_rows_keep_install_paths_with_spaces_and_skip_headers() {
         "\"/Users/A B/.sace/bin/sace-server\" proxy --url x"
     );
     assert!(is_proxy_command(&command));
-    let (program, command) = ps_program("/usr/local/bin/sace mcp --repo r", |_: &Path| false);
+    let (program, command) = ps_program("/usr/local/bin/sace server proxy", |_: &Path| false);
     assert_eq!(program.as_deref(), Some("/usr/local/bin/sace"));
-    assert_eq!(command, "/usr/local/bin/sace mcp --repo r");
+    assert_eq!(command, "/usr/local/bin/sace server proxy");
     assert_eq!(
         ps_program("sace-server proxy", installed),
         (None, "sace-server proxy".to_string())
@@ -327,7 +327,7 @@ impl UpgradeHost for FakeHost {
             CheckStatus::Ok
         };
         vec![Check {
-            name: "mcp",
+            name: "sgp",
             status,
             detail: String::new(),
             hint: None,

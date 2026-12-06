@@ -87,7 +87,7 @@ Unknown keys are refused with the list of valid ones.
 | `[tests.<name>]` | `run_tests(suite: "<name>")` runs `command` (plus any `args`) in `cwd` with `env` and the machine's local values. Explicit `match` globs scope file-based narrowing and bypass discovery guards. `find_impacted_tests` adds `suites` (impacted test files grouped by suite, with each suite's command) and `unmatched_tests`. |
 | `[codegen.<name>]` | `run_codegen(tx_id, name)` runs the generator listed in the transaction's committed base and stages captured outputs in the open transaction. |
 | `[sandbox] reuse` | `run_tests` already links every untouched host directory into its sandbox, so this is a readiness contract: `doctor --runtime` and `repo config check` warn when a listed directory is missing from the host checkout. |
-| `[bridges.git]` | Defaults for REST `git/pull` and `git/status` (and the CLI that calls them) and the MCP `pull_from_git` tool, for the fields a request omits. `export_pr` (MCP, REST `git/pr` and `sace pr`) always uses them: it fetches `branch` from `remote`, cuts and targets its PRs at that branch, and refreshes `tracking_ref`. |
+| `[bridges.git]` | Defaults for REST `git/pull` and `git/status` (and the CLI that calls them) and the `pull_from_git` operation, for the fields a request omits. `export_pr` (SGP, REST `git/pr` and `sace pr`) always uses them: it fetches `branch` from `remote`, cuts and targets its PRs at that branch, and refreshes `tracking_ref`. |
 | `[bridges.git] forge` / `forge_host` | Which forge hosts the remote. `forge` is `github` (GitHub and GitHub Enterprise), `gitlab`, `bitbucket`, `azure-devops` or `none`; when it is absent SACE detects `github.*`, `gitlab.*`, `bitbucket.*`, `dev.azure.com` and `*.visualstudio.com` from the remote URL and treats any other host as `none`. `forge_host` (`host[:port]`, no scheme or credentials) replaces the remote's host in forge URLs, for example when the SSH host is not the web host. `export_pr` opens and updates PRs through `gh` (GitHub) or `glab` (GitLab); Bitbucket, Azure DevOps and `none` get a compare link (when the forge has one) and manual steps, and the push still succeeds. Neither setting changes export branch names. |
 
 Each generator declares an executable and its argument array. SACE starts it directly with the
@@ -185,6 +185,43 @@ enforcement = "warn"
   the setting is absent.
 - A denial identifies the rule, path, optional symbol, and a fix hint. A denied commit leaves
   the transaction open for correction. A denied operation in a staging batch rolls back the batch.
+
+### Permanent term bans and temporary cleanups
+
+Use `[[policy.forbid_terms]]` to keep a literal term out of matching paths, symbol names and
+IDs, and contents, including imports. This policy remains active until the repository changes it.
+
+Use the top-level `[[cleanup]]` to remove existing occurrences in stages.
+
+~~~toml
+[[policy.forbid_terms]]
+id = "retired-client"
+terms = ["OldClient", "old_client"]
+paths = ["src/**", "docs/**"]
+exclude = ["docs/history/**"]
+
+[[cleanup]]
+id = "remove-old-queue"
+forbid = "legacy_queue"
+scopes = ["paths", "symbols", "contents"]
+auto_retire = true
+~~~
+
+Each rule or cleanup needs an ID and at least one non-empty literal term. `terms` and `forbid`
+accept either a string or an array of strings. Both entries default to case-insensitive
+matching, all three scopes, `paths = ["**"]`, and no exclusions. Set `case_insensitive = false`
+for exact casing. `paths` and `exclude` use repository-relative globs.
+
+A cleanup reports exact remaining counts and a sample of violations. Commits can reduce that
+count without introducing new violations in changed code. PR export is blocked while any
+cleanup has remaining violations. Ordinary commits and merges preserve active cleanup rules
+while violations under those rules remain in the candidate snapshot.
+
+`auto_retire` defaults to `true`. Once the count reaches zero, the commit marks the gate in
+`cleanups_ready_to_retire`. Run `sgp cleanup retire [<id>]` to remove completed entries from
+`sace.toml`. An administrator can stop a cleanup early with
+`sgp cleanup cancel <id> --reason "<why>"`. SACE records the reason in the cancellation commit.
+See [cleanup commands](SGP.md#cleanup-commands) for status and examples.
 
 ## Impact-scoped test suites
 

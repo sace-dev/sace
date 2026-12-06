@@ -1,13 +1,13 @@
-//! Crash-durable MCP transactions and restart-transparent sessions under a seeded DST (issue #99;
+//! Crash-durable SGP transactions and restart-transparent sessions under a seeded DST (issue #99;
 //! Model 20 `models/durable_tx_restart.qnt`, `proofs/SACE/DurableTxRestart.lean`).
 //!
 //! Each trace drives the REAL server (`build_router` over a `RepoRegistry` on a data dir, through
-//! the in-process HTTP driver) with three MCP sessions: two of them share ONE Bearer token
+//! the in-process HTTP driver) with three SGP sessions: two of them share ONE Bearer token
 //! (`agent-a`), the third uses another (`agent-b`). A seeded `SplitMix64` schedule interleaves
 //! `begin_tx` (short or long lease), staging, previews, commits with an `Idempotency-Key`, commit
 //! retries, aborts, lease expiry (an injected `SimClock`) and simulated server crashes: the whole
 //! `AppState` / `RepoRegistry` / session table is dropped and re-opened on the same data dir, while
-//! clients keep their `tx_id`s and `Mcp-Session-Id`s and never re-`initialize`. After every step
+//! clients keep their `tx_id`s and `X-Sace-Session` values across restarts. After every step
 //! (and a full sweep after every restart) it checks:
 //!
 //! * (a) `invNoTxIdReuse`: every issued `tx_id` is strictly above every earlier one, across restarts;
@@ -92,7 +92,7 @@ fn seed_repo(dir: &Path, data: &Path, clock: &Arc<SimClock>) {
         .unwrap();
 }
 
-/// One MCP client: a Bearer token and the session id it got from its ONE `initialize`.
+/// One SGP client: a bearer token and the session ID returned by its first request.
 #[derive(Debug, Clone)]
 struct Client {
     token: String,
@@ -801,12 +801,12 @@ fn durable_tx_restart_mid_commit_crash_closed_txs_and_rebased_base() {
 
     // The locked path: `rebase_tx` onto the moved HEAD persists the new base before it acks.
     let repo = srv.state.registry.open_or_get(REPO).unwrap();
-    let base_before = repo.mcp_tx_binding(rebased).unwrap().base_snapshot_id;
+    let base_before = repo.sgp_tx_binding(rebased).unwrap().base_snapshot_id;
     result_of(
         &call(&srv, &a, None, "rebase_tx", json!({ "tx_id": rebased })),
         "rebase_tx",
     );
-    let rebased_base = repo.mcp_tx_binding(rebased).unwrap().base_snapshot_id;
+    let rebased_base = repo.sgp_tx_binding(rebased).unwrap().base_snapshot_id;
     assert_ne!(
         rebased_base, base_before,
         "rebase_tx was acknowledged but its moved base was not persisted"
@@ -815,7 +815,7 @@ fn durable_tx_restart_mid_commit_crash_closed_txs_and_rebased_base() {
     // Crash after the `Committing` intent is durable but before Phase 2 ran.
     assert!(
         repo.store()
-            .mark_mcp_tx_committing(mid, clock.now_ms())
+            .mark_sgp_tx_committing(mid, clock.now_ms())
             .unwrap()
     );
     drop(repo);
@@ -849,7 +849,7 @@ fn durable_tx_restart_mid_commit_crash_closed_txs_and_rebased_base() {
     // The rebased tx is re-opened on its rebased base and commits exactly its stage.
     let repo = srv.state.registry.open_or_get(REPO).unwrap();
     assert_eq!(
-        repo.mcp_tx_binding(rebased).unwrap().base_snapshot_id,
+        repo.sgp_tx_binding(rebased).unwrap().base_snapshot_id,
         rebased_base
     );
     result_of(
@@ -864,7 +864,7 @@ fn durable_tx_restart_mid_commit_crash_closed_txs_and_rebased_base() {
         file_text(&srv, &a, None, FILES[1]),
         "landed before the crash\n"
     );
-    assert_eq!(repo.mcp().open_tx_count(), 0);
+    assert_eq!(repo.sgp().open_tx_count(), 0);
     assert_eq!(
         repo.store().stats().active_pins,
         0,
@@ -903,8 +903,8 @@ fn durable_tx_restart_refused_commit_reopens_the_row_and_later_stages_persist() 
     assert_eq!(head(&srv, &a), head_before);
     let repo = srv.state.registry.open_or_get(REPO).unwrap();
     assert_eq!(
-        repo.mcp_tx_binding(loser).unwrap().state,
-        sace_store_sqlite::durable_tx::McpTxState::Open,
+        repo.sgp_tx_binding(loser).unwrap().state,
+        sace_store_sqlite::durable_tx::SgpTxState::Open,
         "a refused commit re-opens the durable row"
     );
     drop(repo);

@@ -35,6 +35,7 @@ fn workspace_root() -> PathBuf {
         .unwrap()
         .to_path_buf()
 }
+
 /// The sidecar entry point, building `adapters/quint` once per test process when
 /// `dist/index.js` is missing (a fresh checkout, e.g. CI's `rust` job, which only pre-builds
 /// `adapters/ts`): `npm ci --no-audit --no-fund && npm run build`. Errors are reported cleanly
@@ -266,22 +267,22 @@ fn project_all(
 }
 
 /// In-process `sace-sgp` server over a persistent `SqliteStore`, called as named agents.
-struct Mcp<'a> {
+struct Sgp<'a> {
     server: SgpServer,
     store: SqliteStore,
     adapter: &'a StdioAdapter,
 }
 
-impl<'a> Mcp<'a> {
+impl<'a> Sgp<'a> {
     fn new(adapter: &'a StdioAdapter, root: Snapshot, db_dir: &Path) -> (Self, String) {
         let mut store = SqliteStore::open(db_dir.join("sace.db"), 8).expect("open sqlite store");
         let root_commit = store.ensure_root(root, "main").unwrap();
-        let mcp = Self {
+        let sgp = Self {
             server: SgpServer::new(3, 64),
             store,
             adapter,
         };
-        (mcp, root_commit)
+        (sgp, root_commit)
     }
 
     fn call(&mut self, agent: &str, tool: &str, params: Value) -> (bool, Value) {
@@ -422,7 +423,7 @@ fn quint_concurrent_same_module_edits_land_with_zero_conflicts() {
     fs::create_dir_all(&repo).unwrap();
     write_bank_fixture(&repo);
     let root = adapter.import_repo(repo.to_str().unwrap()).unwrap();
-    let (mut mcp, root_commit) = Mcp::new(&adapter, root.clone(), &tmp);
+    let (mut sgp, root_commit) = Sgp::new(&adapter, root.clone(), &tmp);
 
     let withdraw = decl(&root, "bank.qnt", "withdraw").clone();
     let no_negative = decl(&root, "bank.qnt", "noNegative").clone();
@@ -435,17 +436,17 @@ fn quint_concurrent_same_module_edits_land_with_zero_conflicts() {
     );
 
     // Both agents open their tx on the SAME base before either commits.
-    let tx_a = mcp.begin("agent-A");
-    let tx_b = mcp.begin("agent-B");
+    let tx_a = sgp.begin("agent-A");
+    let tx_b = sgp.begin("agent-B");
 
     // Agent A: edits `action withdraw` and adds a new `run` inside `module bank`.
-    mcp.ok(
+    sgp.ok(
         "agent-A",
         "replace_in_symbol",
         json!({ "tx_id": tx_a, "symbol_id": withdraw.symbol_id,
                 "old": "balances.get(a) >= amt,", "new": "amt <= balances.get(a)," }),
     );
-    let created = mcp.ok(
+    let created = sgp.ok(
         "agent-A",
         "create_symbol",
         json!({ "tx_id": tx_a, "container_id": withdraw.container_id,
@@ -454,25 +455,25 @@ fn quint_concurrent_same_module_edits_land_with_zero_conflicts() {
     let new_run_id = created["symbol_id"].as_str().unwrap().to_string();
 
     // Agent B: edits `val noNegative` and the existing `run depositTest` in the same module.
-    mcp.ok(
+    sgp.ok(
         "agent-B",
         "replace_in_symbol",
         json!({ "tx_id": tx_b, "symbol_id": no_negative.symbol_id,
                 "old": "ACCOUNTS.forall(", "new": "balances.keys().forall(" }),
     );
-    mcp.ok(
+    sgp.ok(
         "agent-B",
         "write_symbol",
         json!({ "tx_id": tx_b, "symbol_id": deposit_test.symbol_id,
                 "body": deposit_test.body.replace('5', "7") }),
     );
 
-    let ca = mcp.ok(
+    let ca = sgp.ok(
         "agent-A",
         "commit",
         json!({ "tx_id": tx_a, "message": "A: withdraw + run" }),
     );
-    let cb = mcp.ok(
+    let cb = sgp.ok(
         "agent-B",
         "commit",
         json!({ "tx_id": tx_b, "message": "B: val + run" }),
@@ -481,10 +482,10 @@ fn quint_concurrent_same_module_edits_land_with_zero_conflicts() {
         "[quint-e2e] A = {}, B = {}",
         ca["commit_id"], cb["commit_id"]
     );
-    assert_ne!(mcp.head_commit(), root_commit);
+    assert_ne!(sgp.head_commit(), root_commit);
 
     // Every edit from both agents is on HEAD.
-    let head = mcp.head();
+    let head = sgp.head();
     assert!(
         head.symbols[&withdraw.symbol_id]
             .body
@@ -533,25 +534,25 @@ fn quint_concurrent_same_module_edits_land_with_zero_conflicts() {
 
 /// Stage `body` for `sym` in a fresh tx, commit, and return the rejection's diagnostics.
 fn rejected_diagnostics(
-    mcp: &mut Mcp<'_>,
+    sgp: &mut Sgp<'_>,
     agent: &str,
     sym: &SymbolVersion,
     body: &str,
 ) -> Vec<Value> {
-    let before = mcp.head_commit();
-    let tx = mcp.begin(agent);
-    mcp.ok(
+    let before = sgp.head_commit();
+    let tx = sgp.begin(agent);
+    sgp.ok(
         agent,
         "write_symbol",
         json!({ "tx_id": tx, "symbol_id": sym.symbol_id, "body": body }),
     );
-    let (ok, r) = mcp.call(agent, "commit", json!({ "tx_id": tx }));
+    let (ok, r) = sgp.call(agent, "commit", json!({ "tx_id": tx }));
     assert!(
         !ok,
         "{agent}: invalid Quint must be rejected, committed: {r:#}"
     );
     assert_eq!(
-        mcp.head_commit(),
+        sgp.head_commit(),
         before,
         "{agent}: rejected commit moved HEAD"
     );
@@ -560,7 +561,7 @@ fn rejected_diagnostics(
         json!(true),
         "{agent}: rejected tx stays open: {r:#}"
     );
-    mcp.ok(agent, "abort", json!({ "tx_id": tx }));
+    sgp.ok(agent, "abort", json!({ "tx_id": tx }));
     r["diagnostics"].as_array().cloned().unwrap_or_default()
 }
 
@@ -572,7 +573,7 @@ fn quint_commit_rejects_type_and_effect_errors_with_symbol_attribution() {
     fs::create_dir_all(&repo).unwrap();
     write_bank_fixture(&repo);
     let root = adapter.import_repo(repo.to_str().unwrap()).unwrap();
-    let (mut mcp, _) = Mcp::new(&adapter, root.clone(), &tmp);
+    let (mut sgp, _) = Sgp::new(&adapter, root.clone(), &tmp);
 
     let credit = decl(&root, "bank.qnt", "credit").clone();
     let no_negative = decl(&root, "bank.qnt", "noNegative").clone();
@@ -583,7 +584,7 @@ fn quint_commit_rejects_type_and_effect_errors_with_symbol_attribution() {
         .body
         .replace("b.get(a) + amt", "balances.get(a) + amt");
     assert_ne!(effect_bad, credit.body);
-    let diags = rejected_diagnostics(&mut mcp, "agent-effect", &credit, &effect_bad);
+    let diags = rejected_diagnostics(&mut sgp, "agent-effect", &credit, &effect_bad);
     eprintln!("[quint-e2e] effect diagnostics: {diags:#?}");
     let hit = diags
         .iter()
@@ -598,7 +599,7 @@ fn quint_commit_rejects_type_and_effect_errors_with_symbol_attribution() {
     // Type error: comparing an int with a string inside a `val` invariant.
     let type_bad = no_negative.body.replace(">= 0", ">= \"zero\"");
     assert_ne!(type_bad, no_negative.body);
-    let diags = rejected_diagnostics(&mut mcp, "agent-type", &no_negative, &type_bad);
+    let diags = rejected_diagnostics(&mut sgp, "agent-type", &no_negative, &type_bad);
     eprintln!("[quint-e2e] type diagnostics: {diags:#?}");
     let hit = diags
         .iter()
@@ -611,14 +612,14 @@ fn quint_commit_rejects_type_and_effect_errors_with_symbol_attribution() {
     );
 
     // A valid edit still lands afterwards: the rejected attempts left nothing behind.
-    let tx = mcp.begin("agent-ok");
-    mcp.ok(
+    let tx = sgp.begin("agent-ok");
+    sgp.ok(
         "agent-ok",
         "replace_in_symbol",
         json!({ "tx_id": tx, "symbol_id": no_negative.symbol_id, "old": ">= 0", "new": ">= 0 - 0" }),
     );
-    mcp.ok("agent-ok", "commit", json!({ "tx_id": tx }));
-    let head = mcp.head();
+    sgp.ok("agent-ok", "commit", json!({ "tx_id": tx }));
+    let head = sgp.head();
     assert_eq!(head.symbols[&credit.symbol_id].body, credit.body);
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -643,19 +644,19 @@ fn quint_surgical_export_git_touches_only_the_edited_file() {
     git(&repo, &["commit", "-q", "-m", "base"]);
 
     let root = adapter.import_repo(repo.to_str().unwrap()).unwrap();
-    let (mut mcp, root_commit) = Mcp::new(&adapter, root.clone(), &tmp);
+    let (mut sgp, root_commit) = Sgp::new(&adapter, root.clone(), &tmp);
     let withdraw = decl(&root, "bank.qnt", "withdraw").clone();
 
-    let tx = mcp.begin("agent-S");
-    mcp.ok(
+    let tx = sgp.begin("agent-S");
+    sgp.ok(
         "agent-S",
         "replace_in_symbol",
         json!({ "tx_id": tx, "symbol_id": withdraw.symbol_id,
                 "old": "balances.get(a) >= amt,", "new": "amt <= balances.get(a)," }),
     );
-    mcp.ok("agent-S", "commit", json!({ "tx_id": tx }));
+    sgp.ok("agent-S", "commit", json!({ "tx_id": tx }));
 
-    let rep = mcp.ok(
+    let rep = sgp.ok(
         "agent-S",
         "export_git",
         json!({ "out_dir": repo.to_str().unwrap(), "surgical": true, "base_ref": root_commit }),
@@ -698,15 +699,15 @@ fn quint_surgical_export_git_touches_only_the_edited_file() {
     // Oracle: re-importing the exported tree reproduces the SACE HEAD bodies exactly, and the
     // real quint CLI accepts it.
     let oracle = adapter.import_repo(repo.to_str().unwrap()).unwrap();
-    assert_eq!(live_body_hashes(&oracle), live_body_hashes(&mcp.head()));
+    assert_eq!(live_body_hashes(&oracle), live_body_hashes(&sgp.head()));
     quint_ok(&repo, &["typecheck"], "bank.qnt");
     quint_ok(&repo, &["test"], "bank.qnt");
     quint_ok(&repo, &["test"], "bank_tests.qnt");
 
     // Idempotent: re-running from the new base writes nothing.
     git(&repo, &["commit", "-qam", "agent edit"]);
-    let second_base = mcp.head_commit();
-    let rerun = mcp.ok(
+    let second_base = sgp.head_commit();
+    let rerun = sgp.ok(
         "agent-S",
         "export_git",
         json!({ "out_dir": repo.to_str().unwrap(), "surgical": true, "base_ref": second_base }),

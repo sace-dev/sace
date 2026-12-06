@@ -1018,13 +1018,13 @@ fn tree_digest(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
-struct Mcp<'a> {
+struct Sgp<'a> {
     server: SgpServer,
     store: SqliteStore,
     adapter: &'a dyn LanguageAdapter,
 }
 
-impl Mcp<'_> {
+impl Sgp<'_> {
     fn tool(&mut self, tool: &str, params: Value) -> (bool, Value) {
         let resp = self.server.handle(
             &mut self.store,
@@ -1073,13 +1073,13 @@ fn rust_dogfood_sace_on_sace_engine_itself() {
     let db_path = tmp.join("dogfood.sace.db");
     let mut store = SqliteStore::open(&db_path, 8).unwrap();
     store.ensure_root(snap.clone(), "main").unwrap();
-    let mut mcp = Mcp {
+    let mut sgp = Sgp {
         server: SgpServer::new(3, 64),
         store,
         adapter: &adapter,
     };
 
-    // Real Rust symbols are searchable through the unchanged MCP server.
+    // Real Rust symbols are searchable through the unchanged SGP server.
     let mut ids: BTreeMap<&str, String> = BTreeMap::new();
     for (name, kind) in [
         ("CommitEngine", "struct"),
@@ -1092,7 +1092,7 @@ fn rust_dogfood_sace_on_sace_engine_itself() {
         ("CompatClass", "enum"),
         ("apply_overlay", "function"),
     ] {
-        let res = mcp.ok("search_symbols", json!({ "query": name }));
+        let res = sgp.ok("search_symbols", json!({ "query": name }));
         let hit = res["matches"]
             .as_array()
             .unwrap()
@@ -1103,7 +1103,7 @@ fn rust_dogfood_sace_on_sace_engine_itself() {
     }
     assert_eq!(ids["CommitEngine"], "sym_commit__CommitEngine");
     assert!(
-        mcp.ok(
+        sgp.ok(
             "search_symbols",
             json!({ "query": "impl_ObjectStore_for_MemoryStore" })
         )["matches"]
@@ -1113,7 +1113,7 @@ fn rust_dogfood_sace_on_sace_engine_itself() {
             .any(|m| m["kind"] == "impl")
     );
 
-    let read = mcp.ok(
+    let read = sgp.ok(
         "read_symbol",
         json!({ "symbol_id": ids["CommitEngine"], "include_outline": true }),
     );
@@ -1125,7 +1125,7 @@ fn rust_dogfood_sace_on_sace_engine_itself() {
     );
     assert!(!read["container_outline"].as_array().unwrap().is_empty());
 
-    let callers = mcp.ok("callers", json!({ "symbol_id": ids["apply_overlay"] }));
+    let callers = sgp.ok("callers", json!({ "symbol_id": ids["apply_overlay"] }));
     let caller_ids: BTreeSet<&str> = callers["callers"]
         .as_array()
         .unwrap()
@@ -1156,9 +1156,9 @@ fn rust_dogfood_sace_on_sace_engine_itself() {
     // A real edit staged through `sace-sgp` validates cleanly with real `cargo check` on a
     // scratch mirror of sace-engine (zero C deps, fast incremental check).
     let overlay_id = ids["apply_overlay"].clone();
-    let tx = mcp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+    let tx = sgp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
     let t1 = super::bench_timer();
-    let edit = mcp.ok(
+    let edit = sgp.ok(
         "replace_in_symbol",
         json!({ "tx_id": tx, "symbol_id": overlay_id, "old": "let mut syms = base.symbols.clone();", "new": "let mut syms = base.symbols.clone(); // dogfood edit" }),
     );
@@ -1169,11 +1169,11 @@ fn rust_dogfood_sace_on_sace_engine_itself() {
         "valid edit: {edit}"
     );
     let t2 = super::bench_timer();
-    mcp.ok("commit", json!({ "tx_id": tx }));
+    sgp.ok("commit", json!({ "tx_id": tx }));
     let commit_ms = t2.elapsed().as_millis();
 
     // An injected Rust type error is caught by real rustc at the exact symbol line.
-    let head_body = mcp.ok("read_symbol", json!({ "symbol_id": overlay_id }))["symbol"]["body"]
+    let head_body = sgp.ok("read_symbol", json!({ "symbol_id": overlay_id }))["symbol"]["body"]
         .as_str()
         .unwrap()
         .to_string();
@@ -1187,9 +1187,9 @@ fn rust_dogfood_sace_on_sace_engine_itself() {
         .position(|l| l.contains("let mut syms: u64"))
         .unwrap() as u64
         + 1;
-    let tx2 = mcp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+    let tx2 = sgp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
     let t3 = super::bench_timer();
-    let staged = mcp.ok(
+    let staged = sgp.ok(
         "write_symbol",
         json!({ "tx_id": tx2, "symbol_id": overlay_id, "body": bad_body }),
     );
@@ -1203,7 +1203,7 @@ fn rust_dogfood_sace_on_sace_engine_itself() {
         })
         .unwrap_or_else(|| panic!("expected rustc E0308 on {overlay_id}: {staged}"));
     assert_eq!(hit["line"].as_u64().unwrap(), bad_line, "{hit}");
-    let (ok, rejected) = mcp.tool("commit", json!({ "tx_id": tx2 }));
+    let (ok, rejected) = sgp.tool("commit", json!({ "tx_id": tx2 }));
     assert!(!ok, "commit with a type error must be rejected: {rejected}");
     assert!(
         rejected["error"]
@@ -2471,12 +2471,12 @@ fn rust_cfg_test_modules_are_resolved_and_type_checked_by_default() {
 #[test]
 fn rust_rename_updates_cfg_test_modules_and_stale_tests_reject_commit() {
     let _guard = engine_test_guard();
-    let tmp = unique_tmp("cfg_test_mcp");
+    let tmp = unique_tmp("cfg_test_sgp");
     let repo = tmp.join("repo");
     write_file(
         &repo,
         "Cargo.toml",
-        "[package]\nname = \"cfg_test_mcp\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "[package]\nname = \"cfg_test_sgp\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     );
     write_file(&repo, "src/lib.rs", CFG_TEST_LIB);
     let adapter = spawn_rs_adapter(&tmp.join("scratch"));
@@ -2487,12 +2487,12 @@ fn rust_rename_updates_cfg_test_modules_and_stale_tests_reject_commit() {
     let uses = find_sym(&snap, "uses_foo").symbol_id.clone();
     let mut store = SqliteStore::open(tmp.join("cfg.sace.db"), 8).unwrap();
     store.ensure_root(snap.clone(), "main").unwrap();
-    let mut mcp = Mcp {
+    let mut sgp = Sgp {
         server: SgpServer::new(3, 64),
         store,
         adapter: &adapter,
     };
-    let callers = mcp.ok("callers", json!({ "symbol_id": foo }));
+    let callers = sgp.ok("callers", json!({ "symbol_id": foo }));
     let caller_ids: BTreeSet<&str> = callers["callers"]
         .as_array()
         .unwrap()
@@ -2503,35 +2503,35 @@ fn rust_rename_updates_cfg_test_modules_and_stale_tests_reject_commit() {
         assert!(caller_ids.contains(want.as_str()), "{want} in {callers}");
     }
 
-    let tx = mcp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
-    mcp.ok(
+    let tx = sgp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+    sgp.ok(
         "rename_symbol",
         json!({ "tx_id": tx, "symbol_id": foo, "new_name": "bar" }),
     );
-    mcp.ok("commit", json!({ "tx_id": tx }));
-    let body = |mcp: &mut Mcp<'_>, sid: &str| {
-        mcp.ok("read_symbol", json!({ "symbol_id": sid }))["symbol"]["body"]
+    sgp.ok("commit", json!({ "tx_id": tx }));
+    let body = |sgp: &mut Sgp<'_>, sid: &str| {
+        sgp.ok("read_symbol", json!({ "symbol_id": sid }))["symbol"]["body"]
             .as_str()
             .unwrap()
             .to_string()
     };
-    let named_body = body(&mut mcp, &named);
+    let named_body = body(&mut sgp, &named);
     assert!(named_body.contains("use super::bar;"), "{named_body}");
     assert!(named_body.contains("bar(2)"), "{named_body}");
-    assert!(body(&mut mcp, &tests).contains("bar(1)"));
-    assert!(!body(&mut mcp, &tests).contains("foo"));
+    assert!(body(&mut sgp, &tests).contains("bar(1)"));
+    assert!(!body(&mut sgp, &tests).contains("foo"));
 
     // Manual signature change that updates the lib caller but leaves the tests stale.
-    let tx = mcp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
-    mcp.ok(
+    let tx = sgp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+    sgp.ok(
         "write_symbol",
         json!({ "tx_id": tx, "symbol_id": foo, "body": "pub fn bar(x: u32, y: u32) -> u32 {\n    x + y\n}" }),
     );
-    mcp.ok(
+    sgp.ok(
         "write_symbol",
         json!({ "tx_id": tx, "symbol_id": uses, "body": "pub fn uses_foo() -> u32 {\n    bar(1, 1)\n}" }),
     );
-    let (ok, rejected) = mcp.tool("commit", json!({ "tx_id": tx }));
+    let (ok, rejected) = sgp.tool("commit", json!({ "tx_id": tx }));
     assert!(
         !ok,
         "stale #[cfg(test)] callers must reject the commit: {rejected}"
@@ -2872,7 +2872,7 @@ fn rust_sibling_crate_changes_not_on_disk_are_projected_for_a_fresh_adapter() {
     {
         let mut store = SqliteStore::open(&db, 8).unwrap();
         store.ensure_root(snap.clone(), "main").unwrap();
-        let mut a = Mcp {
+        let mut a = Sgp {
             server: SgpServer::new(3, 64),
             store,
             adapter: &adapter_a,
@@ -2945,7 +2945,7 @@ fn rust_sibling_crate_changes_not_on_disk_are_projected_for_a_fresh_adapter() {
         ],
     )
     .expect("spawn fresh Rust adapter for agent B");
-    let mut b = Mcp {
+    let mut b = Sgp {
         server: SgpServer::new(3, 64),
         store: SqliteStore::open(&db, 8).unwrap(),
         adapter: &adapter_b,
@@ -3072,35 +3072,35 @@ fn rust_sibling_crate_drift_survives_git_sync_standalone_snapshot() {
     let sync_cid = store.put_commit(sync_commit).unwrap();
     store.cas_ref("main", Some(&root_cid), sync_cid).unwrap();
 
-    let mut mcp = Mcp {
+    let mut sgp = Sgp {
         server: SgpServer::new(3, 64),
         store,
         adapter: &adapter,
     };
     // Commit 1 after git-sync: create a new module `lib_a::extra` in SACE only (never exported).
-    let tx1 = mcp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
-    let extra_ctr = mcp.ok(
+    let tx1 = sgp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+    let extra_ctr = sgp.ok(
         "create_container",
         json!({ "tx_id": tx1, "path": "crates/lib_a/src/extra.rs" }),
     )["container_id"]
         .as_str()
         .unwrap()
         .to_string();
-    mcp.ok(
+    sgp.ok(
         "create_symbol",
         json!({ "tx_id": tx1, "container_id": extra_ctr, "body": "pub fn magic() -> u32 {\n    77\n}" }),
     );
-    mcp.ok(
+    sgp.ok(
         "create_symbol",
         json!({ "tx_id": tx1, "container_id": lib_a_ctr, "body": "pub mod extra;" }),
     );
-    let (ok1, r1) = mcp.tool("commit", json!({ "tx_id": tx1, "message": "add extra" }));
+    let (ok1, r1) = sgp.tool("commit", json!({ "tx_id": tx1, "message": "add extra" }));
     assert!(ok1, "commit 1 after git-sync must land: {r1:#}");
 
     // Commit 2: edit ONLY sibling crate `app_b` calling `lib_a::extra::magic()` without touching
     // `lib_a` at all. Must validate cleanly via `disk_drift_seeds` stopping at `git-sync:*`.
-    let tx2 = mcp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
-    mcp.ok(
+    let tx2 = sgp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+    sgp.ok(
         "write_symbol",
         json!({
             "tx_id": tx2,
@@ -3108,13 +3108,13 @@ fn rust_sibling_crate_drift_survives_git_sync_standalone_snapshot() {
             "body": "pub fn unrelated() -> u32 {\n    lib_a::extra::magic()\n}"
         }),
     );
-    let (ok2, r2) = mcp.tool("commit", json!({ "tx_id": tx2, "message": "call extra" }));
+    let (ok2, r2) = sgp.tool("commit", json!({ "tx_id": tx2, "message": "call extra" }));
     assert!(
         ok2,
         "sibling crate commit after git-sync must see SACE-only lib_a::extra: {r2:#}"
     );
 
-    drop(mcp);
+    drop(sgp);
     drop(adapter);
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -3160,14 +3160,14 @@ fn rust_workspace_callers_and_impacted_tests_follow_crate_edges() {
     let test = find_sym(&snapshot, "checks_total").symbol_id.clone();
     let mut store = SqliteStore::open(tmp.join("impact.sace.db"), 8).unwrap();
     store.ensure_root(snapshot, "main").unwrap();
-    let mut mcp = Mcp {
+    let mut sgp = Sgp {
         server: SgpServer::new(3, 64),
         store,
         adapter: &adapter,
     };
 
-    let tx = mcp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
-    mcp.ok(
+    let tx = sgp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+    sgp.ok(
         "write_symbol",
         json!({
             "tx_id": tx,
@@ -3175,17 +3175,17 @@ fn rust_workspace_callers_and_impacted_tests_follow_crate_edges() {
             "body": "pub fn workspace_total() -> u32 { lib_a::scale(7) }",
         }),
     );
-    mcp.ok(
+    sgp.ok(
         "commit",
         json!({ "tx_id": tx, "message": "Add a cross-crate call" }),
     );
 
-    let callers = mcp.ok("callers", json!({ "symbol_id": scale }));
-    let selected = mcp.ok(
+    let callers = sgp.ok("callers", json!({ "symbol_id": scale }));
+    let selected = sgp.ok(
         "find_impacted_tests",
         json!({ "ref": "main", "symbol_ids": [scale] }),
     );
-    drop(mcp);
+    drop(sgp);
     fs::remove_dir_all(&tmp).unwrap();
 
     assert!(
@@ -3353,12 +3353,12 @@ fn rust_cross_crate_impact_soundness_matrix() {
         let test = find_sym(&snapshot, "checks_total").symbol_id.clone();
         let mut store = SqliteStore::open(repo.join("impact.sace.db"), 8).unwrap();
         store.ensure_root(snapshot, "main").unwrap();
-        let mut mcp = Mcp {
+        let mut sgp = Sgp {
             server: SgpServer::new(3, 64),
             store,
             adapter: &adapter,
         };
-        let selected = mcp.ok(
+        let selected = sgp.ok(
             "find_impacted_tests",
             json!({ "ref": "main", "symbol_ids": [scale] }),
         );
@@ -3425,14 +3425,14 @@ fn rust_commits_validate_a_new_workspace_crate_and_manifests_from_the_graph() {
     router.register_fallback("text", Box::new(text));
     let mut store = SqliteStore::open(tmp.join("repo.db"), 8).unwrap();
     store.ensure_root(snapshot, "main").unwrap();
-    let mut mcp = Mcp {
+    let mut sgp = Sgp {
         server: SgpServer::new(3, 64),
         store,
         adapter: &router,
     };
 
-    let tx = mcp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
-    mcp.ok(
+    let tx = sgp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+    sgp.ok(
         "stage_batch",
         json!({"tx_id": tx, "ops": [
             {"op": "write_symbol", "symbol_id": root_manifest,
@@ -3449,11 +3449,11 @@ fn rust_commits_validate_a_new_workspace_crate_and_manifests_from_the_graph() {
                 "body": "pub fn answer() -> u32 { new_dep::value() }"}
         ]}),
     );
-    mcp.ok("commit", json!({"tx_id": tx}));
+    sgp.ok("commit", json!({"tx_id": tx}));
     assert_eq!(tree_digest(&repo), disk_before);
 
-    let tx = mcp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
-    mcp.ok(
+    let tx = sgp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+    sgp.ok(
         "write_symbol",
         json!({
             "tx_id": tx,
@@ -3461,10 +3461,10 @@ fn rust_commits_validate_a_new_workspace_crate_and_manifests_from_the_graph() {
             "body": "pub fn answer() -> u32 { new_dep::value() + 1 }"
         }),
     );
-    mcp.ok("commit", json!({"tx_id": tx}));
+    sgp.ok("commit", json!({"tx_id": tx}));
     assert_eq!(tree_digest(&repo), disk_before);
     assert!(!repo.join("new_dep").exists());
-    drop(mcp);
+    drop(sgp);
     drop(router);
     fs::remove_dir_all(tmp).unwrap();
 }
@@ -3636,18 +3636,18 @@ fn rust_impl_associated_call_rename_preserves_method_identity() {
 
     let mut store = SqliteStore::open_in_memory(2).unwrap();
     store.ensure_root(base.clone(), "main").unwrap();
-    let mut mcp = Mcp {
+    let mut sgp = Sgp {
         server: SgpServer::new(2, 10),
         store,
         adapter: &adapter,
     };
-    let tx = mcp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
-    mcp.ok(
+    let tx = sgp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+    sgp.ok(
         "rename_symbol",
         json!({ "tx_id": tx, "symbol_id": alpha.symbol_id, "new_name": "first" }),
     );
-    mcp.ok("commit", json!({ "tx_id": tx }));
-    let (_, head) = mcp.store.head_snapshot("main").unwrap();
+    sgp.ok("commit", json!({ "tx_id": tx }));
+    let (_, head) = sgp.store.head_snapshot("main").unwrap();
     let renamed = &head.symbols[&alpha.symbol_id];
     assert_eq!(renamed.display_name, "first");
     assert_eq!(renamed.parent_id, alpha.parent_id);
@@ -3739,7 +3739,7 @@ fn rust_same_named_methods_of_sibling_impls_commit_but_same_impl_duplicate_colli
 
     let mut store = SqliteStore::open(tmp.join("util.sace.db"), 8).unwrap();
     store.ensure_root(snap.clone(), "main").unwrap();
-    let mut mcp = Mcp {
+    let mut sgp = Sgp {
         server: SgpServer::new(3, 64),
         store,
         adapter: &adapter,
@@ -3754,17 +3754,17 @@ fn rust_same_named_methods_of_sibling_impls_commit_but_same_impl_duplicate_colli
             "pub fn new(inner: F) -> Self {\n        Self { inner: inner }\n    }",
         ),
     ] {
-        let tx = mcp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
-        mcp.ok(
+        let tx = sgp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+        sgp.ok(
             "write_symbol",
             json!({ "tx_id": tx, "symbol_id": sid, "body": body }),
         );
-        let (ok, result) = mcp.tool("commit", json!({ "tx_id": tx }));
+        let (ok, result) = sgp.tool("commit", json!({ "tx_id": tx }));
         assert!(
             ok,
             "editing `{sid}` must not be a scope collision: {result}"
         );
-        let read = mcp.ok("read_symbol", json!({ "symbol_id": sid }));
+        let read = sgp.ok("read_symbol", json!({ "symbol_id": sid }));
         assert_eq!(read["symbol"]["body"].as_str(), Some(body));
     }
 
@@ -3777,16 +3777,16 @@ fn rust_same_named_methods_of_sibling_impls_commit_but_same_impl_duplicate_colli
     dup.rehash();
     let mut engine = CommitEngine::new(1);
     let tx = engine
-        .begin_tx(&mut mcp.store, "dup-agent", "main")
+        .begin_tx(&mut sgp.store, "dup-agent", "main")
         .unwrap();
-    match engine.stage_create_symbol(&mcp.store, &adapter, tx, dup.clone(), None) {
+    match engine.stage_create_symbol(&sgp.store, &adapter, tx, dup.clone(), None) {
         Err(CommitError::ScopeCollision { key, existing }) => {
             assert_eq!(existing, percent_new);
             assert_eq!(key.parent_id, dup.parent_id);
         }
         other => panic!("a duplicate `new` in one impl must collide: {other:?}"),
     }
-    engine.abort(&mut mcp.store, tx).unwrap();
+    engine.abort(&mut sgp.store, tx).unwrap();
     assert_ne!(
         snap.symbols[&percent_new].scope_key(),
         snap.symbols[&map_new].scope_key()

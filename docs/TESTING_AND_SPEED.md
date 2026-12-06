@@ -67,7 +67,7 @@ printed (`--json` for the structured report).
 No profile retries tests. SACE's tests are deterministic (seeded SplitMix64, `BTreeMap`
 everywhere), so a test that only passes on retry is a bug.
 
-**`insta`** is the intended tool for snapshot assertions on exported source files and MCP
+**`insta`** is the intended tool for snapshot assertions on exported source files and SGP
 responses (`cargo insta test`, then `cargo insta review`). It is not a dependency yet. Add it
 to the crate that owns the snapshot, not to the workspace.
 
@@ -145,7 +145,7 @@ sace-model ← sace-engine ← { sace-store-sqlite, sace-adapter-stdio, sace-git
    (pure)       (pure)          (rusqlite)         (subprocess)       (git, fs)
 ```
 
-`sace-sim` reaches store/adapter/git/mcp through dev-dependencies. The model treats a
+`sace-sim` reaches store/adapter/git/SGP through dev-dependencies. The model treats a
 dev-dependency as an edge, because test builds link it.
 
 Three properties are checked exhaustively on this exact graph in `models/workspace_dag.qnt` and
@@ -207,8 +207,8 @@ the same syntax check and unit tests, and lands one commit.
   branch, then merge the branches into `main` one at a time. A conflicting merge is aborted and
   the agent redoes its edit on the new `main`.
 - **`sace-server`:** one server (`--insecure-http`, bounded `--workers`) imports the repo once.
-  The agents work concurrently over HTTP MCP: `begin_tx`, `write_symbol`, `create_container`,
-  `create_symbol`, `run_tests` and `commit`. A refused commit is retried after `rebase_tx`.
+  The agents work concurrently over direct HTTP SGP to stage, test, and commit changes.
+  A refused commit is retried after rebasing.
 
 ```bash
 cargo build --release -p sace-server
@@ -255,7 +255,7 @@ reports them for the `sace-server` track.
 
 [`sace-hammer`](../crates/sace-server/src/bin/sace_hammer.rs) is a zero-LLM load, chaos and
 soak harness ([`hammer.rs`](../crates/sace-server/src/hammer.rs)). It drives N virtual agents
-(plain Tokio tasks) against a live `sace-server` over the real MCP Streamable HTTP transport.
+(plain Tokio tasks) against a live `sace-server` over direct HTTP SGP.
 Each agent owns `<scratch-dir>/agent_NNNN.<ext>` and loops through:
 
 - **Fast reads:** `list_containers`, `search_symbols`, `read_symbol`, `read_symbols` and
@@ -312,10 +312,10 @@ with `cargo test -p sace-server --lib hammer`.
 
 ## Impact-scoped `run_tests` and fast Rust link/codegen
 
-Two MCP controls cut test turnaround on edited symbols without changing default test runs:
+Two SACE operations cut test turnaround on edited symbols without changing default test runs:
 
 - **`find_impacted_tests`** (`Role::Read`) walks the reverse caller graph and reports test
-  identities, suite ownership, and fallback reasons. MCP derives runner suggestions for recognized tests.
+  identities, suite ownership, and fallback reasons. SACE derives runner suggestions for recognized tests.
 - **`run_tests(..., impacted_only: true)`** narrows supported commands at the runner boundary,
   using the resolved suite's working directory and match globs. The result reports whether the
   command was narrowed or ran in full. See [Repository Configuration](REPO_CONFIG.md) for the runner

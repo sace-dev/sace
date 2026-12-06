@@ -1,6 +1,6 @@
 //! #160 end to end against the real `sace-server serve` binary: `POST /v1/repos/new` creates
-//! zero-Git projects that `/v1/status` and MCP see at once, and `POST /v1/repos/{repo}/deps` /
-//! the `install_packages` MCP tool commit manifest + lockfile changes made by an offline fake
+//! zero-Git projects that `/v1/status` and SGP see at once, and `POST /v1/repos/{repo}/deps` /
+//! the `install_packages` SGP tool commit manifest + lockfile changes made by an offline fake
 //! package manager (`SACE_DEPS_COMMAND_OVERRIDE`) onto the repo's SACE `main`.
 
 #![allow(
@@ -228,7 +228,7 @@ impl Server {
 }
 
 #[test]
-fn new_projects_are_zero_git_listed_and_served_over_mcp_at_once() {
+fn new_projects_are_zero_git_listed_and_served_over_sgp_at_once() {
     let dir = scratch_dir("new");
     let server = Server::boot(&dir, &[]);
     let projects = server.data.join("projects");

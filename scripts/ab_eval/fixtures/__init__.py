@@ -26,15 +26,14 @@ Runner `claude`:
             `verify_task` grades `repo` with the task's own grader.
   sace      an ephemeral `sace-server` per task (fixture imported, one bearer token per agent;
             `runners.SaceRunner._boot`) or, with `EvalConfig.sace_url`, a fresh
-            `ab-eval/<task>-<ts>` branch of a live server. Per-agent MCP configs and empty cwds.
+            `ab-eval/<task>-<ts>` branch of a live server. Each agent gets a separate SGP session and scratch cwd.
             `finalize_track` counts the commits on the ref; `verify_task` exports the ref
-            surgically onto a git copy of the fixture and grades it locally (ephemeral), or runs
+            for local grading (ephemeral), or runs
             the task's check command through `run_tests` (live).
 
 Stdlib only.
 """
 from __future__ import annotations
-import json
 import os
 import random
 import shlex
@@ -47,13 +46,16 @@ import uuid
 import zlib
 from pathlib import Path
 from typing import Callable
-from .. import models
-from .. import runners
-from . import task1_same_file
-from . import task2_refactor
-from . import task3_bughunt
-from . import task4_polyglot
-from . import task5_shared_interface
+if __package__ == "fixtures":  # unittest discovery can import this as a top-level package.
+    from scripts.ab_eval import models, runners
+    from scripts.ab_eval.fixtures import (
+        task1_same_file, task2_refactor, task3_bughunt, task4_polyglot, task5_shared_interface,
+    )
+else:
+    from .. import models, runners
+    from . import (
+        task1_same_file, task2_refactor, task3_bughunt, task4_polyglot, task5_shared_interface,
+    )
 
 
 TASK3_ID = "task3_bughunt"
@@ -193,11 +195,9 @@ def stop_server(workspace: models.TrackWorkspace) -> None:
         server.wait()
 
 
-def sace_client(workspace: models.TrackWorkspace) -> runners.SaceClient | runners.SgpClient:
-    if "sgp_harness_env" in workspace.extra:
-        return runners.SgpClient(workspace.extra["sgp_bin"], Path(workspace.extra["work_dir"]),
-                                 workspace.extra["sgp_harness_env"])
-    return runners.SaceClient(workspace.extra["endpoint"], workspace.extra["harness_token"])
+def sace_client(workspace: models.TrackWorkspace) -> runners.SgpClient:
+    return runners.SgpClient(workspace.extra["sgp_bin"], Path(workspace.extra["work_dir"]),
+                             workspace.extra["sgp_harness_env"])
 
 
 def prepare_worktrees(workspace: models.TrackWorkspace, task: models.TaskSpec,
@@ -212,20 +212,18 @@ def prepare_worktrees(workspace: models.TrackWorkspace, task: models.TaskSpec,
         runners._sh(runners.GIT + ["worktree", "add", "-q", "-b", f"agent-{i}", str(path), "main"],
                     cwd=workspace.root)
         workspace.agent_dirs.append(path)
-    no_mcp = work_dir / "no-mcp.json"
-    no_mcp.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
-    workspace.mcp_config_path = no_mcp
 
 
 def prepare_sace(workspace: models.TrackWorkspace, task: models.TaskSpec,
-                 config: models.EvalConfig) -> None:
-    """Ephemeral server (default) or a fresh branch of the live `config.sace_url` server, plus a
-    per-agent MCP config (own bearer token when ephemeral) and an empty cwd per agent."""
+                 config: models.EvalConfig, *, port: int | None = None, live_token: str | None = None,
+                 boot: Callable[[], tuple[str, list[str], str, subprocess.Popen]] | None = None) -> None:
+    """Set up a shared ref and isolated SGP sessions on an ephemeral or live server."""
+    if config.sace_mode != "sgp-cli":
+        raise runners.EvalError("the SACE track requires --sace-mode sgp-cli")
     work_dir = Path(workspace.extra["work_dir"])
     live = bool(config.sace_url)
-    direct_sgp = config.sace_mode == "sgp-cli"
     if live:
-        token = runners._read_token(config.sace_token_file)
+        token = live_token or runners._read_token(config.sace_token_file)
         endpoint, tokens, harness_token = config.sace_url, [token] * config.agents, token
         workspace.root.mkdir(parents=True, exist_ok=True)
         parts = urllib.parse.urlsplit(config.sace_url)
@@ -233,20 +231,20 @@ def prepare_sace(workspace: models.TrackWorkspace, task: models.TaskSpec,
             workspace.sace_metrics_url = f"{parts.scheme}://{parts.netloc}"
     else:
         bench = runners._bench()
-        port = bench.free_port()
+        port = port if port is not None else bench.free_port()
         (work_dir / ".agents").write_text(str(config.agents), encoding="utf-8")
-        runner = runners.SaceRunner(
-            tool_profile=config.sace_tool_profile, direct_sgp=direct_sgp,
-            server_bin=shutil.which("sace-server") if direct_sgp else None)
-        endpoint, tokens, harness_token, server = runner._boot(task, work_dir, bench, port)
+        if boot is None:
+            runner = runners.SaceRunner(server_bin=shutil.which("sace-server"))
+            endpoint, tokens, harness_token, server = runner._boot(task, work_dir, bench, port)
+        else:
+            endpoint, tokens, harness_token, server = boot()
         workspace.extra["server"] = server
         workspace.sace_metrics_url = f"http://127.0.0.1:{port}"
         workspace.disk_paths = [work_dir / "sace-data"]
     workspace.sace_url = endpoint
     workspace.sace_token_file = config.sace_token_file
-    workspace.extra.update(endpoint=endpoint, harness_token=harness_token, live=live)
-    if direct_sgp:
-        prepare_sgp_agents(workspace, config, tokens, harness_token)
+    workspace.extra["live"] = live
+    prepare_sgp_agents(workspace, config, tokens, harness_token)
     client = sace_client(workspace)
     workspace.extra["telemetry_since_ms"] = time.time_ns() // 1_000_000
     ref = "main"
@@ -255,31 +253,14 @@ def prepare_sace(workspace: models.TrackWorkspace, task: models.TaskSpec,
         client.tool("create_branch", {"name": ref, "from_ref": "main"})
     workspace.extra["ref"] = ref
     workspace.extra["base_commit"] = client.tool("head", {"ref": ref}).get("commit_id")
-    if direct_sgp:
-        for env in workspace.extra["sgp_envs"]:
-            env["SACE_AB_REF"] = ref
-        return
-    agent_endpoint = runners.sace_agent_endpoint(endpoint, config.sace_tool_profile)
-    configs: list[Path] = []
-    cwds: list[Path] = []
-    for i in range(config.agents):
-        cwd = work_dir / "agent-cwd" / f"agent-{i}"
-        cwd.mkdir(parents=True)
-        cfg = work_dir / f"mcp-agent-{i}.json"
-        cfg.write_text(json.dumps({"mcpServers": {"sace": {
-            "type": "http", "url": agent_endpoint,
-            "headers": {"Authorization": f"Bearer {tokens[i]}"}}}}), encoding="utf-8")
-        cfg.chmod(0o600)
-        configs.append(cfg)
-        cwds.append(cwd)
-    workspace.extra["mcp_configs"], workspace.extra["agent_cwds"] = configs, cwds
-    workspace.mcp_config_path = configs[0] if configs else None
+    for env in workspace.extra["sgp_envs"]:
+        env["SACE_AB_REF"] = ref
 
 
 def prepare_sgp_agents(workspace: models.TrackWorkspace, config: models.EvalConfig,
                        tokens: list[str], harness_token: str) -> None:
     work_dir = Path(workspace.extra["work_dir"])
-    origin, repo = runners.sgp_server_address(workspace.extra["endpoint"])
+    origin, repo = runners.sgp_server_address(workspace.sace_url)
     binary = shutil.which(config.sgp_bin)
     if not binary:
         raise runners.EvalError(f"sgp executable not found: {config.sgp_bin}")
@@ -298,10 +279,6 @@ def prepare_sgp_agents(workspace: models.TrackWorkspace, config: models.EvalConf
 
     harness_env = session_env("ab-eval-harness", harness_token)
     workspace.extra.update(sgp_bin=binary, sgp_harness_env=harness_env)
-    workspace.extra.pop("harness_token", None)
-    config_path = work_dir / "no-mcp.json"
-    config_path.write_text('{"mcpServers": {}}', encoding="utf-8")
-    workspace.mcp_config_path = config_path
     bin_dir = work_dir / "bin"
     bin_dir.mkdir()
     shim = bin_dir / "sgp"
@@ -395,8 +372,7 @@ def merge_worktrees(workspace: models.TrackWorkspace, task: models.TaskSpec,
                 runners._sh(git + ["merge", "--abort"], cwd=repo)
                 notes.append(f"{branch}: merge conflict, resolver disabled")
                 continue
-            extra = ["--strict-mcp-config", "--mcp-config", str(workspace.mcp_config_path),
-                     "--allowedTools", ",".join(runners.WORKTREE_TOOLS)]
+            extra = list(runners.WORKTREE_AGENT_ARGS)
             log_dir = Path(workspace.extra.get("log_dir") or repo.parent / "logs")
             agent_id = f"resolver-{i}"
             tel, resolved = runners.WorktreeRunner.resolve_merge(
@@ -422,28 +398,19 @@ def count_sace_commits(workspace: models.TrackWorkspace) -> dict[str, int]:
     """Commits that landed on the task's ref since `prepare_track` (conflicts / retries are in
     each agent's transcript, not on the server)."""
     client = sace_client(workspace)
-    if "sgp_harness_env" in workspace.extra:
-        pending = [workspace.extra["ref"]]
-        seen = set()
-        base = workspace.extra["base_commit"]
-        while pending:
-            ref = pending.pop()
-            if ref == base or ref in seen:
-                continue
-            head = client.tool("head", {"ref": ref})
-            commit = head["commit_id"]
-            if commit != base and commit not in seen:
-                seen.add(commit)
-                pending.extend(head.get("parents", []))
-        return {"commits": len(seen), "conflicts": 0, "retries": 0}
-    log = client.tool("log_commits", {"ref": workspace.extra["ref"], "limit": 500})
-    entries = log if isinstance(log, list) else log.get("commits") or []
-    commits = 0
-    for entry in entries:
-        if entry.get("commit_id") == workspace.extra.get("base_commit"):
-            break
-        commits += 1
-    return {"commits": commits, "conflicts": 0, "retries": 0}
+    pending = [workspace.extra["ref"]]
+    seen = set()
+    base = workspace.extra["base_commit"]
+    while pending:
+        ref = pending.pop()
+        if ref == base or ref in seen:
+            continue
+        head = client.tool("head", {"ref": ref})
+        commit = head["commit_id"]
+        if commit != base and commit not in seen:
+            seen.add(commit)
+            pending.extend(head.get("parents", []))
+    return {"commits": len(seen), "conflicts": 0, "retries": 0}
 
 
 def finalize_track(workspace: models.TrackWorkspace, task: models.TaskSpec,
@@ -465,21 +432,14 @@ def fixture_intact(root: Path, task: models.TaskSpec) -> bool:
         return False
 
 
-def export_sace_ref(workspace: models.TrackWorkspace, task: models.TaskSpec) -> Path:
-    """Surgical `export_git` of the task's ref onto a git copy of the fixture (no banners, only
-    changed files rewritten), so the local grader sees the integrated result."""
+def export_sace_ref(workspace: models.TrackWorkspace) -> Path:
+    """Project the shared ref onto the harness filesystem for local grading."""
     export = Path(workspace.extra["work_dir"]) / "export"
-    if "sgp_harness_env" in workspace.extra:
-        export.mkdir()
-        sace_client(workspace).tool("export_git", {
-            "out_dir": str(export), "ref": workspace.extra["ref"]})
-        if not any(export.iterdir()):
-            raise runners.EvalError("SGP export is unavailable on the harness filesystem")
-        return export
-    runners.write_fixture(task, export)
+    export.mkdir()
     sace_client(workspace).tool("export_git", {
-        "out_dir": str(export), "ref": workspace.extra["ref"], "surgical": True,
-        "base_ref": workspace.extra.get("base_commit"), "base_dir": str(export)})
+        "out_dir": str(export), "ref": workspace.extra["ref"]})
+    if not any(export.iterdir()):
+        raise runners.EvalError("SGP export is unavailable on the harness filesystem")
     return export
 
 
@@ -494,7 +454,7 @@ def verify_task(workspace: models.TrackWorkspace, task: models.TaskSpec,
                             for part in task.oracle_command],
             p2p_command=[part.replace("{agents}", str(config.agents))
                          for part in task.p2p_command]))
-        tree = (export_sace_ref(workspace, task)
+        tree = (export_sace_ref(workspace)
                 if workspace.track == models.TRACK_SACE and config.runner != "mock"
                 else workspace.root)
         verdict = runners.grade_with_oracles(tree, task, task.files, timeout_s=config.timeout_s)
@@ -511,7 +471,7 @@ def verify_task(workspace: models.TrackWorkspace, task: models.TaskSpec,
             "ref": workspace.extra["ref"], "command": cmd[0], "args": cmd[1:],
             "timeout_ms": 300000})
         return bool(result.get("passed"))
-    tree = workspace.root if workspace.track == models.TRACK_WORKTREE else export_sace_ref(workspace, task)
+    tree = workspace.root if workspace.track == models.TRACK_WORKTREE else export_sace_ref(workspace)
     if grader is not None:
         return bool(grader(tree, config))
     return runners.run_check(check_command_for(task, config), tree,

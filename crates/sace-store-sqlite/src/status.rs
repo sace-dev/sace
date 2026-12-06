@@ -68,7 +68,7 @@ impl SqliteStore {
         u64::try_from(base - masked + count(overlay)?).map_err(backend)
     }
 
-    /// Every accepted REST or MCP transaction has one durable lease.
+    /// Every accepted REST or SGP transaction has one durable lease.
     pub fn status_live_leases(&self, now_ms: u64) -> Result<u64, StoreError> {
         let now_ms = i64::try_from(now_ms).unwrap_or(i64::MAX);
         let leases: i64 = self

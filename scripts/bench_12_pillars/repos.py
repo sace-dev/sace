@@ -163,4 +163,3 @@ def copy_offline_repo(repo: RepoKind, cache_dir: Path, destination: Path) -> Pat
     source = _verify_cache(_cache_path(repo, cache_dir), REPOS[repo].revision)
     shutil.copytree(source, destination, symlinks=True)
     return destination
-

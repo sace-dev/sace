@@ -5,6 +5,7 @@
 //!    `Err` or a value.
 //! 2. Whatever decodes re-encodes to a `ZSTD` blob whose frame decompresses to exactly the JSON
 //!    bytes of the value, and that blob decodes again.
+
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

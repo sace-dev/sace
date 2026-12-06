@@ -25,8 +25,8 @@ SACE's benchmarking and load-testing harnesses live directly in the repository:
 
 - **Tiered test, build, and adversarial verification workflow:** [`docs/TESTING_AND_SPEED.md`](./TESTING_AND_SPEED.md)
 - **Real-project 12-pillar benchmark suite:** [`scripts/run_12_pillar_bench.py`](../scripts/run_12_pillar_bench.py)
-- **Multi-agent MCP swarm benchmark:** [`scripts/swarm_bench.py`](../scripts/swarm_bench.py)
-- **Synthetic HTTP/MCP load and chaos harness (`sace-hammer`):** [`crates/sace-server/src/hammer.rs`](../crates/sace-server/src/hammer.rs)
+- **Multi-agent SGP swarm benchmark:** [`scripts/swarm_bench.py`](../scripts/swarm_bench.py)
+- **Synthetic HTTP SGP load and chaos harness (`sace-hammer`):** [`crates/sace-server/src/hammer.rs`](../crates/sace-server/src/hammer.rs)
 
 Fresh `v0.1.0` benchmark numbers measured on current `main` will be published alongside the release (tracked in [#24](https://github.com/sace-dev/sace/issues/24) and [#67](https://github.com/sace-dev/sace/issues/67)).
 
@@ -49,7 +49,7 @@ Milestones track the open GitHub roadmap in `sace-dev/sace`:
 ### v1.0.0
 
 - **Fast Rust Stage 3:** crate-free per-function Rust compilation with SQLite trait/macro cache and Cranelift codegen ([#7](https://github.com/sace-dev/sace/issues/7)).
-- **1.0 stability contract:** versioned SQLite schema migrations plus frozen `LanguageAdapter`, MCP, and REST v1 contracts ([#108](https://github.com/sace-dev/sace/issues/108)).
+- **1.0 stability contract:** versioned SQLite schema migrations plus frozen `LanguageAdapter`, SGP, and REST v1 contracts ([#108](https://github.com/sace-dev/sace/issues/108)).
 - **Release & security hardening:** macOS/Windows code signing, SLSA provenance and SBOMs, package-manager distributions, and an external security audit ([#109](https://github.com/sace-dev/sace/issues/109)).
 
 ### Post-1.0 / Parked Backlog

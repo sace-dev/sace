@@ -128,7 +128,7 @@ fn shell_commands(script: &str) -> Vec<Vec<String>> {
     commands
 }
 
-/// `true` when a `run_tests` call (its MCP `command` / `args`) is a Cargo / Rust build: the
+/// `true` when a `run_tests` call (its SGP `command` / `args`) is a Cargo / Rust build: the
 /// command itself is `cargo` / `rustc` / `rustup`, or a word of any argument names one, which
 /// covers shell wrappers (`sh -c "cd x && cargo test"`), `env K=V cargo ...` and `xargs cargo`.
 /// Deliberately biased toward Cargo: a false positive only waits for a Cargo slot. Wrappers that

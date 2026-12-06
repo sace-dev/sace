@@ -648,7 +648,7 @@ impl CommitEngine {
 
     /// Use a deterministic GC pin prefix (`tx:<prefix>:<tx_id>`) without a per-process or
     /// per-instance discriminator. Safe when the host allocates strictly monotonic, store-unique
-    /// `tx_id`s (e.g. `sace-server`'s durable `mcp_tx_seq`), so pins survive restarts under the
+    /// `tx_id`s (e.g. a durable sequence allocated by the server), so pins survive restarts under the
     /// same key and are released cleanly on commit, abort, or crash-expiry.
     #[must_use]
     pub fn with_stable_pin_prefix(mut self, prefix: impl Into<String>) -> Self {

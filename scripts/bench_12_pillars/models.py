@@ -23,7 +23,6 @@ class PillarId(str, Enum):
 class TrackKind(str, Enum):
     WORKTREE = "worktree"
     WORKTREE_SHARED_TARGET = "worktree_shared_target"
-    SACE_MCP = "sace_mcp"
     SACE_SGP = "sace_sgp"
 
 class ClientKind(str, Enum):
@@ -286,4 +285,3 @@ class BenchmarkReport:
             hammer_results=[dict(result) for result in data.get("hammer_results", [])
                             if isinstance(result, dict)],
         )
-

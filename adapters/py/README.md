@@ -1,6 +1,6 @@
 # Python Language Adapter (`adapters/py/`)
 
-Adapter #2 implements the same stdio JSON-RPC `LanguageAdapter` protocol as the TypeScript adapter (`adapters/ts/src/protocol.ts`, `crates/sace-adapter-stdio/src/lib.rs`), for Python codebases. It runs on the unchanged `sace-engine` and the unchanged `sace-mcp` server.
+Adapter #2 implements the same stdio JSON-RPC `LanguageAdapter` protocol as the TypeScript adapter (`adapters/ts/src/protocol.ts`, `crates/sace-adapter-stdio/src/lib.rs`), for Python codebases. It works with `sace-engine` and `sace-server`.
 
 - **One file, standard library only:** `sace_adapter_py.py` needs nothing from pip. It uses `ast.unparse`, so Python 3.9 is the minimum, but it has only been tested on Python 3.14.
 - **Static only:** validation parses code with `ast` and calls `compile()` on the AST. It never imports or runs the code it checks.
@@ -12,10 +12,9 @@ Adapter #2 implements the same stdio JSON-RPC `LanguageAdapter` protocol as the 
 # Raw sidecar (one JSON request per stdin line, one response per stdout line)
 python3 adapters/py/sace_adapter_py.py
 
-# Unchanged sace-mcp server on a Python repo
-sace-mcp --db ./py.sace.db --language python \
-         --adapter-cmd python3 --adapter-arg adapters/py/sace_adapter_py.py \
-         --import ./path/to/python/repo
+# Register the Python repository
+sace-server repo register --data-dir ~/.sace/data --id my-python \
+  --root /path/to/python/repo --adapter python=python3,/abs/path/to/sace_adapter_py.py --import
 ```
 
 From Rust:
@@ -99,7 +98,7 @@ If `pyright` or `mypy` is on `PATH`, the adapter lists it in `external_checkers_
 - **Attribute access on objects:** not checked, for example `obj.method()` or `self.x`.
 - **Calls with no `refs` edge:** a later signature change does not re-check them.
   - `impacted` follows recorded `refs` only.
-  - `sace-mcp`'s `write_symbol` and `replace_in_symbol` keep the symbol's existing `refs`. Suppose an agent adds a call to a function it had no edge to, and the name already resolves in the file (a same-file member, or an import generated for a sibling symbol). The new call passes validation, but it is not re-checked when the callee's signature later changes.
+  - The SGP `edit` operations keep the symbol's existing `refs`. Suppose an agent adds a call to a function it had no edge to, and the name already resolves in the file (a same-file member, or an import generated for a sibling symbol). The new call passes validation, but it is not re-checked when the callee's signature later changes.
   - Use `resolve_and_extract` to compute the right `refs` for a new or edited body.
 
 A one-off smoke test (not checked in) on about 9,000 real symbols (Python 3.14 stdlib packages, `pip` and its vendored libraries) produced no false positives. The only hits are names that really are undefined. Every one of those packages projects and re-imports to an identical snapshot.
@@ -113,12 +112,12 @@ A one-off smoke test (not checked in) on about 9,000 real symbols (Python 3.14 s
 
 ## Tests
 
-`crates/sace-sim/tests/it/py_adapter_e2e.rs` spawns the sidecar declaring `SoundnessMode::DynamicPartial`. `sace-engine` does not branch on the mode, and `sace-mcp` always passes `StaticSound` for its own sidecar. The tests cover:
+`crates/sace-sim/tests/it/py_adapter_e2e.rs` spawns the sidecar declaring `SoundnessMode::DynamicPartial`. The tests cover:
 
 - import, `SqliteStore` persistence, projection and re-import, with exact hash parity and running the projected package
 - concurrent edits to the same file, and a breaking signature change racing a stale caller: Agent D is rejected at `sym_quick_quote:2`
 - a 3-way causal merge and a cross-branch semantic merge conflict
-- the live, unchanged `sace-mcp` binary started with `--language python --adapter-cmd python3 --adapter-arg adapters/py/sace_adapter_py.py`
+- the live SGP server with the Python stdio sidecar registered
 
 ```bash
 cargo test -p sace-sim --test py_adapter_e2e

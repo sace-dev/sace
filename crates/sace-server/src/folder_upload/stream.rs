@@ -894,6 +894,7 @@ async fn sniff_binary(path: &Path) -> Result<bool, StreamUploadError> {
 }
 
 mod finalize;
+
 #[cfg(test)]
 mod tests;
 

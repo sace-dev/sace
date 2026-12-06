@@ -156,15 +156,14 @@ pub struct AppState {
     pub(crate) status: Arc<status_ui::StatusRuntime>,
     /// Per-repo SSE event buses (commit / contract-staleness fan-out to subscribed VMs). Always
     /// the registry's own hub ([`registry::RepoRegistry::event_hub`]), so one publish reaches
-    /// `/v1/repos/{repo}/events`, every MCP `GET` stream and [`registry::RepoHandle::events`].
+    /// `/v1/repos/{repo}/events` and [`registry::RepoHandle::events`].
     pub events: Arc<events::EventHub>,
     /// Injected clock (the registry's): request-duration metrics, never the wall clock directly.
     pub clock: Arc<dyn sace_engine::Clock>,
     /// Status of `POST /v1/repos` initial imports (`GET /v1/repos/{repo}/import-status`).
     pub imports: Arc<repo_backend::ImportTracker>,
-    /// Signs and verifies the stateless `Mcp-Session-Id`s ([`session_token`]). Ephemeral unless
-    /// [`AppState::with_session_key_dir`] loaded the persisted `{data_dir}/session.key`, which is
-    /// what lets MCP sessions survive a server restart.
+    /// Signs and verifies session tokens. The key is ephemeral unless
+    /// [`AppState::with_session_key_dir`] loaded the persisted `{data_dir}/session.key`.
     pub session_signer: session_token::SessionSigner,
     /// Content-addressed blob store backing large / binary uploads (#177). [`AppState::new`]
     /// builds it from [`ServerConfig::blob_store`]; `serve` replaces it with a store it has
@@ -177,8 +176,7 @@ pub struct AppState {
 
 impl AppState {
     /// Wire the shared state: the event hub and clock are taken FROM the registry, so the HTTP
-    /// layers and every [`registry::RepoHandle`] can never publish into divergent hubs. MCP
-    /// session ids are signed with an ephemeral key until [`Self::with_session_key_dir`].
+    /// layers and every [`registry::RepoHandle`] share one hub. The session token signer uses an ephemeral key until [`Self::with_session_key_dir`].
     ///
     /// Infallible: the blob store comes from [`ServerConfig::blob_store`], falling back to local
     /// disk under `{data_dir}/blobs` when it is unset or cannot be built. Callers that must fail
@@ -213,9 +211,8 @@ impl AppState {
         }
     }
 
-    /// Sign MCP session ids with the secret persisted in `{dir}/session.key` (created once,
-    /// owner-only), so every session survives a server restart. A corrupt key file is an
-    /// error: it is never regenerated behind the operator's back.
+    /// Load or create the owner-only signing key in `{dir}/session.key`.
+    /// A corrupt key file fails startup so existing signatures stay valid.
     pub fn with_session_key_dir(
         mut self,
         dir: &std::path::Path,
@@ -282,7 +279,7 @@ impl std::fmt::Debug for AppState {
     }
 }
 
-/// Build the full Axum HTTP/MCP/REST/SSE/Delta router.
+/// Build the full Axum HTTP router for SGP, REST, SSE, and delta routes.
 pub fn build_router(state: AppState) -> Router {
     let delta_backend: Arc<dyn delta::DeltaBackend> = Arc::new(state.clone());
     let rate = state.config.rate_limit_per_sec;
@@ -321,8 +318,8 @@ pub struct MaintenanceReport {
     pub repos: usize,
     /// Expired durable leases reaped (added to `sace_leases_reaped_total`).
     pub leases_reaped: usize,
-    /// In-memory MCP engine txs aborted because their lease row is gone.
-    pub mcp_txs_aborted: usize,
+    /// In-memory SGP engine txs aborted because their lease row is gone.
+    pub sgp_txs_aborted: usize,
     /// Durable leased txs still open (`sace_active_txs`).
     pub live_leases: usize,
     /// Compiler-pool waiters across open repos (`sace_compiler_queue_depth`).
@@ -333,7 +330,7 @@ pub struct MaintenanceReport {
 /// repo handle (closed repos are reaped when next opened; this never opens one), run
 /// adapter idle reaping and [`registry::RepoHandle::reaper_tick`] on the blocking pool.
 /// Expired durable leases are
-/// deleted and unpinned, and the MCP engine tx of every lease whose row is gone is aborted and
+/// deleted and unpinned, and the SGP engine tx of every lease whose row is gone is aborted and
 /// unpinned — then refresh `sace_leases_reaped_total` and `sace_active_txs`.
 /// Uses the registry's non-LRU-touching snapshot, so ticks never
 /// disturb eviction order. A failing repo is logged and retried next tick.
@@ -353,7 +350,7 @@ pub async fn maintenance_tick(state: &AppState) -> MaintenanceReport {
         {
             Ok(Ok(tick)) => {
                 report.leases_reaped += tick.leases_reaped;
-                report.mcp_txs_aborted += tick.mcp_txs_aborted;
+                report.sgp_txs_aborted += tick.sgp_txs_aborted;
                 report.live_leases += tick.live_leases;
             }
             Ok(Err(e)) => eprintln!("sace-server: lease reaper pass failed for `{repo_id}`: {e}"),
@@ -427,7 +424,7 @@ async fn count_and_rate_limit(
 }
 
 /// The repo of an agent's write-side call (`POST` / `PUT` / `PATCH` / `DELETE` under
-/// `/v1/repos/{repo}/...`, e.g. MCP JSON-RPC, transactions, Git pull) whose caller machine the
+/// `/v1/repos/{repo}/...`, e.g. SGP, transactions, Git pull) whose caller machine the
 /// status dashboard shows. Reads and the dashboard's own polls and streams are not tracked.
 fn tracked_client_repo<'a>(method: &http::Method, path: &'a str) -> Option<&'a str> {
     if !matches!(

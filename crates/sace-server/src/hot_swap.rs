@@ -1,6 +1,6 @@
 //! Hot-swappable [`LanguageAdapter`] slot: the live adapter router of one repo handle (its
 //! commit guard and every compiler-pool worker) sits behind an [`AdapterSlot`], so a live adapter
-//! promotion (`POST /v1/repos/{repo}/adapters`) replaces the router in place. Open MCP
+//! promotion (`POST /v1/repos/{repo}/adapters`) replaces the router in place. Open SGP
 //! transactions, durable leases, the writer connection and the event bus of the repo all survive;
 //! a call already in flight finishes on the router it started with (it holds its own `Arc`).
 

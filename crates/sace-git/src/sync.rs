@@ -300,7 +300,7 @@ fn clobber_guard(
 /// commit record alone, without reading a single symbol (#220 M8).
 #[expect(
     clippy::too_many_arguments,
-    reason = "sync_from_git's argument tuple plus its options; mirrors the MCP tool parameters"
+    reason = "sync_from_git's argument tuple plus its options; mirrors the SGP tool parameters"
 )]
 pub fn sync_from_git_with_options(
     store: &mut dyn ObjectStore,

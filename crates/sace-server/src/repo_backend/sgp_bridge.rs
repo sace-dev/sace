@@ -7,25 +7,25 @@ use crate::delta::{self, DeltaBackend, DeltaBundle, DeltaError};
 use crate::registry::{RegistryError, RepoHandle};
 use crate::sgp_http::{IdempotencyClaim, IdempotencyLog, SgpBackend, TxBinding, TxBindingState};
 use crate::tx_store::TxStoreError;
-use sace_store_sqlite::durable_tx::McpTxState;
+use sace_store_sqlite::durable_tx::SgpTxState;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 impl RepoHandle {
-    /// The durable lease of open MCP tx `tx_id`, if any.
-    pub fn mcp_lease(&self, tx_id: u64) -> Option<LeaseLink> {
-        self.mcp().lease_of(tx_id)
+    /// The durable lease of open SGP tx `tx_id`, if any.
+    pub fn sgp_lease(&self, tx_id: u64) -> Option<LeaseLink> {
+        self.sgp().lease_of(tx_id)
     }
 
     /// One lease-reaper pass over this repo: reap expired durable leases (releasing their pins,
-    /// pruning stale idempotency records) AND abort + unpin the in-memory MCP engine tx of every
+    /// pruning stale idempotency records) AND abort + unpin the in-memory SGP engine tx of every
     /// lease whose row is gone — reaped now, by an earlier pass / `spawn_reaper_task`, or deleted
     /// over REST. Txs mid-commit are left to their commit and retried next tick.
     pub fn reaper_tick(&self) -> Result<ReaperTick, TxStoreError> {
         // Links first: a link is only ever inserted AFTER its row exists, so every link in this
         // snapshot whose row is missing from the listing below really lost its lease.
-        let links = self.mcp().leases_snapshot();
+        let links = self.sgp().leases_snapshot();
         let reaped = self.tx_store().maintenance_pass_ids()?;
         let live: BTreeSet<String> = self
             .tx_store()
@@ -35,7 +35,7 @@ impl RepoHandle {
             .collect();
         let mut tick = ReaperTick {
             leases_reaped: reaped.len(),
-            mcp_txs_aborted: 0,
+            sgp_txs_aborted: 0,
             live_leases: live.len(),
         };
         for (tx_id, link) in links {
@@ -50,17 +50,17 @@ impl RepoHandle {
             });
             // Busy = mid-commit: left to that commit, retried next tick. A detached staging
             // call in flight does not hold it back: that call then lands nothing.
-            if let Ok(counted) = self.mcp().handle_abort_jsonrpc(
+            if let Ok(counted) = self.sgp().handle_abort_jsonrpc(
                 self.adapter().as_ref(),
                 INTERNAL_SESSION,
                 &abort,
                 tx_id,
             ) {
                 let reply = self.apply_counts(counted);
-                self.mcp().unlink_lease(tx_id);
-                self.close_binding(tx_id, McpTxState::Expired);
+                self.sgp().unlink_lease(tx_id);
+                self.close_binding(tx_id, SgpTxState::Expired);
                 if reply.as_ref().is_some_and(tool_ok) {
-                    tick.mcp_txs_aborted += 1;
+                    tick.sgp_txs_aborted += 1;
                 }
             }
         }
@@ -84,11 +84,11 @@ impl SgpBackend for RepoHandle {
     }
 
     fn tx_binding(&self, tx_id: u64) -> Option<TxBinding> {
-        let row = Self::mcp_tx_binding(self, tx_id)?;
+        let row = Self::sgp_tx_binding(self, tx_id)?;
         let state = match row.state {
-            McpTxState::Open | McpTxState::Committing => TxBindingState::Open,
-            McpTxState::Committed | McpTxState::Aborted => TxBindingState::Closed,
-            McpTxState::Expired => TxBindingState::Expired,
+            SgpTxState::Open | SgpTxState::Committing => TxBindingState::Open,
+            SgpTxState::Committed | SgpTxState::Aborted => TxBindingState::Closed,
+            SgpTxState::Expired => TxBindingState::Expired,
         };
         Some(TxBinding {
             agent_id: row.agent_id,
@@ -99,7 +99,7 @@ impl SgpBackend for RepoHandle {
     }
 
     fn session_txs(&self, session_id: &str) -> Vec<u64> {
-        Self::mcp_session_txs(self, session_id)
+        Self::sgp_session_txs(self, session_id)
     }
 
     fn idempotency_log(&self) -> Option<&dyn IdempotencyLog> {
@@ -117,14 +117,14 @@ impl SgpBackend for RepoHandle {
     }
 }
 
-/// MCP `Idempotency-Key`s in the repo DB's `idempotency_keys` (Model 20 `idemLog`): a reply
+/// SGP `Idempotency-Key`s in the repo DB's `idempotency_keys` (Model 20 `idemLog`): a reply
 /// recorded before a crash replays after it, and a reservation left pending by a crash keeps
 /// answering "in flight" (never re-executed) until the retention prune.
 impl IdempotencyLog for RepoHandle {
     fn claim(&self, agent_id: &str, key: &str, fingerprint: &str) -> IdempotencyClaim {
         let now = self.tx_store().now_ms();
         // A briefly busy WAL must not refuse the call outright (503, #296): the reservation
-        // gets the same bounded `SQLITE_BUSY` retry as `finish` / `abandon`. The MCP transport
+        // gets the same bounded `SQLITE_BUSY` retry as `finish` / `abandon`. The SGP transport
         // claims on a blocking thread, so the backoff never stalls a Tokio worker.
         match retry_busy(|| {
             self.tx_store()
@@ -233,7 +233,7 @@ impl DeltaBackend for AppState {
             .map_err(|_| DeltaError::TxNotFound(tx_id.to_string()))?;
         let handle = open_handle(self, repo_id)?;
         handle
-            .mcp()
+            .sgp()
             .tx_delta(handle.adapter().as_ref(), &claims.agent_id, id)
     }
 }

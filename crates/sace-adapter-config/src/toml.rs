@@ -8,6 +8,7 @@
 //! redefined across `[header]` / dotted-key / inline forms and arrays of tables.
 
 use crate::part::Issue;
+
 mod scalars;
 
 use std::collections::BTreeMap;

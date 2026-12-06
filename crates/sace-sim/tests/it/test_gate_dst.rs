@@ -3,7 +3,7 @@
 //!
 //! Each trace drives the REAL durable pieces of the queued-`run_tests` gate: the repo DB's
 //! `tx_test_gates` rows (`SqliteStore::{set,check,clear}_tx_test_gate`), the atomic gate clear in
-//! `close_mcp_tx`, the orphan prune at repo open, real process restarts (the DB is dropped and
+//! `close_sgp_tx`, the orphan prune at repo open, real process restarts (the DB is dropped and
 //! re-opened, in-memory test jobs are lost) and the commit-time `CommitPreconditions` check.
 //! A seeded `SplitMix64` schedule interleaves begins, edits, rebases, queued tests and their
 //! results, foreign commits that move the branch tip, restarts, commits and aborts. After every
@@ -16,7 +16,7 @@
 
 use sace_server::compiler_pool::{CommitPreconditions, PreconditionFailed};
 use sace_sim::SplitMix64;
-use sace_store_sqlite::durable_tx::{McpTxRow, McpTxState};
+use sace_store_sqlite::durable_tx::{SgpTxRow, SgpTxState};
 use sace_store_sqlite::{SqliteStore, TestGateCheck};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -102,7 +102,7 @@ impl World {
         let id = self.next_engine_id;
         self.next_engine_id += 1;
         self.store
-            .insert_mcp_tx(&McpTxRow {
+            .insert_sgp_tx(&SgpTxRow {
                 engine_tx_id: id,
                 agent_id: "agent".into(),
                 session_id: "session".into(),
@@ -110,7 +110,7 @@ impl World {
                 base_snapshot_id: snap(self.tip),
                 durable_tx_id: format!("tx_{id}"),
                 lease_ms: 60_000,
-                state: McpTxState::Open,
+                state: SgpTxState::Open,
                 staged_tx: b"{}".to_vec(),
                 staged_version: 0,
                 created_at_ms: 1,
@@ -218,7 +218,7 @@ impl World {
         self.landed.push((tx.queued, tested));
         assert!(
             self.store
-                .close_mcp_tx(id, McpTxState::Committed, 2)
+                .close_sgp_tx(id, SgpTxState::Committed, 2)
                 .unwrap()
         );
         self.jobs.remove(&t);
@@ -232,7 +232,7 @@ impl World {
         }
         assert!(
             self.store
-                .close_mcp_tx(self.id(t), McpTxState::Aborted, 2)
+                .close_sgp_tx(self.id(t), SgpTxState::Aborted, 2)
                 .unwrap()
         );
         self.jobs.remove(&t);
@@ -342,7 +342,7 @@ fn a_restart_keeps_the_gate_and_only_recovery_of_dead_txs_prunes_it() {
     let orphan = world.id(1);
     world
         .store
-        .close_mcp_tx(orphan, McpTxState::Expired, 3)
+        .close_sgp_tx(orphan, SgpTxState::Expired, 3)
         .unwrap();
     world.store.set_tx_test_gate(orphan, "stale").unwrap();
     world.restart();

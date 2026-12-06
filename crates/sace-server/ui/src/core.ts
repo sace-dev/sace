@@ -47,7 +47,7 @@ const AGENT_COLORS: Readonly<Record<string, string>> = {
   antigravity: "var(--lane-0)",
   claude: "var(--lane-2)",
   codex: "var(--lane-3)",
-  "local-mcp": "var(--sace-fg-secondary)"
+  "local-sgp": "var(--sace-fg-secondary)"
 };
 
 const FALLBACK_COLORS = [

@@ -145,7 +145,7 @@ pub(super) fn fresh_request_id() -> u64 {
     (u64::from_le_bytes(bytes) & MAX_SAFE_ID).max(1)
 }
 
-/// How to (re)build a client for the repository's MCP endpoint.
+/// How to (re)build a client for the repository's SGP endpoint.
 #[derive(Debug, Clone)]
 enum Endpoint {
     Local {
@@ -278,9 +278,9 @@ pub(super) async fn resolve_target(home: &Path, global: &Global) -> Result<Targe
     })
 }
 
-/// A sticky MCP session on one repository endpoint.
+/// A sticky SGP session on one repository endpoint.
 #[derive(Debug)]
-pub(super) struct McpSession {
+pub(super) struct SgpSession {
     endpoint: Endpoint,
     client: LocalDaemonClient,
     pub(super) state: SessionState,
@@ -288,7 +288,7 @@ pub(super) struct McpSession {
     next_id: u64,
 }
 
-impl McpSession {
+impl SgpSession {
     /// Load the saved sticky session state for `(origin, repo, key)` with zero handshake.
     pub(super) fn open(home: &Path, target: Target, key: &str) -> Result<Self> {
         let path = session_path(home, &target.origin, &target.repo, key);
@@ -412,6 +412,7 @@ pub(super) fn can_retry_after_tx_loss(parsed: &Parsed) -> bool {
         "list" | "grep" | "search" | "callers" | "split" | "export-git" => true,
         "read" => parsed.positional.iter().all(|arg| !arg.starts_with('@')),
         "diff" => !parsed.positional.is_empty(),
+        "cleanup" => parsed.positional.is_empty(),
         _ => false,
     }
 }
@@ -421,7 +422,7 @@ pub(super) fn format_rpc_error(error: &Value, active_tx_id: Option<u64>) -> Stri
     const PRESSURE_RED_MS: u64 = 5_000;
     let message = error["message"]
         .as_str()
-        .unwrap_or("server returned an MCP error");
+        .unwrap_or("server returned an SGP error");
     let retry_after_ms = ["/retry_after_ms", "/data/retry_after_ms"]
         .into_iter()
         .find_map(|ptr| error.pointer(ptr).and_then(Value::as_u64))

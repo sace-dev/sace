@@ -601,7 +601,7 @@ fn policy_denial_fails_fast_during_deferred_sgp_pipeline() {
 }
 
 #[test]
-fn single_sgp_staging_defers_by_default_and_honors_explicit_validate_and_direct_mcp() {
+fn single_sgp_staging_defers_by_default_and_preserves_direct_tool_validation() {
     let (mut server, mut store, adapter) = boot_repo();
 
     // Single SGP edit (default): 0 validate_scoped calls.
@@ -630,7 +630,7 @@ fn single_sgp_staging_defers_by_default_and_honors_explicit_validate_and_direct_
     assert_eq!(adapter.validate_calls(), 1);
     assert_eq!(server.commit_engine().stage_mode(), StageMode::Validate);
 
-    // Direct MCP `write_symbol` with default (omitted `validate`): still validates (backward compat).
+    // Direct `write_symbol` with default (omitted `validate`): still validates (backward compat).
     adapter.reset();
     let direct_default = server.handle(
         &mut store,
@@ -648,7 +648,7 @@ fn single_sgp_staging_defers_by_default_and_honors_explicit_validate_and_direct_
     assert!(direct_default.ok, "{}", direct_default.result);
     assert_eq!(adapter.validate_calls(), 1);
 
-    // Direct MCP `write_symbol` with explicit `validate: false`: 0 validate_scoped calls.
+    // Direct `write_symbol` with explicit `validate: false`: 0 validate_scoped calls.
     adapter.reset();
     let direct_deferred = server.handle(
         &mut store,
@@ -671,11 +671,11 @@ fn single_sgp_staging_defers_by_default_and_honors_explicit_validate_and_direct_
 
 #[test]
 fn validate_true_surfaces_head_diagnostics_on_stale_tx() {
-    let (mut mcp, mut store, adapter) = boot_repo();
+    let (mut server, mut store, adapter) = boot_repo();
 
     // Agent A opens tx_1 at C1 with a deferred edit on `sym_a`.
     let open = run_sgp(
-        &mut mcp,
+        &mut server,
         &mut store,
         &adapter,
         json!({
@@ -691,7 +691,7 @@ fn validate_true_surfaces_head_diagnostics_on_stale_tx() {
 
     // Agent B concurrently commits C2 deleting `sym_del` (`obsolete`).
     let delete_sym = run_sgp(
-        &mut mcp,
+        &mut server,
         &mut store,
         &adapter,
         json!({
@@ -713,7 +713,7 @@ fn validate_true_surfaces_head_diagnostics_on_stale_tx() {
     // `tx.base` (C1) still has `sym_del` so `advisory_diagnostics` is empty, while HEAD (C2)
     // deleted `sym_del`, so `head_diagnostics` and `base_stale` MUST be surfaced.
     let res = run_sgp(
-        &mut mcp,
+        &mut server,
         &mut store,
         &adapter,
         json!({

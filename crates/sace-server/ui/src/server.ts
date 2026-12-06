@@ -528,8 +528,8 @@ function renderSummary(telemetry: TelemetrySummary): void {
   const whole = (value: number | null | undefined): string => finite(value) ? number.format(value) : "—";
   const identities = telemetry.identity_count;
   const agentHint = finite(identities)
-    ? "Unique MCP agent sessions seen in this window across " + count(identities, "token identity", "token identities")
-    : "Unique MCP agent sessions seen in this window";
+    ? "Unique SGP agent sessions seen in this window across " + count(identities, "token identity", "token identities")
+    : "Unique SGP agent sessions seen in this window";
   byId("tools-summary")?.replaceChildren(
     stat("Sessions", whole(sessions), "Distinct agent runs (segmented by 15m idle gaps)"),
     stat("Unique agents", whole(telemetry.agent_count), agentHint),
@@ -652,7 +652,7 @@ function renderTools(telemetry: TelemetrySummary, now: number): void {
       element("span", "tool-tokens mono", number.format(tool.estimated_tokens ?? 0) + " tokens")
     );
     return row;
-  }), "No MCP tool calls in this window.");
+  }), "No SGP tool calls in this window.");
 }
 
 export function renderServer(status: StatusPayload | undefined, cpu: number | null): void {

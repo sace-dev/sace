@@ -19,6 +19,7 @@ use tower::ServiceExt as _;
 /// Hang guard of the test thread's waits. Only a regression (a request stuck behind the held
 /// cold open) gets near it; the proof itself is the gate's ordering, not elapsed time.
 const HANG_GUARD: Duration = Duration::from_secs(30);
+
 /// Longest a held cold open waits for the gate: far beyond [`HANG_GUARD`], so a request that
 /// waited for it fails the guard first instead of passing late.
 const GATE_LIMIT: Duration = Duration::from_mins(2);
@@ -80,7 +81,7 @@ impl Fixture {
         }
     }
 
-    /// The MCP transport over the production [`AppState`] env, with every `repo-a` lookup held
+    /// The SGP transport over the production [`AppState`] env, with every `repo-a` lookup held
     /// at the returned gate (each reports itself on the receiver first).
     fn gated_router(&self) -> (Router, String, Arc<Gate>, mpsc::Receiver<()>) {
         let auth = Arc::new(auth::TokenStore::new());
@@ -209,7 +210,7 @@ fn concurrent_cold_open_reuses_handle_without_starting_adapters() {
     );
 }
 
-async fn initialize(router: Router, repo: &str, token: &str) -> Response<Body> {
+async fn request_head(router: Router, repo: &str, token: &str) -> Response<Body> {
     let body = json!({
         "steps": [{ "op": "head" }],
     });
@@ -234,19 +235,19 @@ async fn slow_cold_open_leaves_tokio_workers_available_for_another_repo() {
     let slow: Vec<_> = (0..2)
         .map(|_| {
             let (router, token) = (router.clone(), token.clone());
-            tokio::spawn(async move { initialize(router, "repo-a", &token).await.status() })
+            tokio::spawn(async move { request_head(router, "repo-a", &token).await.status() })
         })
         .collect();
     // The test body runs on the runtime's own thread, not a worker, so these blocking waits
     // (and the deadline below) still run if every worker is stuck.
     for _ in 0..2 {
         held.recv_timeout(HANG_GUARD)
-            .expect("repo-a's MCP initialize never reached its repo lookup");
+            .expect("repo-a's SGP head request never reached its repo lookup");
     }
 
     let (completed, result) = mpsc::sync_channel(1);
     let fast = tokio::spawn(async move {
-        let status = initialize(router, "repo-b", &token).await.status();
+        let status = request_head(router, "repo-b", &token).await.status();
         let _ = completed.send(status);
     });
     // `repo-a` stays held until `repo-b` answered (or the guard trips): a `repo-b` request that
@@ -259,7 +260,7 @@ async fn slow_cold_open_leaves_tokio_workers_available_for_another_repo() {
     }
     fast.await.unwrap();
     assert_eq!(
-        status.expect("repo-b's MCP initialize waited behind repo-a's held cold open"),
+        status.expect("repo-b's SGP head request waited behind repo-a's held cold open"),
         StatusCode::OK
     );
     assert_eq!(
@@ -268,6 +269,6 @@ async fn slow_cold_open_leaves_tokio_workers_available_for_another_repo() {
     );
     assert!(
         !fixture.startups.exists(),
-        "initializing MCP started an adapter"
+        "an SGP head request started an adapter"
     );
 }

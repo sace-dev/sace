@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// Log route templates and stable codes, including extractor and authorization refusals
-/// that never reach REST or MCP dispatch.
+/// that never reach REST or SGP dispatch.
 pub(crate) async fn http_request(
     request: axum::extract::Request,
     next: axum::middleware::Next,
@@ -188,7 +188,7 @@ mod tests {
     fn fast_success_is_quiet_and_threshold_is_inclusive() {
         let threshold = Duration::from_secs(1);
         let log = RequestLog {
-            transport: "mcp",
+            transport: "sgp",
             method: "tools/call",
             tool: Some("write_file"),
             repo: Some("monorepo"),
@@ -205,7 +205,7 @@ mod tests {
         assert_eq!(
             log.line(threshold, threshold, None),
             Some(json!({
-                "event":"request", "transport":"mcp", "method":"tools/call", "route":null,
+                "event":"request", "transport":"sgp", "method":"tools/call", "route":null,
                 "tool":"write_file", "repo":"monorepo", "duration_ms":1000,
                 "status":200, "rpc_error_code":null, "rest_error_code":null,
                 "tool_error":false, "slow":true
@@ -216,7 +216,7 @@ mod tests {
     #[test]
     fn errors_are_logged_even_when_slow_logging_is_disabled() {
         let mut log = RequestLog {
-            transport: "mcp",
+            transport: "sgp",
             method: "tools/call",
             tool: None,
             repo: Some("invalid\nrepo"),
@@ -237,7 +237,7 @@ mod tests {
         );
         log.tool_error = false;
         log.transport = "http";
-        let route = "/v1/repos/{repo}/mcp";
+        let route = "/v1/repos/{repo}/sgp";
         for status in [StatusCode::FORBIDDEN, StatusCode::SERVICE_UNAVAILABLE] {
             log.status = status;
             let line = log

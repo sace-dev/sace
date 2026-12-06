@@ -376,7 +376,7 @@ pub(super) fn pull_on_runtime(
                 Some(DEFAULT_TARGET_REF),
             )
         } else {
-            handle.mcp().with_writer_store(|store| {
+            handle.sgp().with_writer_store(|store| {
                 pull_into_repo_root(store, adapter.as_ref(), &repo_root, &opts)
             })
         };
@@ -453,7 +453,7 @@ pub(super) fn export_pr_on_runtime(
     // `[bridges.git]` (#142, overlaid by local.toml); an invalid local.toml refuses the export
     // rather than pushing to the built-in branch.
     let defaults = state.git_defaults(repo_id)?.export_target();
-    let report = sace_git::pr::export_pr_with_host(
+    let report = sace_sgp::SgpServer::export_pr_checked(
         &mut crate::cli::git::RepoGitHost(&handle),
         handle.adapter().as_ref(),
         root,

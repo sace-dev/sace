@@ -49,7 +49,7 @@ impl Drop for Harness {
 impl Harness {
     fn new(tag: &str) -> Self {
         let root = std::env::temp_dir().join(format!(
-            "sace-ts-forbid-import-mcp-{tag}-{}",
+            "sace-ts-forbid-import-sgp-{tag}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);

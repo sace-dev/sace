@@ -1,6 +1,6 @@
 # PHP / Laravel Language Adapter (`adapters/php/`)
 
-A SACE `LanguageAdapter` sidecar for PHP 8.1+ and Laravel 10, 11 and 12, also run on a Laravel 13 app. It speaks the same line-delimited JSON-RPC protocol as the TypeScript and Python adapters (`crates/sace-adapter-stdio/src/lib.rs`) and runs on the unchanged `sace-engine` and `sace-mcp`.
+A SACE `LanguageAdapter` sidecar for PHP 8.1+ and Laravel 10, 11 and 12, also run on a Laravel 13 app. It speaks the same line-delimited JSON-RPC protocol as the TypeScript and Python adapters (`crates/sace-adapter-stdio/src/lib.rs`) and works with `sace-engine` and `sace-server`.
 
 - **Real AST:** parsing, name resolution and printing use [`nikic/php-parser`](https://github.com/nikic/PHP-Parser) 5. No regex parsing of PHP.
 - **Static only:** it never boots Laravel or runs project code. The only processes it spawns are `php -l` and, when the repo has it, PHPStan.
@@ -9,17 +9,11 @@ A SACE `LanguageAdapter` sidecar for PHP 8.1+ and Laravel 10, 11 and 12, also ru
 ## Install and run
 
 ```bash
-cd adapters/php && composer install        # one dependency: nikic/php-parser
+(cd adapters/php && composer install)        # one dependency: nikic/php-parser
 
-# sace-mcp on a Laravel app (polyglot route syntax)
-sace-mcp --db ./app.sace.db \
-         --adapter php=php,adapters/php/bin/sace-adapter-php \
-         --import ./path/to/laravel-app
-
-# or as the single adapter
-sace-mcp --db ./app.sace.db --language php \
-         --adapter-cmd php --adapter-arg adapters/php/bin/sace-adapter-php \
-         --import ./path/to/laravel-app
+# Register a Laravel app with the PHP sidecar
+sace-server repo register --data-dir ~/.sace/data --id my-laravel \
+  --root /path/to/laravel-app --adapter php=php,/abs/path/to/adapters/php/bin/sace-adapter-php --import
 ```
 
 Any `php` >= 8.1 on `PATH` works. Nothing in the Laravel app needs to be installed: `vendor/` is optional. When it is present, the adapter uses it to see more (see Validation).
@@ -159,7 +153,7 @@ Tier 1 reports zero diagnostics on correct code across these corpora:
 
 Every one of those files projects byte for byte, and each corpus re-imports to an identical snapshot.
 
-An undefined-class check only fires when the repo root is known (`--import`, or `SACE_REPO_ROOT`, which `sace-mcp` sets) and `composer.json` declares PSR-4. A class also counts as existing when any of these is true:
+An undefined-class check only fires when the repo root is known (from import, or `SACE_REPO_ROOT`, which `sace-server` sets) and `composer.json` declares PSR-4. A class also counts as existing when any of these is true:
 
 - it is in the snapshot
 - it appeared in any earlier snapshot. These names persist in `known-<repo_hash>.json` next to the scratch dirs, so they survive a restart
@@ -240,10 +234,10 @@ A call on an untyped receiver is never renamed. If it really meant that method, 
 
 ```bash
 composer test                                   # unit tests (php tests/run.php)
-php tests/e2e/mcp_e2e.php [path/to/sace-mcp]    # end-to-end checks against the real sace-mcp binary
+php tests/e2e/sgp_e2e.php [path/to/sace-server]    # end-to-end checks over HTTP SGP
 ```
 
-The end-to-end test copies `tests/fixtures/laravel-app/` into a temp dir and drives `sace-mcp --adapter php=... --import` with a temp SQLite database. It covers:
+The end-to-end test copies `tests/fixtures/laravel-app/` into a temp dir and registers it with a private `sace-server` and a temporary SQLite database, then drives the graph over HTTP SGP. It covers:
 
 - the import, with the blade view skipped
 - search, read and `callers` at class and method level, including `search_symbols("ProjectAssetController::index")` and `"handle"`

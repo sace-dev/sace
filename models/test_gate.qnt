@@ -2,7 +2,7 @@
 
 /// SACE Model 36: fail-closed transactional test gate for queued `run_tests` (#241).
 ///
-/// A staged MCP tx may queue its test (`run_tests { queue_on_busy: true }`). Before the job
+/// A staged SGP tx may queue its test (`run_tests { queue_on_busy: true }`). Before the job
 /// is acknowledged the server writes a DURABLE gate row (`tx_test_gates`: tx -> the base
 /// snapshot under test). The test result itself lives only in memory and is lost on a server
 /// restart. A commit of a gated tx needs:

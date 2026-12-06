@@ -1,12 +1,12 @@
-//! Fuzzes SACE's newline-delimited JSON-RPC framing (`sace-mcp` stdin, adapter stdout).
+//! Fuzzes newline-delimited JSON-RPC fixtures and the adapter reply parser.
 //!
 //! Properties checked on arbitrary bytes:
-//! 1. The stdin loop never panics, whatever the bytes (invalid UTF-8, `\r\n`, huge nesting, ...).
-//! 2. Every reply frame the server would write for a dispatched message is exactly one line, so a
-//!    request can never inject a second frame into the stream.
+//! 1. The fixture parser never panics on input such as invalid UTF-8, `\r\n` or deeply nested JSON.
+//! 2. Each fixture reply occupies exactly one line, even when the message contains newlines.
 //! 3. That frame parses back as JSON with the same `id` (integer and string ids round-trip exactly;
 //!    ids containing floats are skipped because serde_json float parsing is not bit-exact by default).
 //! 4. Parsing the same line as an adapter `RpcResponse` never panics.
+
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

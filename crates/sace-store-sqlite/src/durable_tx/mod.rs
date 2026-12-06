@@ -9,12 +9,12 @@
 //! moved and deleted in ONE `SQLite` transaction, so a crash can never leave a live tx unpinned
 //! (GC safety, `models/gc.qnt`) nor a deleted / reaped tx still pinned (no leaked pins).
 
-mod mcp_tx;
+mod sgp_tx;
 
 #[cfg(test)]
-mod mcp_tx_tests;
+mod sgp_tx_tests;
 
-pub use mcp_tx::{McpTxRow, McpTxState};
+pub use sgp_tx::{SgpTxRow, SgpTxState};
 
 use crate::{SqliteStore, backend};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -80,7 +80,7 @@ impl IdempotencyRecord {
     }
 }
 
-/// Backward-compatible (`IF NOT EXISTS`) schema for the durable tx & idempotency tables.
+/// Initialize the durable lease, idempotency, and SGP transaction tables.
 pub(crate) fn init_schema(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
         r"
@@ -110,16 +110,16 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StoreError> {
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_keys(created_at_ms);
 
-        -- Crash-durable monotonic MCP `tx_id` sequence (ONE row; never reset, never decreases)
-        CREATE TABLE IF NOT EXISTS mcp_tx_seq (
+        -- Crash-durable monotonic SGP `tx_id` sequence (ONE row; never reset, never decreases)
+        CREATE TABLE IF NOT EXISTS sgp_tx_seq (
             id         INTEGER PRIMARY KEY CHECK (id = 1),
             next_tx_id INTEGER NOT NULL
         );
-        INSERT OR IGNORE INTO mcp_tx_seq(id, next_tx_id) VALUES (1, 1);
+        INSERT OR IGNORE INTO sgp_tx_seq(id, next_tx_id) VALUES (1, 1);
 
-        -- One row per issued MCP `tx_id`: its (agent, session) owner, the durable lease row it is
+        -- One row per issued SGP `tx_id`: its (agent, session) owner, the durable lease row it is
         -- linked to and the serialized staged tx (rows are tombstoned, never reused)
-        CREATE TABLE IF NOT EXISTS mcp_txs (
+        CREATE TABLE IF NOT EXISTS sgp_txs (
             engine_tx_id     INTEGER PRIMARY KEY,
             agent_id         TEXT NOT NULL,
             session_id       TEXT NOT NULL,
@@ -133,7 +133,7 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StoreError> {
             created_at_ms    INTEGER NOT NULL,
             updated_at_ms    INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_mcp_txs_state ON mcp_txs(state, updated_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_sgp_txs_state ON sgp_txs(state, updated_at_ms);
         ",
     )
     .map_err(|e| StoreError::Backend(format!("durable tx schema init failed: {e}")))

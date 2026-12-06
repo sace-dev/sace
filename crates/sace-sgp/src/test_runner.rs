@@ -274,7 +274,7 @@ pub enum RunTarget {
     },
 }
 
-/// `run_tests` result (serialized verbatim as the MCP tool result).
+/// `run_tests` result (serialized verbatim as the tool result).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TestRunReport {
     /// Ordered results for the commands that ran in a compound request.

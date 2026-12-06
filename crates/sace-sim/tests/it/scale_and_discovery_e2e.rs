@@ -1,6 +1,6 @@
 //! Field-trial regressions at monorepo scale (61k files / 315k symbols, 10-agent deployment):
 //!
-//! 1. `export_surgical` is `O(S log S + k)` (was `O(C × S)`: 7+ minutes), and the MCP
+//! 1. `export_surgical` is `O(S log S + k)` (was `O(C × S)`: 7+ minutes), and the SGP
 //!    `export_git (surgical)` path loads ONLY the `k` changed containers from the `SQLite` delta
 //!    chain (`changed_containers_between`), checked against the full-diff oracle for every edit
 //!    kind.
@@ -34,13 +34,13 @@ use std::path::Path;
 // ─────────────────────────────────────────────────────────────────────────────────────────
 
 /// In-process `sace-sgp` server over a boxed store, called as named sessions.
-struct Mcp<'a> {
+struct Sgp<'a> {
     server: SgpServer,
     store: Box<dyn ObjectStore>,
     adapter: &'a dyn LanguageAdapter,
 }
 
-impl<'a> Mcp<'a> {
+impl<'a> Sgp<'a> {
     fn new(
         store: Box<dyn ObjectStore>,
         adapter: &'a dyn LanguageAdapter,
@@ -222,28 +222,28 @@ fn export_surgical_scales_linearly_on_10k_containers_50k_symbols() {
     let mut store = SqliteStore::open(tmp.join("scale.sace.db"), 4).unwrap();
     let root_commit = store.ensure_root(root, "main").unwrap();
     let import_ms = ms_since(t);
-    let mut mcp = Mcp::new(Box::new(store), &ad, None);
+    let mut sgp = Sgp::new(Box::new(store), &ad, None);
 
     // Edit 2 leaf symbols in 2 far-apart files (contract bump: changes the projected text).
     let edited = [
         ("s1234_4", "pkg12/m1234.mock"),
         ("s8765_4", "pkg87/m8765.mock"),
     ];
-    let tx = mcp.begin("agent");
+    let tx = sgp.begin("agent");
     for (sid, _) in edited {
-        let body = mcp.head().symbols[sid].body.clone();
-        mcp.ok(
+        let body = sgp.head().symbols[sid].body.clone();
+        sgp.ok(
             "agent",
             "write_symbol",
             json!({ "tx_id": tx, "symbol_id": sid, "body": body, "contract_surface": "1.1" }),
         );
     }
-    let committed = mcp.ok("agent", "commit", json!({ "tx_id": tx }));
+    let committed = sgp.ok("agent", "commit", json!({ "tx_id": tx }));
     let head_commit = committed["commit_id"].as_str().unwrap().to_string();
 
     // (a) Direct engine call on two FULL 50k-symbol snapshots.
-    let base = snapshot_of(&*mcp.store, &root_commit);
-    let target = snapshot_of(&*mcp.store, &head_commit);
+    let base = snapshot_of(&*sgp.store, &root_commit);
+    let target = snapshot_of(&*sgp.store, &head_commit);
     let out_dir = tmp.join("out");
     let t = bench_timer();
     let rep = sace_git::export_surgical(&ad, &base, &target, &base_dir, &out_dir).unwrap();
@@ -268,7 +268,7 @@ fn export_surgical_scales_linearly_on_10k_containers_50k_symbols() {
 
     // (b) The SQLite delta chain bounds the change set in O(k), soundly (oracle: full diff).
     let t = bench_timer();
-    let changed = mcp
+    let changed = sgp
         .store
         .changed_containers_between(&base.snapshot_id, &target.snapshot_id)
         .unwrap()
@@ -278,15 +278,15 @@ fn export_surgical_scales_linearly_on_10k_containers_50k_symbols() {
     assert!(changed.is_superset(&oracle), "{changed:?} vs {oracle:?}");
     assert_eq!(changed.len(), 2, "{changed:?}");
 
-    // (c) MCP `export_git (surgical)` IN PLACE: loads only the k containers (+ closure).
+    // (c) SGP `export_git (surgical)` IN PLACE: loads only the k containers (+ closure).
     let before = small_tree(&base_dir);
     let t = bench_timer();
-    let r = mcp.ok(
+    let r = sgp.ok(
         "agent",
         "export_git",
         json!({ "out_dir": base_dir.to_str().unwrap(), "surgical": true, "base_ref": root_commit }),
     );
-    let mcp_ms = ms_since(t);
+    let sgp_ms = ms_since(t);
     assert_eq!(r["strategy"], "delta_chain", "{r:#}");
     assert_eq!(r["candidate_containers"], 2, "{r:#}");
     let after = small_tree(&base_dir);
@@ -309,10 +309,10 @@ fn export_surgical_scales_linearly_on_10k_containers_50k_symbols() {
     println!(
         "[scale-export] {CONTAINERS} containers / {} symbols: export_full {export_full_ms:.0} ms, \
          sqlite import {import_ms:.0} ms, export_surgical(full snapshots) {surgical_ms:.1} ms, \
-         changed_containers_between {changed_ms:.2} ms, MCP export_git surgical (O(k)) {mcp_ms:.1} ms",
+         changed_containers_between {changed_ms:.2} ms, SGP export_git surgical (O(k)) {sgp_ms:.1} ms",
         CONTAINERS * PER
     );
-    drop(mcp);
+    drop(sgp);
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -325,7 +325,7 @@ fn changed_containers_between_is_a_sound_superset_for_every_edit_kind() {
     let tmp = unique_tmp("changed_oracle");
     let mut store = SqliteStore::open(tmp.join("o.sace.db"), 4).unwrap();
     let root_commit = store.ensure_root(mock_monorepo(100, 4), "main").unwrap();
-    let mut mcp = Mcp::new(Box::new(store), &ad, None);
+    let mut sgp = Sgp::new(Box::new(store), &ad, None);
     let leaf_body = MockBody::default().encode();
 
     let steps: Vec<OracleStep<'_>> = vec![
@@ -381,22 +381,22 @@ fn changed_containers_between_is_a_sound_superset_for_every_edit_kind() {
     ];
     let mut prev_commit = root_commit.clone();
     for (label, ops) in steps {
-        let tx = mcp.begin("oracle");
+        let tx = sgp.begin("oracle");
         for (tool, mut params) in ops {
             params["tx_id"] = json!(tx);
-            mcp.ok("oracle", tool, params);
+            sgp.ok("oracle", tool, params);
         }
-        let c = mcp.ok("oracle", "commit", json!({ "tx_id": tx }));
+        let c = sgp.ok("oracle", "commit", json!({ "tx_id": tx }));
         let head = c["commit_id"].as_str().unwrap().to_string();
         for from in [&prev_commit, &root_commit] {
-            let a = snapshot_of(&*mcp.store, from);
-            let b = snapshot_of(&*mcp.store, &head);
+            let a = snapshot_of(&*sgp.store, from);
+            let b = snapshot_of(&*sgp.store, &head);
             let oracle = text_changed_containers(&a, &b);
             assert!(
                 !oracle.is_empty() || from != &prev_commit,
                 "{label}: no text change?"
             );
-            let changed = mcp
+            let changed = sgp
                 .store
                 .changed_containers_between(&a.snapshot_id, &b.snapshot_id)
                 .unwrap()
@@ -407,11 +407,11 @@ fn changed_containers_between_is_a_sound_superset_for_every_edit_kind() {
                 oracle.difference(&changed).collect::<Vec<_>>()
             );
             // The O(k) scoped export (closure snapshots) writes exactly what the full diff does.
-            let base_c = mcp
+            let base_c = sgp
                 .store
                 .get_closure_snapshot(&a.snapshot_id, &changed)
                 .unwrap();
-            let target_c = mcp
+            let target_c = sgp
                 .store
                 .get_closure_snapshot(&b.snapshot_id, &changed)
                 .unwrap();
@@ -442,15 +442,15 @@ fn changed_containers_between_is_a_sound_superset_for_every_edit_kind() {
     }
     // Unrelated snapshots (no delta path) are refused, never guessed.
     let other = mock_monorepo(3, 1);
-    let other_id = mcp.store.put_snapshot(other).unwrap();
-    let head = mcp.head_commit();
+    let other_id = sgp.store.put_snapshot(other).unwrap();
+    let head = sgp.head_commit();
     assert!(
-        mcp.store
+        sgp.store
             .changed_containers_between(&other_id, &head.snapshot_id)
             .unwrap()
             .is_none()
     );
-    drop(mcp);
+    drop(sgp);
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -506,12 +506,12 @@ fn sparse_overlay_run_tests_handles_huge_repo_without_copying_or_mutating() {
 
     let mut store = SqliteStore::open(tmp.join("sparse.sace.db"), 4).unwrap();
     store.ensure_root(root, "main").unwrap();
-    let mut mcp = Mcp::new(Box::new(store), &ad, Some(&repo));
+    let mut sgp = Sgp::new(Box::new(store), &ad, Some(&repo));
     let mut workspaces: Vec<String> = Vec::new();
 
-    let tx = mcp.begin("agent");
-    let body = mcp.head().symbols["s1234_1"].body.clone();
-    mcp.ok(
+    let tx = sgp.begin("agent");
+    let body = sgp.head().symbols["s1234_1"].body.clone();
+    sgp.ok(
         "agent",
         "write_symbol",
         json!({ "tx_id": tx, "symbol_id": "s1234_1", "body": body, "contract_surface": "1.7" }),
@@ -521,7 +521,7 @@ fn sparse_overlay_run_tests_handles_huge_repo_without_copying_or_mutating() {
                   test -L node_modules; test -L assets; test ! -e .git; test ! -e target; cat config.json; \
                   ! grep -q GENERATED pkg12/m1234.mock; echo SPARSE_OK";
     let t = bench_timer();
-    let r = mcp.ok(
+    let r = sgp.ok(
         "agent",
         "run_tests",
         json!({ "tx_id": tx, "command": "sh", "args": ["-c", script] }),
@@ -551,12 +551,12 @@ fn sparse_overlay_run_tests_handles_huge_repo_without_copying_or_mutating() {
     assert_eq!(r["projection_note"], Value::Null);
 
     // A staged container delete: its file is absent, its siblings are still there.
-    mcp.ok(
+    sgp.ok(
         "agent",
         "delete_container",
         json!({ "tx_id": tx, "container_id": "c1235", "cascade_symbols": true }),
     );
-    let r = mcp.ok(
+    let r = sgp.ok(
         "agent",
         "run_tests",
         json!({ "tx_id": tx, "command": "sh", "args": ["-c", "test ! -e pkg12/m1235.mock && test -f pkg12/m1236.mock && grep -q ' 1.7' pkg12/m1234.mock"] }),
@@ -566,15 +566,15 @@ fn sparse_overlay_run_tests_handles_huge_repo_without_copying_or_mutating() {
     assert_eq!(r["deleted_files"], 1, "{r:#}");
 
     // Committed ref: delta vs the imported root; `full` stays available on request.
-    mcp.ok("agent", "commit", json!({ "tx_id": tx }));
-    let r = mcp.ok("agent", "run_tests", json!({ "command": "sh", "args": ["-c", "grep -q ' 1.7' pkg12/m1234.mock && test ! -e pkg12/m1235.mock"] }));
+    sgp.ok("agent", "commit", json!({ "tx_id": tx }));
+    let r = sgp.ok("agent", "run_tests", json!({ "command": "sh", "args": ["-c", "grep -q ' 1.7' pkg12/m1234.mock && test ! -e pkg12/m1235.mock"] }));
     workspaces.push(r["workspace"].as_str().unwrap().to_string());
     assert_eq!(
         (r["passed"].clone(), r["projection_mode"].clone()),
         (json!(true), json!("delta")),
         "{r:#}"
     );
-    let r = mcp.ok(
+    let r = sgp.ok(
         "agent",
         "run_tests",
         json!({ "projection": "full", "command": "test", "args": ["-f", "pkg20/m2099.mock"] }),
@@ -586,7 +586,7 @@ fn sparse_overlay_run_tests_handles_huge_repo_without_copying_or_mutating() {
         "{r:#}"
     );
     assert_eq!(r["files_projected"], CONTAINERS - 1, "{r:#}");
-    let bad = mcp.err(
+    let bad = sgp.err(
         "agent",
         "run_tests",
         json!({ "projection": "bogus", "command": "true" }),
@@ -597,8 +597,8 @@ fn sparse_overlay_run_tests_handles_huge_repo_without_copying_or_mutating() {
     // falls back to a full projection instead of failing. (Known limit, as before this change:
     // without the root, files of containers deleted since import can no longer be told apart
     // from non-source files, so they reappear from repo_root.)
-    mcp.ok("agent", "gc_sweep", json!({}));
-    let r = mcp.ok(
+    sgp.ok("agent", "gc_sweep", json!({}));
+    let r = sgp.ok(
         "agent",
         "run_tests",
         json!({ "command": "sh", "args": ["-c", "grep -q ' 1.7' pkg12/m1234.mock && test -L docs"] }),
@@ -616,14 +616,14 @@ fn sparse_overlay_run_tests_handles_huge_repo_without_copying_or_mutating() {
             .contains("garbage-collected"),
         "{r:#}"
     );
-    let tx = mcp.begin("agent");
-    let body = mcp.head().symbols["s1236_1"].body.clone();
-    mcp.ok(
+    let tx = sgp.begin("agent");
+    let body = sgp.head().symbols["s1236_1"].body.clone();
+    sgp.ok(
         "agent",
         "write_symbol",
         json!({ "tx_id": tx, "symbol_id": "s1236_1", "body": body, "contract_surface": "1.9" }),
     );
-    let r = mcp.ok(
+    let r = sgp.ok(
         "agent",
         "run_tests",
         json!({ "tx_id": tx, "command": "sh", "args": ["-c", "grep -q ' 1.9' pkg12/m1236.mock && grep -q ' 1.7' pkg12/m1234.mock"] }),
@@ -634,7 +634,7 @@ fn sparse_overlay_run_tests_handles_huge_repo_without_copying_or_mutating() {
         (json!(true), json!("full")),
         "{r:#}"
     );
-    mcp.ok("agent", "abort", json!({ "tx_id": tx }));
+    sgp.ok("agent", "abort", json!({ "tx_id": tx }));
 
     for ws in &workspaces {
         assert!(!Path::new(ws).exists(), "leaked scratch dir {ws}");
@@ -643,7 +643,7 @@ fn sparse_overlay_run_tests_handles_huge_repo_without_copying_or_mutating() {
     println!(
         "[sparse-overlay] staged delta run_tests on {CONTAINERS} files + 5,000 untouched + 612 MB blobs: {staged_ms:.0} ms"
     );
-    drop(mcp);
+    drop(sgp);
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -688,36 +688,36 @@ fn sparse_overlay_delta_mode_keeps_node_module_resolution_inside_the_workspace()
     let tmp = unique_tmp("sparse_node_store");
     let mut store = SqliteStore::open(tmp.join("n.sace.db"), 8).unwrap();
     store.ensure_root(root, "main").unwrap();
-    let mut mcp = Mcp::new(Box::new(store), &ts, Some(&repo));
+    let mut sgp = Sgp::new(Box::new(store), &ts, Some(&repo));
     let node = json!([
         "--import",
         "./ts-resolve.mjs",
         "--test",
         "test/double.test.ts"
     ]);
-    let base = mcp.ok(
+    let base = sgp.ok(
         "a",
         "run_tests",
         json!({ "projection": "delta", "command": "node", "args": node, "timeout_ms": 120_000 }),
     );
     assert_eq!(base["passed"], false, "rate() is 1 on disk: {base:#}");
-    let rate = live_by_name(&mcp.head(), "rate").symbol_id.clone();
-    let tx = mcp.begin("a");
-    mcp.ok("a", "write_symbol", json!({ "tx_id": tx, "symbol_id": rate, "body": "export function rate(): number {\n  return 2;\n}" }));
-    let r = mcp.ok("a", "run_tests", json!({ "tx_id": tx, "projection": "delta", "command": "node", "args": node, "timeout_ms": 120_000 }));
+    let rate = live_by_name(&sgp.head(), "rate").symbol_id.clone();
+    let tx = sgp.begin("a");
+    sgp.ok("a", "write_symbol", json!({ "tx_id": tx, "symbol_id": rate, "body": "export function rate(): number {\n  return 2;\n}" }));
+    let r = sgp.ok("a", "run_tests", json!({ "tx_id": tx, "projection": "delta", "command": "node", "args": node, "timeout_ms": 120_000 }));
     assert_eq!(r["projection_mode"], "delta", "{r:#}");
     assert_eq!(
         r["passed"], true,
         "the test must see the STAGED rate(), not repo_root's: {r:#}"
     );
-    let layout = mcp.ok(
+    let layout = sgp.ok(
         "a",
         "run_tests",
         json!({ "tx_id": tx, "projection": "delta", "command": "sh", "args": ["-c", "test ! -L test && test ! -L lib && test -L docs && test -L node_modules && grep -q 'return 2' src/rate.ts"] }),
     );
     assert_eq!(layout["passed"], true, "{layout:#}");
     assert_eq!(small_tree(&repo), digest0, "repo_root was mutated");
-    drop(mcp);
+    drop(sgp);
     let _ = fs::remove_dir_all(&repo);
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -767,9 +767,9 @@ fn rename_case(adapter: &dyn LanguageAdapter, repo: &Path, case: &RenameCase<'_>
         .expect("import fixture");
     let mut store = SqliteStore::open(tmp.join("r.sace.db"), 8).unwrap();
     let root_commit = store.ensure_root(root, "main").unwrap();
-    let mut mcp = Mcp::new(Box::new(store), adapter, Some(repo));
+    let mut sgp = Sgp::new(Box::new(store), adapter, Some(repo));
     let (prog, args) = (test_cmd.0, test_cmd.1.clone());
-    let base_run = mcp.ok(
+    let base_run = sgp.ok(
         "a",
         "run_tests",
         json!({ "command": prog, "args": args, "timeout_ms": 240_000 }),
@@ -779,12 +779,12 @@ fn rename_case(adapter: &dyn LanguageAdapter, repo: &Path, case: &RenameCase<'_>
         "{ctx} fixture tests pass before the rename: {base_run:#}"
     );
 
-    let def = live_by_name(&mcp.head(), old).symbol_id.clone();
-    let rival = live_by_name(&mcp.head(), rival_name).symbol_id.clone();
+    let def = live_by_name(&sgp.head(), old).symbol_id.clone();
+    let rival = live_by_name(&sgp.head(), rival_name).symbol_id.clone();
 
     // Agent B opens a tx BEFORE the rename lands and adds a new caller using the OLD name.
-    let tx_b = mcp.begin("b");
-    let staged_b = mcp.ok(
+    let tx_b = sgp.begin("b");
+    let staged_b = sgp.ok(
         "b",
         "write_symbol",
         json!({ "tx_id": tx_b, "symbol_id": rival, "body": rival_body, "include_refs": true }),
@@ -795,8 +795,8 @@ fn rename_case(adapter: &dyn LanguageAdapter, repo: &Path, case: &RenameCase<'_>
     );
 
     // Agent A: ONE rename_symbol call refactors definition + callers + imports.
-    let tx_a = mcp.begin("a");
-    let rn = mcp.ok(
+    let tx_a = sgp.begin("a");
+    let rn = sgp.ok(
         "a",
         "rename_symbol",
         json!({ "tx_id": tx_a, "symbol_id": def, "new_name": new }),
@@ -816,7 +816,7 @@ fn rename_case(adapter: &dyn LanguageAdapter, repo: &Path, case: &RenameCase<'_>
         json!([]),
         "{ctx} rename leaves the tx type-clean: {rn:#}"
     );
-    let staged_run = mcp.ok(
+    let staged_run = sgp.ok(
         "a",
         "run_tests",
         json!({ "tx_id": tx_a, "command": prog, "args": args, "timeout_ms": 240_000 }),
@@ -825,11 +825,11 @@ fn rename_case(adapter: &dyn LanguageAdapter, repo: &Path, case: &RenameCase<'_>
         staged_run["passed"], true,
         "{ctx} staged rename passes the real tests: {staged_run:#}"
     );
-    let c = mcp.ok("a", "commit", json!({ "tx_id": tx_a }));
+    let c = sgp.ok("a", "commit", json!({ "tx_id": tx_a }));
     let head_commit = c["commit_id"].as_str().unwrap().to_string();
 
     // The committed ref compiles and passes, and the surgical export is the minimal refactor.
-    let head_run = mcp.ok(
+    let head_run = sgp.ok(
         "a",
         "run_tests",
         json!({ "command": prog, "args": args, "timeout_ms": 240_000 }),
@@ -837,7 +837,7 @@ fn rename_case(adapter: &dyn LanguageAdapter, repo: &Path, case: &RenameCase<'_>
     assert_eq!(head_run["passed"], true, "{ctx} {head_run:#}");
     let out = tmp.join("export");
     copy_dir(repo, &out);
-    let ex = mcp.ok(
+    let ex = sgp.ok(
         "a",
         "export_git",
         json!({ "out_dir": out.to_str().unwrap(), "surgical": true, "base_ref": root_commit, "ref": head_commit }),
@@ -857,18 +857,18 @@ fn rename_case(adapter: &dyn LanguageAdapter, repo: &Path, case: &RenameCase<'_>
     }
 
     // Phase 2: B's concurrent caller still uses the OLD name -> rejected, never landed.
-    let (ok, r) = mcp.call("b", "commit", json!({ "tx_id": tx_b }));
+    let (ok, r) = sgp.call("b", "commit", json!({ "tx_id": tx_b }));
     assert!(
         !ok,
         "{ctx} concurrent old-name caller must be caught at Phase 2: {r:#}"
     );
     assert_eq!(
-        mcp.head_commit().commit_id,
+        sgp.head_commit().commit_id,
         head_commit,
         "{ctx} HEAD moved on a rejected commit"
     );
-    let _ = mcp.call("b", "abort", json!({ "tx_id": tx_b }));
-    drop(mcp);
+    let _ = sgp.call("b", "abort", json!({ "tx_id": tx_b }));
+    drop(sgp);
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -1054,17 +1054,17 @@ fn rename_symbol_is_all_or_nothing_and_legacy_mode_is_metadata_only() {
     let ad = MockAdapter::sound();
     let mut store = MemoryStore::init_with_root(mock_monorepo(4, 2), "main").0;
     store.gc_sweep();
-    let mut mcp = Mcp::new(Box::new(store), &ad, None);
-    let tx = mcp.begin("a");
+    let mut sgp = Sgp::new(Box::new(store), &ad, None);
+    let tx = sgp.begin("a");
     // Not an identifier: refused, tx unchanged.
-    let e = mcp.err(
+    let e = sgp.err(
         "a",
         "rename_symbol",
         json!({ "tx_id": tx, "symbol_id": "s0_1", "new_name": "not valid" }),
     );
     assert!(e.contains("not a valid"), "{e}");
-    let staged = mcp.server.handle(
-        &mut *mcp.store,
+    let staged = sgp.server.handle(
+        &mut *sgp.store,
         &ad,
         &ToolRequest {
             session_id: "a".into(),
@@ -1082,18 +1082,18 @@ fn rename_symbol_is_all_or_nothing_and_legacy_mode_is_metadata_only() {
         staged.result
     );
     assert_eq!(
-        mcp.head_commit().seq,
+        sgp.head_commit().seq,
         0,
         "HEAD unchanged by the empty commit"
     );
-    mcp.ok("a", "abort", json!({ "tx_id": tx }));
+    sgp.ok("a", "abort", json!({ "tx_id": tx }));
     // Legacy metadata-only rename keeps the body byte-for-byte.
-    let tx = mcp.begin("a");
-    let before = mcp.head().symbols["s0_1"].clone();
-    let r = mcp.ok("a", "rename_symbol", json!({ "tx_id": tx, "symbol_id": "s0_1", "new_name": "legacyName", "update_references": false }));
+    let tx = sgp.begin("a");
+    let before = sgp.head().symbols["s0_1"].clone();
+    let r = sgp.ok("a", "rename_symbol", json!({ "tx_id": tx, "symbol_id": "s0_1", "new_name": "legacyName", "update_references": false }));
     assert_eq!(r["update_references"], false);
-    mcp.ok("a", "commit", json!({ "tx_id": tx }));
-    let after = mcp.head().symbols["s0_1"].clone();
+    sgp.ok("a", "commit", json!({ "tx_id": tx }));
+    let after = sgp.head().symbols["s0_1"].clone();
     assert_eq!(after.display_name, "legacyName");
     assert_eq!(after.body_hash, before.body_hash);
 }
@@ -1212,12 +1212,12 @@ fn bm25_semantic_and_hybrid_search_finds_product_terms_in_ms() {
     let corpus = search_corpus(5_000);
     let mut store = SqliteStore::open(&db, 4).unwrap();
     store.ensure_root(corpus.clone(), "main").unwrap();
-    let mut mcp = Mcp::new(Box::new(store), &ad, None);
+    let mut sgp = Sgp::new(Box::new(store), &ad, None);
 
     // The field report: exact (substring) search finds nothing for a product term.
-    let exact = mcp.ok("s", "search_symbols", json!({ "query": "scale ticket" }));
+    let exact = sgp.ok("s", "search_symbols", json!({ "query": "scale ticket" }));
     assert_eq!(names(&exact), Vec::<String>::new());
-    let sem = mcp.ok(
+    let sem = sgp.ok(
         "s",
         "search_symbols",
         json!({ "query": "scale ticket", "mode": "semantic" }),
@@ -1237,13 +1237,13 @@ fn bm25_semantic_and_hybrid_search_finds_product_terms_in_ms() {
     assert_eq!(hit["source_line"], 1);
     assert!(hit["score"].as_f64().unwrap() > 0.0);
     assert!(hit["doc"].as_str().unwrap().contains("weigh slip"));
-    let hyb = mcp.ok(
+    let hyb = sgp.ok(
         "s",
         "search_symbols",
         json!({ "query": "scale ticket", "mode": "hybrid" }),
     );
     assert_eq!(names(&hyb)[0], "ScaleTicketDialog", "{hyb:#}");
-    let hyb = mcp.ok(
+    let hyb = sgp.ok(
         "s",
         "search_symbols",
         json!({ "query": "Scale", "mode": "hybrid", "limit": 3 }),
@@ -1254,7 +1254,7 @@ fn bm25_semantic_and_hybrid_search_finds_product_terms_in_ms() {
         ("weigh slip", "ScaleTicketDialog"),
         ("ticket booth", "TicketBooth"),
     ] {
-        let r = mcp.ok(
+        let r = sgp.ok(
             "s",
             "search_symbols",
             json!({ "query": q, "mode": "semantic" }),
@@ -1266,7 +1266,7 @@ fn bm25_semantic_and_hybrid_search_finds_product_terms_in_ms() {
         );
     }
     // Filters apply before the limit.
-    let r = mcp.ok(
+    let r = sgp.ok(
         "s",
         "search_symbols",
         json!({ "query": "scale ticket", "mode": "semantic", "path_prefix": "apps/kiosk/" }),
@@ -1280,20 +1280,20 @@ fn bm25_semantic_and_hybrid_search_finds_product_terms_in_ms() {
         "{r:#}"
     );
     assert_eq!(names(&r).len(), 3, "{r:#}");
-    let r = mcp.ok(
+    let r = sgp.ok(
         "s",
         "search_symbols",
         json!({ "query": "scale ticket", "mode": "semantic", "kind": "function" }),
     );
     assert_eq!(names(&r)[0], "useTicketState", "{r:#}");
     assert!(!names(&r).contains(&"ScaleTicketDialog".to_string()));
-    let r = mcp.ok(
+    let r = sgp.ok(
         "s",
         "search_symbols",
         json!({ "query": "scale ticket", "mode": "semantic", "limit": 1 }),
     );
     assert_eq!(names(&r), vec!["ScaleTicketDialog"]);
-    let r = mcp.ok("s", "search_symbols", json!({ "query": "handleRequest4", "kind": "function", "path_prefix": "packages/pkg4/", "limit": 5 }));
+    let r = sgp.ok("s", "search_symbols", json!({ "query": "handleRequest4", "kind": "function", "path_prefix": "packages/pkg4/", "limit": 5 }));
     assert_eq!(
         names(&r).len(),
         5,
@@ -1307,7 +1307,7 @@ fn bm25_semantic_and_hybrid_search_finds_product_terms_in_ms() {
             .all(|h| h["path"].as_str().unwrap().starts_with("packages/pkg4/"))
     );
     assert!(
-        mcp.err(
+        sgp.err(
             "s",
             "search_symbols",
             json!({ "query": "x", "mode": "fuzzy" })
@@ -1315,31 +1315,31 @@ fn bm25_semantic_and_hybrid_search_finds_product_terms_in_ms() {
         .contains("unknown search mode")
     );
 
-    // Latency: best of 25 (debug build, parallel tests), store level and full MCP round trip.
-    let head = mcp.head_commit().snapshot_id;
+    // Latency: best of 25 (debug build, parallel tests), store level and full SGP round trip.
+    let head = sgp.head_commit().snapshot_id;
     let filter = SearchFilter::new(20);
     let mut best = f64::MAX;
     for _ in 0..25 {
         let t = bench_timer();
-        let hits = mcp
+        let hits = sgp
             .store
             .search_symbols_bm25_in_snapshot(&head, "scale ticket", &filter)
             .unwrap();
         best = best.min(ms_since(t));
         assert_eq!(hits[0].symbol.display_name, "ScaleTicketDialog");
     }
-    let mut best_mcp = f64::MAX;
+    let mut best_sgp = f64::MAX;
     for _ in 0..10 {
         let t = bench_timer();
-        mcp.ok(
+        sgp.ok(
             "s",
             "search_symbols",
             json!({ "query": "scale ticket", "mode": "semantic" }),
         );
-        best_mcp = best_mcp.min(ms_since(t));
+        best_sgp = best_sgp.min(ms_since(t));
     }
     println!(
-        "[bm25] 'scale ticket' over {} symbols: store {best:.3} ms, MCP semantic {best_mcp:.2} ms (best of N)",
+        "[bm25] 'scale ticket' over {} symbols: store {best:.3} ms, SGP semantic {best_sgp:.2} ms (best of N)",
         corpus.symbols.len()
     );
     assert!(best < 5.0, "BM25 store search took {best:.3} ms");
@@ -1348,7 +1348,7 @@ fn bm25_semantic_and_hybrid_search_finds_product_terms_in_ms() {
     let mut best_broad = f64::MAX;
     for _ in 0..10 {
         let t = bench_timer();
-        let hits = mcp
+        let hits = sgp
             .store
             .search_symbols_bm25_in_snapshot(&head, "handle request item", &filter)
             .unwrap();
@@ -1364,23 +1364,23 @@ fn bm25_semantic_and_hybrid_search_finds_product_terms_in_ms() {
     );
 
     // Coherent across create / rename / delete commits (O(k) index maintenance).
-    let tx = mcp.begin("s");
-    mcp.ok("s", "create_symbol", json!({ "tx_id": tx, "container_id": "k1", "body": MockBody::default().encode(), "display_name": "ScaleTicketPrinter", "kind": "class" }));
-    mcp.ok("s", "rename_symbol", json!({ "tx_id": tx, "symbol_id": "t_dialog", "new_name": "WeighSlipDialog", "update_references": false }));
-    mcp.ok(
+    let tx = sgp.begin("s");
+    sgp.ok("s", "create_symbol", json!({ "tx_id": tx, "container_id": "k1", "body": MockBody::default().encode(), "display_name": "ScaleTicketPrinter", "kind": "class" }));
+    sgp.ok("s", "rename_symbol", json!({ "tx_id": tx, "symbol_id": "t_dialog", "new_name": "WeighSlipDialog", "update_references": false }));
+    sgp.ok(
         "s",
         "delete_symbol",
         json!({ "tx_id": tx, "symbol_id": "t_log" }),
     );
-    mcp.ok("s", "commit", json!({ "tx_id": tx }));
-    let check = |mcp: &mut Mcp<'_>, ctx: &str| {
-        let r = mcp.ok(
+    sgp.ok("s", "commit", json!({ "tx_id": tx }));
+    let check = |sgp: &mut Sgp<'_>, ctx: &str| {
+        let r = sgp.ok(
             "s",
             "search_symbols",
             json!({ "query": "scale ticket printer", "mode": "semantic" }),
         );
         assert_eq!(names(&r)[0], "ScaleTicketPrinter", "{ctx}: {r:#}");
-        let r = mcp.ok(
+        let r = sgp.ok(
             "s",
             "search_symbols",
             json!({ "query": "ScaleTicketDialog", "mode": "semantic" }),
@@ -1389,13 +1389,13 @@ fn bm25_semantic_and_hybrid_search_finds_product_terms_in_ms() {
             !names(&r).contains(&"ScaleTicketDialog".to_string()),
             "{ctx}: renamed away: {r:#}"
         );
-        let r = mcp.ok(
+        let r = sgp.ok(
             "s",
             "search_symbols",
             json!({ "query": "weigh slip dialog", "mode": "semantic" }),
         );
         assert_eq!(names(&r)[0], "WeighSlipDialog", "{ctx}: {r:#}");
-        let r = mcp.ok(
+        let r = sgp.ok(
             "s",
             "search_symbols",
             json!({ "query": "log order tree", "mode": "semantic" }),
@@ -1405,13 +1405,13 @@ fn bm25_semantic_and_hybrid_search_finds_product_terms_in_ms() {
             "{ctx}: deleted: {r:#}"
         );
     };
-    check(&mut mcp, "after commit");
-    let semantic_now = names(&mcp.ok(
+    check(&mut sgp, "after commit");
+    let semantic_now = names(&sgp.ok(
         "s",
         "search_symbols",
         json!({ "query": "scale ticket", "mode": "semantic" }),
     ));
-    drop(mcp);
+    drop(sgp);
 
     // VACUUM keeps the rowid-keyed index valid; a wiped (legacy) index is lazily rebuilt.
     {
@@ -1419,17 +1419,17 @@ fn bm25_semantic_and_hybrid_search_finds_product_terms_in_ms() {
         conn.execute_batch("VACUUM;").unwrap();
     }
     let store = SqliteStore::open(&db, 4).unwrap();
-    let mut mcp = Mcp::new(Box::new(store), &ad, None);
-    check(&mut mcp, "after VACUUM");
+    let mut sgp = Sgp::new(Box::new(store), &ad, None);
+    check(&mut sgp, "after VACUUM");
     assert_eq!(
-        names(&mcp.ok(
+        names(&sgp.ok(
             "s",
             "search_symbols",
             json!({ "query": "scale ticket", "mode": "semantic" })
         )),
         semantic_now
     );
-    drop(mcp);
+    drop(sgp);
     {
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute_batch(
@@ -1439,22 +1439,22 @@ fn bm25_semantic_and_hybrid_search_finds_product_terms_in_ms() {
         .unwrap();
     }
     let store = SqliteStore::open(&db, 4).unwrap();
-    let mut mcp = Mcp::new(Box::new(store), &ad, None);
-    check(&mut mcp, "after legacy backfill");
+    let mut sgp = Sgp::new(Box::new(store), &ad, None);
+    check(&mut sgp, "after legacy backfill");
     assert_eq!(
-        names(&mcp.ok(
+        names(&sgp.ok(
             "s",
             "search_symbols",
             json!({ "query": "scale ticket", "mode": "semantic" })
         )),
         semantic_now
     );
-    drop(mcp);
+    drop(sgp);
 
     // The in-memory reference ranker (MemoryStore) agrees on the top hit.
     let mem = MemoryStore::init_with_root(corpus, "main").0;
-    let mut mcp = Mcp::new(Box::new(mem), &ad, None);
-    let r = mcp.ok(
+    let mut sgp = Sgp::new(Box::new(mem), &ad, None);
+    let r = sgp.ok(
         "s",
         "search_symbols",
         json!({ "query": "scale ticket", "mode": "semantic" }),
@@ -1491,50 +1491,47 @@ fn agent_ergonomics_commit_sha_reads_import_wipe_guard_authorship_and_coverage()
     let tmp = unique_tmp("ergonomics");
     let mut store = SqliteStore::open(tmp.join("e.sace.db"), 4).unwrap();
     let root_commit = store.ensure_root(ergonomics_root(), "main").unwrap();
-    let mut mcp = Mcp::new(Box::new(store), &ad, None);
+    let mut sgp = Sgp::new(Box::new(store), &ad, None);
 
-    // Authorship from MCP `initialize` clientInfo.name (session key stays the session id).
-    let init = mcp.server.handle_jsonrpc(
-        &mut *mcp.store,
-        &ad,
+    // The explicit transaction agent is independent of the session key.
+    assert_eq!(sgp.server.author_for("sess-7"), "sess-7");
+    let tx = sgp.ok(
         "sess-7",
-        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "claude-agent-7", "version": "1" } } }),
+        "begin_tx",
+        json!({ "agent_id": "claude-agent-7" }),
     );
-    assert!(init.is_some());
-    assert_eq!(mcp.server.author_for("sess-7"), "claude-agent-7");
-    let tx = mcp.ok("sess-7", "begin_tx", json!({}));
     assert_eq!(tx["agent_id"], "claude-agent-7");
     let tx = tx["tx_id"].as_u64().unwrap();
-    mcp.ok("sess-7", "rename_symbol", json!({ "tx_id": tx, "symbol_id": "s1_1", "new_name": "freshName", "update_references": false }));
-    let c1 = mcp.ok("sess-7", "commit", json!({ "tx_id": tx }));
+    sgp.ok("sess-7", "rename_symbol", json!({ "tx_id": tx, "symbol_id": "s1_1", "new_name": "freshName", "update_references": false }));
+    let c1 = sgp.ok("sess-7", "commit", json!({ "tx_id": tx }));
     assert_eq!(c1["agent_id"], "claude-agent-7", "{c1:#}");
     let commit1 = c1["commit_id"].as_str().unwrap().to_string();
     // begin_tx(agent_id) overrides per tx.
-    let tx = mcp.ok("sess-7", "begin_tx", json!({ "agent_id": "deploy-bot" }))["tx_id"]
+    let tx = sgp.ok("sess-7", "begin_tx", json!({ "agent_id": "deploy-bot" }))["tx_id"]
         .as_u64()
         .unwrap();
-    mcp.ok(
+    sgp.ok(
         "sess-7",
         "update_container_imports",
         json!({ "tx_id": tx, "container_id": "c0", "add": ["import third from \"third\""] }),
     );
-    let c2 = mcp.ok("sess-7", "commit", json!({ "tx_id": tx }));
+    let c2 = sgp.ok("sess-7", "commit", json!({ "tx_id": tx }));
     assert_eq!(c2["agent_id"], "deploy-bot", "{c2:#}");
 
     // Reads by commit SHA (no longer HEAD) across every read tool.
-    let h = mcp.ok("x", "head", json!({ "ref": root_commit }));
+    let h = sgp.ok("x", "head", json!({ "ref": root_commit }));
     assert_eq!(
         (h["resolved_from"].clone(), h["commit_id"].clone()),
         (json!("commit"), json!(root_commit))
     );
-    assert_eq!(mcp.ok("x", "head", json!({}))["resolved_from"], "ref");
-    let at_root = mcp.ok(
+    assert_eq!(sgp.ok("x", "head", json!({}))["resolved_from"], "ref");
+    let at_root = sgp.ok(
         "x",
         "search_symbols",
         json!({ "query": "fn1x1", "ref": root_commit }),
     );
     assert_eq!(names(&at_root), vec!["fn1x1"]);
-    let at_c1 = mcp.ok(
+    let at_c1 = sgp.ok(
         "x",
         "search_symbols",
         json!({ "query": "freshName", "ref": commit1 }),
@@ -1545,12 +1542,12 @@ fn agent_ergonomics_commit_sha_reads_import_wipe_guard_authorship_and_coverage()
         "delta-created names are found at a pinned SHA: {at_c1:#}"
     );
     assert_eq!(
-        names(&mcp.ok("x", "search_symbols", json!({ "query": "fn1x1" }))),
+        names(&sgp.ok("x", "search_symbols", json!({ "query": "fn1x1" }))),
         Vec::<String>::new()
     );
-    let lc = mcp.ok("x", "list_containers", json!({ "ref": root_commit }));
+    let lc = sgp.ok("x", "list_containers", json!({ "ref": root_commit }));
     assert_eq!(lc["containers"].as_array().unwrap().len(), 3);
-    let rs = mcp.ok(
+    let rs = sgp.ok(
         "x",
         "read_symbol",
         json!({ "symbol_id": "s1_1", "ref": root_commit, "include_imports": true }),
@@ -1558,7 +1555,7 @@ fn agent_ergonomics_commit_sha_reads_import_wipe_guard_authorship_and_coverage()
     assert_eq!(rs["symbol"]["display_name"], "fn1x1");
     assert_eq!(rs["path"], "pkg0/m1.mock");
     assert_eq!(rs["container_imports"], json!([]));
-    let rs0 = mcp.ok(
+    let rs0 = sgp.ok(
         "x",
         "read_symbol",
         json!({ "symbol_id": "s0_1", "include_imports": true }),
@@ -1568,7 +1565,7 @@ fn agent_ergonomics_commit_sha_reads_import_wipe_guard_authorship_and_coverage()
         3,
         "{rs0:#}"
     );
-    let gg = mcp.ok(
+    let gg = sgp.ok(
         "x",
         "grep_graph",
         json!({ "pattern": "expected_contracts", "ref": root_commit, "limit": 2 }),
@@ -1583,7 +1580,7 @@ fn agent_ergonomics_commit_sha_reads_import_wipe_guard_authorship_and_coverage()
 
     // read_container: path + external_imports in BOTH modes (and at a SHA).
     for (r, n) in [(json!(root_commit), 2), (json!("main"), 3)] {
-        let outline = mcp.ok(
+        let outline = sgp.ok(
             "x",
             "read_container",
             json!({ "container_id": "c0", "ref": r }),
@@ -1594,7 +1591,7 @@ fn agent_ergonomics_commit_sha_reads_import_wipe_guard_authorship_and_coverage()
             n,
             "{outline:#}"
         );
-        let bodies = mcp.ok(
+        let bodies = sgp.ok(
             "x",
             "read_container",
             json!({ "path": "pkg0/m0.mock", "bodies": true, "ref": r }),
@@ -1608,7 +1605,7 @@ fn agent_ergonomics_commit_sha_reads_import_wipe_guard_authorship_and_coverage()
     }
 
     // callers: path + exact edge kinds + coverage (unresolved edge naming the target).
-    let callers = mcp.ok("x", "callers", json!({ "symbol_id": "s0_1" }));
+    let callers = sgp.ok("x", "callers", json!({ "symbol_id": "s0_1" }));
     let c = &callers["callers"][0];
     assert_eq!(c["symbol_id"], "s1_0");
     assert_eq!(c["path"], "pkg0/m1.mock");
@@ -1622,7 +1619,7 @@ fn agent_ergonomics_commit_sha_reads_import_wipe_guard_authorship_and_coverage()
         "{callers:#}"
     );
     assert_eq!(callers["coverage"]["status"], "incomplete");
-    let full = mcp.ok(
+    let full = sgp.ok(
         "x",
         "callers",
         json!({ "symbol_id": "s2_1", "ref": root_commit }),
@@ -1630,54 +1627,48 @@ fn agent_ergonomics_commit_sha_reads_import_wipe_guard_authorship_and_coverage()
     assert_eq!(full["coverage"]["status"], "static_complete", "{full:#}");
 
     // Import-wipe guard: `external_imports: []` on a non-empty list needs confirm_clear.
-    let tx = mcp.begin("x");
-    let e = mcp.err(
+    let tx = sgp.begin("x");
+    let e = sgp.err(
         "x",
         "update_container_imports",
         json!({ "tx_id": tx, "container_id": "c0", "external_imports": [] }),
     );
     assert!(e.contains("confirm_clear") && e.contains("add"), "{e}");
-    let r = mcp.ok(
+    let r = sgp.ok(
         "x",
         "update_container_imports",
         json!({ "tx_id": tx, "container_id": "c0", "remove": ["import other from \"other\""] }),
     );
     assert_eq!(r["external_imports"].as_array().unwrap().len(), 2, "{r:#}");
-    let r = mcp.ok(
+    let r = sgp.ok(
         "x",
         "update_container_imports",
         json!({ "tx_id": tx, "container_id": "c0", "external_imports": [], "confirm_clear": true }),
     );
     assert_eq!(r["external_imports"], json!([]));
-    mcp.ok("x", "abort", json!({ "tx_id": tx }));
+    sgp.ok("x", "abort", json!({ "tx_id": tx }));
 
     // A commit SHA is a read-only ref: begin_tx refuses it.
-    assert!(!mcp.call("x", "begin_tx", json!({ "ref": root_commit })).0);
+    assert!(!sgp.call("x", "begin_tx", json!({ "ref": root_commit })).0);
 
-    // Forced operator agent id (--agent-id / SACE_AGENT_ID) beats clientInfo; begin_tx(agent_id) still wins.
-    mcp.server = SgpServer::new(3, 64).with_agent_id("ci-runner");
-    mcp.server.handle_jsonrpc(
-        &mut *mcp.store,
-        &ad,
-        "sess-9",
-        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "ignored-client" } } }),
-    );
-    let tx = mcp.begin("sess-9");
-    mcp.ok("sess-9", "rename_symbol", json!({ "tx_id": tx, "symbol_id": "s2_1", "new_name": "ciName", "update_references": false }));
+    // A configured agent overrides the session default, and an explicit tx agent wins.
+    sgp.server = SgpServer::new(3, 64).with_agent_id("ci-runner");
+    let tx = sgp.begin("sess-9");
+    sgp.ok("sess-9", "rename_symbol", json!({ "tx_id": tx, "symbol_id": "s2_1", "new_name": "ciName", "update_references": false }));
     assert_eq!(
-        mcp.ok("sess-9", "commit", json!({ "tx_id": tx }))["agent_id"],
+        sgp.ok("sess-9", "commit", json!({ "tx_id": tx }))["agent_id"],
         "ci-runner"
     );
-    let tx = mcp.ok("sess-9", "begin_tx", json!({ "agent_id": "explicit" }))["tx_id"]
+    let tx = sgp.ok("sess-9", "begin_tx", json!({ "agent_id": "explicit" }))["tx_id"]
         .as_u64()
         .unwrap();
-    mcp.ok("sess-9", "rename_symbol", json!({ "tx_id": tx, "symbol_id": "s2_1", "new_name": "ciName2", "update_references": false }));
+    sgp.ok("sess-9", "rename_symbol", json!({ "tx_id": tx, "symbol_id": "s2_1", "new_name": "ciName2", "update_references": false }));
     assert_eq!(
-        mcp.ok("sess-9", "commit", json!({ "tx_id": tx }))["agent_id"],
+        sgp.ok("sess-9", "commit", json!({ "tx_id": tx }))["agent_id"],
         "explicit"
     );
-    // Session without initialize keeps the old session-id authorship.
-    let mut plain = Mcp::new(
+    // With no agent configured or supplied, the session id supplies authorship.
+    let mut plain = Sgp::new(
         Box::new(MemoryStore::init_with_root(mock_monorepo(1, 1), "main").0),
         &ad,
         None,
@@ -1706,7 +1697,7 @@ fn agent_ergonomics_commit_sha_reads_import_wipe_guard_authorship_and_coverage()
     ] {
         assert!(text.contains(needle), "tool_schemas lacks {needle}");
     }
-    drop(mcp);
+    drop(sgp);
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -1821,7 +1812,7 @@ fn write_commit_and_rebase_load_only_the_closure_on_a_5000_container_sqlite_db()
     store
         .ensure_root(mock_monorepo(CONTAINERS, 2), "main")
         .unwrap();
-    let mut mcp = Mcp::new(Box::new(store), &ad, None);
+    let mut sgp = Sgp::new(Box::new(store), &ad, None);
     // `s{c}_0` of an odd container calls `s{c-1}_1`: a 2-container closure.
     let body = |c: usize, note: &str| {
         let mut b = MockBody::default();
@@ -1832,10 +1823,10 @@ fn write_commit_and_rebase_load_only_the_closure_on_a_5000_container_sqlite_db()
     };
     let closure_bound = 8;
 
-    let stale = mcp.begin("a");
-    let tx = mcp.begin("b");
+    let stale = sgp.begin("a");
+    let tx = sgp.begin("b");
     let t = bench_timer();
-    let w = mcp.ok(
+    let w = sgp.ok(
         "b",
         "write_symbol",
         json!({ "tx_id": tx, "symbol_id": "s2501_0", "body": body(2501, "b1") }),
@@ -1844,7 +1835,7 @@ fn write_commit_and_rebase_load_only_the_closure_on_a_5000_container_sqlite_db()
     let write_ms = ms_since(t);
     let (max_w, calls_w) = ad.take();
     let t = bench_timer();
-    let c1 = mcp.ok(
+    let c1 = sgp.ok(
         "b",
         "commit",
         json!({ "tx_id": tx, "message": "edit s2501_0" }),
@@ -1863,14 +1854,14 @@ fn write_commit_and_rebase_load_only_the_closure_on_a_5000_container_sqlite_db()
 
     // Stale base: `stale` began before c1 landed.
     let t = bench_timer();
-    mcp.ok(
+    sgp.ok(
         "a",
         "write_symbol",
         json!({ "tx_id": stale, "symbol_id": "s4001_0", "body": body(4001, "a1") }),
     );
     let stale_write_ms = ms_since(t);
     let t = bench_timer();
-    let r = mcp.ok("a", "rebase_tx", json!({ "tx_id": stale }));
+    let r = sgp.ok("a", "rebase_tx", json!({ "tx_id": stale }));
     let rebase_ms = ms_since(t);
     let (max_r, calls_r) = ad.take();
     assert_eq!(r["new_base_commit"], c1["commit_id"], "{r:#}");
@@ -1885,7 +1876,7 @@ fn write_commit_and_rebase_load_only_the_closure_on_a_5000_container_sqlite_db()
         "stale write / rebase_tx handed the adapter {max_r} of {CONTAINERS} containers"
     );
     let t = bench_timer();
-    let c2 = mcp.ok("a", "commit", json!({ "tx_id": stale }));
+    let c2 = sgp.ok("a", "commit", json!({ "tx_id": stale }));
     let rebased_commit_ms = ms_since(t);
     let (max_c2, _) = ad.take();
     assert!(
@@ -1893,16 +1884,16 @@ fn write_commit_and_rebase_load_only_the_closure_on_a_5000_container_sqlite_db()
         "rebased commit saw {max_c2} containers"
     );
     assert_eq!(c2["parents"], json!([c1["commit_id"]]));
-    let head = mcp.head_commit();
+    let head = sgp.head_commit();
     assert_eq!(head.commit_id, c2["commit_id"].as_str().unwrap());
     assert_eq!(head.seq, 2);
 
     // Empty transaction: refused, HEAD unchanged, tx still open (abort works).
-    let empty = mcp.begin("a");
-    let e = mcp.err("a", "commit", json!({ "tx_id": empty }));
+    let empty = sgp.begin("a");
+    let e = sgp.err("a", "commit", json!({ "tx_id": empty }));
     assert!(e.contains("no staged changes"), "{e}");
-    assert_eq!(mcp.head_commit().commit_id, head.commit_id);
-    mcp.ok("a", "abort", json!({ "tx_id": empty }));
+    assert_eq!(sgp.head_commit().commit_id, head.commit_id);
+    sgp.ok("a", "abort", json!({ "tx_id": empty }));
 
     eprintln!(
         "[closure 5k] write {write_ms:.1} ms, commit {commit_ms:.1} ms, stale write \
@@ -1935,7 +1926,7 @@ fn commit_history_metadata_and_git_sha_refs() {
     let mut store = SqliteStore::open_in_memory(32).unwrap();
     let root_id = store.ensure_root(mock_monorepo(4, 2), "main").unwrap();
     let clock = std::sync::Arc::new(sace_engine::SimClock::new(1_700_000_000_000));
-    let mut mcp = Mcp {
+    let mut sgp = Sgp {
         server: SgpServer::new(3, 64).with_clock(clock.clone()),
         store: Box::new(store),
         adapter: &ad,
@@ -1947,25 +1938,25 @@ fn commit_history_metadata_and_git_sha_refs() {
         b.encode()
     };
 
-    let tx = mcp.begin("alice");
-    mcp.ok(
+    let tx = sgp.begin("alice");
+    sgp.ok(
         "alice",
         "write_symbol",
         json!({ "tx_id": tx, "symbol_id": "s1_0", "body": edit("one") }),
     );
-    let c1 = mcp.ok(
+    let c1 = sgp.ok(
         "alice",
         "commit",
         json!({ "tx_id": tx, "message": "first edit" }),
     );
     clock.advance(1_000);
-    let tx = mcp.begin("bob");
-    mcp.ok(
+    let tx = sgp.begin("bob");
+    sgp.ok(
         "bob",
         "write_symbol",
         json!({ "tx_id": tx, "symbol_id": "s1_0", "body": edit("two") }),
     );
-    let c2 = mcp.ok("bob", "commit", json!({ "tx_id": tx }));
+    let c2 = sgp.ok("bob", "commit", json!({ "tx_id": tx }));
     assert_eq!(c1["timestamp_ms"], 1_700_000_000_000_u64);
     assert_eq!(c2["timestamp_ms"], 1_700_000_001_000_u64);
     assert!(
@@ -1973,7 +1964,7 @@ fn commit_history_metadata_and_git_sha_refs() {
         "no message, none stored: {c2:#}"
     );
 
-    let log = mcp.ok("s", "log_commits", json!({}));
+    let log = sgp.ok("s", "log_commits", json!({}));
     let entries = log["commits"].as_array().unwrap();
     let seqs: Vec<u64> = entries.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
     assert_eq!(seqs, [2, 1, 0], "{log:#}");
@@ -1982,17 +1973,17 @@ fn commit_history_metadata_and_git_sha_refs() {
     assert_eq!(entries[1]["message"], "first edit");
     assert_eq!(entries[2]["commit_id"], root_id.as_str());
     assert_eq!(log["truncated"], false);
-    let short = mcp.ok("s", "log_commits", json!({ "limit": 2 }));
+    let short = sgp.ok("s", "log_commits", json!({ "limit": 2 }));
     assert_eq!(short["commits"].as_array().unwrap().len(), 2);
     assert_eq!(short["truncated"], true);
 
-    let info = mcp.ok("s", "commit_info", json!({ "commit_id": c1["commit_id"] }));
+    let info = sgp.ok("s", "commit_info", json!({ "commit_id": c1["commit_id"] }));
     assert_eq!(info["message"], "first edit");
     assert_eq!(info["diff"]["base"], root_id.as_str());
     assert_eq!(info["diff"]["symbols"]["modified"]["ids"], json!(["s1_0"]));
     assert_eq!(info["diff"]["symbols"]["added"]["count"], 0);
     assert_eq!(info["diff"]["symbols"]["deleted"]["count"], 0);
-    let root = mcp.ok("s", "commit_info", json!({ "commit_id": root_id }));
+    let root = sgp.ok("s", "commit_info", json!({ "commit_id": root_id }));
     assert_eq!(root["diff"]["root"], true);
     assert_eq!(root["diff"]["containers_added"], 4);
 
@@ -2016,26 +2007,26 @@ fn commit_history_metadata_and_git_sha_refs() {
     // Git SHA refs.
     let c1_id = c1["commit_id"].as_str().unwrap().to_string();
     let sha = "0123456789abcdef0123456789abcdef01234567";
-    mcp.store.record_git_sha(sha, &c1_id).unwrap();
+    sgp.store.record_git_sha(sha, &c1_id).unwrap();
     for r in [sha, "0123456789ab", "0123456"] {
-        let h = mcp.ok("s", "head", json!({ "ref": r }));
+        let h = sgp.ok("s", "head", json!({ "ref": r }));
         assert_eq!(h["commit_id"], c1_id.as_str(), "ref {r}: {h:#}");
         assert_eq!(h["resolved_from"], "git_sha");
     }
-    let rc = mcp.ok(
+    let rc = sgp.ok(
         "s",
         "read_container",
         json!({ "container_id": "c1", "ref": "0123456789ab" }),
     );
     assert_eq!(rc["container_id"], "c1", "{rc:#}");
-    mcp.store
+    sgp.store
         .record_git_sha("0123456fffffffffffffffffffffffffffffffff", &root_id)
         .unwrap();
-    let e = mcp.err("s", "head", json!({ "ref": "0123456" }));
+    let e = sgp.err("s", "head", json!({ "ref": "0123456" }));
     assert!(e.contains("ambiguous"), "{e}");
-    let h = mcp.ok("s", "head", json!({ "ref": "01234567" }));
+    let h = sgp.ok("s", "head", json!({ "ref": "01234567" }));
     assert_eq!(h["commit_id"], c1_id.as_str());
-    let e = mcp.err("s", "head", json!({ "ref": "012345" }));
+    let e = sgp.err("s", "head", json!({ "ref": "012345" }));
     assert!(
         e.contains("not found"),
         "too-short prefix is not a git ref: {e}"
@@ -2101,9 +2092,9 @@ fn semantic_search_hides_stmt_pseudo_symbols_unless_asked() {
         Box::new(MemoryStore::init_with_root(corpus, "main").0),
     ];
     for store in stores {
-        let mut mcp = Mcp::new(store, &ad, None);
+        let mut sgp = Sgp::new(store, &ad, None);
         for mode in ["semantic", "hybrid"] {
-            let r = mcp.ok(
+            let r = sgp.ok(
                 "s",
                 "search_symbols",
                 json!({ "query": "query gate cargo", "mode": mode }),
@@ -2116,7 +2107,7 @@ fn semantic_search_hides_stmt_pseudo_symbols_unless_asked() {
             );
             assert!(!n.iter().any(|x| x.starts_with("__stmt_")), "{mode}: {n:?}");
         }
-        let asked = mcp.ok(
+        let asked = sgp.ok(
             "s",
             "search_symbols",
             json!({ "query": "__stmt gate cargo", "mode": "semantic" }),
@@ -2125,7 +2116,7 @@ fn semantic_search_hides_stmt_pseudo_symbols_unless_asked() {
             names(&asked).iter().any(|x| x.starts_with("__stmt_")),
             "{asked:#}"
         );
-        let exact = mcp.ok("s", "search_symbols", json!({ "query": "__stmt_1" }));
+        let exact = sgp.ok("s", "search_symbols", json!({ "query": "__stmt_1" }));
         assert_eq!(names(&exact), ["__stmt_1"]);
     }
 }
@@ -2166,7 +2157,7 @@ fn sparse_overlay_build_outputs_never_reach_repo_root() {
 
     let mut store = SqliteStore::open(tmp.join("b.sace.db"), 4).unwrap();
     store.ensure_root(root, "main").unwrap();
-    let mut mcp = Mcp::new(Box::new(store), &ad, Some(&repo));
+    let mut sgp = Sgp::new(Box::new(store), &ad, Some(&repo));
     let script = format!(
         "set -e; \
          for d in pkg1/dist pkg1/target pkg1/coverage pkg1/.next pkg1/build dist target; do test ! -e \"$d\"; done; \
@@ -2178,9 +2169,9 @@ fn sparse_overlay_build_outputs_never_reach_repo_root() {
          test -n \"$CARGO_TARGET_DIR\"; case \"$CARGO_TARGET_DIR\" in \"{repo_str}\"*) exit 7;; esac; \
          echo ISOLATED_OK"
     );
-    let tx = mcp.begin("agent");
-    let body = mcp.head().symbols["s150_1"].body.clone();
-    mcp.ok(
+    let tx = sgp.begin("agent");
+    let body = sgp.head().symbols["s150_1"].body.clone();
+    sgp.ok(
         "agent",
         "write_symbol",
         json!({ "tx_id": tx, "symbol_id": "s150_1", "body": body, "contract_surface": "1.7" }),
@@ -2195,12 +2186,12 @@ fn sparse_overlay_build_outputs_never_reach_repo_root() {
         ("committed", json!({})),
     ] {
         if label == "committed" {
-            mcp.ok("agent", "commit", json!({ "tx_id": tx }));
+            sgp.ok("agent", "commit", json!({ "tx_id": tx }));
         }
         let mut params = params;
         params["command"] = json!("sh");
         params["args"] = json!(["-c", script]);
-        let r = mcp.ok("agent", "run_tests", params);
+        let r = sgp.ok("agent", "run_tests", params);
         workspaces.push(r["workspace"].as_str().unwrap().to_string());
         assert_eq!(r["passed"], true, "{label}: {r:#}");
         assert!(
@@ -2226,7 +2217,7 @@ fn sparse_overlay_build_outputs_never_reach_repo_root() {
     for ws in &workspaces {
         assert!(!Path::new(ws).exists(), "leaked scratch dir {ws}");
     }
-    drop(mcp);
+    drop(sgp);
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -2249,37 +2240,37 @@ fn tx_id_reads_see_own_staged_writes_creates_deletes_and_imports_while_main_is_u
     };
     let staged_import = "import staged from \"staged\"";
     for store in stores {
-        let mut mcp = Mcp::new(store, &ad, None);
-        let main_c0 = mcp.ok(
+        let mut sgp = Sgp::new(store, &ad, None);
+        let main_c0 = sgp.ok(
             "a",
             "read_container",
             json!({ "container_id": "c0", "bodies": true }),
         );
-        let tx = mcp.begin("a");
+        let tx = sgp.begin("a");
         let mut edited = MockBody::default();
         edited.locals.insert("staged_local".into());
-        mcp.ok("a", "write_symbol", json!({ "tx_id": tx, "symbol_id": "s0_0", "body": edited.encode(), "contract_surface": "2.0" }));
-        mcp.ok("a", "create_symbol", json!({ "tx_id": tx, "container_id": "c0", "symbol_id": "s0_new", "body": MockBody::default().encode(), "display_name": "stagedFresh", "kind": "function" }));
-        mcp.ok(
+        sgp.ok("a", "write_symbol", json!({ "tx_id": tx, "symbol_id": "s0_0", "body": edited.encode(), "contract_surface": "2.0" }));
+        sgp.ok("a", "create_symbol", json!({ "tx_id": tx, "container_id": "c0", "symbol_id": "s0_new", "body": MockBody::default().encode(), "display_name": "stagedFresh", "kind": "function" }));
+        sgp.ok(
             "a",
             "delete_symbol",
             json!({ "tx_id": tx, "symbol_id": "s2_1" }),
         );
-        mcp.ok(
+        sgp.ok(
             "a",
             "delete_symbol",
             json!({ "tx_id": tx, "symbol_id": "s1_0" }),
         );
-        mcp.ok(
+        sgp.ok(
             "a",
             "update_container_imports",
             json!({ "tx_id": tx, "container_id": "c0", "add": [staged_import] }),
         );
-        mcp.ok("a", "create_container", json!({ "tx_id": tx, "path": "pkg9/fresh.mock", "container_id": "cfresh", "external_imports": ["import fresh"] }));
-        mcp.ok("a", "create_symbol", json!({ "tx_id": tx, "container_id": "cfresh", "symbol_id": "s_fresh", "body": MockBody::default().encode(), "display_name": "freshFn", "kind": "function" }));
+        sgp.ok("a", "create_container", json!({ "tx_id": tx, "path": "pkg9/fresh.mock", "container_id": "cfresh", "external_imports": ["import fresh"] }));
+        sgp.ok("a", "create_symbol", json!({ "tx_id": tx, "container_id": "cfresh", "symbol_id": "s_fresh", "body": MockBody::default().encode(), "display_name": "freshFn", "kind": "function" }));
 
         // read_symbol(tx_id): staged body / contract / imports / outline.
-        let rs = mcp.ok(
+        let rs = sgp.ok(
             "a",
             "read_symbol",
             json!({ "symbol_id": "s0_0", "tx_id": tx, "include_outline": true, "include_imports": true }),
@@ -2302,7 +2293,7 @@ fn tx_id_reads_see_own_staged_writes_creates_deletes_and_imports_while_main_is_u
             ["s0_1", "s0_new"],
             "{rs:#}"
         );
-        let fresh = mcp.ok(
+        let fresh = sgp.ok(
             "a",
             "read_symbol",
             json!({ "symbol_id": "s0_new", "tx_id": tx }),
@@ -2315,19 +2306,19 @@ fn tx_id_reads_see_own_staged_writes_creates_deletes_and_imports_while_main_is_u
             (json!(true), json!("stagedFresh"))
         );
         assert!(fresh["source_line"].as_u64().is_some(), "{fresh:#}");
-        let untouched = mcp.ok(
+        let untouched = sgp.ok(
             "a",
             "read_symbol",
             json!({ "symbol_id": "s0_1", "tx_id": tx }),
         );
         assert_eq!(untouched["staged"], false, "{untouched:#}");
-        let gone = mcp.err(
+        let gone = sgp.err(
             "a",
             "read_symbol",
             json!({ "symbol_id": "s2_1", "tx_id": tx }),
         );
         assert!(gone.contains("not found"), "{gone}");
-        let in_new = mcp.ok(
+        let in_new = sgp.ok(
             "a",
             "read_symbol",
             json!({ "symbol_id": "s_fresh", "tx_id": tx, "include_imports": true }),
@@ -2338,7 +2329,7 @@ fn tx_id_reads_see_own_staged_writes_creates_deletes_and_imports_while_main_is_u
         );
 
         // read_container(tx_id): outline + projected bodies.
-        let rc = mcp.ok(
+        let rc = sgp.ok(
             "a",
             "read_container",
             json!({ "container_id": "c0", "tx_id": tx }),
@@ -2357,7 +2348,7 @@ fn tx_id_reads_see_own_staged_writes_creates_deletes_and_imports_while_main_is_u
             3,
             "{rc:#}"
         );
-        let rcb = mcp.ok(
+        let rcb = sgp.ok(
             "a",
             "read_container",
             json!({ "path": "pkg0/m0.mock", "tx_id": tx, "bodies": true }),
@@ -2367,14 +2358,14 @@ fn tx_id_reads_see_own_staged_writes_creates_deletes_and_imports_while_main_is_u
             text.contains("stagedFresh") && text.contains("s0_0 (value:fn0x0) 2.0"),
             "{text}"
         );
-        let rc2 = mcp.ok(
+        let rc2 = sgp.ok(
             "a",
             "read_container",
             json!({ "container_id": "c2", "tx_id": tx }),
         );
         assert_eq!(outline_ids(&rc2, "outline"), ["s2_0"], "{rc2:#}");
         assert_eq!(rc2["deleted_in_tx"], json!(["s2_1"]));
-        let created = mcp.ok(
+        let created = sgp.ok(
             "a",
             "read_container",
             json!({ "path": "pkg9/fresh.mock", "tx_id": tx }),
@@ -2390,13 +2381,13 @@ fn tx_id_reads_see_own_staged_writes_creates_deletes_and_imports_while_main_is_u
         assert_eq!(outline_ids(&created, "outline"), ["s_fresh"]);
 
         // callers(tx_id): the staged deletion of the only caller hides it.
-        let main_callers = mcp.ok("a", "callers", json!({ "symbol_id": "s0_1" }));
+        let main_callers = sgp.ok("a", "callers", json!({ "symbol_id": "s0_1" }));
         assert_eq!(
             outline_ids(&main_callers, "callers"),
             ["s1_0"],
             "{main_callers:#}"
         );
-        let tx_callers = mcp.ok("a", "callers", json!({ "symbol_id": "s0_1", "tx_id": tx }));
+        let tx_callers = sgp.ok("a", "callers", json!({ "symbol_id": "s0_1", "tx_id": tx }));
         assert_eq!(
             outline_ids(&tx_callers, "callers"),
             Vec::<String>::new(),
@@ -2404,7 +2395,7 @@ fn tx_id_reads_see_own_staged_writes_creates_deletes_and_imports_while_main_is_u
         );
 
         // `main` (no tx_id) never sees uncommitted writes.
-        let main_rs = mcp.ok(
+        let main_rs = sgp.ok(
             "a",
             "read_symbol",
             json!({ "symbol_id": "s0_0", "include_outline": true, "include_imports": true }),
@@ -2414,16 +2405,16 @@ fn tx_id_reads_see_own_staged_writes_creates_deletes_and_imports_while_main_is_u
         assert_eq!(main_rs["container_imports"].as_array().unwrap().len(), 2);
         assert_eq!(outline_ids(&main_rs, "container_outline"), ["s0_1"]);
         assert!(
-            mcp.err("a", "read_symbol", json!({ "symbol_id": "s0_new" }))
+            sgp.err("a", "read_symbol", json!({ "symbol_id": "s0_new" }))
                 .contains("not found")
         );
-        mcp.ok("a", "read_symbol", json!({ "symbol_id": "s2_1" }));
+        sgp.ok("a", "read_symbol", json!({ "symbol_id": "s2_1" }));
         assert!(
-            mcp.err("a", "read_container", json!({ "path": "pkg9/fresh.mock" }))
+            sgp.err("a", "read_container", json!({ "path": "pkg9/fresh.mock" }))
                 .contains("no container owns path")
         );
         assert_eq!(
-            mcp.ok(
+            sgp.ok(
                 "a",
                 "read_container",
                 json!({ "container_id": "c0", "bodies": true })
@@ -2432,14 +2423,14 @@ fn tx_id_reads_see_own_staged_writes_creates_deletes_and_imports_while_main_is_u
         );
 
         // tx_id is exclusive with ref; unknown tx ids are refused.
-        let both = mcp.err(
+        let both = sgp.err(
             "a",
             "read_symbol",
             json!({ "symbol_id": "s0_0", "tx_id": tx, "ref": "main" }),
         );
         assert!(both.contains("mutually exclusive"), "{both}");
         assert!(
-            mcp.err(
+            sgp.err(
                 "a",
                 "read_container",
                 json!({ "container_id": "c0", "tx_id": 9999 })
@@ -2448,14 +2439,14 @@ fn tx_id_reads_see_own_staged_writes_creates_deletes_and_imports_while_main_is_u
         );
 
         // A container deleted in the tx reads as not found (its members too); main still has it.
-        let tx2 = mcp.begin("b");
-        mcp.ok(
+        let tx2 = sgp.begin("b");
+        sgp.ok(
             "b",
             "delete_container",
             json!({ "tx_id": tx2, "container_id": "c2", "cascade_symbols": true }),
         );
         assert!(
-            mcp.err(
+            sgp.err(
                 "b",
                 "read_container",
                 json!({ "container_id": "c2", "tx_id": tx2 })
@@ -2463,19 +2454,19 @@ fn tx_id_reads_see_own_staged_writes_creates_deletes_and_imports_while_main_is_u
             .contains("not found")
         );
         assert!(
-            mcp.err(
+            sgp.err(
                 "b",
                 "read_symbol",
                 json!({ "symbol_id": "s2_0", "tx_id": tx2 })
             )
             .contains("not found")
         );
-        mcp.ok("b", "read_container", json!({ "container_id": "c2" }));
-        mcp.ok("b", "abort", json!({ "tx_id": tx2 }));
+        sgp.ok("b", "read_container", json!({ "container_id": "c2" }));
+        sgp.ok("b", "abort", json!({ "tx_id": tx2 }));
 
         // After commit, main reflects what the tx read showed.
-        mcp.ok("a", "commit", json!({ "tx_id": tx }));
-        let after = mcp.ok("a", "read_container", json!({ "container_id": "c0" }));
+        sgp.ok("a", "commit", json!({ "tx_id": tx }));
+        let after = sgp.ok("a", "read_container", json!({ "container_id": "c0" }));
         assert_eq!(outline_ids(&after, "outline"), ["s0_0", "s0_1", "s0_new"]);
     }
 }
@@ -2505,19 +2496,19 @@ fn rejected_commit_keeps_tx_alive_for_fix_and_retry() {
         ("sqlite", Box::new(sqlite)),
     ];
     for (kind, store) in stores {
-        let mut mcp = Mcp {
+        let mut sgp = Sgp {
             server: SgpServer::new(3, 64),
             store,
             adapter: &ad,
         };
-        let root = mcp.head_commit().commit_id;
-        let tx = mcp.begin("alice");
-        mcp.ok(
+        let root = sgp.head_commit().commit_id;
+        let tx = sgp.begin("alice");
+        sgp.ok(
             "alice",
             "write_symbol",
             json!({ "tx_id": tx, "symbol_id": "s1_0", "body": body("1.0", "valid") }),
         );
-        mcp.ok(
+        sgp.ok(
             "alice",
             "write_symbol",
             json!({ "tx_id": tx, "symbol_id": "s3_0", "body": body("9.0", "broken") }),
@@ -2525,7 +2516,7 @@ fn rejected_commit_keeps_tx_alive_for_fix_and_retry() {
 
         // Rejected twice in a row: HEAD unchanged, the tx and BOTH staged writes survive.
         for attempt in 0..2 {
-            let (ok, r) = mcp.call("alice", "commit", json!({ "tx_id": tx }));
+            let (ok, r) = sgp.call("alice", "commit", json!({ "tx_id": tx }));
             assert!(!ok, "{kind} #{attempt}: type error must reject: {r:#}");
             assert_eq!(r["tx_alive"], true, "{kind} #{attempt}: {r:#}");
             assert_eq!(r["tx_id"], tx, "{kind} #{attempt}: {r:#}");
@@ -2534,59 +2525,59 @@ fn rejected_commit_keeps_tx_alive_for_fix_and_retry() {
                 !diags.is_empty() && diags.iter().all(|d| d["symbol_id"] == "s3_0"),
                 "{kind} #{attempt}: only the broken symbol is blamed: {r:#}"
             );
-            assert_eq!(mcp.head_commit().commit_id, root, "{kind}: HEAD moved");
+            assert_eq!(sgp.head_commit().commit_id, root, "{kind}: HEAD moved");
         }
-        let gc = mcp.ok("s", "gc_sweep", json!({}));
+        let gc = sgp.ok("s", "gc_sweep", json!({}));
         assert_eq!(gc["active_txs"], 1, "{kind}: {gc:#}");
         assert_eq!(gc["staged_writes"], 2, "{kind}: {gc:#}");
 
         // A peer lands meanwhile; the surviving tx rebases onto it without re-staging.
-        let peer = mcp.begin("bob");
-        mcp.ok(
+        let peer = sgp.begin("bob");
+        sgp.ok(
             "bob",
             "write_symbol",
             json!({ "tx_id": peer, "symbol_id": "s2_0", "body": body("1.0", "peer") }),
         );
-        mcp.ok("bob", "commit", json!({ "tx_id": peer }));
-        let rb = mcp.ok("alice", "rebase_tx", json!({ "tx_id": tx }));
+        sgp.ok("bob", "commit", json!({ "tx_id": peer }));
+        let rb = sgp.ok("alice", "rebase_tx", json!({ "tx_id": tx }));
         assert_eq!(rb["conflicting_symbols"], json!([]), "{kind}: {rb:#}");
 
         // Fix ONLY the broken symbol in the SAME tx and retry.
-        mcp.ok(
+        sgp.ok(
             "alice",
             "replace_in_symbol",
             json!({ "tx_id": tx, "symbol_id": "s3_0", "old": "\"9.0\"", "new": "\"1.0\"" }),
         );
-        let c = mcp.ok(
+        let c = sgp.ok(
             "alice",
             "commit",
             json!({ "tx_id": tx, "message": "fixed" }),
         );
         assert_eq!(c["agent_id"], "alice", "{kind}: {c:#}");
-        let head = mcp.head();
+        let head = sgp.head();
         assert_eq!(head.symbols["s1_0"].body, body("1.0", "valid"), "{kind}");
         assert_eq!(head.symbols["s3_0"].body, body("1.0", "broken"), "{kind}");
         assert_eq!(head.symbols["s2_0"].body, body("1.0", "peer"), "{kind}");
-        assert_eq!(mcp.head_commit().seq, 2, "{kind}");
+        assert_eq!(sgp.head_commit().seq, 2, "{kind}");
 
         // Success closes the tx: a re-commit reports it gone.
-        let (ok, r) = mcp.call("alice", "commit", json!({ "tx_id": tx }));
+        let (ok, r) = sgp.call("alice", "commit", json!({ "tx_id": tx }));
         assert!(!ok && r["tx_alive"] == false, "{kind}: {r:#}");
 
         // So does an explicit `abort` after a rejection (releasing its pin).
-        let tx2 = mcp.begin("alice");
-        mcp.ok(
+        let tx2 = sgp.begin("alice");
+        sgp.ok(
             "alice",
             "write_symbol",
             json!({ "tx_id": tx2, "symbol_id": "s1_0", "body": body("9.0", "again") }),
         );
-        let (ok, r) = mcp.call("alice", "commit", json!({ "tx_id": tx2 }));
+        let (ok, r) = sgp.call("alice", "commit", json!({ "tx_id": tx2 }));
         assert!(!ok && r["tx_alive"] == true, "{kind}: {r:#}");
-        mcp.ok("alice", "abort", json!({ "tx_id": tx2 }));
-        let (ok, r) = mcp.call("alice", "commit", json!({ "tx_id": tx2 }));
+        sgp.ok("alice", "abort", json!({ "tx_id": tx2 }));
+        let (ok, r) = sgp.call("alice", "commit", json!({ "tx_id": tx2 }));
         assert!(!ok && r["tx_alive"] == false, "{kind}: {r:#}");
         assert_eq!(
-            mcp.ok("s", "gc_sweep", json!({}))["active_txs"],
+            sgp.ok("s", "gc_sweep", json!({}))["active_txs"],
             0,
             "{kind}"
         );
@@ -2600,8 +2591,8 @@ fn rejected_commit_keeps_tx_alive_for_fix_and_retry() {
 #[test]
 fn prototype_branches_create_commit_test_merge_delete_and_gc() {
     /// Contract surface of `sid` at `git_ref`.
-    fn surface(mcp: &mut Mcp<'_>, git_ref: &str, sid: &str) -> Value {
-        mcp.ok(
+    fn surface(sgp: &mut Sgp<'_>, git_ref: &str, sid: &str) -> Value {
+        sgp.ok(
             "x",
             "read_symbol",
             json!({ "symbol_id": sid, "ref": git_ref }),
@@ -2624,11 +2615,11 @@ fn prototype_branches_create_commit_test_merge_delete_and_gc() {
         ),
     ];
     for (label, store) in stores {
-        let mut mcp = Mcp::new(store, &ad, Some(&repo));
-        let main0 = mcp.head_commit();
+        let mut sgp = Sgp::new(store, &ad, Some(&repo));
+        let main0 = sgp.head_commit();
 
         // Fork proto/experiment from main (from_ref defaults to main).
-        let b = mcp.ok("a", "create_branch", json!({ "name": "proto/experiment" }));
+        let b = sgp.ok("a", "create_branch", json!({ "name": "proto/experiment" }));
         assert_eq!(
             (b["name"].clone(), b["from_ref"].clone()),
             (json!("proto/experiment"), json!("main")),
@@ -2638,16 +2629,16 @@ fn prototype_branches_create_commit_test_merge_delete_and_gc() {
         assert_eq!(b["snapshot_id"], json!(&main0.snapshot_id), "{label}");
 
         // Commit on the branch: main does not move.
-        let tx = mcp.ok("a", "begin_tx", json!({ "ref": "proto/experiment" }))["tx_id"]
+        let tx = sgp.ok("a", "begin_tx", json!({ "ref": "proto/experiment" }))["tx_id"]
             .as_u64()
             .unwrap();
-        let body = mcp.head().symbols["s1_1"].body.clone();
-        mcp.ok(
+        let body = sgp.head().symbols["s1_1"].body.clone();
+        sgp.ok(
             "a",
             "write_symbol",
             json!({ "tx_id": tx, "symbol_id": "s1_1", "body": body, "contract_surface": "1.7" }),
         );
-        let exp = mcp.ok(
+        let exp = sgp.ok(
             "a",
             "commit",
             json!({ "tx_id": tx, "message": "experiment" }),
@@ -2655,31 +2646,31 @@ fn prototype_branches_create_commit_test_merge_delete_and_gc() {
         let exp_commit = exp["commit_id"].as_str().unwrap().to_string();
         let exp_snapshot = exp["snapshot_id"].as_str().unwrap().to_string();
         assert_eq!(
-            mcp.head_commit().commit_id,
+            sgp.head_commit().commit_id,
             main0.commit_id,
             "{label}: main moved"
         );
         assert_eq!(
-            mcp.ok("x", "head", json!({ "ref": "proto/experiment" }))["commit_id"],
+            sgp.ok("x", "head", json!({ "ref": "proto/experiment" }))["commit_id"],
             json!(&exp_commit),
             "{label}"
         );
         assert_eq!(
-            surface(&mut mcp, "proto/experiment", "s1_1"),
+            surface(&mut sgp, "proto/experiment", "s1_1"),
             "1.7",
             "{label}"
         );
-        assert_eq!(surface(&mut mcp, "main", "s1_1"), "1.0", "{label}");
+        assert_eq!(surface(&mut sgp, "main", "s1_1"), "1.0", "{label}");
 
         // run_tests(ref) sees the branch; main does not.
         let probe = json!(["-c", "grep -q ' 1.7' pkg0/m1.mock"]);
-        let r = mcp.ok(
+        let r = sgp.ok(
             "a",
             "run_tests",
             json!({ "ref": "proto/experiment", "command": "sh", "args": probe }),
         );
         assert_eq!(r["passed"], true, "{label}: {r:#}");
-        let r = mcp.ok(
+        let r = sgp.ok(
             "a",
             "run_tests",
             json!({ "ref": "main", "command": "sh", "args": probe }),
@@ -2690,7 +2681,7 @@ fn prototype_branches_create_commit_test_merge_delete_and_gc() {
         );
 
         // list_branches: sorted, with heads.
-        let lb = mcp.ok("x", "list_branches", json!({}));
+        let lb = sgp.ok("x", "list_branches", json!({}));
         assert_eq!(
             lb["branches"],
             json!([
@@ -2701,14 +2692,14 @@ fn prototype_branches_create_commit_test_merge_delete_and_gc() {
         );
 
         // Refusals: main, duplicates, bad names, unknown sources / branches, missing name.
-        let e = mcp.err("a", "delete_branch", json!({ "name": "main" }));
+        let e = sgp.err("a", "delete_branch", json!({ "name": "main" }));
         assert!(e.contains("protected ref `main`"), "{label}: {e}");
-        let e = mcp.err("a", "create_branch", json!({ "name": "proto/experiment" }));
+        let e = sgp.err("a", "create_branch", json!({ "name": "proto/experiment" }));
         assert!(
             e.contains("already exists") && e.contains("conflict"),
             "{label}: {e}"
         );
-        let e = mcp.err(
+        let e = sgp.err(
             "a",
             "create_branch",
             json!({ "name": "main", "from_ref": "proto/experiment" }),
@@ -2725,75 +2716,75 @@ fn prototype_branches_create_commit_test_merge_delete_and_gc() {
             "tab\tx",
             "ü",
         ] {
-            let e = mcp.err("a", "create_branch", json!({ "name": bad }));
+            let e = sgp.err("a", "create_branch", json!({ "name": bad }));
             assert!(e.contains("invalid branch name"), "{label}: {bad:?}: {e}");
         }
-        let e = mcp.err(
+        let e = sgp.err(
             "a",
             "create_branch",
             json!({ "name": "proto/x", "from_ref": "nope" }),
         );
         assert!(e.contains("not found"), "{label}: {e}");
-        let e = mcp.err("a", "create_branch", json!({}));
+        let e = sgp.err("a", "create_branch", json!({}));
         assert!(e.contains("`name` is required"), "{label}: {e}");
-        let e = mcp.err("a", "delete_branch", json!({ "name": "proto/never" }));
+        let e = sgp.err("a", "delete_branch", json!({ "name": "proto/never" }));
         assert!(e.contains("branch not found"), "{label}: {e}");
         assert_eq!(
-            mcp.store.get_ref("main").unwrap(),
+            sgp.store.get_ref("main").unwrap(),
             main0.commit_id,
             "{label}"
         );
         assert_eq!(
-            mcp.store.get_ref("proto/experiment").unwrap(),
+            sgp.store.get_ref("proto/experiment").unwrap(),
             exp_commit,
             "{label}"
         );
-        assert!(mcp.store.get_ref("proto/x").is_err(), "{label}");
+        assert!(sgp.store.get_ref("proto/x").is_err(), "{label}");
 
         // Merge the experiment into main.
-        let merged = mcp.ok(
+        let merged = sgp.ok(
             "a",
             "merge_branches",
             json!({ "commits": [&main0.commit_id, &exp_commit], "target_ref": "main" }),
         );
         assert_ne!(merged["merged"], json!(false), "{label}: {merged:#}");
-        let main1 = mcp.head_commit();
+        let main1 = sgp.head_commit();
         assert_ne!(main1.commit_id, main0.commit_id, "{label}");
-        assert_eq!(surface(&mut mcp, "main", "s1_1"), "1.7", "{label}");
+        assert_eq!(surface(&mut sgp, "main", "s1_1"), "1.7", "{label}");
 
         // Throwaway branch: commit, refuse delete while a tx is open on it, delete, GC.
-        mcp.ok(
+        sgp.ok(
             "a",
             "create_branch",
             json!({ "name": "proto/discard", "from_ref": "main" }),
         );
-        let tx = mcp.ok("a", "begin_tx", json!({ "ref": "proto/discard" }))["tx_id"]
+        let tx = sgp.ok("a", "begin_tx", json!({ "ref": "proto/discard" }))["tx_id"]
             .as_u64()
             .unwrap();
-        let body = mcp.head().symbols["s2_1"].body.clone();
-        mcp.ok(
+        let body = sgp.head().symbols["s2_1"].body.clone();
+        sgp.ok(
             "a",
             "write_symbol",
             json!({ "tx_id": tx, "symbol_id": "s2_1", "body": body, "contract_surface": "9.9" }),
         );
-        let discard = mcp.ok(
+        let discard = sgp.ok(
             "a",
             "commit",
             json!({ "tx_id": tx, "message": "discard me" }),
         );
         let discard_commit = discard["commit_id"].as_str().unwrap().to_string();
         let discard_snapshot = discard["snapshot_id"].as_str().unwrap().to_string();
-        assert!(mcp.store.has_snapshot(&discard_snapshot), "{label}");
-        let open = mcp.ok("b", "begin_tx", json!({ "ref": "proto/discard" }))["tx_id"]
+        assert!(sgp.store.has_snapshot(&discard_snapshot), "{label}");
+        let open = sgp.ok("b", "begin_tx", json!({ "ref": "proto/discard" }))["tx_id"]
             .as_u64()
             .unwrap();
-        let e = mcp.err("a", "delete_branch", json!({ "name": "proto/discard" }));
+        let e = sgp.err("a", "delete_branch", json!({ "name": "proto/discard" }));
         assert!(
             e.contains("open transaction") && e.contains(&open.to_string()),
             "{label}: {e}"
         );
-        mcp.ok("b", "abort", json!({ "tx_id": open }));
-        let d = mcp.ok("a", "delete_branch", json!({ "name": "proto/discard" }));
+        sgp.ok("b", "abort", json!({ "tx_id": open }));
+        let d = sgp.ok("a", "delete_branch", json!({ "name": "proto/discard" }));
         assert_eq!(
             d,
             json!({
@@ -2803,45 +2794,45 @@ fn prototype_branches_create_commit_test_merge_delete_and_gc() {
             }),
             "{label}"
         );
-        assert!(mcp.store.get_ref("proto/discard").is_err(), "{label}");
-        let e = mcp.err("x", "head", json!({ "ref": "proto/discard" }));
+        assert!(sgp.store.get_ref("proto/discard").is_err(), "{label}");
+        let e = sgp.err("x", "head", json!({ "ref": "proto/discard" }));
         assert!(e.contains("not found"), "{label}: {e}");
-        let gc = mcp.ok("a", "gc_sweep", json!({}));
+        let gc = sgp.ok("a", "gc_sweep", json!({}));
         assert!(
             gc["reclaimed_snapshots"].as_u64().unwrap() >= 1,
             "{label}: {gc:#}"
         );
         assert!(
-            !mcp.store.has_snapshot(&discard_snapshot),
+            !sgp.store.has_snapshot(&discard_snapshot),
             "{label}: deleted branch snapshot must be reclaimed"
         );
         assert!(
-            mcp.store.has_snapshot(&main1.snapshot_id),
+            sgp.store.has_snapshot(&main1.snapshot_id),
             "{label}: main head lost"
         );
         assert!(
-            mcp.store.has_snapshot(&exp_snapshot),
+            sgp.store.has_snapshot(&exp_snapshot),
             "{label}: live branch head lost"
         );
-        assert_eq!(surface(&mut mcp, "main", "s1_1"), "1.7", "{label}");
+        assert_eq!(surface(&mut sgp, "main", "s1_1"), "1.7", "{label}");
         assert_eq!(
-            surface(&mut mcp, "proto/experiment", "s1_1"),
+            surface(&mut sgp, "proto/experiment", "s1_1"),
             "1.7",
             "{label}"
         );
 
         // Re-creating a deleted name starts clean (no stale per-ref indexes).
-        let again = mcp.ok("a", "create_branch", json!({ "name": "proto/discard" }));
+        let again = sgp.ok("a", "create_branch", json!({ "name": "proto/discard" }));
         assert_eq!(again["commit_id"], json!(&main1.commit_id), "{label}");
-        assert_eq!(surface(&mut mcp, "proto/discard", "s2_1"), "1.0", "{label}");
-        let hits = mcp.ok(
+        assert_eq!(surface(&mut sgp, "proto/discard", "s2_1"), "1.0", "{label}");
+        let hits = sgp.ok(
             "x",
             "search_symbols",
             json!({ "query": "fn2x1", "ref": "proto/discard" }),
         );
         assert_eq!(names(&hits), vec!["fn2x1"], "{label}: {hits:#}");
-        mcp.ok("a", "delete_branch", json!({ "name": "proto/discard" }));
-        let refs: Vec<String> = mcp.store.list_refs().into_keys().collect();
+        sgp.ok("a", "delete_branch", json!({ "name": "proto/discard" }));
+        let refs: Vec<String> = sgp.store.list_refs().into_keys().collect();
         assert_eq!(refs, ["main", "proto/experiment"], "{label}");
     }
     let _ = fs::remove_dir_all(&tmp);
@@ -2919,21 +2910,21 @@ fn dependency_index_is_lockfile_keyed_read_only_and_isolated_from_the_repo_graph
     let server = SgpServer::new(3, 64)
         .with_repo_root(&repo)
         .with_dep_cache_dir(&cache);
-    let mut mcp = Mcp {
+    let mut sgp = Sgp {
         server,
         store: Box::new(store),
         adapter: &ad,
     };
 
     // Default search: byte-for-byte the old result shape, no dependency hits.
-    let plain = mcp.ok("a", "search_symbols", json!({ "query": "Model" }));
+    let plain = sgp.ok("a", "search_symbols", json!({ "query": "Model" }));
     assert_eq!(
         plain,
         json!({ "mode": "exact", "matches": [] }),
         "{plain:#}"
     );
-    let repo_only = mcp.ok("a", "search_symbols", json!({ "query": "fn0" }));
-    let explicit_off = mcp.ok(
+    let repo_only = sgp.ok("a", "search_symbols", json!({ "query": "fn0" }));
+    let explicit_off = sgp.ok(
         "a",
         "search_symbols",
         json!({ "query": "fn0", "include_deps": false }),
@@ -2946,7 +2937,7 @@ fn dependency_index_is_lockfile_keyed_read_only_and_isolated_from_the_repo_graph
     );
 
     // include_deps: repo hits first (unchanged), then tagged dependency hits.
-    let with_deps = mcp.ok(
+    let with_deps = sgp.ok(
         "a",
         "search_symbols",
         json!({ "query": "fn0", "include_deps": true }),
@@ -2960,7 +2951,7 @@ fn dependency_index_is_lockfile_keyed_read_only_and_isolated_from_the_repo_graph
     assert!(db_path.starts_with(&cache) && !db_path.starts_with(&repo));
     let hash1 = first["lockfile_hash"].as_str().unwrap().to_string();
 
-    let found = mcp.ok(
+    let found = sgp.ok(
         "a",
         "search_symbols",
         json!({ "query": "Model", "include_deps": true }),
@@ -2987,7 +2978,7 @@ fn dependency_index_is_lockfile_keyed_read_only_and_isolated_from_the_repo_graph
         model["contract"],
         "abstract class Model implements \\ArrayAccess"
     );
-    let greet = mcp.ok(
+    let greet = sgp.ok(
         "a",
         "search_symbols",
         json!({ "query": "greet someone", "mode": "semantic", "include_deps": true }),
@@ -3000,7 +2991,7 @@ fn dependency_index_is_lockfile_keyed_read_only_and_isolated_from_the_repo_graph
         .unwrap_or_else(|| panic!("no @types/demo greet hit: {greet:#}"))
         .clone();
     assert_eq!(greet_hit["source"], "dependency");
-    let hidden = mcp.ok(
+    let hidden = sgp.ok(
         "a",
         "search_symbols",
         json!({ "query": "hidden", "include_deps": true }),
@@ -3016,7 +3007,7 @@ fn dependency_index_is_lockfile_keyed_read_only_and_isolated_from_the_repo_graph
         model_id.starts_with("dep:php:laravel/framework:"),
         "{model_id}"
     );
-    let read = mcp.ok("a", "read_dependency", json!({ "symbol_id": model_id }));
+    let read = sgp.ok("a", "read_dependency", json!({ "symbol_id": model_id }));
     assert_eq!(read["source"], "dependency");
     assert_eq!(read["read_only"], true);
     let body = read["symbol"]["body"].as_str().unwrap();
@@ -3027,9 +3018,9 @@ fn dependency_index_is_lockfile_keyed_read_only_and_isolated_from_the_repo_graph
         "{body}"
     );
     assert_eq!(read["symbol"]["doc"], "Eloquent base model.");
-    let via_read_symbol = mcp.ok("a", "read_symbol", json!({ "symbol_id": model_id }));
+    let via_read_symbol = sgp.ok("a", "read_symbol", json!({ "symbol_id": model_id }));
     assert_eq!(via_read_symbol["symbol"], read["symbol"]);
-    let greet_read = mcp.ok(
+    let greet_read = sgp.ok(
         "a",
         "read_dependency",
         json!({ "symbol_id": greet_hit["symbol_id"] }),
@@ -3039,7 +3030,7 @@ fn dependency_index_is_lockfile_keyed_read_only_and_isolated_from_the_repo_graph
         "export declare function greet(name: string): string;"
     );
     assert!(
-        mcp.err("a", "read_dependency", json!({ "symbol_id": "s0_0" }))
+        sgp.err("a", "read_dependency", json!({ "symbol_id": "s0_0" }))
             .contains("not a dependency symbol id")
     );
 
@@ -3049,7 +3040,7 @@ fn dependency_index_is_lockfile_keyed_read_only_and_isolated_from_the_repo_graph
         .with_repo_root(&repo)
         .with_dep_cache_dir(&cache);
     let again = reopened.handle(
-        &mut *mcp.store,
+        &mut *sgp.store,
         &ad,
         &ToolRequest {
             session_id: "b".into(),
@@ -3071,7 +3062,7 @@ fn dependency_index_is_lockfile_keyed_read_only_and_isolated_from_the_repo_graph
         "{\"packages\": [{\"name\": \"laravel/framework\", \"version\": \"12.0\"}]}",
     )
     .unwrap();
-    let rekeyed = mcp.ok(
+    let rekeyed = sgp.ok(
         "a",
         "search_symbols",
         json!({ "query": "Model", "include_deps": true }),
@@ -3081,7 +3072,7 @@ fn dependency_index_is_lockfile_keyed_read_only_and_isolated_from_the_repo_graph
     assert_ne!(rekeyed["deps"]["db_path"], first["db_path"]);
 
     // Transactions can never stage a dependency symbol.
-    let tx = mcp.begin("a");
+    let tx = sgp.begin("a");
     for (tool, params) in [
         (
             "write_symbol",
@@ -3104,20 +3095,20 @@ fn dependency_index_is_lockfile_keyed_read_only_and_isolated_from_the_repo_graph
             json!({ "tx_id": tx, "symbol_id": model_id, "container_id": "c0" }),
         ),
     ] {
-        let err = mcp.err("a", tool, params);
+        let err = sgp.err("a", tool, params);
         assert!(err.contains("read-only"), "{tool}: {err}");
     }
-    mcp.ok(
+    sgp.ok(
         "a",
         "write_symbol",
         json!({ "tx_id": tx, "symbol_id": "s0_0", "body": "fn0x0 v2" }),
     );
-    mcp.ok(
+    sgp.ok(
         "a",
         "commit",
         json!({ "tx_id": tx, "message": "repo edit" }),
     );
-    let head = mcp.head();
+    let head = sgp.head();
     assert!(head.symbols.keys().all(|sid| !sid.starts_with("dep:")));
     assert!(
         head.containers
@@ -3128,7 +3119,7 @@ fn dependency_index_is_lockfile_keyed_read_only_and_isolated_from_the_repo_graph
 
     // export_git and gc_sweep never see the dependency cache.
     let out = tmp.join("export");
-    mcp.ok(
+    sgp.ok(
         "a",
         "export_git",
         json!({ "out_dir": out.to_str().unwrap() }),
@@ -3147,8 +3138,8 @@ fn dependency_index_is_lockfile_keyed_read_only_and_isolated_from_the_repo_graph
             "{path}"
         );
     }
-    mcp.ok("a", "gc_sweep", json!({}));
-    let after_gc = mcp.ok(
+    sgp.ok("a", "gc_sweep", json!({}));
+    let after_gc = sgp.ok(
         "a",
         "read_dependency",
         json!({ "symbol_id": greet_hit["symbol_id"] }),

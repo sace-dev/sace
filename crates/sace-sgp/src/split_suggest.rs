@@ -25,7 +25,7 @@ pub(crate) fn suggest_split_tool_schema() -> Value {
     })
 }
 
-/// `suggest_split` MCP / SGP tool handler.
+/// `suggest_split` SGP tool handler.
 pub(crate) fn suggest_split_tool(
     server: &SgpServer,
     store: &dyn ObjectStore,

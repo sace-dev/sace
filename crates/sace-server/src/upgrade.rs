@@ -7,7 +7,7 @@
 //! 1. **Preflight** (nothing changes yet): take `<data-dir>/upgrade.lock`; the new binary runs
 //!    and prints the same usage (`sace-server` or `sace`) as the installed one and differs from
 //!    it; the binary's directory and `<data-dir>/backups` are writable; the stop / restart method
-//!    is known; the running server passes the doctor's `server` + `mcp` checks (`--force` skips
+//!    is known; the running server passes the doctor's `server` check (`--force` skips
 //!    the health gate).
 //! 2. **Stop** the running server. A server run by `sace service` is stopped through its service
 //!    manager, so `launchd` / `systemd` / Task Scheduler never respawn it or lose track of it;
@@ -28,11 +28,11 @@
 //!    process.
 //! 6. **Wait** until `serve.json` names a new pid running the NEW binary's SHA-256 and
 //!    `/healthz` answers.
-//! 7. **Smoke test**: the doctor's `server`, `mcp`, `token`, `adapters` and `run_tests` checks
+//! 7. **Smoke test**: the doctor's `server`, `sgp`, `token`, `adapters` and `run_tests` checks
 //!    (#141) through a fresh proxy of the new binary. Repo sync state (`git`, `repo_root`) is
 //!    not the binary's health and never triggers a rollback.
-//! 8. **Proxies**: list stdio proxies (`sace-server proxy`, `sace server proxy`, `sace mcp`)
-//!    still running the old binary; `--stop-stale-proxies` ends them so their MCP clients
+//! 8. **Proxies**: list stdio proxies (`sace-server proxy`, `sace server proxy`)
+//!    still running the old binary; `--stop-stale-proxies` ends them so their clients
 //!    reconnect through the new one.
 //!
 //! A failure in steps 4–7 stops the new server, restores the old binary and the backup, and
@@ -203,7 +203,7 @@ pub enum Restart {
 pub struct UpgradeConfig {
     /// The new `sace-server` (or `sace`) binary.
     pub from: PathBuf,
-    /// The installed binary being replaced (what `serve` and the MCP proxies run).
+    /// The installed binary being replaced (what `serve` and the stdio proxies run).
     pub binary: PathBuf,
     pub data_dir: PathBuf,
     /// Doctor settings for the health gate and the smoke test (`proxy_exe` is overridden with
@@ -288,7 +288,7 @@ fn label(status: CheckStatus) -> &'static str {
     }
 }
 
-/// A stdio MCP proxy process found on this host.
+/// A stdio proxy process found on this host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProxyProcess {
     pub pid: u32,
@@ -301,7 +301,7 @@ pub struct ProxyProcess {
 trait UpgradeHost {
     /// Validate the new binary and the restart method; `Err` aborts before any change.
     fn preflight(&mut self) -> Result<String, String>;
-    /// The doctor's `server` + `mcp` checks against the running server.
+    /// The doctor's `server` check against the running server.
     async fn healthy_before(&mut self) -> Result<String, String>;
     fn stop_old(&mut self) -> Result<String, String>;
     fn backup(&mut self) -> Result<PathBuf, String>;
@@ -318,7 +318,7 @@ trait UpgradeHost {
 }
 
 /// Checks of the smoke test that decide a rollback.
-const SMOKE_CHECKS: &[&str] = &["server", "mcp", "token", "adapters", "run_tests"];
+const SMOKE_CHECKS: &[&str] = &["server", "sgp", "token", "adapters", "run_tests"];
 
 fn smoke_failed(checks: &[Check]) -> Option<String> {
     let failed: Vec<String> = checks
@@ -420,7 +420,7 @@ async fn orchestrate<H: UpgradeHost>(
                             push(
                                 &mut report,
                                 "smoke",
-                                Ok("server, mcp, token, adapters, run_tests pass".to_string()),
+                                Ok("server, sgp, token, adapters, run_tests pass".to_string()),
                             );
                             None
                         }
@@ -445,8 +445,8 @@ async fn orchestrate<H: UpgradeHost>(
             status: if n == 0 || stop_proxies { CheckStatus::Ok } else { CheckStatus::Warn },
             detail: match (n, stop_proxies) {
                 (0, _) => "no proxy runs the old binary".to_string(),
-                (n, true) => format!("stopped {n} proxy process(es) of the old binary; their MCP clients reconnect"),
-                (n, false) => format!("{n} proxy process(es) still run the old binary: reconnect their MCP clients, or rerun with --stop-stale-proxies"),
+                (n, true) => format!("stopped {n} proxy process(es) using the old binary"),
+                (n, false) => format!("{n} proxy process(es) still run the old binary. Reconnect their clients or rerun with --stop-stale-proxies"),
             },
         });
         report.upgraded = true;
@@ -571,6 +571,7 @@ fn check_writable(dir: &Path) -> Result<(), String> {
 
 mod process;
 mod real_host;
+
 #[cfg(test)]
 mod tests;
 

@@ -1,6 +1,6 @@
 # Quint Language Adapter (`adapters/quint/`)
 
-The Quint adapter speaks the same stdio JSON-RPC `LanguageAdapter` protocol as the other sidecars (see [`crates/sace-adapter-stdio`](../../crates/sace-adapter-stdio/src/lib.rs) and [Writing an Adapter](../../docs/WRITING_AN_ADAPTER.md)), for [Quint](https://github.com/informalsystems/quint) specifications (`.qnt`). With it, several agents can write, refine and check formal models one declaration at a time, on the unchanged `sace-engine` and `sace-mcp` server.
+The Quint adapter speaks the same stdio JSON-RPC `LanguageAdapter` protocol as the other sidecars (see [`crates/sace-adapter-stdio`](../../crates/sace-adapter-stdio/src/lib.rs) and [Writing an Adapter](../../docs/WRITING_AN_ADAPTER.md)), for [Quint](https://github.com/informalsystems/quint) specifications (`.qnt`). With it, several agents can write, refine and check formal models one declaration at a time, with `sace-engine` and `sace-server`.
 
 The protocol models in [`models/`](../../models/README.md) are SACE's own Quint specifications. The adapter is tested on all of them.
 
@@ -19,10 +19,9 @@ npm test               # tsc && node --test dist/__tests__/*.test.js
 # Raw sidecar (one JSON request per stdin line, one response per stdout line)
 node adapters/quint/dist/index.js
 
-# Unchanged sace-mcp server on a Quint repo (e.g. this repository's models/)
-sace-mcp --db ./quint.sace.db --language quint \
-         --adapter-cmd node --adapter-arg adapters/quint/dist/index.js \
-         --import ./models
+# Register the Quint repository
+sace-server repo register --data-dir ~/.sace/data --id my-quint \
+  --root /abs/path/to/models --adapter quint=node,/abs/path/to/adapters/quint/dist/index.js --import
 ```
 
 From Rust:
@@ -103,7 +102,7 @@ Known upstream limit: Quint (checked with 0.34 and 0.35) does not report a nulla
 | Adapter unit tests | `npm --prefix adapters/quint test` | Extraction, import, contracts, compat classification, check mirror and diagnostic mapping, move planning, the dispatcher |
 | End-to-end (`sace-sim`) | `cargo test -p sace-sim --test it quint_adapter` | [`quint_adapter_e2e.rs`](../../crates/sace-sim/tests/it/quint_adapter_e2e.rs): see the list below |
 
-The end-to-end suite drives the real sidecar through `sace-engine`, `SqliteStore` and an in-process `sace-mcp` server:
+The end-to-end suite drives the real sidecar through `sace-engine`, `SqliteStore` and the in-process SGP runtime:
 
 1. **Import of `models/*.qnt`:** every model imports into one `quint` container per file. Validation over every symbol reports 0 diagnostics. Projection is byte-identical to the source, and the real `quint typecheck` accepts every projected file.
 2. **Concurrent edits in one module:** two agents work on the same base. One edits an `action` and adds a new `run`. The other edits a `val` invariant and an existing `run` in the same module. Both commits land with 0 conflicts, and the projected HEAD passes `quint typecheck` and `quint test`.

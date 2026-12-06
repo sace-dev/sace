@@ -6,7 +6,8 @@ declare(strict_types=1);
 /*
  * SACE PHP / Laravel language adapter sidecar (stdio JSON-RPC).
  *
- *   sace-mcp --adapter php=php,adapters/php/bin/sace-adapter-php --import ./my-laravel-app
+ *   sace-server repo register --id my-laravel-app --root /path/to/app \
+ *     --adapter php=php,/abs/path/to/adapters/php/bin/sace-adapter-php --import
  *
  * Extra CLI helpers (not used by SACE):
  *   bin/sace-adapter-php routes <repo>   print the static HTTP route table as JSON

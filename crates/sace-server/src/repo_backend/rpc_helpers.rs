@@ -1,7 +1,7 @@
-//! JSON-RPC framing, tool call parsing, and structured error/reply helpers for [`super::McpRuntime`].
+//! Tool call parsing and structured reply helpers for [`super::SgpRuntime`].
 
 use super::{
-    LeaseLink, MCP_MAX_RETRIES, MCP_MAX_SESSIONS, MCP_MAX_STAGED_PER_TX, MCP_MAX_WARNINGS,
+    LeaseLink, SGP_MAX_RETRIES, SGP_MAX_SESSIONS, SGP_MAX_STAGED_PER_TX, SGP_MAX_WARNINGS,
     descriptor,
 };
 use crate::auth::AgentClaims;
@@ -12,7 +12,7 @@ use sace_sgp::{SgpServer, SharedDepCache, ToolResponse};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
-/// A fresh [`SgpServer`] with this server's limits: the stateful one of [`McpRuntime::open`]
+/// A fresh [`SgpServer`] with this server's limits: the stateful one of [`SgpRuntime::open`]
 /// and every pooled reader, all sharing `dep_cache`.
 pub(super) fn sgp_server(
     clock: &Arc<dyn Clock>,
@@ -21,12 +21,12 @@ pub(super) fn sgp_server(
     dep_cache: &SharedDepCache,
 ) -> SgpServer {
     let server = SgpServer::with_limits(
-        MCP_MAX_RETRIES,
-        MCP_MAX_WARNINGS,
-        MCP_MAX_SESSIONS,
-        MCP_MAX_STAGED_PER_TX,
+        SGP_MAX_RETRIES,
+        SGP_MAX_WARNINGS,
+        SGP_MAX_SESSIONS,
+        SGP_MAX_STAGED_PER_TX,
     )
-    .with_stable_pin_prefix("mcp-server")
+    .with_stable_pin_prefix("sgp-server")
     .with_clock(Arc::clone(clock))
     .with_tx_warn_threshold(tx_warn_threshold)
     .with_shared_dep_cache(dep_cache.clone());
@@ -233,7 +233,7 @@ pub(super) fn pool_error_reply(id: Value, tx_id: u64, e: &CompilerPoolError) -> 
     }
 }
 
-/// `SgpServer::handle_jsonrpc`'s own `arguments` default.
+/// Tool arguments, defaulting to an empty object when omitted.
 pub(super) fn call_arguments(msg: &Value) -> Value {
     msg.pointer("/params/arguments")
         .cloned()
@@ -275,8 +275,7 @@ pub(super) fn is_pooled_read(call: &ToolCall<'_>) -> bool {
     descriptor(call.tool).pooled_read() && call.args.get("tx_id").is_none_or(Value::is_null)
 }
 
-/// The `tools/call` envelope [`SgpServer::handle_jsonrpc`] builds around `response`, byte for
-/// byte (the `ToolResponse` text keeps its `ok`, `warnings`, `result` field order).
+/// Wrap a tool response for the HTTP host, preserving the order of its serialized fields.
 pub(super) fn detached_reply(id: &Value, response: &ToolResponse) -> Value {
     let text = serde_json::to_string(response).unwrap_or_default();
     json!({

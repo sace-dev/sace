@@ -157,18 +157,17 @@ def _comparison_summary(groups: list[list[BenchmarkRow]]) -> list[str]:
         baseline = measured.get(TrackKind.WORKTREE)
         if baseline is None:
             continue
-        for track in (TrackKind.SACE_MCP, TrackKind.SACE_SGP):
-            candidate = measured.get(track)
-            if candidate is None:
+        candidate = measured.get(TrackKind.SACE_SGP)
+        if candidate is None:
+            continue
+        for metric, higher in COMPARISONS.items():
+            if excludes_failed(metric) and (trial_failed(baseline) or trial_failed(candidate)):
+                continue  # A failed trial's wall time or cost is not a comparable result.
+            left, right = getattr(baseline, metric), getattr(candidate, metric)
+            if left is None or right is None or left == right:
                 continue
-            for metric, higher in COMPARISONS.items():
-                if excludes_failed(metric) and (trial_failed(baseline) or trial_failed(candidate)):
-                    continue  # A failed trial's wall time or cost is not a comparable result.
-                left, right = getattr(baseline, metric), getattr(candidate, metric)
-                if left is None or right is None or left == right:
-                    continue
-                counts = wins if (right > left) == higher else losses
-                counts[(track.value, metric)] += 1
+            counts = wins if (right > left) == higher else losses
+            counts[(TrackKind.SACE_SGP.value, metric)] += 1
     lines: list[str] = []
     for title, counts in (("Where SACE Wins", wins), ("Where SACE Loses", losses)):
         lines += [f"## {title}", ""]
@@ -453,7 +452,7 @@ def hammer_lines(report: BenchmarkReport, heading: str = "##") -> list[str]:
     from .hammer import HAMMER_COLUMNS
 
     lines = [f"{heading} sace-hammer Load & Chaos", "",
-             "Zero-LLM virtual agents against a fresh full-profile server. Commit latency is the "
+             "Zero-LLM virtual agents against a fresh SGP server. Commit latency is the "
              "hammer's compile lane; lost writes are landed commits missing from the branch log.", "",
              "| " + " | ".join(HAMMER_COLUMNS.values()) + " |",
              "| " + " | ".join("---" for _ in HAMMER_COLUMNS) + " |"]
@@ -524,28 +523,27 @@ def _delta(baseline: float | None, candidate: float | None, higher: bool) -> str
 
 
 def _headline_lines(report: BenchmarkReport, titles: dict[PillarId, str] | None) -> list[str]:
-    sace_tracks = (TrackKind.SACE_MCP, TrackKind.SACE_SGP)
-    lines = ["| Pillar | Headline metric | worktree | sace_mcp | sace_sgp | Best SACE vs worktree | "
-             "Passed (worktree / sace_mcp / sace_sgp) | Blind W/T/L |",
-             "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+    tracks = (TrackKind.WORKTREE, TrackKind.SACE_SGP)
+    lines = ["| Pillar | Headline metric | worktree | sace_sgp | SACE vs worktree | "
+             "Passed (worktree / sace_sgp) | Blind W/T/L |",
+             "| --- | --- | --- | --- | --- | --- | --- |"]
     for pillar in PillarId:
         rows = [row for row in report.rows if row.pillar is pillar]
         if not rows:
             continue
         metric, higher = HEADLINE[pillar]
         medians = _track_medians(rows, metric)
-        candidates = [medians[track] for track in sace_tracks if track in medians]
-        best = (max if higher else min)(candidates) if candidates else None
-        record = blind_record([row for row in rows if row.track in sace_tracks])
+        sgp = medians.get(TrackKind.SACE_SGP)
+        record = blind_record([row for row in rows if row.track is TrackKind.SACE_SGP])
         title = (titles or {}).get(pillar)
         name = f"{pillar.value} · {title}" if title else pillar.value
         arrow = "↑" if higher else "↓"
         passed = " / ".join(_pass_cell([row for row in rows if row.track is track])
-                            for track in (TrackKind.WORKTREE, *sace_tracks))
+                            for track in tracks)
         lines.append(
             f"| {_cell(name)} | {metric.replace('_', ' ')} {arrow} | "
-            + " | ".join(_cell(medians.get(track)) for track in (TrackKind.WORKTREE, *sace_tracks))
-            + f" | {_delta(medians.get(TrackKind.WORKTREE), best, higher)} | {passed} | {_blind_cell(record)} |"
+            + " | ".join(_cell(medians.get(track)) for track in tracks)
+            + f" | {_delta(medians.get(TrackKind.WORKTREE), sgp, higher)} | {passed} | {_blind_cell(record)} |"
         )
     lines += ["", "Latency, wall-time, token, and cost medians include only trials that passed; "
               "the Passed column counts passed/total trials per track."]

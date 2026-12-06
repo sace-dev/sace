@@ -1,4 +1,4 @@
-//! Regression tests for #69 (compact MCP JSON, empty-warnings omission, `list_containers` compact),
+//! Regression tests for #69 (compact tool-response JSON, empty-warnings omission, `list_containers` compact),
 //! #70 (slim `read_symbol` + opt-in context pack + read-set preservation), #71 (deduplicated batch
 //! `read_symbols` for snapshot and open-tx reads), slim `stage_batch` replies, and `grep_graph` `path_prefix`.
 //! Also #72: the response token budget on the unbounded read tools (structural truncation).
@@ -181,18 +181,10 @@ fn call(
 #[test]
 fn compact_json_omits_pretty_whitespace_and_empty_warnings() {
     let (mut server, mut store) = seeded();
-    let msg = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": { "name": "list_containers", "arguments": {} }
-    });
-    let reply = server
-        .handle_jsonrpc(&mut store, &SimpleAdapter, "s1", &msg)
-        .unwrap();
-    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let reply = call(&mut server, &mut store, "s1", "list_containers", json!({}));
+    let text = serde_json::to_string(&reply).unwrap();
     assert!(!text.contains("\n  "), "expected compact JSON, got: {text}");
-    let parsed: Value = serde_json::from_str(text).unwrap();
+    let parsed: Value = serde_json::from_str(&text).unwrap();
     assert!(
         parsed.get("warnings").is_none(),
         "empty warnings should be omitted: {text}"

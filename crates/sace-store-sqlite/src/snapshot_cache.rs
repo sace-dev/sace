@@ -6,8 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 pub(crate) const MAX_CACHED_SNAP_SYMS: usize = 2_000;
+
 // Two adjacent Command snapshots have just over one million symbols between them.
 const LARGE_SNAPSHOT_CAPACITY: usize = 2;
+
 const MAX_LARGE_SNAPSHOT_SYMBOLS: usize = 1_100_000;
 const MAX_LARGE_SNAPSHOT_BYTES: usize = 1536 * 1024 * 1024;
 

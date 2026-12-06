@@ -233,13 +233,13 @@ fn open_store(kind: StoreKind, root: Snapshot, dir: &Path) -> Box<dyn ObjectStor
 }
 
 /// In-process `sace-sgp` server + store + adapter, called as named agents (sessions).
-struct Mcp<'a> {
+struct Sgp<'a> {
     server: SgpServer,
     store: Box<dyn ObjectStore>,
     adapter: &'a dyn LanguageAdapter,
 }
 
-impl<'a> Mcp<'a> {
+impl<'a> Sgp<'a> {
     fn new(
         store: Box<dyn ObjectStore>,
         adapter: &'a dyn LanguageAdapter,
@@ -391,12 +391,12 @@ fn run_lifecycle(case: &LangCase, adapter: &StdioAdapter, repo: &Path, kind: Sto
         .expect("import fixture repo");
     let digest0 = tree_digest(repo);
     let store = open_store(kind, root.clone(), &tmp);
-    let mut mcp = Mcp::new(store, adapter, Some(repo));
-    let root_commit = mcp.head_commit();
+    let mut sgp = Sgp::new(store, adapter, Some(repo));
+    let root_commit = sgp.head_commit();
     let (prog, args) = (&case.test_cmd.0, &case.test_cmd.1);
 
     // TDD: the committed base fails the (already written) test.
-    let base_run = mcp.ok(
+    let base_run = sgp.ok(
         "agent",
         "run_tests",
         json!({ "command": prog, "args": args, "timeout_ms": 240_000 }),
@@ -412,15 +412,15 @@ fn run_lifecycle(case: &LangCase, adapter: &StdioAdapter, repo: &Path, kind: Sto
     );
 
     // Author: new file + symbol (type-correct but WRONG at runtime), imports, caller edit.
-    let tx = mcp.begin("agent");
-    let created = mcp.ok(
+    let tx = sgp.begin("agent");
+    let created = sgp.ok(
         "agent",
         "create_container",
         json!({ "tx_id": tx, "path": case.new_path }),
     );
     let new_cid = created["container_id"].as_str().unwrap().to_string();
     // A just-created container with ZERO symbols projects cleanly through the real adapter.
-    let empty = mcp.ok(
+    let empty = sgp.ok(
         "agent",
         "run_tests",
         json!({ "tx_id": tx, "command": "test", "args": ["-f", case.new_path] }),
@@ -429,7 +429,7 @@ fn run_lifecycle(case: &LangCase, adapter: &StdioAdapter, repo: &Path, kind: Sto
         empty["passed"], true,
         "{ctx} empty new container must project: {empty:#}"
     );
-    let sym = mcp.ok(
+    let sym = sgp.ok(
         "agent",
         "create_symbol",
         json!({ "tx_id": tx, "container_id": new_cid, "body": case.new_symbol_buggy }),
@@ -445,7 +445,7 @@ fn run_lifecycle(case: &LangCase, adapter: &StdioAdapter, repo: &Path, kind: Sto
     );
     let shout_id = sym["symbol_id"].as_str().unwrap().to_string();
     for (path, body) in &case.extra_symbols {
-        let r = mcp.ok(
+        let r = sgp.ok(
             "agent",
             "create_symbol",
             json!({ "tx_id": tx, "path": path, "body": body }),
@@ -456,7 +456,7 @@ fn run_lifecycle(case: &LangCase, adapter: &StdioAdapter, repo: &Path, kind: Sto
             "{ctx} extra symbol: {r:#}"
         );
     }
-    let imp = mcp.ok(
+    let imp = sgp.ok(
         "agent",
         "update_container_imports",
         json!({ "tx_id": tx, "path": case.caller_path, "add": [case.import_line] }),
@@ -469,7 +469,7 @@ fn run_lifecycle(case: &LangCase, adapter: &StdioAdapter, repo: &Path, kind: Sto
             .any(|l| l == case.import_line)
     );
     let caller_id = live_named(&root, case.caller_name).symbol_id.clone();
-    let w = mcp.ok(
+    let w = sgp.ok(
         "agent",
         "write_symbol",
         json!({ "tx_id": tx, "symbol_id": caller_id, "body": case.caller_body_new, "include_refs": true }),
@@ -489,7 +489,7 @@ fn run_lifecycle(case: &LangCase, adapter: &StdioAdapter, repo: &Path, kind: Sto
     );
 
     // run_tests on the STAGED tx catches the runtime bug before commit.
-    let red = mcp.ok(
+    let red = sgp.ok(
         "agent",
         "run_tests",
         json!({ "tx_id": tx, "command": prog, "args": args, "timeout_ms": 240_000 }),
@@ -507,13 +507,13 @@ fn run_lifecycle(case: &LangCase, adapter: &StdioAdapter, repo: &Path, kind: Sto
     );
 
     // Fix the new symbol in the same tx; the staged suite goes green.
-    let fix = mcp.ok(
+    let fix = sgp.ok(
         "agent",
         "write_symbol",
         json!({ "tx_id": tx, "symbol_id": shout_id, "body": case.new_symbol_fixed }),
     );
     assert_eq!(fix["advisory_diagnostics"], json!([]), "{ctx} fix: {fix:#}");
-    let green = mcp.ok(
+    let green = sgp.ok(
         "agent",
         "run_tests",
         json!({ "tx_id": tx, "command": prog, "args": args, "timeout_ms": 240_000 }),
@@ -524,9 +524,9 @@ fn run_lifecycle(case: &LangCase, adapter: &StdioAdapter, repo: &Path, kind: Sto
     );
     assert_eq!(green["exit_code"], json!(0));
 
-    let c1 = mcp.ok("agent", "commit", json!({ "tx_id": tx }));
+    let c1 = sgp.ok("agent", "commit", json!({ "tx_id": tx }));
     let c1_id = c1["commit_id"].as_str().unwrap().to_string();
-    let head = mcp.head();
+    let head = sgp.head();
     assert_head_sound(&head, &ctx);
     let new_ctr = ctr_by_path(&head, case.new_path);
     assert_eq!(
@@ -544,7 +544,7 @@ fn run_lifecycle(case: &LangCase, adapter: &StdioAdapter, repo: &Path, kind: Sto
     // Surgical export onto a copy of the original files: exact, banner-free files.
     let out = tmp.join("out");
     copy_tree(repo, &out);
-    let export1 = mcp.ok(
+    let export1 = sgp.ok(
         "agent",
         "export_git",
         json!({ "out_dir": out.to_str().unwrap(), "surgical": true, "base_ref": root_commit }),
@@ -592,13 +592,13 @@ fn run_lifecycle(case: &LangCase, adapter: &StdioAdapter, repo: &Path, kind: Sto
     );
 
     // Delete the file again: un-wire the caller, then delete_container.
-    let tx2 = mcp.begin("agent");
-    mcp.ok(
+    let tx2 = sgp.begin("agent");
+    sgp.ok(
         "agent",
         "update_container_imports",
         json!({ "tx_id": tx2, "path": case.caller_path, "remove": [case.import_line] }),
     );
-    mcp.ok(
+    sgp.ok(
         "agent",
         "write_symbol",
         json!({ "tx_id": tx2, "symbol_id": caller_id, "body": case.caller_body_old }),
@@ -612,13 +612,13 @@ fn run_lifecycle(case: &LangCase, adapter: &StdioAdapter, repo: &Path, kind: Sto
                 sv.container_id == ctr.container_id && !root.symbols.contains_key(&sv.symbol_id)
             })
             .unwrap();
-        mcp.ok(
+        sgp.ok(
             "agent",
             "delete_symbol",
             json!({ "tx_id": tx2, "symbol_id": extra.symbol_id }),
         );
     }
-    let not_empty = mcp.err(
+    let not_empty = sgp.err(
         "agent",
         "delete_container",
         json!({ "tx_id": tx2, "path": case.new_path }),
@@ -627,7 +627,7 @@ fn run_lifecycle(case: &LangCase, adapter: &StdioAdapter, repo: &Path, kind: Sto
         not_empty.contains("still has 1 live symbols"),
         "{ctx} {not_empty}"
     );
-    let del = mcp.ok(
+    let del = sgp.ok(
         "agent",
         "delete_container",
         json!({ "tx_id": tx2, "path": case.new_path, "cascade_symbols": true }),
@@ -639,7 +639,7 @@ fn run_lifecycle(case: &LangCase, adapter: &StdioAdapter, repo: &Path, kind: Sto
         "{ctx} caller was un-wired: {del:#}"
     );
     // The deleted file is absent from the staged scratch workspace.
-    let absent = mcp.ok(
+    let absent = sgp.ok(
         "agent",
         "run_tests",
         json!({ "tx_id": tx2, "command": "test", "args": ["!", "-e", case.new_path] }),
@@ -648,8 +648,8 @@ fn run_lifecycle(case: &LangCase, adapter: &StdioAdapter, repo: &Path, kind: Sto
         absent["passed"], true,
         "{ctx} deleted file leaked into scratch: {absent:#}"
     );
-    mcp.ok("agent", "commit", json!({ "tx_id": tx2 }));
-    let head2 = mcp.head();
+    sgp.ok("agent", "commit", json!({ "tx_id": tx2 }));
+    let head2 = sgp.head();
     assert_head_sound(&head2, &ctx);
     assert!(
         head2
@@ -660,7 +660,7 @@ fn run_lifecycle(case: &LangCase, adapter: &StdioAdapter, repo: &Path, kind: Sto
     );
     assert!(!head2.symbols[&shout_id].alive);
 
-    let export2 = mcp.ok(
+    let export2 = sgp.ok(
         "agent",
         "export_git",
         json!({ "out_dir": out.to_str().unwrap(), "surgical": true, "base_ref": c1_id }),
@@ -909,7 +909,7 @@ fn guards_suite(kind: StoreKind) {
     let tmp = unique_tmp(&format!("guards_{kind:?}"));
     let ad = ts_adapter(&repo);
     let root = ad.import_repo(repo.to_str().unwrap()).unwrap();
-    let fresh = || Mcp::new(open_store(kind, root.clone(), &tmp), &ad, Some(&repo));
+    let fresh = || Sgp::new(open_store(kind, root.clone(), &tmp), &ad, Some(&repo));
     let a_ts = ctr_by_path(&root, "src/a.ts").container_id.clone();
     let io_ts = ctr_by_path(&root, "src/io.ts").container_id.clone();
     let label = live_named(&root, "label").symbol_id.clone();
@@ -2148,15 +2148,15 @@ fn authored_ids_survive_export_edit_and_sync_from_git() {
     let adapter = ts_adapter(&repo);
     let root = adapter.import_repo(repo.to_str().unwrap()).unwrap();
     let tmp = unique_tmp("sync_ids");
-    let mut mcp = Mcp::new(
+    let mut sgp = Sgp::new(
         open_store(StoreKind::Sqlite, root.clone(), &tmp),
         &adapter,
         Some(&repo),
     );
-    let root_commit = mcp.head_commit();
+    let root_commit = sgp.head_commit();
 
-    let tx = mcp.begin("agent");
-    let cid = mcp.ok(
+    let tx = sgp.begin("agent");
+    let cid = sgp.ok(
         "agent",
         "create_container",
         json!({ "tx_id": tx, "path": case.new_path }),
@@ -2164,7 +2164,7 @@ fn authored_ids_survive_export_edit_and_sync_from_git() {
         .as_str()
         .unwrap()
         .to_string();
-    let sid = mcp.ok(
+    let sid = sgp.ok(
         "agent",
         "create_symbol",
         json!({ "tx_id": tx, "container_id": cid, "body": case.new_symbol_fixed }),
@@ -2172,21 +2172,21 @@ fn authored_ids_survive_export_edit_and_sync_from_git() {
         .as_str()
         .unwrap()
         .to_string();
-    mcp.ok(
+    sgp.ok(
         "agent",
         "update_container_imports",
         json!({ "tx_id": tx, "path": case.caller_path, "add": [case.import_line] }),
     );
     let caller = live_named(&root, case.caller_name).symbol_id.clone();
-    mcp.ok(
+    sgp.ok(
         "agent",
         "write_symbol",
         json!({ "tx_id": tx, "symbol_id": caller, "body": case.caller_body_new }),
     );
-    mcp.ok("agent", "commit", json!({ "tx_id": tx }));
+    sgp.ok("agent", "commit", json!({ "tx_id": tx }));
 
     // Export into the git working tree and commit it there.
-    mcp.ok(
+    sgp.ok(
         "agent",
         "export_git",
         json!({ "out_dir": repo.to_str().unwrap(), "surgical": true, "base_ref": root_commit }),
@@ -2214,7 +2214,7 @@ fn authored_ids_survive_export_edit_and_sync_from_git() {
     let edited = case.new_symbol_fixed.replace("+ \"!\"", "+ \"!!\"");
     fs::write(repo.join(case.new_path), format!("{edited}\n")).unwrap();
     git(&repo, &["commit", "-q", "-am", "human edit"]);
-    let rep = mcp.ok(
+    let rep = sgp.ok(
         "agent",
         "sync_from_git",
         json!({ "repo": repo.to_str().unwrap(), "from": authored, "to": "HEAD" }),
@@ -2223,7 +2223,7 @@ fn authored_ids_survive_export_edit_and_sync_from_git() {
         rep["commit"].is_object(),
         "sync produced no commit: {rep:#}"
     );
-    let head = mcp.head();
+    let head = sgp.head();
     assert_head_sound(&head, "sync");
     assert_eq!(
         head.containers
@@ -2286,9 +2286,9 @@ fn restage_on_import_update(tag: &str, line: &str) {
     );
     let tmp = unique_tmp(&format!("{tag}_db"));
     for kind in [StoreKind::Sqlite, StoreKind::Memory] {
-        let mut mcp = Mcp::new(open_store(kind, root.clone(), &tmp), &adapter, Some(&repo));
-        let tx = mcp.begin("agent");
-        let r = mcp.ok(
+        let mut sgp = Sgp::new(open_store(kind, root.clone(), &tmp), &adapter, Some(&repo));
+        let tx = sgp.begin("agent");
+        let r = sgp.ok(
             "agent",
             "update_container_imports",
             json!({ "tx_id": tx, "path": "calc/greet.py", "add": [line] }),
@@ -2298,8 +2298,8 @@ fn restage_on_import_update(tag: &str, line: &str) {
             json!([greet.symbol_id]),
             "{kind:?}: {r:#}"
         );
-        mcp.ok("agent", "commit", json!({ "tx_id": tx }));
-        let head = mcp.head();
+        sgp.ok("agent", "commit", json!({ "tx_id": tx }));
+        let head = sgp.head();
         assert!(
             head.symbols[&greet.symbol_id]
                 .resolved_deps()
@@ -2308,13 +2308,13 @@ fn restage_on_import_update(tag: &str, line: &str) {
         );
         assert_head_sound(&head, "restage");
 
-        let tx2 = mcp.begin("agent");
-        mcp.ok(
+        let tx2 = sgp.begin("agent");
+        sgp.ok(
             "agent",
             "delete_symbol",
             json!({ "tx_id": tx2, "symbol_id": shout }),
         );
-        let err = mcp.err("agent", "commit", json!({ "tx_id": tx2 }));
+        let err = sgp.err("agent", "commit", json!({ "tx_id": tx2 }));
         assert!(
             err.contains("dangling") && err.contains(&shout),
             "{kind:?}: {err}"
@@ -2389,7 +2389,7 @@ fn placement_suite(kind: StoreKind, adapter: &StdioAdapter, repo: &Path) {
     let ctx = format!("[placement / {kind:?}]");
     let tmp = unique_tmp("placement_store");
     let root = adapter.import_repo(repo.to_str().unwrap()).unwrap();
-    let mut mcp = Mcp::new(open_store(kind, root.clone(), &tmp), adapter, Some(repo));
+    let mut sgp = Sgp::new(open_store(kind, root.clone(), &tmp), adapter, Some(repo));
     let tests_mod = live_named(&root, "tests").symbol_id.clone();
     let base = live_named(&root, "base").symbol_id.clone();
     let clippy = json!({
@@ -2401,25 +2401,25 @@ fn placement_suite(kind: StoreKind, adapter: &StdioAdapter, repo: &Path) {
 
     // Control: the default placement appends after `mod tests` and clippy rejects it.
     if kind == StoreKind::Sqlite {
-        let tx = mcp.begin("agent");
-        mcp.ok(
+        let tx = sgp.begin("agent");
+        sgp.ok(
             "agent",
             "create_symbol",
             json!({ "tx_id": tx, "path": "src/shapes.rs", "body": area }),
         );
         let mut args = clippy.clone();
         args["tx_id"] = json!(tx);
-        let red = mcp.ok("agent", "run_tests", args);
+        let red = sgp.ok("agent", "run_tests", args);
         assert_eq!(red["passed"], false, "{ctx} append after tests: {red:#}");
         assert!(
             format!("{}{}", red["stdout"], red["stderr"]).contains("items_after_test_module"),
             "{ctx} expected items_after_test_module: {red:#}"
         );
-        mcp.ok("agent", "abort", json!({ "tx_id": tx }));
+        sgp.ok("agent", "abort", json!({ "tx_id": tx }));
     }
 
-    let tx = mcp.begin("agent");
-    let placed = mcp.ok(
+    let tx = sgp.begin("agent");
+    let placed = sgp.ok(
         "agent",
         "create_symbol",
         json!({ "tx_id": tx, "path": "src/shapes.rs", "body": area, "before_symbol_id": tests_mod }),
@@ -2430,12 +2430,12 @@ fn placement_suite(kind: StoreKind, adapter: &StdioAdapter, repo: &Path) {
         "{ctx} {placed:#}"
     );
     let area_id = placed["symbol_id"].as_str().unwrap().to_string();
-    let zero = mcp.ok(
+    let zero = sgp.ok(
         "agent",
         "create_symbol",
         json!({ "tx_id": tx, "path": "src/lib.rs", "body": "pub fn zero() -> u32 {\n    0\n}", "before_symbol_id": base }),
     );
-    let double = mcp.ok(
+    let double = sgp.ok(
         "agent",
         "create_symbol",
         json!({ "tx_id": tx, "path": "src/lib.rs", "body": "pub fn double() -> u32 {\n    base() * 2\n}", "after_symbol_id": base }),
@@ -2446,14 +2446,14 @@ fn placement_suite(kind: StoreKind, adapter: &StdioAdapter, repo: &Path) {
     );
     let mut args = clippy.clone();
     args["tx_id"] = json!(tx);
-    let green = mcp.ok("agent", "run_tests", args);
+    let green = sgp.ok("agent", "run_tests", args);
     assert_eq!(
         green["passed"], true,
         "{ctx} placed before tests: {green:#}"
     );
-    mcp.ok("agent", "commit", json!({ "tx_id": tx }));
+    sgp.ok("agent", "commit", json!({ "tx_id": tx }));
 
-    let head = mcp.head();
+    let head = sgp.head();
     assert_head_sound(&head, &ctx);
     assert_eq!(
         projected_file(adapter, &head, "src/shapes.rs"),
@@ -2502,7 +2502,7 @@ fn create_symbol_placement_rejects_bad_anchors_without_stray_writes() {
     let adapter = rs_adapter(&scratch);
     let tmp = unique_tmp("placement_err_store");
     let root = adapter.import_repo(repo.to_str().unwrap()).unwrap();
-    let mut mcp = Mcp::new(
+    let mut sgp = Sgp::new(
         open_store(StoreKind::Sqlite, root.clone(), &tmp),
         &adapter,
         Some(repo.as_path()),
@@ -2516,37 +2516,37 @@ fn create_symbol_placement_rejects_bad_anchors_without_stray_writes() {
         json!({ "after_symbol_id": base }),
     ];
     for extra in cases {
-        let tx = mcp.begin("agent");
+        let tx = sgp.begin("agent");
         let mut args = json!({ "tx_id": tx, "path": "src/shapes.rs", "body": body });
         for (k, v) in extra.as_object().unwrap() {
             args[k.as_str()] = v.clone();
         }
-        let e = mcp.err("agent", "create_symbol", args);
+        let e = sgp.err("agent", "create_symbol", args);
         assert!(e.contains("invalid placement"), "{extra}: {e}");
-        let empty = mcp.err("agent", "commit", json!({ "tx_id": tx }));
+        let empty = sgp.err("agent", "commit", json!({ "tx_id": tx }));
         assert!(
             empty.contains("no staged changes"),
             "{extra} left staged writes: {empty}"
         );
-        mcp.ok("agent", "abort", json!({ "tx_id": tx }));
+        sgp.ok("agent", "abort", json!({ "tx_id": tx }));
     }
 
     // An anchor tombstoned earlier in the same tx is not live: rejected, and only the delete
     // stays staged (no re-ranked sibling, no new symbol).
-    let tx = mcp.begin("agent");
-    mcp.ok(
+    let tx = sgp.begin("agent");
+    sgp.ok(
         "agent",
         "delete_symbol",
         json!({ "tx_id": tx, "symbol_id": tests_mod }),
     );
-    let e = mcp.err(
+    let e = sgp.err(
         "agent",
         "create_symbol",
         json!({ "tx_id": tx, "path": "src/shapes.rs", "body": body, "before_symbol_id": tests_mod }),
     );
     assert!(e.contains("invalid placement"), "{e}");
-    mcp.ok("agent", "commit", json!({ "tx_id": tx }));
-    let head = mcp.head();
+    sgp.ok("agent", "commit", json!({ "tx_id": tx }));
+    let head = sgp.head();
     for (sid, sv) in &root.symbols {
         let now = &head.symbols[sid];
         assert_eq!(
@@ -2664,14 +2664,14 @@ fn impact_suite(kind: StoreKind, adapter: &StdioAdapter, repo: &Path) {
     let ctx = format!("[impact / {kind:?}]");
     let tmp = unique_tmp("impact_store");
     let root = adapter.import_repo(repo.to_str().unwrap()).unwrap();
-    let mut mcp = Mcp::new(open_store(kind, root.clone(), &tmp), adapter, Some(repo));
+    let mut sgp = Sgp::new(open_store(kind, root.clone(), &tmp), adapter, Some(repo));
     let add_a = live_named(&root, "add_a").symbol_id.clone();
     let mod_a = live_named(&root, "test_a").symbol_id.clone();
     let mul_b = live_named(&root, "mul_b").symbol_id.clone();
     let fn_b = live_named(&root, "test_b_multiplies").symbol_id.clone();
 
     // Committed ref + explicit seeds.
-    let plan_b = mcp.ok(
+    let plan_b = sgp.ok(
         "reader",
         "find_impacted_tests",
         json!({ "symbol_ids": [mul_b] }),
@@ -2681,7 +2681,7 @@ fn impact_suite(kind: StoreKind, adapter: &StdioAdapter, repo: &Path) {
         plan_b["suggested_filters"]["cargo"],
         json!(["--", "test_b_multiplies"])
     );
-    let no_seed = mcp.err("reader", "find_impacted_tests", json!({}));
+    let no_seed = sgp.err("reader", "find_impacted_tests", json!({}));
     assert!(no_seed.contains("symbol_ids"), "{ctx} {no_seed}");
 
     let impacted = |tx: u64, args: &[&str]| {
@@ -2695,13 +2695,13 @@ fn impact_suite(kind: StoreKind, adapter: &StdioAdapter, repo: &Path) {
     };
 
     // 1. Valid edit of `math_a`: only `test_a` is impacted, and only it runs (green).
-    let tx = mcp.begin("agent");
-    mcp.ok(
+    let tx = sgp.begin("agent");
+    sgp.ok(
         "agent",
         "write_symbol",
         json!({ "tx_id": tx, "symbol_id": add_a, "body": "pub fn add_a(x: u32, y: u32) -> u32 {\n    y + x\n}" }),
     );
-    let plan = mcp.ok("agent", "find_impacted_tests", json!({ "tx_id": tx }));
+    let plan = sgp.ok("agent", "find_impacted_tests", json!({ "tx_id": tx }));
     assert_eq!(plan["fallback_to_full"], false, "{ctx} {plan:#}");
     assert_eq!(plan_test_ids(&plan), [mod_a], "{ctx} NOT test_b: {plan:#}");
     assert_eq!(plan["tests"][0]["filters"], json!(["test_a_adds"]), "{ctx}");
@@ -2710,7 +2710,7 @@ fn impact_suite(kind: StoreKind, adapter: &StdioAdapter, repo: &Path) {
         json!({ "cargo": ["--", "test_a_adds"] }),
         "{ctx}"
     );
-    let green = mcp.ok("agent", "run_tests", impacted(tx, &["test"]));
+    let green = sgp.ok("agent", "run_tests", impacted(tx, &["test"]));
     let out = format!("{}{}", green["stdout"], green["stderr"]);
     assert_eq!(green["passed"], true, "{ctx} impacted green: {green:#}");
     assert_eq!(
@@ -2734,7 +2734,7 @@ fn impact_suite(kind: StoreKind, adapter: &StdioAdapter, repo: &Path) {
     // Control: the same tx without impacted_only runs BOTH tests (the filter did the skipping).
     let mut full_args = impacted(tx, &["test"]);
     full_args["impacted_only"] = json!(false);
-    let full = mcp.ok("agent", "run_tests", full_args);
+    let full = sgp.ok("agent", "run_tests", full_args);
     let full_out = format!("{}{}", full["stdout"], full["stderr"]);
     assert_eq!(full["passed"], true, "{ctx} full: {full:#}");
     assert!(
@@ -2745,7 +2745,7 @@ fn impact_suite(kind: StoreKind, adapter: &StdioAdapter, repo: &Path) {
     assert!(full.get("impacted_tests").is_none() && full.get("impact_note").is_none());
 
     // Not a recognized test runner: full command, explained.
-    let other = mcp.ok("agent", "run_tests", impacted(tx, &["check", "-q"]));
+    let other = sgp.ok("agent", "run_tests", impacted(tx, &["check", "-q"]));
     assert_eq!(other["passed"], true, "{ctx} {other:#}");
     assert!(other.get("impacted_tests").is_none());
     assert_eq!(other["impact_selection"], "full_run");
@@ -2756,16 +2756,16 @@ fn impact_suite(kind: StoreKind, adapter: &StdioAdapter, repo: &Path) {
             .contains("not a recognized test runner"),
         "{ctx} {other:#}"
     );
-    mcp.ok("agent", "abort", json!({ "tx_id": tx }));
+    sgp.ok("agent", "abort", json!({ "tx_id": tx }));
 
     // 2. Regression in `math_a`: caught by the impacted run alone, `test_b` never executed.
-    let tx = mcp.begin("agent");
-    mcp.ok(
+    let tx = sgp.begin("agent");
+    sgp.ok(
         "agent",
         "write_symbol",
         json!({ "tx_id": tx, "symbol_id": add_a, "body": "pub fn add_a(x: u32, y: u32) -> u32 {\n    x * y\n}" }),
     );
-    let red = mcp.ok("agent", "run_tests", impacted(tx, &["test"]));
+    let red = sgp.ok("agent", "run_tests", impacted(tx, &["test"]));
     let red_out = format!("{}{}", red["stdout"], red["stderr"]);
     assert_eq!(red["passed"], false, "{ctx} impacted red: {red:#}");
     assert!(
@@ -2776,12 +2776,12 @@ fn impact_suite(kind: StoreKind, adapter: &StdioAdapter, repo: &Path) {
         !red_out.contains("test test_b_multiplies"),
         "{ctx} test_b ran: {red_out}"
     );
-    mcp.ok("agent", "abort", json!({ "tx_id": tx }));
+    sgp.ok("agent", "abort", json!({ "tx_id": tx }));
 
     // 3. `impacted_only` needs a tx.
     let mut no_tx = impacted(0, &["test"]);
     no_tx.as_object_mut().unwrap().remove("tx_id");
-    let e = mcp.err("agent", "run_tests", no_tx);
+    let e = sgp.err("agent", "run_tests", no_tx);
     assert!(e.contains("requires `tx_id`"), "{ctx} {e}");
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -124,6 +124,9 @@ fn assertion_count(symbol: &sace_model::SymbolVersion) -> usize {
         .count()
 }
 
+/// A repository-owned check of the current snapshot and final merge candidate.
+pub type SnapshotPolicyCheck = fn(&Snapshot, &Snapshot) -> Result<(), Box<PolicyViolation>>;
+
 /// Mandatory policy context of every ref-advancing merge (issue #212).
 ///
 /// [`crate::MergeEngine::merge_into_ref_with_resolutions`] cannot be called without one, so a
@@ -141,6 +144,8 @@ pub enum PolicyContext<'a> {
         /// The adapter's own test recognition and test-disabling markers (`None`: no language
         /// syntax is recognized, only kinds, paths and `classify`).
         adapter: Option<&'a dyn crate::LanguageAdapter>,
+        /// Additional repository policy evaluated before a merge can advance the ref.
+        snapshot_check: Option<SnapshotPolicyCheck>,
     },
     /// Importing history that was already published outside SACE (a Git pull / sync of the
     /// tracking ref, or a host-driven `ours` auto-resolution of such an import). No caller
@@ -176,47 +181,37 @@ impl<'a> PolicyContext<'a> {
             caller,
             classify: no_test_classification,
             adapter: None,
+            snapshot_check: None,
         }
     }
 
     /// The same context with application-owned test recognition.
     #[must_use]
-    pub fn with_test_classifier(self, classify: TestClassifier) -> Self {
-        match self {
-            Self::Caller {
-                policy,
-                caller,
-                adapter,
-                ..
-            } => Self::Caller {
-                policy,
-                caller,
-                classify,
-                adapter,
-            },
-            Self::TrustedImport => Self::TrustedImport,
+    pub fn with_test_classifier(mut self, classifier: TestClassifier) -> Self {
+        if let Self::Caller { classify, .. } = &mut self {
+            *classify = classifier;
         }
+        self
     }
 
     /// The same context with `adapter`'s own test recognition
     /// ([`crate::LanguageAdapter::is_test`]) and test-disabling markers
     /// ([`crate::LanguageAdapter::skipped_test_markers`]) for `deny_test_weakening`.
     #[must_use]
-    pub fn with_adapter(self, adapter: &'a dyn crate::LanguageAdapter) -> Self {
-        match self {
-            Self::Caller {
-                policy,
-                caller,
-                classify,
-                ..
-            } => Self::Caller {
-                policy,
-                caller,
-                classify,
-                adapter: Some(adapter),
-            },
-            Self::TrustedImport => Self::TrustedImport,
+    pub fn with_adapter(mut self, language_adapter: &'a dyn crate::LanguageAdapter) -> Self {
+        if let Self::Caller { adapter, .. } = &mut self {
+            *adapter = Some(language_adapter);
         }
+        self
+    }
+
+    /// Apply an additional repository-owned check to the final merge candidate.
+    #[must_use]
+    pub fn with_snapshot_check(mut self, check: SnapshotPolicyCheck) -> Self {
+        if let Self::Caller { snapshot_check, .. } = &mut self {
+            *snapshot_check = Some(check);
+        }
+        self
     }
 
     /// Check the change from `before` (the target's pre-merge HEAD) to `after` (the snapshot
@@ -236,9 +231,16 @@ impl<'a> PolicyContext<'a> {
                 caller,
                 classify,
                 adapter,
-            } => evaluation::check_snapshot_change(
-                before, after, policy, caller, *classify, *adapter,
-            ),
+                snapshot_check,
+            } => {
+                evaluation::check_snapshot_change(
+                    before, after, policy, caller, *classify, *adapter,
+                )?;
+                if let Some(check) = snapshot_check {
+                    check(before, after)?;
+                }
+                Ok(())
+            }
             Self::TrustedImport => Ok(()),
         }
     }

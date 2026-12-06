@@ -3,88 +3,18 @@
 declare(strict_types=1);
 
 /*
- * End-to-end bulk move: the real `sace-mcp` binary + this adapter move 5 Laravel files into
- * `app/Domains/Blog` with ONE `move_containers` call, commit atomically, export, `php -l`
- * every file and re-import the export with 0 diagnostics.
- *
- *   php tests/e2e/move_e2e.php [path/to/sace-mcp]
- *
- * The binary defaults to $SACE_MCP_BIN, then target/release/sace-mcp, target/debug/sace-mcp,
- * then `sace-mcp` on PATH. Uses a fresh temp copy of the fixture and a temp SQLite database.
+ * End-to-end bulk Laravel file move, commit, export, lint, and re-import through the HTTP SGP server.
+ * php tests/e2e/move_e2e.php [path/to/sace-server]
+ * Set SACE_SERVER_BIN to override binary discovery.
  */
 
 require dirname(__DIR__) . '/lib.php';
-
-/** Minimal MCP stdio client. */
-final class MoveMcp
-{
-    private $proc;
-    private array $pipes = [];
-    private int $id = 0;
-
-    public function __construct(string $bin, string $adapter, string $db, string $repo)
-    {
-        $cmd = [$bin, '--db', $db, '--adapter', 'php=' . PHP_BINARY . ',' . $adapter, '--import', $repo];
-        $this->proc = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => STDERR], $this->pipes);
-        if (!is_resource($this->proc)) {
-            throw new RuntimeException('cannot start sace-mcp');
-        }
-        $this->call('initialize', ['protocolVersion' => '2024-11-05', 'capabilities' => new stdClass(), 'clientInfo' => ['name' => 'sace-php-move-e2e', 'version' => '0.1.0']]);
-        fwrite($this->pipes[0], json_encode(['jsonrpc' => '2.0', 'method' => 'notifications/initialized', 'params' => new stdClass()]) . "\n");
-    }
-
-    public function call(string $method, array $params): array
-    {
-        $id = ++$this->id;
-        fwrite($this->pipes[0], json_encode(['jsonrpc' => '2.0', 'id' => $id, 'method' => $method, 'params' => $params], JSON_UNESCAPED_SLASHES) . "\n");
-        $line = fgets($this->pipes[1]);
-        if ($line === false) {
-            throw new RuntimeException("sace-mcp closed stdout during {$method}");
-        }
-        $resp = json_decode($line, true, 512, JSON_THROW_ON_ERROR);
-        T::true(!isset($resp['error']), "{$method}: jsonrpc error " . json_encode($resp['error'] ?? null));
-        return $resp['result'];
-    }
-
-    public function tool(string $name, array $args = []): array
-    {
-        $res = $this->call('tools/call', ['name' => $name, 'arguments' => $args === [] ? new stdClass() : $args]);
-        return json_decode($res['content'][0]['text'], true, 512, JSON_THROW_ON_ERROR);
-    }
-
-    public function ok(string $name, array $args = []): array
-    {
-        $r = $this->tool($name, $args);
-        T::true(($r['ok'] ?? false) === true, "`{$name}` failed: " . T::show($r));
-        return $r['result'];
-    }
-
-    public function close(): void
-    {
-        fclose($this->pipes[0]);
-        fclose($this->pipes[1]);
-        proc_close($this->proc);
-    }
-}
+require __DIR__ . '/SgpFixture.php';
 
 /** The whole scenario; returns the process exit code. */
 function move_e2e_main(array $argv): int
 {
-    $repoRoot = dirname(__DIR__, 4);
-    $bin = '';
-    foreach (array_filter([$argv[1] ?? null, getenv('SACE_MCP_BIN') ?: null, $repoRoot . '/target/release/sace-mcp', $repoRoot . '/target/debug/sace-mcp']) as $cand) {
-        if (is_file($cand)) {
-            $bin = $cand;
-            break;
-        }
-    }
-    if ($bin === '') {
-        $bin = trim((string) shell_exec('command -v sace-mcp'));
-    }
-    if ($bin === '' || !is_file($bin)) {
-        fwrite(STDERR, "sace-mcp binary not found (pass it as the first argument or set SACE_MCP_BIN)\n");
-        return 2;
-    }
+    $bin = SgpFixture::binary($argv[1] ?? null);
     $adapter = realpath(dirname(__DIR__, 2) . '/bin/sace-adapter-php');
 
     $checks = 0;
@@ -107,9 +37,9 @@ function move_e2e_main(array $argv): int
         @mkdir($repo . '/app/Filler', 0777, true);
         file_put_contents($repo . "/app/Filler/Filler{$i}.php", "<?php\n\nnamespace App\\Filler;\n\nuse App\\Models\\Post;\n\nfinal class Filler{$i}\n{\n    public function title(Post \$post): string\n    {\n        return (string) \$post->title;\n    }\n}\n");
     }
-    $db = $work . '/move.sace.db';
+    $data = $work . '/data';
     $export = $work . '/export';
-    echo "sace-mcp: {$bin}\nadapter:  {$adapter}\n";
+    echo "sace-server: {$bin}\nadapter:  {$adapter}\n";
 
     $moves = [
         ['from_path' => 'app/Models/Post.php', 'to_path' => 'app/Domains/Blog/Models/Post.php'],
@@ -119,18 +49,19 @@ function move_e2e_main(array $argv): int
         ['from_path' => 'app/Actions/PublishPost.php', 'to_path' => 'app/Domains/Blog/Actions/PublishPost.php'],
     ];
 
-    $mcp = new MoveMcp($bin, $adapter, $db, $repo);
+    $sgp = new SgpFixture($bin, $data, $adapter, $repo);
     $failed = null;
     try {
-        $step('tools/list exposes move_containers and plan_move_containers', function () use ($mcp) {
-            $tools = array_column($mcp->call('tools/list', [])['tools'], 'name');
-            T::true(in_array('move_containers', $tools, true) && in_array('plan_move_containers', $tools, true), 'move tools listed');
+        $step('the SGP server exposes the move operation', function () use ($sgp) {
+            $reply = $sgp->pipeline('unknown_operation');
+            T::eq(false, $reply['ok']);
+            T::true(in_array('move', $reply['result']['error']['valid_ops'], true), 'move operation listed');
         });
 
-        $tx = $mcp->ok('begin_tx')['tx_id'];
+        $tx = $sgp->begin();
 
-        $step('plan_move_containers: 5 renames, caller rewrites, Blade / dynamic / Eloquent reports, nothing staged', function () use ($mcp, $tx, $moves) {
-            $r = $mcp->ok('plan_move_containers', ['tx_id' => $tx, 'moves' => $moves]);
+        $step('plan_move_containers: 5 renames, caller rewrites, Blade / dynamic / Eloquent reports, nothing staged', function () use ($sgp, $tx, $moves) {
+            $r = $sgp->ok('move', ['dry_run' => true, 'tx_id' => $tx, 'moves' => $moves]);
             T::eq(false, $r['staged']);
             $plan = $r['plan'];
             T::eq(5, count($plan['container_renames']));
@@ -151,17 +82,17 @@ function move_e2e_main(array $argv): int
             T::true(in_array('App\\Domains\\Blog\\Models\\Post:eloquent_model', $rt, true), T::show($rt));
         });
 
-        $step('move_containers stages the whole bulk move in one call with 0 advisory diagnostics', function () use ($mcp, $tx, $moves) {
-            $r = $mcp->ok('move_containers', ['tx_id' => $tx, 'moves' => $moves]);
+        $step('move_containers stages the whole bulk move in one call with 0 advisory diagnostics', function () use ($sgp, $tx, $moves) {
+            $r = $sgp->ok('move', ['validate' => true, 'tx_id' => $tx, 'moves' => $moves]);
             T::eq(true, $r['staged']);
             T::eq([], $r['advisory_diagnostics'], 'whole-tx validation');
             T::eq(5, count($r['moved_containers']));
         });
 
-        $step('commit validates and lands the bulk move atomically', function () use ($mcp, $tx) {
-            $c = $mcp->ok('commit', ['tx_id' => $tx, 'message' => 'Move the blog into app/Domains/Blog']);
+        $step('commit validates and lands the bulk move atomically', function () use ($sgp, $tx) {
+            $c = $sgp->ok('commit', ['tx_id' => $tx, 'message' => 'Move the blog into app/Domains/Blog']);
             T::true(isset($c['commit_id']), T::show($c));
-            $paths = array_column($mcp->ok('list_containers')['containers'], 'path');
+            $paths = array_column($sgp->ok('list')['containers'], 'path');
             foreach (['app/Domains/Blog/Models/Post.php', 'app/Domains/Blog/Services/PostService.php', 'app/Domains/Blog/Actions/PublishPost.php'] as $p) {
                 T::true(in_array($p, $paths, true), "{$p} exists");
             }
@@ -169,12 +100,12 @@ function move_e2e_main(array $argv): int
                 T::true(!in_array($p, $paths, true), "{$p} gone");
             }
             // Symbol ids survive the move (callers and history keep pointing at them).
-            $sym = $mcp->ok('read_symbol', ['symbol_id' => 'sym_php_app_Models_Post__Post']);
-            T::contains('class Post extends Model', $sym['symbol']['body']);
+            $sym = $sgp->symbol('sym_php_app_Models_Post__Post');
+            T::contains('class Post extends Model', $sym['body']);
         });
 
-        $step('export_git: every file passes php -l; the export re-imports with 0 diagnostics', function () use ($mcp, $repo, $export) {
-            $mcp->ok('export_git', ['out_dir' => $export]);
+        $step('export_git: every file passes php -l; the export re-imports with 0 diagnostics', function () use ($sgp, $repo, $export) {
+            $sgp->ok('export_git', ['out_dir' => $export]);
             T::true(!is_file($export . '/app/Models/Post.php'), 'old file not exported');
             T::contains('namespace App\\Domains\\Blog\\Models;', (string) file_get_contents($export . '/app/Domains/Blog/Models/Post.php'));
             T::contains('use App\\Domains\\Blog\\Models\\Post;', (string) file_get_contents($export . '/app/Http/Controllers/PostController.php'));
@@ -194,13 +125,13 @@ function move_e2e_main(array $argv): int
             T::eq('', T::messages(T::validate($snap, array_keys($snap['symbols']))), 'exported tree validates clean');
         });
 
-        $step('gc_sweep leaves no open transactions', function () use ($mcp) {
-            T::eq(0, $mcp->ok('gc_sweep')['active_txs']);
+        $step('SGP operations leave no open transactions', function () use ($sgp) {
+            T::eq(0, $sgp->request('/v1/health/diagnostics')['queues']['active_txs']);
         });
     } catch (Throwable $e) {
         $failed = $e;
     } finally {
-        $mcp->close();
+        $sgp->close();
     }
 
     T::cleanupTemp();

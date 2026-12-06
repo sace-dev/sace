@@ -6,8 +6,8 @@ For full wire schemas and protocol rules, read [SACE-v2-spec.md](./SACE-v2-spec.
 
 ```mermaid
 flowchart TD
-    Agents["AI Agent Swarm (MCP JSON-RPC 2.0)"] --> MCP["Layer 1: sace-sgp (20 tools + piggybacked warnings)"]
-    MCP --> Core["Layer 1: sace-engine + sace-store-sqlite (MVCC DAG, 2PC, N-way merge, GC)"]
+    Agents["AI agent swarm (direct HTTP SGP)"] --> SGP["Layer 1: sace-sgp (graph pipelines + stale warnings)"]
+    SGP --> Core["Layer 1: sace-engine + sace-store-sqlite (MVCC DAG, 2PC, N-way merge, GC)"]
     Core --> DB["SqliteStore (WAL, O(k) deltas, FTS5 trigram, head_edges)"]
     Core --> Adapter["Layer 2: Pluggable LanguageAdapter (stdio JSON-RPC)"]
     Adapter --> TS["Adapter #1: adapters/ts (TypeScript 7 tsgo + tsc)"]
@@ -15,7 +15,7 @@ flowchart TD
     Core -. "commit events & CAS refs" .-> CI["Layer 3 (Parked): Optional CI / Verification Consumers"]
 ```
 
-- **Layer 1 (`crates/sace-model`, `sace-engine`, `sace-store-sqlite`, `sace-adapter-stdio`, `sace-git`, `sace-sgp`; crate DAG in [`CRATE_ARCHITECTURE.md`](./CRATE_ARCHITECTURE.md)):** Owns immutable symbols, containers, dependency edges, handle-only transactions, two-phase commits, interactive `rebase_tx`, N-way causal merges, snapshot pinning, GC, and the MCP tool interface. Contains zero language-specific parsing or type rules.
+- **Layer 1 (`crates/sace-model`, `sace-engine`, `sace-store-sqlite`, `sace-adapter-stdio`, `sace-git`, `sace-sgp`; crate DAG in [`CRATE_ARCHITECTURE.md`](./CRATE_ARCHITECTURE.md)):** Owns immutable symbols, containers, dependency edges, handle-only transactions, two-phase commits, interactive `rebase_tx`, N-way causal merges, snapshot pinning, GC, and the SGP operation interface. Contains zero language-specific parsing or type rules.
 - **Layer 2 (`adapters/`):** Implements the 7-method stdio JSON-RPC `LanguageAdapter` protocol (`import_repo`, `project_container`, `validate_scoped`, `impacted`, `compute_derived_writes`, `classify_compat`, plus parse/extract hooks). Any adapter satisfying the locality and reverse-impact axioms inherits the Lean 4 global soundness proofs.
 - **Layer 3 (Parked):** Test selection, coverage maps, `green` ref promotion, and auto-revert policies sit outside the core.
 

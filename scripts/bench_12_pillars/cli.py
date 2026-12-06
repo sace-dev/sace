@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
 VALUE = TypeVar("VALUE")
 
-DEFAULT_TRACKS = (TrackKind.WORKTREE, TrackKind.SACE_MCP, TrackKind.SACE_SGP)
+DEFAULT_TRACKS = (TrackKind.WORKTREE, TrackKind.SACE_SGP)
 
 DEFAULT_CLIENTS = (ClientKind.CLAUDE, ClientKind.CODEX)
 
@@ -230,7 +230,7 @@ def _trial(spec: PillarSpec, row: BenchmarkRow, options: argparse.Namespace, cac
         root = Path(temporary)
         context.workspace = copy_offline_repo(row.repo, cache, root / row.repo.value)
         context.env = offline_env(row.repo, cache)
-        if row.track in (TrackKind.SACE_MCP, TrackKind.SACE_SGP):
+        if row.track is TrackKind.SACE_SGP:
             if runner.zero_instructions:
                 strip_instruction_files(context.workspace)
             context.agent_cwd = root / "client"
@@ -241,7 +241,7 @@ def _trial(spec: PillarSpec, row: BenchmarkRow, options: argparse.Namespace, cac
                 adapter_idle_secs=2 if row.pillar is PillarId.P8 else 600,
                 sace_config=REPOS[row.repo].sace_config,
             ) as endpoint:
-                context.mcp = endpoint
+                context.sgp = endpoint
                 baseline = coordination_baseline(endpoint)
                 metrics = spec.run(context)
                 collect_coordination(endpoint, baseline, metrics)
@@ -483,4 +483,3 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(path)
     failed_hammer = any(result.get("error") for result in report.hammer_results)
     return int(failed_hammer or any(row.metrics.error is not None for row in report.rows))
-

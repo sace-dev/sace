@@ -137,7 +137,7 @@ pub(super) fn required(value: Option<String>, name: &str) -> Result<String, Rest
         .ok_or_else(|| RestError::bad_request(format!("query parameter `{name}` is required")))
 }
 
-/// Build MCP tool params, dropping absent (`None`) entries.
+/// Build SGP tool params, dropping absent (`None`) entries.
 pub(super) fn tool_params(entries: Vec<(&str, Option<Value>)>) -> Value {
     let map: serde_json::Map<String, Value> = entries
         .into_iter()
@@ -174,7 +174,7 @@ where
         .map_err(|e| RestError::internal(format!("backend task failed: {e}")))?
 }
 
-/// Run one read-only MCP tool for an already-authorized caller.
+/// Run one read-only SGP tool for an already-authorized caller.
 pub(super) async fn run_read_tool<B: RestBackend>(
     backend: B,
     claims: AgentClaims,

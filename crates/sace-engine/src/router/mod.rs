@@ -528,6 +528,7 @@ fn router_diag(symbol_id: &str, message: String) -> Diagnostic {
 }
 
 mod adapter_impl;
+
 pub use adapter_impl::{DiscoverImportPaths, move_language};
 
 #[cfg(test)]

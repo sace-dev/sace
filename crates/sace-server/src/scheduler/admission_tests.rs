@@ -32,7 +32,7 @@ fn scheduler_tool_lanes_follow_model_27() {
 }
 
 #[test]
-fn scheduler_run_tests_class_from_mcp_arguments() {
+fn scheduler_run_tests_class_from_sgp_arguments() {
     let quint = json!({ "command": "npx", "args": ["quint", "test", "m.qnt"] });
     assert_eq!(run_tests_class(&quint, false), TestClass::Jvm);
     let cargo = json!({ "command": "sh", "args": ["-c", "cargo test"] });

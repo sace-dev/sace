@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::panic, reason = "integration test helper")]
 
-use sace_server::registry::{self, RegistryConfig, RepoHandle, RepoRegistry};
-use sace_server::sgp_http::SgpBackend as _;
-use serde_json::{Value, json};
+use sace_server::registry::{self, RegistryConfig, RepoRegistry};
+use sace_sgp::{SgpServer, ToolRequest};
+use serde_json::json;
 use std::{fs, path::Path, sync::Arc};
 
 struct Scratch(std::path::PathBuf);
@@ -32,29 +32,6 @@ fn git(root: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
-}
-
-fn call(repo: &RepoHandle, name: &str, arguments: &Value) -> Value {
-    let reply = repo
-        // via SgpBackend
-        .handle_jsonrpc(
-            "worktree-corpus",
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": { "name": name, "arguments": arguments },
-            }),
-        )
-        .unwrap();
-    let envelope: Value = serde_json::from_str(
-        reply["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{name}: {reply}")),
-    )
-    .unwrap();
-    assert_eq!(envelope["ok"], true, "{name}: {envelope}");
-    envelope["result"].clone()
 }
 
 fn run_worktree_round_trip(label: &str, python_adapter: Vec<String>) {
@@ -114,10 +91,26 @@ fn run_worktree_round_trip(label: &str, python_adapter: Vec<String>) {
         .import_repo_with_adapters("linked", &worktree, "seed", adapters)
         .unwrap();
     let repo = registry.open_or_get("linked").unwrap();
+    let mut sgp = SgpServer::new(4, 0).with_repo_root(&worktree);
+    let mut call = |tool: &str, params| {
+        let reply = repo.sgp().with_writer_store(|store| {
+            sgp.handle(
+                store,
+                repo.adapter().as_ref(),
+                &ToolRequest {
+                    session_id: "worktree-corpus".to_owned(),
+                    tool: tool.to_owned(),
+                    params,
+                },
+            )
+        });
+        assert!(reply.ok, "{tool}: {}", reply.result);
+        reply.result
+    };
     for path in ["README.md", "settings.json"] {
-        call(&repo, "read_container", &json!({ "path": path }));
+        call("read_container", json!({ "path": path }));
     }
-    let outline = call(&repo, "read_container", &json!({ "path": "app.py" }));
+    let outline = call("read_container", json!({ "path": "app.py" }));
     assert_eq!(outline["language"], "python", "{outline}");
     let symbol = |name: &str| {
         outline["outline"]
@@ -130,47 +123,45 @@ fn run_worktree_round_trip(label: &str, python_adapter: Vec<String>) {
     };
     let edited = symbol("edited");
     let untouched = symbol("untouched");
-    let read_untouched = || call(&repo, "read_symbol", &json!({ "symbol_id": untouched }));
-    let before = read_untouched();
+    let before = call("read_symbol", json!({ "symbol_id": untouched }));
 
-    let probe_tx = call(&repo, "begin_tx", &json!({}));
+    let probe_tx = call("begin_tx", json!({}));
     call(
-        &repo,
         "replace_in_symbol",
-        &json!({
+        json!({
             "tx_id": probe_tx["tx_id"],
             "symbol_id": untouched,
             "old": "return edited()",
             "new": "# layout-corpus probe\n    return edited()",
         }),
     );
-    let probe_preview = call(&repo, "preview_tx", &json!({ "tx_id": probe_tx["tx_id"] }));
+    let probe_preview = call("preview_tx", json!({ "tx_id": probe_tx["tx_id"] }));
     assert_eq!(probe_preview["would_commit"], true, "{probe_preview}");
     assert_eq!(probe_preview["diagnostics"], json!([]), "{probe_preview}");
-    call(&repo, "abort", &json!({ "tx_id": probe_tx["tx_id"] }));
+    call("abort", json!({ "tx_id": probe_tx["tx_id"] }));
 
-    let tx = call(&repo, "begin_tx", &json!({}));
+    let tx = call("begin_tx", json!({}));
     let tx_id = &tx["tx_id"];
     call(
-        &repo,
         "replace_in_symbol",
-        &json!({
+        json!({
             "tx_id": tx_id, "symbol_id": edited, "old": "return 1", "new": "return 2",
         }),
     );
-    let preview = call(&repo, "preview_tx", &json!({ "tx_id": tx_id }));
+    let preview = call("preview_tx", json!({ "tx_id": tx_id }));
     assert_eq!(preview["would_commit"], true, "{preview}");
     assert_eq!(preview["diagnostics"], json!([]), "{preview}");
     call(
-        &repo,
         "commit",
-        &json!({ "tx_id": tx_id, "message": "Edit worktree fixture" }),
+        json!({ "tx_id": tx_id, "message": "Edit worktree fixture" }),
     );
-    assert_eq!(read_untouched()["symbol"], before["symbol"]);
+    assert_eq!(
+        call("read_symbol", json!({ "symbol_id": untouched }))["symbol"],
+        before["symbol"]
+    );
     call(
-        &repo,
         "export_git",
-        &json!({
+        json!({
             "out_dir": worktree, "surgical": true, "base_ref": imported.commit_id,
         }),
     );

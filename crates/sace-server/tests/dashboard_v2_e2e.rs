@@ -157,9 +157,9 @@ impl TestServer {
             .registry
             .open_or_get("fixture")
             .expect("open fixture repo");
-        let mut mcp = SgpServer::new(4, 0);
+        let mut sgp = SgpServer::new(4, 0);
         let mut call = |tool: &str, params| {
-            let reply = mcp.handle(
+            let reply = sgp.handle(
                 store,
                 repo.adapter().as_ref(),
                 &ToolRequest {

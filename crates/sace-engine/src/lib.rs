@@ -6,7 +6,7 @@
 //! Invariants (see `docs/CRATE_ARCHITECTURE.md`):
 //! - zero storage-backend or language assumptions: storage plugs in via [`ObjectStore`], every
 //!   language via [`LanguageAdapter`]. Enforced by the crate DAG (this crate cannot name
-//!   `rusqlite`, `sace-store-sqlite`, `sace-adapter-stdio` or `sace-git`) and `deny.toml`.
+//!   `sace-store-sqlite`, `sace-adapter-stdio` or `sace-git`) and `deny.toml`.
 //! - zero wall-clock access: time flows only through the injected [`Clock`]. Enforced by
 //!   `clippy.toml` (`SystemTime::now` / `Instant::now` are disallowed methods).
 //! - deterministic collections only (`BTreeMap`/`BTreeSet`). Enforced by `clippy.toml`.
@@ -61,6 +61,7 @@ pub use warnings::{StaleItem, WarningCursor, WarningDelivery};
 pub mod adapter;
 pub mod bloat_guard;
 pub mod bridges;
+pub mod cleanup;
 pub mod commit;
 pub mod cross_lang;
 pub mod dag;
@@ -69,7 +70,6 @@ pub mod impact;
 pub mod merge;
 pub mod merge3;
 pub mod overlay;
-
 pub mod policy;
 pub mod rename;
 pub mod router;

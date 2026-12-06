@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 /// Non-Cargo `run_tests` commands (`vitest`, `pytest`, `go test`, `sh -c "echo ok"`, ...) of one
 /// repo allowed to run at once. They never take a Cargo slot (nor wait for one): this cap only
 /// bounds the scratch workspaces and child process trees a burst of them can create.
-pub(super) const MCP_MAX_NON_CARGO_RUNS: usize = 16;
+pub(super) const SGP_MAX_NON_CARGO_RUNS: usize = 16;
 
 /// Bounded pool of `run_tests` slots `0..capacity` (stdlib `Mutex` + `Condvar`, no `unsafe`):
 /// [`Self::acquire`] hands out the LOWEST free index and blocks while every slot is taken; the

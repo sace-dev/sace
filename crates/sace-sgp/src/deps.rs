@@ -15,8 +15,10 @@
 mod install;
 mod materialize;
 mod runner;
+
 #[cfg(test)]
 mod tests;
+
 mod workspace;
 
 pub use install::{
@@ -214,7 +216,7 @@ impl DepsAction {
     }
 }
 
-/// `install_packages` parameters (MCP arguments / `POST /v1/repos/{repo}/deps` body). Every
+/// `install_packages` parameters (tool arguments / `POST /v1/repos/{repo}/deps` body). Every
 /// field is optional: `action` defaults to `sync` and `branch` to `main`; unknown fields are
 /// rejected.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -603,7 +605,7 @@ pub fn edit_requirements(text: &str, action: DepsAction, packages: &[String]) ->
     out
 }
 
-/// Decode MCP `install_packages` arguments (a JSON object; `null` = all defaults) and validate
+/// Decode `install_packages` arguments (a JSON object; `null` = all defaults) and validate
 /// them.
 pub fn parse_install_packages_params(params: &Value) -> Result<InstallPackagesRequest, DepsError> {
     let request = if params.is_null() {
@@ -625,7 +627,7 @@ pub fn parse_install_packages_params(params: &Value) -> Result<InstallPackagesRe
     Ok(request)
 }
 
-/// The `install_packages` MCP tool for `SgpServer::handle`: parse `params`, run, serialize the
+/// The `install_packages` tool for `SgpServer::handle`: parse `params`, run, serialize the
 /// [`InstallPackagesResult`]. Errors are the [`DepsError`] display text.
 pub fn install_packages_tool(
     store: &mut dyn ObjectStore,

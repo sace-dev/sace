@@ -16,8 +16,8 @@ import (
 )
 
 // state is what the bridges remember between requests: the repository root (the last
-// `import_repo` / `import_files` root, else `$SACE_REPO_ROOT`, which `sace-mcp` and
-// `sace-server` set when they spawn a sidecar) and the go.mod modules found under it.
+// `import_repo` / `import_files` root, else `$SACE_REPO_ROOT`, which `sace-server`
+// sets when it spawns a sidecar) and the go.mod modules found under it.
 type state struct {
 	mu      sync.Mutex
 	root    string

@@ -250,14 +250,14 @@ def build_parser() -> argparse.ArgumentParser:
                         help=f"comma-separated subset of {','.join(ALL_TRACKS)} (default both)")
     parser.add_argument("--worktree-resolver", action=argparse.BooleanOptionalAction, default=True,
                         help="run a Claude session on worktree merge conflicts (ignored by mock)")
-    parser.add_argument("--sace-mode", choices=("sgp-cli", "mcp"), default="sgp-cli")
+    parser.add_argument("--sace-mode", choices=("sgp-cli",), default="sgp-cli")
     parser.add_argument("--sgp-bin", default="sgp", help="direct SGP CLI executable")
     parser.add_argument("--oracle-dir", type=Path,
                         help="directory of held-out <task_id>.json manifests")
     parser.add_argument("--git-sha", default=os.environ.get("GIT_SHA"))
     parser.add_argument("--instance-type", default=os.environ.get("INSTANCE_TYPE"))
     parser.add_argument("--sace-tool-profile", choices=SACE_TOOL_PROFILES, default="core",
-                        help="which SACE MCP tools the sace-track agents may call")
+                        help="SACE tool profile for the benchmark configuration")
     instructions = parser.add_mutually_exclusive_group()
     instructions.add_argument("--zero-instructions", action="store_true",
                               help="strip instruction files and skip workflow preambles")

@@ -5,12 +5,11 @@ never compile libFuzzer, and nothing here touches the root lockfile.
 
 | Target | Fuzzes | Properties |
 |---|---|---|
-| `fuzz_jsonrpc_framing` | `sace-mcp` stdin loop (`crates/sace-mcp/src/main.rs`), request extraction in `McpServer::handle_jsonrpc`, adapter reply parse in `StdioAdapter::call` | never panics; every reply is exactly one `\n`-terminated frame (no frame injection); the `id` round-trips |
+| `fuzz_jsonrpc_framing` | Newline-delimited JSON-RPC fixtures and the adapter reply parser from `StdioAdapter::call` | never panics; every fixture reply is exactly one `\n`-terminated frame (no frame injection); the `id` round-trips |
 | `fuzz_zstd_blob_decode` | `decode_blob` (`crates/sace-store-sqlite/src/lib.rs`): `ZSTD` + zstd frame, or legacy raw JSON | never panics; anything that decodes re-encodes to a blob whose frame decompresses to exactly its JSON bytes |
 
-**The targets fuzz copies.** Both production functions are private, so `src/lib.rs` holds a
-line-for-line copy of each (it names the source file and function). If you change the framing
-loop or the blob codec, update the copy in the same commit.
+`src/lib.rs` contains the framing fixtures and copies of the adapter reply parser and blob codec.
+Update the corresponding fuzz helper when either production decoder changes.
 
 ## Run
 

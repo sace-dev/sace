@@ -823,6 +823,7 @@ fn history_page(
 }
 
 mod git;
+
 #[cfg(test)]
 mod tests;
 

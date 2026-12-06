@@ -6,8 +6,7 @@
 //! scoped to `(repo_id, agent_id, session_id)`), and returns clean JSON with structured
 //! error/backpressure payloads (`retry_after_ms`, `pressure_level`, `tx_alive`).
 //!
-//! Zero MCP JSON-RPC 2.0, zero `initialize` handshake, zero `tools/list`, zero `Mcp-Session-Id`,
-//! zero SSE `text/event-stream` ceremony.
+//! Clients can start with a pipeline request and carry the `X-Sace-Session` header.
 
 use crate::AppState;
 use crate::auth::{AgentClaims, Role};
@@ -331,6 +330,7 @@ impl SgpEnv for AppState {
 
 mod pipeline;
 mod session;
+
 #[cfg(test)]
 mod tests;
 

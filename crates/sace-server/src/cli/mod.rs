@@ -1,25 +1,33 @@
 use std::process::ExitCode;
+
 mod detection;
+
 use std::path::PathBuf;
+
 mod client;
 mod daemon;
 mod deps_cmd;
 mod hook_guard;
 mod impacted;
+mod init_skills;
 mod new_cmd;
+
 use std::path::Path;
+
 mod options;
 mod up;
+
 use options::Options;
+
 pub(crate) mod git;
 mod project;
-
 pub mod sgp_cli;
 mod sgp_cmd;
 mod share;
 
 #[cfg(feature = "experimental-ui")]
 mod ui;
+
 pub use share::serve_shared;
 
 #[tokio::main]
@@ -76,18 +84,17 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 
 const USAGE: &str = "\
 sace <command> [options]\n\n\
-  up [path-or-url] [--profile sgp|core|graph|full] [--no-agent-md]\n\
+  up [path-or-url] [--no-agent-md]\n\
                   Start the daemon and register a Git checkout or remote\n\
   new <name> [--template empty|typescript|react|nextjs|angular|rust|python] [--description <text>]\n\
                   [--init-git] [--url <url>] [--token <tok>] [--json]  Create a zero-Git project\n\
   deps add|remove <pkg>... | deps sync [--dev] [--manager <pm>] [--repo <id>] [--branch <ref>]\n\
                   [--url <url>] [--token <tok>] [--json]  Manage dependencies as SACE commits\n\
   share [--repo <id>]  Print an invitation for another computer\n\
-  join <invite>   Connect this project to a shared repository\n\
-  connect [client] [--profile sgp|core|graph|full] [--no-agent-md]\n\
-                  Refresh the registered project's MCP config\n\
-                  Both commands use SACE_TOOL_PROFILE or sgp when --profile is omitted.\n\
-                  --no-agent-md skips AGENTS.md and CLAUDE.md.\n\
+  join <invite>   Connect this project to a shared repository and install agent setup\n\
+  connect [--repo <id>] [--no-agent-md]\n\
+                  Install repo-scoped sgp hooks, agent rules, and onboarding skills\n\
+                  --no-agent-md skips writing agent rule files.\n\
   agent list | agent template <worker|reviewer|consolidator> [--agent <id>] [--repo <id>]\n\
                   [--task <text>] [--scope <paths>] [--json]  Built-in agent prompt templates\n\
   sgp [--file <path> | --json <str>] [--server <url>] [--repo <id>] [--token-file <path>]\n\
@@ -102,7 +109,7 @@ sace <command> [options]\n\n\
   ui [--url <url>] [--data-dir <dir>] [--token <tok>] [--no-open] [--copy] [--json]\n\
                   Open the Swarm Observatory dashboard (alias: dashboard)\n\
   stats [--since <duration>] [--repo <id>] [--agent <id>] [--file <path>] [--json]\n\
-                  Summarize local MCP tool activity\n\
+                  Summarize local tool activity\n\
   down            Stop the managed daemon\n\
   service         Manage the per-user server\n\
   server          Run the low-level server commands";
@@ -118,14 +125,7 @@ async fn run(command: &str, args: &[String]) -> Result<()> {
             let options = Options::parse(
                 args,
                 &["prompt", "json", "no-agent-md"],
-                &[
-                    "repo",
-                    "token",
-                    "token-env",
-                    "username",
-                    "auto-sync-secs",
-                    "profile",
-                ],
+                &["repo", "token", "token-env", "username", "auto-sync-secs"],
                 1,
             )?;
             up::up(&home, &options).await?;
@@ -317,8 +317,16 @@ async fn local_pr(
         let defaults =
             crate::repo_layout::git_bridge_strict(&store, &registry.config().data_dir, &repo)?
                 .export_target();
-        let report =
-            sace_git::pr::export_pr(&mut store, adapter.as_ref(), root, &request, &defaults)?;
+        let mut host: &mut dyn sace_engine::ObjectStore = &mut store;
+        let (report, ()) = sace_sgp::SgpServer::export_pr_checked(
+            &mut host,
+            adapter.as_ref(),
+            root,
+            &request,
+            &defaults,
+            None,
+            |_, _| Ok(((), None)),
+        )?;
         Ok(serde_json::json!({ "ok": true, "repo": repo, "report": report }))
     })
     .await?
@@ -438,3 +446,84 @@ pub(crate) fn select_repo_in<'a>(
 }
 
 pub mod agent_templates;
+
+#[cfg(test)]
+mod pr_tests {
+    use super::{Result, local_pr};
+    use crate::auth::{Role, TokenStore};
+    use crate::registry::{RegistryConfig, RepoRegistry};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use http_body_util::BodyExt;
+    use sace_engine::LanguageAdapter;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn incomplete_cleanup_blocks_rest_and_local_pr_exports() -> Result<()> {
+        let home = sace_host::ScratchDir::new("pr-cleanup")?;
+        let registry = RepoRegistry::open(
+            RegistryConfig::new(home.path().join("data")),
+            Arc::new(sace_sgp::SystemClock),
+        )?;
+        let root = home.path().join("checkout");
+        std::fs::create_dir(&root)?;
+        let config = sace_adapter_config::ConfigAdapter::new()
+            .parse_in_memory(
+                "sace.toml",
+                "[[cleanup]]\nid = 'replace-api'\nforbid = 'legacy'\n",
+            )
+            .expect("valid cleanup configuration");
+        let mut snapshot = sace_adapter_md::MarkdownAdapter::new()
+            .parse_in_memory("README.md", "# Current API\nlegacy\n")
+            .expect("valid markdown fixture");
+        snapshot.symbols.extend(config.symbols);
+        snapshot.containers.extend(config.containers);
+        let snapshot = sace_model::Snapshot::from_maps(snapshot.symbols, snapshot.containers);
+        registry.import_snapshot(
+            registry.new_entry("demo", Some(root), Vec::new())?,
+            "test",
+            snapshot,
+        )?;
+
+        let auth = Arc::new(TokenStore::new());
+        let token = auth.mint_token("agent", Role::Commit, vec!["demo".into()])?;
+        let state = crate::AppState::new(
+            crate::ServerConfig::default(),
+            auth,
+            Arc::new(registry),
+            Arc::new(crate::metrics::ServerMetrics::new()),
+        );
+        let request = json!({ "dry_run": true });
+        let response = crate::rest::routes()
+            .with_state(state)
+            .oneshot(
+                Request::post("/v1/repos/demo/git/pr")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", token.token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(request.to_string()))?,
+            )
+            .await?;
+        let status = response.status();
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"]["code"], "export_pr_rejected");
+        assert!(
+            body["error"]["message"]
+                .to_string()
+                .contains("replace-api (1 remaining)"),
+            "{body}",
+        );
+
+        let error = local_pr(home.path(), "demo", request)
+            .await
+            .expect_err("the local fallback must enforce cleanup gates");
+        assert!(
+            error.to_string().contains("replace-api (1 remaining)"),
+            "{error}"
+        );
+        Ok(())
+    }
+}

@@ -172,12 +172,12 @@ def run_stress(ctx):
 
     cpu_before = cpu_seconds()
     failures = []
-    if ctx.mcp:
+    if ctx.sgp:
         def sace_build(index):
             wait = 0.0
             for command, *args in checks:
-                response = sace_call(ctx.mcp, "run_tests", {
-                    "ref": ctx.mcp.ref, "projection": "delta",
+                response = sace_call(ctx.sgp, "run_tests", {
+                    "ref": ctx.sgp.ref, "projection": "delta",
                     "command": command, "args": args, "timeout_ms": 300000,
                 })
                 wait = (None if wait is None or "queue_wait_ms" not in response
@@ -190,10 +190,10 @@ def run_stress(ctx):
 
         # The launcher owns and shuts down the ephemeral service. Measure its
         # process tree and, like the worktree track, the checkout plus trial storage.
-        data_dir = getattr(ctx.mcp, "data_dir", None)
+        data_dir = getattr(ctx.sgp, "data_dir", None)
         sampler = HostSampler(worktree_paths=[path for path in (ctx.workspace, data_dir) if path])
         # Setup is the repository import, which ran when the trial server booted.
-        setup = getattr(ctx.mcp, "import_s", None)
+        setup = getattr(ctx.sgp, "import_s", None)
         with sampler, ThreadPoolExecutor(max_workers=ctx.agents) as pool:
             started = time.monotonic()
             outcomes = list(pool.map(sace_build, range(ctx.agents)))
@@ -237,7 +237,7 @@ def run_stress(ctx):
             resources["peak_disk"] = resources["peak_disk_mb"]
 
     cpu_after = cpu_seconds()
-    if not ctx.mcp and cpu_before is not None and cpu_after is not None:
+    if not ctx.sgp and cpu_before is not None and cpu_after is not None:
         resources["cpu_seconds"] = cpu_after - cpu_before
     waits = [wait for _, wait in outcomes]
     wait_total = sum(waits) if all(wait is not None for wait in waits) else None
@@ -250,11 +250,11 @@ def run_stress(ctx):
     if landed < ctx.agents:
         result.failure_reason = (f"{ctx.agents - landed}/{ctx.agents} builds failed; first: "
                                  + (failures[0] if failures else "no build output was captured"))
-    if ctx.mcp and wait_total is None:
+    if ctx.sgp and wait_total is None:
         result.notes.append("This server did not report admission queue wait.")
-    if ctx.mcp:
+    if ctx.sgp:
         result.notes.append("Peak CPU covers sampled process trees, including the local server.")
-    if not ctx.mcp and ctx.repo == RepoKind.AXUM:
+    if not ctx.sgp and ctx.repo == RepoKind.AXUM:
         result.notes.append("Cargo lock wait is estimated from live build output.")
     return result
 
@@ -293,7 +293,7 @@ def run_coordinated(ctx):
         f"Commit the tested change with a message starting with {feature}."
         for feature, rule, _ in assignments
     ]
-    if not ctx.mcp:
+    if not ctx.sgp:
         # Verify the integrated branch with the same full checks list as SACE.
         result = run_worktree(ctx, prompts, checks)
         # The coordinator's planning session is agent time on both tracks.
@@ -303,7 +303,7 @@ def run_coordinated(ctx):
         from .core_pillars import sace_integration_s, sace_trial_paths
 
         def sace_feature(prompt):
-            prompt += f" Land your feature on {ctx.mcp.ref} and return its commit_id in a JSON object."
+            prompt += f" Land your feature on {ctx.sgp.ref} and return its commit_id in a JSON object."
             if not ctx.runner.zero_instructions:
                 if ctx.track is TrackKind.SACE_SGP:
                     prompt += " Use sgp to stage, test and commit the feature."
@@ -329,13 +329,13 @@ def run_coordinated(ctx):
                     commit = response.observation().get("commit_id")
                     if isinstance(commit, str) and len(commit) == 64:
                         landed_ids.add(commit)
-            observed = sace_call(ctx.mcp, "log_commits", {"ref": ctx.mcp.ref, "limit": ctx.agents + 1})
+            observed = sace_call(ctx.sgp, "log_commits", {"ref": ctx.sgp.ref, "limit": ctx.agents + 1})
             reachable = {entry["commit_id"] for entry in observed["commits"]
                          if entry["message"] and entry["message"].split(maxsplit=1)[0].rstrip(":") in known}
             green = True
             for command, *args in checks:
-                green &= sace_call(ctx.mcp, "run_tests", {
-                    "ref": ctx.mcp.ref, "projection": "delta",
+                green &= sace_call(ctx.sgp, "run_tests", {
+                    "ref": ctx.sgp.ref, "projection": "delta",
                     "command": command, "args": args,
                 })["passed"]
             verify_s = time.monotonic() - verify_started
@@ -398,7 +398,7 @@ def p6_multi_wave_drift(ctx):
     if is_mock(ctx):
         return PillarMetrics(rebase_s=0.2, rebuild_s=2.1, conflicts=1, pass_rate=1.0, **mock_quality(ctx))
     fixture = drift_fixture(ctx.repo)
-    measure = sace_waves if ctx.mcp else git_waves
+    measure = sace_waves if ctx.sgp else git_waves
     base = quality_baseline(ctx)
     result = measure(ctx, *fixture)
     result.notes.append("Rebase measures restacking and scripted repair; rebuild time tracks tests.")
@@ -419,11 +419,11 @@ def p9_seam_hygiene(ctx):
             "duplicate_helpers_after", "dead_exports_after", "changed_lines_after")
     if is_mock(ctx):
         before = (2, 1, 140)
-        after = (0, 0, 109) if ctx.track in (TrackKind.SACE_MCP, TrackKind.SACE_SGP) else before
+        after = (0, 0, 109) if ctx.track is TrackKind.SACE_SGP else before
         return PillarMetrics(**dict(zip(keys, before + after)), pass_rate=1.0, **mock_quality(ctx))
 
     lanes = seam_fixture(ctx.repo)
-    measure = measure_sace_seams if ctx.mcp else measure_worktree_seams
+    measure = measure_sace_seams if ctx.sgp else measure_worktree_seams
     base = quality_baseline(ctx)
     before, after, result = measure(ctx, lanes)
     for key, value in zip(keys, before + after, strict=True):
@@ -472,7 +472,7 @@ def current_tree_rss_mb():
 def measure_fault_isolation(ctx, agents):
     from ..runners import HostSampler, run_process
 
-    endpoint = ctx.mcp
+    endpoint = ctx.sgp
     checks = project_checks(ctx.repo)[-1:]
     faults = fault_commands()
     healthy = agents - len(faults)
@@ -639,7 +639,7 @@ def git_waves(ctx, files, original_check, final_check):
 def sace_waves(ctx, files, original_check, final_check):
     from .db_pillars import tx_commit
 
-    endpoint = ctx.mcp
+    endpoint = ctx.sgp
 
     def create(part):
         path, header, body, _ = files[part]
@@ -772,7 +772,7 @@ def measure_worktree_seams(ctx, lanes):
     return measurements, measurements, PillarMetrics(pass_rate=1.0)
 
 def measure_sace_seams(ctx, lanes):
-    endpoint = ctx.mcp
+    endpoint = ctx.sgp
     ref = endpoint.ref
     baseline = sace_call(endpoint, "head", {"ref": ref})["commit_id"]
     paths = {path for files, _ in lanes for path in files}
@@ -829,8 +829,7 @@ def measure_sace_seams(ctx, lanes):
             f"Flagged symbol IDs: {', '.join(flagged)}. Flagged paths: {', '.join(containers)}."
         )
         if not ctx.runner.zero_instructions:
-            tool = "sgp" if ctx.track is TrackKind.SACE_SGP else "apply_edits"
-            prompt += f" Use {tool} with impacted-only verification."
+            prompt += " Use sgp test with impacted-only verification."
         response = run_agent(ctx, prompt)
         if not response.ok:
             raise RuntimeError("seam consolidation agent failed")
@@ -844,4 +843,3 @@ def measure_sace_seams(ctx, lanes):
     )
     result.pass_rate = float(after[0] < before[0] and after[1] < before[1])
     return before, after, result
-

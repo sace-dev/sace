@@ -1,10 +1,12 @@
 use super::{
     Decision, GuardEnv, GuardOptions, MUTATION_HINT, OPEN_TX_HINT, READ_HINT, SHELL_WRITE_HINT,
-    WORKTREE_HINT, denial_json, evaluate_hook, glob_match, parse_payload, split_command,
+    STRICT_GIT_HINT, WORKTREE_HINT, evaluate_hook, glob_match, parse_payload, run_hook,
+    split_command,
 };
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 struct Fixture {
     base: PathBuf,
@@ -50,6 +52,7 @@ impl Fixture {
         GuardEnv {
             bypass: false,
             guard_reads: true,
+            strict_git: false,
             homes: vec![self.home.clone()],
             cwd: None,
         }
@@ -197,6 +200,7 @@ fn hook_guard_allows_mutations_of_exempt_and_ignored_paths() {
     .unwrap();
     for file in [
         ".sace/session.json",
+        ".agents/hooks.json",
         ".git/config",
         "target/debug/build.rs",
         "node_modules/pkg/index.js",
@@ -260,6 +264,7 @@ fn hook_guard_denies_raw_reads_unless_mutations_only() {
     for file in [
         ".git/HEAD",
         ".sace/ignore",
+        ".agents/skills/sace-init/SKILL.md",
         "server.log",
         "../elsewhere/notes.rs",
     ] {
@@ -377,31 +382,53 @@ fn hook_guard_git_history_commands_respect_open_sticky_tx() {
 }
 
 #[test]
-fn hook_guard_recognizes_repos_by_mcp_config() {
-    let fixture = Fixture::new("mcp");
-    let project = fixture.base.join("project");
-    fs::create_dir_all(project.join("src")).unwrap();
-    let file = path(&project.join("src/main.rs"));
-    let decide = |env: &GuardEnv| {
-        let payload =
-            json!({"tool_name": "Edit", "tool_input": {"file_path": file}, "cwd": fixture.outside});
-        evaluate_hook(&payload, GuardOptions::default(), env)
-    };
-    let config = json!({"mcpServers": {"other": {"command": "node", "args": ["server.js"]}}});
-    fs::write(project.join(".mcp.json"), config.to_string()).unwrap();
-    assert_eq!(decide(&fixture.env()), Decision::Allow);
-    let config = json!({"mcpServers": {"sace": {"command": "sace-server", "args": ["proxy", "--auto-repo"]}}});
-    fs::write(project.join(".mcp.json"), config.to_string()).unwrap();
-    assert!(denied_with(&decide(&fixture.env()), MUTATION_HINT));
-    // Unregistered repositories without SACE config stay unguarded, even without a home.
-    fs::remove_file(project.join(".mcp.json")).unwrap();
-    fs::create_dir_all(project.join(".cursor")).unwrap();
-    fs::write(project.join(".cursor/mcp.json"), "not json").unwrap();
+fn hook_guard_recognizes_nearest_project_config_without_a_home() {
+    let fixture = Fixture::new("project-config");
+    let outer = fixture.outside.join("outer");
+    let project = outer.join("nested");
+    let file = project.join("src/main.rs");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let input = json!({"file_path": file});
     let env = GuardEnv {
         homes: Vec::new(),
         ..fixture.env()
     };
-    assert_eq!(decide(&env), Decision::Allow);
+    let decide = || fixture.decide_with("Edit", input.clone(), GuardOptions::default(), &env);
+
+    assert_eq!(decide(), Decision::Allow);
+    fs::write(outer.join("sace.toml"), "").unwrap();
+    fs::write(outer.join(".gitignore"), "/nested/\n").unwrap();
+    assert_eq!(decide(), Decision::Allow);
+    fs::write(project.join("sace.toml"), "").unwrap();
+    assert!(denied_with(&decide(), MUTATION_HINT));
+}
+
+#[test]
+fn hook_guard_recognizes_registered_remote_checkouts_only() {
+    let fixture = Fixture::new("remote-config");
+    let remote = fixture.base.join("remote with spaces");
+    let nearby = fixture.base.join("remote with spaces other");
+    fs::create_dir_all(remote.join("src")).unwrap();
+    fs::create_dir_all(nearby.join("src")).unwrap();
+    fs::write(
+        fixture.home.join("remotes.toml"),
+        format!(
+            "legacy_invite_hash = \"sace://remote.example/demo\"\n{} = \"sace://remote.example/demo\"\n",
+            json!(remote),
+        ),
+    )
+    .unwrap();
+
+    for (root, expected) in [
+        (remote, Decision::deny(READ_HINT)),
+        (nearby, Decision::Allow),
+    ] {
+        let payload = json!({"tool_name": "Read", "tool_input": {"file_path": "lib.rs"}, "cwd": root.join("src")});
+        assert_eq!(
+            evaluate_hook(&payload, GuardOptions::default(), &fixture.env()),
+            expected
+        );
+    }
 }
 
 #[test]
@@ -416,6 +443,8 @@ fn hook_guard_fails_open_on_malformed_payloads() {
     for payload in [
         json!({}),
         json!({"tool_name": 7}),
+        json!({"toolCall": {"name": 7, "args": {"Path": "src/lib.rs"}}, "cwd": repo}),
+        json!({"toolCall": {"name": "edit_file", "args": "src/lib.rs"}, "cwd": repo}),
         json!({"tool_name": "Edit"}),
         json!({"tool_name": "Edit", "tool_input": "src/lib.rs", "cwd": repo}),
         json!({"tool_name": "Edit", "tool_input": {"file_path": 3}, "cwd": repo}),
@@ -432,15 +461,92 @@ fn hook_guard_fails_open_on_malformed_payloads() {
     assert!(parse_payload("{\"tool_name\":\"Read\"}").is_ok());
 }
 
+fn hook_response(args: &[&str], payload: &Value, env: &GuardEnv) -> (ExitCode, Vec<u8>, Vec<u8>) {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+    let status = run_hook(
+        &args,
+        env,
+        payload.to_string().as_bytes(),
+        &mut stdout,
+        &mut stderr,
+    );
+    (status, stdout, stderr)
+}
+
 #[test]
 fn hook_guard_denial_json_matches_claude_code_protocol() {
-    let output = denial_json(MUTATION_HINT);
+    let fixture = Fixture::new("claude-output");
+    let payload = json!({"tool_name": "Write", "tool_input": {"file_path": "src/lib.rs"}, "cwd": fixture.repo});
+    let (status, stdout, stderr) = hook_response(&[], &payload, &fixture.env());
+    assert_eq!(status, ExitCode::SUCCESS);
+    assert!(stderr.is_empty());
+    let output: Value = serde_json::from_slice(&stdout).unwrap();
     assert_eq!(output["hookSpecificOutput"]["hookEventName"], "PreToolUse");
     assert_eq!(output["hookSpecificOutput"]["permissionDecision"], "deny");
     assert_eq!(
         output["hookSpecificOutput"]["permissionDecisionReason"],
         "Use `sgp edit` / `sgp write-file` instead of raw file writes in this SACE repo (set SACE_BYPASS_GUARD=1 to bypass)."
     );
+}
+
+#[test]
+fn hook_guard_cursor_supports_exit_code_denials() {
+    let fixture = Fixture::new("cursor-output");
+    let payload = json!({
+        "hook_event_name": "beforeReadFile",
+        "file_path": fixture.repo.join("src/lib.rs"),
+        "workspace_roots": [fixture.repo],
+    });
+    let (status, stdout, stderr) = hook_response(&["--exit-code"], &payload, &fixture.env());
+    assert_eq!(status, ExitCode::from(2));
+    assert!(stdout.is_empty());
+    assert_eq!(String::from_utf8(stderr).unwrap().trim_end(), READ_HINT);
+}
+
+#[test]
+fn hook_guard_emits_native_antigravity_decisions() {
+    let fixture = Fixture::new("antigravity-output");
+    let env = fixture.env();
+    let native = json!({
+        "toolCall": {"name": "edit_file", "args": {"Path": "src/lib.rs"}},
+        "cwd": fixture.repo,
+    });
+    let generic = json!({
+        "tool_name": "Edit", "tool_input": {"file_path": "src/lib.rs"}, "cwd": fixture.repo,
+    });
+    for (args, payload) in [
+        (&[][..], &native),
+        (&["--exit-code"][..], &native),
+        (&["--antigravity", "--exit-code"][..], &generic),
+        (&["--exit-code", "--antigravity"][..], &generic),
+    ] {
+        let (status, stdout, stderr) = hook_response(args, payload, &env);
+        assert_eq!(status, ExitCode::SUCCESS);
+        assert!(stderr.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout).unwrap(),
+            json!({"decision": "deny", "reason": MUTATION_HINT}),
+        );
+    }
+    let bypass = GuardEnv {
+        bypass: true,
+        ..fixture.env()
+    };
+    let outside = json!({
+        "toolCall": {"name": "edit_file", "args": {"Path": "notes.rs"}},
+        "cwd": fixture.outside,
+    });
+    for (payload, env) in [(&outside, &env), (&native, &bypass)] {
+        let (status, stdout, stderr) = hook_response(&[], payload, env);
+        assert_eq!(status, ExitCode::SUCCESS);
+        assert!(stderr.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout).unwrap(),
+            json!({"decision": "allow"})
+        );
+    }
 }
 
 #[test]
@@ -562,7 +668,6 @@ fn hook_guard_denies_generic_and_cross_harness_payload_shapes() {
 
     // SACE tools and paths outside SACE repos stay allowed.
     for payload in [
-        json!({"tool_name": "mcp__sace__sgp", "tool_input": {"path": lib}}),
         json!({"tool_name": "sgp", "tool_input": {"Path": lib}}),
         json!({"tool_name": "read_file", "tool_input": {"Path": outside_file}}),
         json!({"hook_event_name": "beforeReadFile", "file_path": outside_file}),
@@ -613,6 +718,8 @@ fn hook_guard_denies_shell_readers_of_tracked_files_only() {
         "cat src/lib.rs",
         "cat -n src/lib.rs",
         "head -n 20 src/lib.rs",
+        "sgp read src/lib.rs | head -n 90 src/lib.rs",
+        "sgp --help | grep split src/lib.rs",
         "tail -n 10 src/lib.rs",
         "nl -ba src/lib.rs",
         "bat -r 1:10 src/lib.rs",
@@ -624,6 +731,9 @@ fn hook_guard_denies_shell_readers_of_tracked_files_only() {
     for command in [
         "cargo test 2>&1 | tail -n 20".to_string(),
         "cargo test | head -n 5".to_string(),
+        "sgp read src/lib.rs | head -n 90".to_string(),
+        "sgp --help | grep split".to_string(),
+        "sgp --help | grep -e split -".to_string(),
         "cat server.log".to_string(),
         "cat .git/HEAD".to_string(),
         "cat scratch/notes.md".to_string(),
@@ -644,4 +754,154 @@ fn hook_guard_denies_shell_readers_of_tracked_files_only() {
         ),
         Decision::Allow
     );
+}
+
+#[test]
+fn hook_guard_recognizes_native_antigravity_tools() {
+    let fixture = Fixture::new("antigravity");
+    let env = fixture.env();
+    for (name, args, hint) in [
+        ("read_file", json!({"Path": "src/lib.rs"}), READ_HINT),
+        (
+            "view_file",
+            json!({"AbsolutePath": fixture.repo.join("src/lib.rs")}),
+            READ_HINT,
+        ),
+        (
+            "view_file_outline",
+            json!({"AbsolutePath": "src/lib.rs"}),
+            READ_HINT,
+        ),
+        ("view_code_item", json!({"Path": "src/lib.rs"}), READ_HINT),
+        (
+            "edit_file",
+            json!({"TargetFile": "src/lib.rs"}),
+            MUTATION_HINT,
+        ),
+        ("write_file", json!({"Path": "src/new.rs"}), MUTATION_HINT),
+        (
+            "replace_file_content",
+            json!({"TargetFile": "src/lib.rs"}),
+            MUTATION_HINT,
+        ),
+        (
+            "multi_replace_file_content",
+            json!({"TargetFile": "src/lib.rs"}),
+            MUTATION_HINT,
+        ),
+        ("grep_search", json!({"SearchPath": "src"}), READ_HINT),
+        ("find_by_name", json!({"SearchDirectory": "src"}), READ_HINT),
+        (
+            "run_command",
+            json!({"CommandLine": "git worktree add ../checkout"}),
+            WORKTREE_HINT,
+        ),
+    ] {
+        let payload = json!({"toolCall": {"name": name, "args": args}, "workspacePaths": [fixture.repo, fixture.outside]});
+        let decision = evaluate_hook(&payload, GuardOptions::default(), &env);
+        assert!(denied_with(&decision, hint), "{name}: {decision:?}");
+    }
+
+    let payload = json!({
+        "toolCall": {"name": "read_file", "args": {"Path": "src/lib.rs"}},
+        "cwd": fixture.outside,
+        "workspacePaths": [fixture.repo],
+    });
+    assert_eq!(
+        evaluate_hook(&payload, GuardOptions::default(), &env),
+        Decision::Allow
+    );
+}
+
+#[test]
+fn hook_guard_strict_git_blocks_mutations_in_a_remote_only_checkout() {
+    let fixture = Fixture::new("strict-git");
+    fs::remove_file(fixture.home.join("data/registry.json")).unwrap();
+    fs::write(
+        fixture.home.join("remotes.toml"),
+        format!("{} = \"sace://remote.example/demo\"\n", json!(fixture.repo)),
+    )
+    .unwrap();
+    let strict_options = GuardOptions {
+        strict_git: true,
+        ..GuardOptions::default()
+    };
+    let payload = json!({
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "git add src/lib.rs"}},
+        "cwd": fixture.repo,
+    });
+    let (status, stdout, stderr) = hook_response(&["--strict-git"], &payload, &fixture.env());
+    assert_eq!(status, ExitCode::SUCCESS);
+    assert!(stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stdout).unwrap(),
+        json!({"decision": "deny", "reason": STRICT_GIT_HINT}),
+    );
+    let strict_env = GuardEnv {
+        strict_git: true,
+        ..fixture.env()
+    };
+
+    for command in [
+        "git add src/lib.rs",
+        "git add -- -n",
+        "git add -n --no-dry-run src/lib.rs",
+        "git add --pathspec-from-file -n",
+        "git add -n --edit src/lib.rs",
+        "git add -n -p src/lib.rs",
+        "git commit -m change",
+        "git checkout -b topic",
+        "git checkout -Btopic",
+        "git checkout -qb topic",
+        "git switch -c topic",
+        "git switch -C topic",
+        "git switch --create=topic",
+        "git switch --force-create topic",
+        "git rebase origin/main",
+        "git push origin HEAD",
+        "git cherry-pick topic",
+        "git merge topic",
+        "git -C src add lib.rs",
+        "cd src && git -c user.name=dev commit -m change",
+    ] {
+        assert_eq!(fixture.bash(command), Decision::Allow, "{command}");
+        for (options, env) in [
+            (strict_options, fixture.env()),
+            (GuardOptions::default(), strict_env.clone()),
+        ] {
+            let decision = fixture.decide_with("Bash", json!({"command": command}), options, &env);
+            assert!(
+                denied_with(&decision, STRICT_GIT_HINT),
+                "{command}: {decision:?}"
+            );
+        }
+    }
+    let worktree = json!({"command": "git worktree list"});
+    assert!(denied_with(
+        &fixture.decide_with("Bash", worktree, strict_options, &strict_env),
+        WORKTREE_HINT,
+    ));
+    let outside = path(&fixture.outside);
+    for command in [
+        "git status".to_string(),
+        "git add --dry-run src/lib.rs".to_string(),
+        "git add -n src/lib.rs".to_string(),
+        "git diff && git log".to_string(),
+        "git fetch origin".to_string(),
+        "git pull --ff-only".to_string(),
+        "git checkout -- -b".to_string(),
+        "git switch main".to_string(),
+        "sgp read src/lib.rs | head -n 90".to_string(),
+        "sace doctor".to_string(),
+        "gh pr list".to_string(),
+        format!("git -C \"{outside}\" add notes.rs"),
+    ] {
+        let decision = fixture.decide_with(
+            "Bash",
+            json!({"command": command}),
+            strict_options,
+            &strict_env,
+        );
+        assert_eq!(decision, Decision::Allow, "{command}");
+    }
 }

@@ -23,7 +23,7 @@ sace agent <subcommand> [options]\n\n\
                   Print a harness-agnostic Markdown prompt template (or JSON payload)\n\n\
 Roles:\n\
   worker          Strictly sgp-only coding worker on SACE main\n\
-  reviewer        Read-only fresh-context red-team reviewer (Proof-of-Harm)\n\
+  reviewer        Read-only review of SACE diffs and affected symbols\n\
   consolidator    Post-wave seam cleanup driven by sgp diff --seam-signals";
 
 /// Canonical built-in agent roles shipped by SACE.
@@ -31,7 +31,7 @@ Roles:\n\
 pub enum AgentRole {
     /// Strictly `sgp`-only coding worker operating directly on SACE `main`.
     Worker,
-    /// Fresh-context, read-only red-team reviewer enforcing Proof-of-Harm.
+    /// Fresh-context, read-only reviewer of SACE diffs and affected symbols.
     Reviewer,
     /// Post-wave seam consolidator driven by `sgp diff --seam-signals`.
     Consolidator,
@@ -76,9 +76,7 @@ impl AgentRole {
             Self::Worker => {
                 "Strictly sgp-only coding worker on SACE main (small slices, affected checks)"
             }
-            Self::Reviewer => {
-                "Read-only fresh-context red-team reviewer (Proof-of-Harm, max 2 rounds)"
-            }
+            Self::Reviewer => "Read-only review of SACE diffs, callers, and tests",
             Self::Consolidator => "Post-wave seam cleanup driven by sgp diff --seam-signals",
         }
     }
@@ -186,85 +184,62 @@ fn push_context_block(
 
 fn render_worker(params: &TemplateParams<'_>) -> String {
     let agent = clean_opt(params.agent).unwrap_or(DEFAULT_AGENT_PLACEHOLDER);
-    let mut out = String::with_capacity(2_048);
+    let mut out = String::with_capacity(1_200);
     out.push_str("# SACE Worker Agent\n\n");
     push_context_block(&mut out, agent, params, "Task");
-    out.push_str("## Non-Negotiable Rules\n");
     out.push_str(
-        "1. **Strictly `sgp`-only on SACE `main`:** NEVER read, grep, search, list, edit, write, delete, or build tracked repository files on local disk — local disk is stale behind live SACE `main` and wastes tokens. Perform ALL repo discovery, reads, edits, tests, and commits through `sgp` (`search`, `grep`, `list`, `read`, `callers`, `edit`, `write-file`, `move`, `diff`, `preview`, `test`, `commit`, `tx`, `run`).\n",
-    );
-    out.push_str(
-        "2. **Main-first + `slice_pr` (Zero Git worktrees):** Work directly on SACE `main` (symbol-level MVCC via `auto_rebase`). NEVER create Git worktrees (`git worktree` / worktree isolation) or routine feature branches. Only branch (`--ref`) for 4 rare cases: throwaway experiments, multi-step breaking migrations, shipped release maintenance (`release/v0.1`), or quarantined runs. Cut clean PRs off `main` via `sgp pr` / `slice_pr`.\n",
-    );
-    out.push_str("3. **Distinct agent identity:** Always set `SACE_AGENT=");
-    out.push_str(agent);
-    out.push_str(" SACE_SGP_SESSION=");
-    out.push_str(agent);
-    out.push_str(
-        "` on every `sgp` call so sticky transactions stay isolated and `seam_signals` tracks multi-agent edits accurately.\n",
-    );
-    out.push_str(
-        "4. **Small compiling vertical slices:** Commit coherent, compiling slices (~3–10 symbols) straight to `main` via `sgp commit`. If a sibling edited the same container, run `sgp tx rebase` (or re-read and re-stage) and commit cleanly.\n",
-    );
-    out.push_str(
-        "5. **Affected checks only:** Run verification ONLY via `sgp test` targeting only touched crates/tests/models/proofs (`sgp test --impacted-only` or `sgp test -- <targeted cmd>`). Never run full workspace sweeps or local builds on disk. Never weaken, delete, or `#[ignore]` tests; never pass `--no-verify`.\n",
-    );
-    out.push_str(
-        "6. **Honest reporting:** Report exact SACE commit IDs, modified/added symbols, every check run with exact pass/fail counts, and anything not run.\n",
+        "## Workflow\n\
+         1. Work directly on SACE `main`. Use a distinct agent and session for each worker. \
+         Read, edit, and test only through `sgp`. Never read, edit, or build tracked files on local disk \
+         or create Git worktrees.\n\
+         2. Find files and symbols with `sgp list`, `sgp grep`, and `sgp search`. \
+         Use `sgp read` to load the symbols you need and `sgp split` to plan module splits.\n\
+         3. Stage changes with `sgp edit`, `sgp rename`, or `sgp move`. \
+         Review the staged diff with `sgp diff`. If the base moved, use `sgp tx rebase` \
+         and check the result before testing again.\n\
+         4. Run `sgp test --impacted-only` or target a specific check with `sgp test -- <command>`. \
+         Use `sgp commit` to land small compiling slices. Report commit IDs and check results.\n\
+         5. When delivering changes, use `sgp pr` to cut a PR from the relevant slices \
+         or `sgp export-git` when you need a Git export.\n",
     );
     out
 }
 
 fn render_reviewer(params: &TemplateParams<'_>) -> String {
     let agent = clean_opt(params.agent).unwrap_or(DEFAULT_AGENT_PLACEHOLDER);
-    let mut out = String::with_capacity(1_800);
-    out.push_str("# SACE Red-Team Reviewer (Fresh-Context)\n\n");
+    let mut out = String::with_capacity(1_200);
+    out.push_str("# SACE Reviewer\n\n");
     push_context_block(&mut out, agent, params, "Review target");
-    out.push_str("## Non-Negotiable Rules\n");
     out.push_str(
-        "1. **Strictly read-only via `sgp`:** Inspect diffs and symbols ONLY via `sgp` (`sgp diff`, `sgp read`, `sgp callers`, `sgp grep`). NEVER edit files, stage transactions, commit, or read/modify tracked repository files on local disk.\n",
-    );
-    out.push_str(
-        "2. **Proof-of-Harm Standard:** Block ONLY when you can prove one of:\n\
-         \x20  - A **concrete counterexample** (reproducible bug, race, data loss, panic, security flaw, or broken contract),\n\
-         \x20  - A **hard-rule violation** (e.g., `unsafe`, `unwrap`/`expect`/`panic` in production code, architecture boundary violation, missing required proof/regression test, or weakened/`#[ignore]`d tests), or\n\
-         \x20  - An **unfixed sibling or wrapper bypass** (the same bug left in a parallel code path or caller).\n\
-         \x20  Style preferences, naming opinions, and hypothetical nitpicks NEVER block.\n",
-    );
-    out.push_str(
-        "3. **Max 2 rounds, scope-locked:** Maximum 2 review rounds. Round 2 verifies ONLY that Round 1 blockers were fixed at their root without regressions — never expand scope with new nits.\n",
-    );
-    out.push_str(
-        "4. **Explicit verdict:** End every review with a standalone final line:\n\
-         \x20  - `VERDICT: PASS` (zero Proof-of-Harm blockers), or\n\
-         \x20  - `VERDICT: BLOCK` (list each blocker with exact symbol/path, concrete proof-of-harm, and required fix).\n\
-         \x20  Report honestly what was inspected and anything not checked.\n",
+        "## Read-only review\n\
+         1. Start with fresh context and inspect the requested range using `sgp diff <base>..<head>`. \
+         Use read-only `sgp` commands throughout the review.\n\
+         2. Read changed symbols with `sgp read` and trace their callers with `sgp callers`. \
+         Inspect nearby dependencies with `sgp run --json '{\"steps\":[{\"op\":\"neighborhood\",\"target\":\"<target>\"}]}'`. \
+         Use `sgp split <file>` when you need to understand how a large file groups its symbols.\n\
+         3. Check correctness, invariants, and regressions across affected paths. Read relevant tests \
+         and check whether the available results cover the changed behavior and edge cases.\n\
+         4. Report findings with the affected symbols and expected behavior. Include any gaps in coverage \
+         or verification.\n",
     );
     out
 }
 
 fn render_consolidator(params: &TemplateParams<'_>) -> String {
     let agent = clean_opt(params.agent).unwrap_or(DEFAULT_AGENT_PLACEHOLDER);
-    let mut out = String::with_capacity(1_800);
+    let mut out = String::with_capacity(1_200);
     out.push_str("# SACE Post-Wave Consolidator\n\n");
     push_context_block(&mut out, agent, params, "Wave / Task");
-    out.push_str("## Non-Negotiable Rules\n");
     out.push_str(
-        "1. **Driven by `--seam-signals`:** Start with `sgp diff <base>..main --seam-signals --json` (or `sgp diff <base>..main --seam-signals`). If `needs_consolidation` is `false`, stop immediately and report no cleanup needed.\n",
-    );
-    out.push_str(
-        "2. **Touch ONLY flagged seams and callers:** Restrict all edits strictly to the flagged `symbol_ids` / `container_paths` and their direct `callers` (`sgp callers <target>`). Do NOT refactor unrelated modules or expand feature scope.\n",
-    );
-    out.push_str("3. **Strictly `sgp`-only on SACE `main`:** NEVER read, grep, edit, write, or build tracked repository files on local disk; zero Git worktrees or routine feature branches. Always pass `SACE_AGENT=");
-    out.push_str(agent);
-    out.push_str(" SACE_SGP_SESSION=");
-    out.push_str(agent);
-    out.push_str("` on every `sgp` call.\n");
-    out.push_str(
-        "4. **Resolve real seams cleanly:** Reconcile cross-agent mismatches (duplicate helpers, signature drift, broken callers, conflicting assumptions, missing wiring) in a small compiling slice on `main` via `sgp commit` (use `sgp tx rebase` if needed).\n",
-    );
-    out.push_str(
-        "5. **Affected checks & honest reporting:** Run verification ONLY via `sgp test` (`--impacted-only` or targeted command) covering the touched seams. Never weaken, delete, or `#[ignore]` tests. Report commit IDs, reconciled `symbol_ids` / `container_paths`, and exact check pass/fail counts.\n",
+        "## Seam cleanup\n\
+         1. Run `sgp diff <wave-start>..main --seam-signals --json`. If `needs_consolidation` is \
+         `false`, report that no cleanup is needed and stop.\n\
+         2. Use `sgp read` and `sgp callers` to inspect the flagged `symbol_ids` and \
+         `container_paths`. Limit edits to those symbols and containers and their direct callers.\n\
+         3. Reconcile mismatches such as signature drift, duplicate helpers, or missing wiring with \
+         `sgp edit` on SACE `main`. Use `sgp tx rebase` if the base moved.\n\
+         4. Run `sgp test --impacted-only` or a targeted check through `sgp test`. \
+         Use `sgp commit` to land the cleanup and report the affected symbols, commit ID, and check results.\n",
     );
     out
 }
@@ -428,15 +403,26 @@ mod tests {
         words.iter().map(ToString::to_string).collect()
     }
 
+    fn assert_sace_only(text: &str) {
+        let lower = text.to_ascii_lowercase();
+        for obsolete in ["red-team", "proof-of-harm", "max 2 rounds"] {
+            assert!(
+                !lower.contains(obsolete),
+                "unexpected {obsolete:?} in {text}"
+            );
+        }
+    }
+
     #[test]
     fn all_three_roles_render_cleanly_in_markdown_and_json_within_budget() {
         for role in AgentRole::ALL {
             let rendered = render(role, &TemplateParams::default());
+            assert_sace_only(&rendered.template);
             assert_eq!(rendered.role, role.as_str());
             assert_eq!(rendered.char_count, rendered.template.chars().count());
             assert!(
-                !rendered.template.trim().is_empty(),
-                "{} template must not be empty",
+                rendered.template.contains("sgp read"),
+                "{} template must explain how to read with SGP",
                 role.as_str()
             );
             assert!(
@@ -467,68 +453,48 @@ mod tests {
     }
 
     #[test]
-    fn worker_template_contract_enforces_sgp_only_and_main_first() {
+    fn worker_template_describes_the_sgp_workflow_on_main() {
         let rendered = render(AgentRole::Worker, &TemplateParams::default());
         let text = &rendered.template;
-        let lower = text.to_ascii_lowercase();
-
-        // Must forbid BOTH local disk reads AND local disk edits/builds
-        assert!(
-            lower.contains("never read") && lower.contains("local disk"),
-            "worker template must forbid local disk reads"
-        );
-        assert!(
-            lower.contains("edit, write") && lower.contains("local disk"),
-            "worker template must forbid local disk edits/writes"
-        );
-        // Must ban Git worktrees
-        assert!(
-            lower.contains("never create git worktrees") && text.contains("git worktree"),
-            "worker template must explicitly ban Git worktrees"
-        );
-        // Must enforce main-first + slice_pr
-        assert!(
-            lower.contains("main-first") && text.contains("slice_pr") && text.contains("sgp pr"),
-            "worker template must enforce main-first + slice_pr"
-        );
-        // Must enforce distinct identity, small slices, affected-checks-only, honest reporting
-        assert!(text.contains("SACE_AGENT="));
-        assert!(text.contains("SACE_SGP_SESSION="));
-        assert!(text.contains("sgp tx rebase"));
+        assert!(text.contains("SACE `main`"));
+        assert!(text.contains("SACE_AGENT=<agent-id> SACE_SGP_SESSION=<agent-id>"));
+        assert!(text.contains("distinct agent and session"));
+        assert!(text.contains("Never read, edit, or build tracked files on local disk"));
+        assert!(text.contains("or create Git worktrees"));
+        assert!(text.contains("small compiling slices"));
         assert!(text.contains("sgp test --impacted-only"));
-        assert!(lower.contains("affected checks only"));
-        assert!(lower.contains("honest reporting"));
-        assert!(rendered.char_count <= MAX_TEMPLATE_CHARS);
+        assert!(text.contains("sgp tx rebase"));
+        let commands = "list grep search read split edit rename move commit pr export-git";
+        for command in commands.split_whitespace() {
+            assert!(text.contains(&format!("sgp {command}")));
+        }
     }
 
     #[test]
-    fn reviewer_template_contract_enforces_proof_of_harm_and_verdicts() {
+    fn reviewer_template_describes_read_only_symbol_review() {
         let rendered = render(AgentRole::Reviewer, &TemplateParams::default());
         let text = &rendered.template;
-        let lower = text.to_ascii_lowercase();
-
-        assert!(lower.contains("read-only"));
-        assert!(text.contains("Proof-of-Harm"));
-        assert!(lower.contains("concrete counterexample"));
-        assert!(lower.contains("hard-rule violation"));
-        assert!(lower.contains("sibling or wrapper bypass"));
-        assert!(lower.contains("max 2 rounds"));
-        assert!(text.contains("VERDICT: PASS"));
-        assert!(text.contains("VERDICT: BLOCK"));
-        assert!(rendered.char_count <= MAX_TEMPLATE_CHARS);
+        assert!(text.contains("read-only `sgp` commands") && text.contains("fresh context"));
+        assert!(text.contains("correctness, invariants, and regressions"));
+        assert!(text.contains("relevant tests"));
+        assert!(text.contains("sgp diff <base>..<head>"));
+        assert!(text.contains("sgp run --json") && text.contains(r#""op":"neighborhood""#));
+        for command in ["read", "callers", "split"] {
+            assert!(text.contains(&format!("sgp {command}")));
+        }
     }
 
     #[test]
-    fn consolidator_template_contract_references_seam_signals_and_blast_radius() {
+    fn consolidator_template_limits_cleanup_to_flagged_seams_and_callers() {
         let rendered = render(AgentRole::Consolidator, &TemplateParams::default());
         let text = &rendered.template;
-
-        assert!(text.contains("--seam-signals"));
-        assert!(text.contains("needs_consolidation"));
-        assert!(text.contains("symbol_ids"));
-        assert!(text.contains("container_paths"));
-        assert!(text.contains("callers"));
-        assert!(rendered.char_count <= MAX_TEMPLATE_CHARS);
+        assert!(text.contains("sgp diff <wave-start>..main --seam-signals --json"));
+        assert!(text.contains("needs_consolidation") && text.contains("no cleanup is needed"));
+        assert!(text.contains("flagged `symbol_ids` and `container_paths`"));
+        assert!(
+            text.contains("Limit edits to those symbols and containers and their direct callers")
+        );
+        assert!(text.contains("sgp callers") && text.contains("sgp test --impacted-only"));
     }
 
     #[test]
@@ -581,15 +547,12 @@ mod tests {
         let err = parse(&raw).expect_err("unknown role must fail");
         let msg = err.to_string();
         assert!(msg.contains("wizard"), "error should echo bad role: {msg}");
-        assert!(msg.contains("worker"), "error should list worker: {msg}");
-        assert!(
-            msg.contains("reviewer"),
-            "error should list reviewer: {msg}"
-        );
-        assert!(
-            msg.contains("consolidator"),
-            "error should list consolidator: {msg}"
-        );
+        for role in AgentRole::ALL {
+            assert!(
+                msg.contains(role.as_str()),
+                "error should list {role:?}: {msg}"
+            );
+        }
     }
 
     #[test]
@@ -613,6 +576,7 @@ mod tests {
         let text_raw = args(&["list"]);
         let text_cmd = parse(&text_raw).expect("parse list");
         let text_out = execute(&text_cmd).expect("execute list");
+        assert_sace_only(&text_out);
         for role in AgentRole::ALL {
             assert!(text_out.contains(role.as_str()));
             assert!(text_out.contains(role.summary()));
@@ -621,6 +585,7 @@ mod tests {
         let json_raw = args(&["list", "--json"]);
         let json_cmd = parse(&json_raw).expect("parse list --json");
         let json_out = execute(&json_cmd).expect("execute list --json");
+        assert_sace_only(&json_out);
         let payload: Value = serde_json::from_str(&json_out).expect("valid list json");
         let roles = payload["roles"].as_array().expect("roles array");
         assert_eq!(roles.len(), AgentRole::ALL.len());
@@ -645,6 +610,7 @@ mod tests {
             let cmd = parse(&raw).expect("help should parse");
             assert_eq!(cmd, AgentCommand::Help, "{raw_words:?}");
             let out = execute(&cmd).expect("help should render");
+            assert_sace_only(&out);
             assert!(out.contains("sace agent"));
             assert!(out.contains("worker"));
             assert!(out.contains("reviewer"));

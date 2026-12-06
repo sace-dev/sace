@@ -470,7 +470,7 @@ fn try_test_slot(
     handle: &crate::registry::RepoHandle,
     is_cargo: bool,
 ) -> Option<super::WarmTestSlot<'_>> {
-    let runtime = handle.mcp();
+    let runtime = handle.sgp();
     let pool = if is_cargo {
         &runtime.cargo_slots
     } else {
@@ -491,7 +491,7 @@ fn try_test_slot(
 /// job is due to expire). Exits once nothing waits and nothing runs.
 fn dispatch(handle: &crate::registry::RepoHandle) {
     let queue = handle.test_queue();
-    let runtime = handle.mcp();
+    let runtime = handle.sgp();
     let signal = Arc::clone(runtime.scheduler().capacity_signal());
     let running = AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -570,7 +570,7 @@ fn enqueue(handle: &Arc<crate::registry::RepoHandle>, waiting: Waiting) -> Resul
         }
     }
     // Wake a sleeping dispatcher: the new job may fit capacity that is already free.
-    handle.mcp().scheduler().capacity_signal().notify();
+    handle.sgp().scheduler().capacity_signal().notify();
     Ok(())
 }
 
@@ -581,7 +581,7 @@ fn run(
     key: &JobKey,
     slot: super::WarmTestSlot<'_>,
 ) -> sace_sgp::ToolResponse {
-    let runtime = handle.mcp();
+    let runtime = handle.sgp();
     if !queue.start(key) {
         return sace_sgp::ToolResponse {
             ok: false,
@@ -656,7 +656,7 @@ pub(super) fn schedule(
     call: &super::ToolCall<'_>,
     tx_id: u64,
 ) -> Value {
-    let runtime = handle.mcp();
+    let runtime = handle.sgp();
     let Some(target_reservation) = runtime.reserve_test_target() else {
         return super::tool_reply(
             call.id.clone(),
@@ -818,7 +818,7 @@ pub(super) fn status(
             false,
             super::no_warnings(),
             json!({
-                "code":"test_job_not_found", "error":"No queued test with that ID belongs to this MCP session."
+                "code":"test_job_not_found", "error":"No queued test with that ID belongs to this SGP session."
             }),
         ),
     }

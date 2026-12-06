@@ -1,9 +1,8 @@
 use super::rules::{
     blocking_sleeps, global_statics, hardcoded_python, language_boundary, lean_soundness_errors,
-    legacy_mcp_identifiers, nested_live_symbol_scans, production_file_line_cap,
-    production_file_size, quint_tautologies, raw_rest_canonicalize, sgp_deferred_staging,
-    shell_words, single_http_client, single_scratch_dir, unix_scope, unix_test_commands,
-    workspace_crate_taxonomy,
+    nested_live_symbol_scans, production_file_line_cap, production_file_size, quint_tautologies,
+    raw_rest_canonicalize, sgp_deferred_staging, shell_words, single_http_client,
+    single_scratch_dir, unix_scope, unix_test_commands, workspace_crate_taxonomy,
 };
 use super::{Finding, PRODUCTION_FILE_MAX_LINES, RustSource};
 
@@ -400,7 +399,7 @@ mod tests {
 }
 
 #[test]
-fn rule_m_enforces_crate_taxonomy_and_forbids_legacy_mcp_names() {
+fn rule_m_enforces_workspace_crate_taxonomy() {
     let repo = sace_host::ScratchDir::new("sace-rule-m").unwrap();
     for (dir, pkg) in [
         ("sace-sgp", "sace-sgp"),
@@ -417,9 +416,13 @@ fn rule_m_enforces_crate_taxonomy_and_forbids_legacy_mcp_names() {
     }
     assert!(workspace_crate_taxonomy(repo.path()).unwrap().is_empty());
 
-    let bad = repo.path().join("crates/sace-mcp");
-    std::fs::create_dir_all(&bad).unwrap();
-    std::fs::write(bad.join("Cargo.toml"), "[package]\nname = \"sace-mcp\"\n").unwrap();
+    let unregistered = repo.path().join("crates/sace-extra");
+    std::fs::create_dir_all(&unregistered).unwrap();
+    std::fs::write(
+        unregistered.join("Cargo.toml"),
+        "[package]\nname = \"sace-extra\"\n",
+    )
+    .unwrap();
     let mismatch = repo.path().join("crates/sace-engine");
     std::fs::create_dir_all(&mismatch).unwrap();
     std::fs::write(
@@ -439,8 +442,4 @@ fn rule_m_enforces_crate_taxonomy_and_forbids_legacy_mcp_names() {
             .iter()
             .any(|e| e.contains("does not match directory"))
     );
-
-    let planted = "use sace_mcp::McpServer;\nconst NAME: &str = \"sace-mcp\";\n\
-                   #[cfg(test)]\nmod tests {\n    const OK: &str = \"sace-mcp\";\n}\n";
-    assert_eq!(lines(legacy_mcp_identifiers, planted), vec![1, 1, 2]);
 }

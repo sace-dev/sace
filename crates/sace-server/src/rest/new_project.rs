@@ -2,7 +2,7 @@
 //! [`NewProjectRequest`] (`{ "name": "demo", "template": "rust", "description": null,
 //! "init_git": false }`); the server scaffolds the offline template into
 //! `<data_dir>/projects/<name>` and imports it as the root `main` commit of a new repo, so agents
-//! can use it over MCP immediately. A failed import removes the scaffolded directory again.
+//! can use it over SGP immediately. A failed import removes the scaffolded directory again.
 
 use super::{
     RegisterRepoRequest, RestBackend, RestError, RestResult, authorize, blocking,

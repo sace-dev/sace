@@ -178,13 +178,13 @@ fn contract_edge_targets(sv: &SymbolVersion) -> BTreeSet<SymbolId> {
         .collect()
 }
 
-struct Mcp<'a> {
+struct Sgp<'a> {
     server: SgpServer,
     store: SqliteStore,
     adapter: &'a RouterAdapter,
 }
 
-impl Mcp<'_> {
+impl Sgp<'_> {
     fn tool(&mut self, agent: &str, tool: &str, params: Value) -> (bool, Value) {
         let resp = self.server.handle(
             &mut self.store,
@@ -215,7 +215,7 @@ fn diags_of(result: &Value) -> Vec<Diagnostic> {
 
 /// The whole real-sidecar story in one test (one set of warm sidecars, one DB).
 #[test]
-fn polyglot_rust_ts_python_contracts_in_one_db_and_one_mcp_server() {
+fn polyglot_rust_ts_python_contracts_in_one_db_and_one_sgp_server() {
     let tmp = unique_tmp("e2e");
     let repo = tmp.join("repo");
     write_polyglot_repo(&repo);
@@ -262,14 +262,14 @@ fn polyglot_rust_ts_python_contracts_in_one_db_and_one_mcp_server() {
     let db = tmp.join("poly.sace.db");
     let mut store = SqliteStore::open(&db, 16).unwrap();
     store.ensure_root(snap, "main").unwrap();
-    let mut mcp = Mcp {
+    let mut sgp = Sgp {
         server: SgpServer::new(2, 10).with_repo_root(&repo),
         store,
         adapter: &router,
     };
 
     // ── `callers` on the Rust struct returns its TypeScript AND Python consumers ──
-    let callers = mcp.ok("agent-a", "callers", json!({ "symbol_id": rs_q }));
+    let callers = sgp.ok("agent-a", "callers", json!({ "symbol_id": rs_q }));
     let caller_ids: BTreeSet<String> = callers["callers"]
         .as_array()
         .unwrap()
@@ -283,17 +283,17 @@ fn polyglot_rust_ts_python_contracts_in_one_db_and_one_mcp_server() {
     eprintln!("[POLYGLOT] callers(rust QuoteResponse) = {caller_ids:?}");
 
     // ── Breaking backend change (rename) rejected although rustc alone accepts it ──
-    let tx = mcp.ok("agent-a", "begin_tx", json!({}))["tx_id"]
+    let tx = sgp.ok("agent-a", "begin_tx", json!({}))["tx_id"]
         .as_u64()
         .unwrap();
-    mcp.ok(
+    sgp.ok(
         "agent-a",
         "replace_in_symbol",
         json!({ "tx_id": tx, "symbol_id": rs_q, "old": "pub total_cents: i64", "new": "pub amount_cents: i64" }),
     );
     {
         // Rust on its own: real rustc accepts the renamed struct.
-        let mut overlay = mcp.head();
+        let mut overlay = sgp.head();
         let mut renamed = overlay.symbols[&rs_q].clone();
         renamed.body = renamed
             .body
@@ -310,12 +310,12 @@ fn polyglot_rust_ts_python_contracts_in_one_db_and_one_mcp_server() {
             .validate_scoped(&rust_only, &BTreeSet::from([rs_q.clone()]))
             .expect("rustc alone accepts the rename");
     }
-    let (ok, res) = mcp.tool("agent-a", "commit", json!({ "tx_id": tx }));
+    let (ok, res) = sgp.tool("agent-a", "commit", json!({ "tx_id": tx }));
     assert!(!ok, "cross-language break must be rejected: {res}");
     let diags = diags_of(&res);
     eprintln!("[POLYGLOT] rename rejected with: {diags:#?}");
-    let ts_body = mcp.head().symbols[&ts_q].body.clone();
-    let py_body = mcp.head().symbols[&py_q].body.clone();
+    let ts_body = sgp.head().symbols[&ts_q].body.clone();
+    let py_body = sgp.head().symbols[&py_q].body.clone();
     let line_of = |body: &str, needle: &str| {
         u32::try_from(body.lines().position(|l| l.contains(needle)).unwrap() + 1).unwrap()
     };
@@ -342,15 +342,15 @@ fn polyglot_rust_ts_python_contracts_in_one_db_and_one_mcp_server() {
     );
 
     // ── Type change i64 -> String rejected with exact mismatch diagnostics ──
-    let tx = mcp.ok("agent-a", "begin_tx", json!({}))["tx_id"]
+    let tx = sgp.ok("agent-a", "begin_tx", json!({}))["tx_id"]
         .as_u64()
         .unwrap();
-    mcp.ok(
+    sgp.ok(
         "agent-a",
         "replace_in_symbol",
         json!({ "tx_id": tx, "symbol_id": rs_q, "old": "pub total_cents: i64", "new": "pub total_cents: String" }),
     );
-    let (ok, res) = mcp.tool("agent-a", "commit", json!({ "tx_id": tx }));
+    let (ok, res) = sgp.tool("agent-a", "commit", json!({ "tx_id": tx }));
     assert!(!ok, "type change must be rejected: {res}");
     let diags = diags_of(&res);
     assert!(
@@ -368,12 +368,12 @@ fn polyglot_rust_ts_python_contracts_in_one_db_and_one_mcp_server() {
     );
 
     // ── The real native compilers still gate polyglot commits ──
-    let fmt_id = find_sym(&mcp.head(), "typescript", "formatTotal")
+    let fmt_id = find_sym(&sgp.head(), "typescript", "formatTotal")
         .symbol_id
         .clone();
-    let rev_id = find_sym(&mcp.head(), "python", "revenue").symbol_id.clone();
+    let rev_id = find_sym(&sgp.head(), "python", "revenue").symbol_id.clone();
     // Contract-consistent migration that forgets `formatTotal`: tsgo rejects `q.total_cents`.
-    let tx = mcp.ok("agent-a", "begin_tx", json!({}))["tx_id"]
+    let tx = sgp.ok("agent-a", "begin_tx", json!({}))["tx_id"]
         .as_u64()
         .unwrap();
     for (sid, old, new) in [
@@ -381,13 +381,13 @@ fn polyglot_rust_ts_python_contracts_in_one_db_and_one_mcp_server() {
         (&ts_q, "total_cents: number", "amount_cents: number"),
         (&py_q, "total_cents: int", "amount_cents: int"),
     ] {
-        mcp.ok(
+        sgp.ok(
             "agent-a",
             "replace_in_symbol",
             json!({ "tx_id": tx, "symbol_id": sid, "old": old, "new": new }),
         );
     }
-    let (ok, res) = mcp.tool("agent-a", "commit", json!({ "tx_id": tx }));
+    let (ok, res) = sgp.tool("agent-a", "commit", json!({ "tx_id": tx }));
     assert!(!ok, "tsgo must reject the stale `q.total_cents`: {res}");
     let diags = diags_of(&res);
     assert!(
@@ -401,15 +401,15 @@ fn polyglot_rust_ts_python_contracts_in_one_db_and_one_mcp_server() {
         diags[0].message
     );
     // A Rust type error: real rustc rejects it (and the contract checker sees an unknown type).
-    let tx = mcp.ok("agent-a", "begin_tx", json!({}))["tx_id"]
+    let tx = sgp.ok("agent-a", "begin_tx", json!({}))["tx_id"]
         .as_u64()
         .unwrap();
-    mcp.ok(
+    sgp.ok(
         "agent-a",
         "replace_in_symbol",
         json!({ "tx_id": tx, "symbol_id": rs_q, "old": "pub tags: Vec<String>", "new": "pub tags: Vec<Strng>" }),
     );
-    let (ok, res) = mcp.tool("agent-a", "commit", json!({ "tx_id": tx }));
+    let (ok, res) = sgp.tool("agent-a", "commit", json!({ "tx_id": tx }));
     assert!(!ok, "rustc must reject `Strng`: {res}");
     let diags = diags_of(&res);
     assert!(
@@ -420,14 +420,14 @@ fn polyglot_rust_ts_python_contracts_in_one_db_and_one_mcp_server() {
     );
 
     // ── Concurrent cross-language race: B adds a consumer of the OLD shape while A migrates ──
-    let tx_a = mcp.ok("agent-a", "begin_tx", json!({}))["tx_id"]
+    let tx_a = sgp.ok("agent-a", "begin_tx", json!({}))["tx_id"]
         .as_u64()
         .unwrap();
-    let tx_b = mcp.ok("agent-b", "begin_tx", json!({}))["tx_id"]
+    let tx_b = sgp.ok("agent-b", "begin_tx", json!({}))["tx_id"]
         .as_u64()
         .unwrap();
-    let ts_ctr = mcp.head().symbols[&ts_q].container_id.clone();
-    let card = mcp.ok(
+    let ts_ctr = sgp.head().symbols[&ts_q].container_id.clone();
+    let card = sgp.ok(
         "agent-b",
         "create_symbol",
         json!({
@@ -463,20 +463,20 @@ fn polyglot_rust_ts_python_contracts_in_one_db_and_one_mcp_server() {
         (&py_q, "total_cents: int", "amount_cents: int"),
         (&rev_id, "q.total_cents", "q.amount_cents"),
     ] {
-        mcp.ok(
+        sgp.ok(
             "agent-a",
             "replace_in_symbol",
             json!({ "tx_id": tx_a, "symbol_id": sid, "old": old, "new": new }),
         );
     }
     let t0 = crate::bench_timer();
-    let landed = mcp.ok("agent-a", "commit", json!({ "tx_id": tx_a }));
+    let landed = sgp.ok("agent-a", "commit", json!({ "tx_id": tx_a }));
     eprintln!(
         "[POLYGLOT] atomic Rust+TS+Python commit landed in {} ms (rustc + tsgo + python + contracts): {}",
         t0.elapsed().as_millis(),
         landed["commit_id"]
     );
-    let head = mcp.head();
+    let head = sgp.head();
     assert!(head.symbols[&rs_q].body.contains("pub amount_cents: i64"));
     assert!(head.symbols[&ts_q].body.contains("amount_cents: number"));
     assert!(head.symbols[&py_q].body.contains("amount_cents: int"));
@@ -488,7 +488,7 @@ fn polyglot_rust_ts_python_contracts_in_one_db_and_one_mcp_server() {
     }
 
     // B's stale commit: Phase 2 sees the producer's face moved, re-checks against HEAD -> rejected.
-    let (ok, res) = mcp.tool("agent-b", "commit", json!({ "tx_id": tx_b }));
+    let (ok, res) = sgp.tool("agent-b", "commit", json!({ "tx_id": tx_b }));
     assert!(!ok, "Agent B's stale consumer must be rejected: {res}");
     let diags = diags_of(&res);
     assert!(
@@ -501,10 +501,10 @@ fn polyglot_rust_ts_python_contracts_in_one_db_and_one_mcp_server() {
         "[POLYGLOT] concurrent stale consumer rejected: {:?}",
         diags[0].message
     );
-    assert!(!mcp.head().symbols.contains_key(&card_id));
+    assert!(!sgp.head().symbols.contains_key(&card_id));
 
     // Instant body grep over the polyglot HEAD (FTS5 trigram path): all three languages.
-    let hits = mcp.ok(
+    let hits = sgp.ok(
         "agent-a",
         "grep_graph",
         json!({ "pattern": "amount_cents" }),
@@ -521,7 +521,7 @@ fn polyglot_rust_ts_python_contracts_in_one_db_and_one_mcp_server() {
             .all(|s| hit_ids.contains(*s)),
         "{hit_ids:?}"
     );
-    let stale = mcp.ok("agent-a", "grep_graph", json!({ "pattern": "total_cents" }));
+    let stale = sgp.ok("agent-a", "grep_graph", json!({ "pattern": "total_cents" }));
     assert_eq!(
         stale["hits"],
         json!([]),
@@ -529,15 +529,15 @@ fn polyglot_rust_ts_python_contracts_in_one_db_and_one_mcp_server() {
     );
 
     // ── Unknown language fails closed ──
-    let tx = mcp.ok("agent-c", "begin_tx", json!({}))["tx_id"]
+    let tx = sgp.ok("agent-c", "begin_tx", json!({}))["tx_id"]
         .as_u64()
         .unwrap();
-    let ctr = mcp.ok(
+    let ctr = sgp.ok(
         "agent-c",
         "create_container",
         json!({ "tx_id": tx, "path": "legacy/PAYROLL.cbl", "language": "cobol" }),
     );
-    let (ok, res) = mcp.tool(
+    let (ok, res) = sgp.tool(
         "agent-c",
         "create_symbol",
         json!({
@@ -603,7 +603,7 @@ fn polyglot_rust_ts_python_contracts_in_one_db_and_one_mcp_server() {
             .all(|c| c.language == "typescript")
     );
     router
-        .link_partial_import(&mcp.head(), &mut partial)
+        .link_partial_import(&sgp.head(), &mut partial)
         .unwrap();
     let re_ts = find_sym(&partial, "typescript", "QuoteResponse");
     assert_eq!(contract_edge_targets(re_ts), BTreeSet::from([rs_q.clone()]));
@@ -1365,7 +1365,7 @@ fn body_fts_grep_benchmark_on_5000_symbols() {
         "[BENCH] grep_in_snapshot 5,000 symbols pattern=\"Zq\" (2 chars, streaming fallback) = {scan_ms:.3} ms/query"
     );
 
-    // End to end through the MCP `grep_graph` tool (JSON + matching-line extraction included).
+    // End to end through the SGP `grep_graph` tool (JSON + matching-line extraction included).
     let mut server = SgpServer::new(2, 10);
     for pattern in ["unique_needle_3", "AMOUNT1"] {
         let req = ToolRequest {
@@ -1383,7 +1383,7 @@ fn body_fts_grep_benchmark_on_5000_symbols() {
         }
         let ms = t0.elapsed().as_secs_f64() * 1000.0 / 50.0;
         eprintln!(
-            "[BENCH] MCP grep_graph tool, 5,000 symbols, pattern={pattern:?} hits={hits}: {ms:.3} ms/call"
+            "[BENCH] SGP grep_graph tool, 5,000 symbols, pattern={pattern:?} hits={hits}: {ms:.3} ms/call"
         );
     }
 

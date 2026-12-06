@@ -258,7 +258,7 @@ struct LaneState {
     fast_active: usize,
 }
 
-/// Process-wide 3-lane admission controller, shared (`Arc`) by every repo's MCP runtime.
+/// Process-wide 3-lane admission controller, shared (`Arc`) by every repo's SGP runtime.
 #[derive(Debug)]
 pub struct LaneScheduler {
     static_budget_mb: u64,
@@ -705,7 +705,7 @@ pub fn cgroup_scope_enabled(switch: Option<&str>, path_var: Option<&std::ffi::Os
     })
 }
 
-/// The lane of one MCP `tools/call` (Model 27), from the single tool registry
+/// The lane of one SGP tool call (Model 27), from the single tool registry
 /// ([`sace_sgp::tool_registry`], issue #215): `run_tests` / `run_codegen` are `Test`, `commit` /
 /// `preview_tx` on a tx are `Compile` (`validate_scoped`), everything else (reads, `stage_batch`
 /// and the other edits, `begin_tx`, `abort`) is `FastAst`.
@@ -780,7 +780,7 @@ impl LaneScheduler {
     }
 }
 
-/// The MCP refusal of an [`AdmissionRejected`] call: JSON-RPC `OVERLOADED`, whose
+/// The SGP refusal of an [`AdmissionRejected`] call: JSON-RPC `OVERLOADED`, whose
 /// `error.data.retry_after_secs` the HTTP layer turns into `429` + `Retry-After`. A refused
 /// tx stays open (`tx_alive`).
 pub(crate) fn admission_rejected_reply(
@@ -800,7 +800,7 @@ pub(crate) fn admission_rejected_reply(
     err
 }
 
-impl crate::repo_backend::McpRuntime {
+impl crate::repo_backend::SgpRuntime {
     /// Share the process-wide lane scheduler (`RegistryConfig::scheduler`). Call it before the
     /// runtime serves any call.
     pub fn with_scheduler(mut self, scheduler: Arc<LaneScheduler>) -> Self {

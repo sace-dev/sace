@@ -1,4 +1,5 @@
 use sace_server::registry::{RegistryConfig, RepoHandle, RepoRegistry};
+use sace_sgp::{SgpServer, ToolRequest};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,27 +41,23 @@ fn git(root: &Path, args: &[&str]) -> Vec<u8> {
     output.stdout
 }
 
-#[allow(clippy::panic, clippy::unwrap_used, reason = "integration test helper")]
-fn mcp(repo: &RepoHandle, name: &str, arguments: Value) -> Value {
-    let mut request = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": { "name": name },
-    });
-    request["params"]["arguments"] = arguments;
-    let (response, _, _) =
-        repo.mcp()
-            .dispatch_runtime_rpc(repo.adapter().as_ref(), "crlf-corpus", &request);
-    let response = response.unwrap();
-    let content = response
-        .pointer("/result/content/0/text")
-        .unwrap_or_else(|| {
-            panic!("{name}: {response}");
+fn sgp_client(repo: &RepoHandle, checkout: &Path) -> impl FnMut(&str, Value) -> Value {
+    let mut server = SgpServer::new(4, 0).with_repo_root(checkout);
+    move |tool: &str, params| {
+        let reply = repo.sgp().with_writer_store(|store| {
+            server.handle(
+                store,
+                repo.adapter().as_ref(),
+                &ToolRequest {
+                    session_id: "crlf-corpus".to_owned(),
+                    tool: tool.to_owned(),
+                    params,
+                },
+            )
         });
-    let envelope: Value = serde_json::from_str(content.as_str().unwrap()).unwrap();
-    assert_eq!(envelope["ok"], true, "{name}: {envelope}");
-    envelope["result"].clone()
+        assert!(reply.ok, "{tool}: {}", reply.result);
+        reply.result
+    }
 }
 
 #[allow(clippy::unwrap_used, reason = "integration test helper")]
@@ -115,18 +112,21 @@ fn assert_diff_hunk(checkout: &Path, path: &str, expected_hunk: &[u8]) {
     assert_eq!(&diff.as_bytes()[offset..], expected_hunk);
 }
 
-#[allow(clippy::unwrap_used, reason = "integration test helper")]
-fn assert_comment_only_probe_clean(repo: &RepoHandle, symbol_id: &Value, old: &str, new: &str) {
-    let tx = mcp(repo, "begin_tx", json!({}))["tx_id"].clone();
-    mcp(
-        repo,
+fn assert_comment_only_probe_clean(
+    sgp: &mut impl FnMut(&str, Value) -> Value,
+    symbol_id: &Value,
+    old: &str,
+    new: &str,
+) {
+    let tx = sgp("begin_tx", json!({}))["tx_id"].clone();
+    sgp(
         "replace_in_symbol",
         json!({ "tx_id": tx, "symbol_id": symbol_id, "old": old, "new": new }),
     );
-    let preview = mcp(repo, "preview_tx", json!({ "tx_id": tx }));
+    let preview = sgp("preview_tx", json!({ "tx_id": tx }));
     assert_eq!(preview["would_commit"], true, "{preview}");
     assert_eq!(preview["diagnostics"], json!([]), "{preview}");
-    mcp(repo, "abort", json!({ "tx_id": tx }));
+    sgp("abort", json!({ "tx_id": tx }));
 }
 
 fn has_ts_checker_on_path() -> bool {
@@ -176,8 +176,9 @@ fn crlf_checkout_import_edit_and_surgical_export() {
         )
         .unwrap();
     let repo = registry.open_or_get("fixture").unwrap();
-    let base = mcp(&repo, "head", json!({}))["commit_id"].clone();
-    let outline = mcp(&repo, "read_container", json!({ "path": "app.py" }));
+    let mut sgp = sgp_client(&repo, &checkout);
+    let base = sgp("head", json!({}))["commit_id"].clone();
+    let outline = sgp("read_container", json!({ "path": "app.py" }));
     let symbols = outline["outline"].as_array().unwrap();
     let symbol_id = |name: &str| {
         symbols
@@ -188,25 +189,16 @@ fn crlf_checkout_import_edit_and_surgical_export() {
     };
     let target = symbol_id("target");
     let untouched = json!({ "symbol_id": symbol_id("untouched") });
-    let before = mcp(&repo, "read_symbol", untouched.clone())["symbol"]["body"].clone();
+    let before = sgp("read_symbol", untouched.clone())["symbol"]["body"].clone();
     assert!(before.as_str().unwrap().contains("return target() + 1"));
-    let tx = mcp(&repo, "begin_tx", json!({}))["tx_id"].clone();
-    mcp(
-        &repo,
+    let tx = sgp("begin_tx", json!({}))["tx_id"].clone();
+    sgp(
         "replace_in_symbol",
         json!({ "tx_id": tx, "symbol_id": target, "old": "return 41", "new": "return 42" }),
     );
-    mcp(
-        &repo,
-        "commit",
-        json!({ "tx_id": tx, "message": "Edit target" }),
-    );
-    assert_eq!(
-        mcp(&repo, "read_symbol", untouched)["symbol"]["body"],
-        before
-    );
-    mcp(
-        &repo,
+    sgp("commit", json!({ "tx_id": tx, "message": "Edit target" }));
+    assert_eq!(sgp("read_symbol", untouched)["symbol"]["body"], before);
+    sgp(
         "export_git",
         json!({ "out_dir": checkout, "base_ref": base, "surgical": true }),
     );
@@ -260,8 +252,9 @@ fn crlf_checkout_python_builtin_round_trip() {
         )
         .unwrap();
     let repo = registry.open_or_get("fixture").unwrap();
-    let base = mcp(&repo, "head", json!({}))["commit_id"].clone();
-    let outline = mcp(&repo, "read_container", json!({ "path": "app.py" }));
+    let mut sgp = sgp_client(&repo, &checkout);
+    let base = sgp("head", json!({}))["commit_id"].clone();
+    let outline = sgp("read_container", json!({ "path": "app.py" }));
     assert_eq!(outline["language"], "python", "{outline}");
     let symbols = outline["outline"].as_array().unwrap();
     let symbol_id = |name: &str| {
@@ -273,37 +266,33 @@ fn crlf_checkout_python_builtin_round_trip() {
     };
     let target = symbol_id("target");
     let untouched_id = symbol_id("untouched");
-    let before =
-        mcp(&repo, "read_symbol", json!({ "symbol_id": untouched_id }))["symbol"]["body"].clone();
+    let before = sgp("read_symbol", json!({ "symbol_id": untouched_id }))["symbol"]["body"].clone();
     assert!(before.as_str().unwrap().contains("return target() + 1"));
 
     assert_comment_only_probe_clean(
-        &repo,
+        &mut sgp,
         &untouched_id,
         "return target() + 1",
         "# layout-corpus probe\r\n    return target() + 1",
     );
 
-    let tx = mcp(&repo, "begin_tx", json!({}))["tx_id"].clone();
-    mcp(
-        &repo,
+    let tx = sgp("begin_tx", json!({}))["tx_id"].clone();
+    sgp(
         "replace_in_symbol",
         json!({ "tx_id": tx, "symbol_id": target, "old": "return 41", "new": "return 42" }),
     );
-    let preview = mcp(&repo, "preview_tx", json!({ "tx_id": tx }));
+    let preview = sgp("preview_tx", json!({ "tx_id": tx }));
     assert_eq!(preview["would_commit"], true, "{preview}");
     assert_eq!(preview["diagnostics"], json!([]), "{preview}");
-    mcp(
-        &repo,
+    sgp(
         "commit",
         json!({ "tx_id": tx, "message": "Edit target (python=builtin)" }),
     );
     assert_eq!(
-        mcp(&repo, "read_symbol", json!({ "symbol_id": untouched_id }))["symbol"]["body"],
+        sgp("read_symbol", json!({ "symbol_id": untouched_id }))["symbol"]["body"],
         before
     );
-    let export = mcp(
-        &repo,
+    let export = sgp(
         "export_git",
         json!({ "out_dir": checkout, "base_ref": base, "surgical": true }),
     );
@@ -375,9 +364,10 @@ fn crlf_checkout_typescript_builtin_round_trip() {
         )
         .unwrap();
     let repo = registry.open_or_get("fixture").unwrap();
-    let base = mcp(&repo, "head", json!({}))["commit_id"].clone();
+    let mut sgp = sgp_client(&repo, &checkout);
+    let base = sgp("head", json!({}))["commit_id"].clone();
 
-    let caller_outline = mcp(&repo, "read_container", json!({ "path": "src/caller.ts" }));
+    let caller_outline = sgp("read_container", json!({ "path": "src/caller.ts" }));
     assert_eq!(caller_outline["language"], "typescript", "{caller_outline}");
     let untouched_id = caller_outline["outline"]
         .as_array()
@@ -386,16 +376,15 @@ fn crlf_checkout_typescript_builtin_round_trip() {
         .find(|symbol| symbol["name"] == "untouched")
         .unwrap()["symbol_id"]
         .clone();
-    let before =
-        mcp(&repo, "read_symbol", json!({ "symbol_id": untouched_id }))["symbol"]["body"].clone();
+    let before = sgp("read_symbol", json!({ "symbol_id": untouched_id }))["symbol"]["body"].clone();
     assert_comment_only_probe_clean(
-        &repo,
+        &mut sgp,
         &untouched_id,
         "return target() + 1;",
         "/* layout-corpus probe */ return target() + 1;",
     );
 
-    let math_outline = mcp(&repo, "read_container", json!({ "path": "src/math.ts" }));
+    let math_outline = sgp("read_container", json!({ "path": "src/math.ts" }));
     assert_eq!(math_outline["language"], "typescript", "{math_outline}");
     let target = math_outline["outline"]
         .as_array()
@@ -405,26 +394,23 @@ fn crlf_checkout_typescript_builtin_round_trip() {
         .unwrap()["symbol_id"]
         .clone();
 
-    let tx = mcp(&repo, "begin_tx", json!({}))["tx_id"].clone();
-    mcp(
-        &repo,
+    let tx = sgp("begin_tx", json!({}))["tx_id"].clone();
+    sgp(
         "replace_in_symbol",
         json!({ "tx_id": tx, "symbol_id": target, "old": "return 41;", "new": "return 42;" }),
     );
-    let preview = mcp(&repo, "preview_tx", json!({ "tx_id": tx }));
+    let preview = sgp("preview_tx", json!({ "tx_id": tx }));
     assert_eq!(preview["would_commit"], true, "{preview}");
     assert_eq!(preview["diagnostics"], json!([]), "{preview}");
-    mcp(
-        &repo,
+    sgp(
         "commit",
         json!({ "tx_id": tx, "message": "Edit target (typescript=builtin)" }),
     );
     assert_eq!(
-        mcp(&repo, "read_symbol", json!({ "symbol_id": untouched_id }))["symbol"]["body"],
+        sgp("read_symbol", json!({ "symbol_id": untouched_id }))["symbol"]["body"],
         before
     );
-    let export = mcp(
-        &repo,
+    let export = sgp(
         "export_git",
         json!({ "out_dir": checkout, "base_ref": base, "surgical": true }),
     );

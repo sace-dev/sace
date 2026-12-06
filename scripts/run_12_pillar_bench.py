@@ -6,4 +6,3 @@ from bench_12_pillars.cli import main
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

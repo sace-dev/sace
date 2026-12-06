@@ -49,9 +49,11 @@ pub const SLOT_RANK_FLAG: u64 = 1 << 52;
 /// Set on a version-1 slot rank (the top bit of its 10-bit gap field, set for every gap fewer
 /// than 512 own members from the region end); always clear on a version-2 rank.
 const V1_FLAG: u64 = 1 << 51;
+
 const fn mask(bits: u32) -> u64 {
     (1 << bits) - 1
 }
+
 /// The field widths of one slot-rank version, from the low bits up: the separator, the
 /// tie-break, the own-line flag, the column, the line count and the gap (counted from the
 /// region end). Every rank also carries [`SLOT_RANK_FLAG`].

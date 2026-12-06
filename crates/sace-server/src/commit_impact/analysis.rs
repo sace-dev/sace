@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_CALLER_NAMES: usize = 8;
 const MAX_ADAPTED_CALLERS: usize = 24;
 const MAX_UNCHANGED_CALLERS: usize = 16;
+
 #[derive(Clone, Copy, Debug)]
 struct Versions<'a> {
     old: Option<&'a SymbolVersion>,

@@ -32,7 +32,7 @@ pub(crate) async fn resolve_git_conflicts(
 
     blocking(state, move |state| {
         let handle = repo_handle(state, &repo_id)?;
-        handle.mcp().with_writer_store(|store| {
+        handle.sgp().with_writer_store(|store| {
             let report = resolve_git_sync(store, handle.adapter().as_ref(), &req, &claims.agent_id)
                 .map_err(RestError::bad_request)?;
 

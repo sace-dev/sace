@@ -2,16 +2,15 @@
 prompts, N concurrent headless `claude -p` agents, two ways to reach the code.
 
   Track A (`worktree`, baseline): one `git worktree` + branch per agent; agents get only the
-      built-in file / shell tools (`--strict-mcp-config` with no MCP servers). An integrator then
+      built-in file and shell tools. An integrator then
       merges the branches into `main` in agent order; every conflicting merge is handed to a
       resolver `claude -p` session in the main checkout (all of its turns are wasted work). The
       task's `check_command` decides pass/fail on the integrated tree.
   Track B (`sace`, candidate): every agent reaches the code ONLY through one shared `sace-server`
-      through the direct sgp CLI by default. The legacy MCP mode uses an empty scratch cwd
-      and `--sace-tool-profile` to select its MCP tools.
+      through the direct SGP CLI. Each agent has its own session and scratch cwd.
       Ephemeral mode boots one server per task (own data dir, one bearer token per agent, the
-      fixture imported once) and samples it; live mode (`EvalConfig.sace_url` = the repo's MCP
-      endpoint, token from `sace_token_file` or `$SACE_TOKEN`) runs each task on a fresh branch of
+      fixture imported once) and samples it; live mode (`EvalConfig.sace_url` is the server
+      origin or repository SGP URL) runs each task on a fresh branch of
       the server's existing repo. The verdict comes from the server's `run_tests` on the final ref.
   `mock`: offline and deterministic. Synthesises stream-json transcripts that go through the
       same parser, plus resource samples, so the CLI -> results.json -> report.md pipeline is
@@ -24,7 +23,6 @@ Stdlib only.
 """
 from __future__ import annotations
 import hashlib
-import http.client
 import json
 import os
 import random
@@ -43,6 +41,7 @@ import zlib
 from pathlib import Path
 from . import models
 from . import pricing
+from . import stream_parser
 
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
@@ -58,25 +57,10 @@ REPO_ID = "abeval"
 WORKTREE_TOOLS = ("Bash", "Read", "Edit", "MultiEdit", "Write", "Grep", "Glob", "LS")
 
 
-# Disallowed on the SACE track so the graph is the agent's only way to read or change code.
-SACE_DISALLOWED_TOOLS = ("Bash", "Read", "Edit", "MultiEdit", "Write", "Grep", "Glob", "LS",
-                         "NotebookEdit", "WebFetch", "WebSearch", "Task", "Agent")
-
-
-# `--sace-tool-profile` -> allowed `mcp__sace__<tool>` names (None: every tool of the server).
-SACE_PROFILE_TOOLS: dict[str, tuple[str, ...] | None] = {
-    "minimal": ("begin_tx", "commit", "rebase_tx", "abort", "search_symbols", "read_symbol",
-                "read_container", "write_symbol", "create_symbol", "create_container",
-                "run_tests"),
-    "core": ("begin_tx", "commit", "rebase_tx", "abort", "head", "search_symbols",
-             "read_symbol", "read_container", "list_containers", "grep_graph", "callers",
-             "write_symbol", "create_symbol", "create_container", "delete_symbol",
-             "replace_in_symbol", "update_container_imports", "stage_batch", "preview_tx",
-             "diff_tx", "find_impacted_tests", "run_tests", "move_containers", "rename_symbol",
-             "apply_edits", "read_symbols", "read_neighborhood", "diff_refs", "export_pr"),
-    "sgp": ("sgp",),
-    "full": None,
-}
+# Safe mode keeps personal integrations out of both tracks while preserving authentication.
+WORKTREE_AGENT_ARGS = ("--safe-mode", "--tools", ",".join(WORKTREE_TOOLS),
+                       "--allowedTools", ",".join(WORKTREE_TOOLS))
+SACE_AGENT_ARGS = ("--safe-mode", "--tools", "Bash", "--allowedTools", "Bash(sgp *)")
 
 
 # Tool-result text that means the agent hit a merge / commit conflict (git or SACE).
@@ -306,7 +290,7 @@ def build_claude_cmd(config: models.EvalConfig, task: models.TaskSpec, prompt: s
                      extra_args: list[str]) -> list[str]:
     """Headless Claude Code invocation shared by both tracks (only `extra_args` differ)."""
     if config.zero_instructions:
-        # Disable local settings and instruction discovery while keeping the configured MCP.
+        # Suppress instruction discovery in cold-start runs.
         settings = {"autoMemoryEnabled": False, "claudeMdExcludes": [
             "**/AGENTS.md", "**/CLAUDE.md", "**/CLAUDE.local.md", "**/.claude/rules/**"]}
         extra_args = [*extra_args, "--setting-sources", "", "--settings", json.dumps(settings)]
@@ -567,63 +551,6 @@ def read_coordination_events(path: Path, since_ms: int) -> list[dict]:
         except FileNotFoundError:
             continue
     return sorted(events, key=lambda event: event["ts_ms"])
-class SaceClient:
-    """Minimal Streamable-HTTP MCP client for harness-side calls (branch setup, verdicts, diff
-    export). The agents never use it: they speak MCP through `claude --mcp-config`."""
-
-    def __init__(self, endpoint: str, token: str, agent: str = "ab-eval-harness") -> None:
-        parts = urllib.parse.urlsplit(endpoint)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
-            raise EvalError(f"bad SACE MCP endpoint {endpoint!r}")
-        self.https = parts.scheme == "https"
-        self.host = parts.hostname
-        self.port = parts.port or (443 if self.https else 80)
-        self.path = parts.path or "/"
-        self.token = token
-        self.sid: str | None = None
-        self.next_id = 0
-        self._rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
-                                 "clientInfo": {"name": agent, "version": "1"}})
-
-    def _rpc(self, method: str, params: dict[str, object]) -> dict[str, object]:
-        conn_cls = http.client.HTTPSConnection if self.https else http.client.HTTPConnection
-        conn = conn_cls(self.host, self.port, timeout=900)
-        self.next_id += 1
-        headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json",
-                   "Accept": "application/json, text/event-stream"}
-        if self.sid:
-            headers["Mcp-Session-Id"] = self.sid
-        payload = json.dumps({"jsonrpc": "2.0", "id": self.next_id, "method": method,
-                              "params": params})
-        try:
-            conn.request("POST", self.path, payload, headers)
-            resp = conn.getresponse()
-            body = resp.read().decode("utf-8", "replace")
-            status, sid = resp.status, resp.getheader("Mcp-Session-Id")
-        except (OSError, http.client.HTTPException) as e:
-            raise EvalError(f"MCP {method}: {e}") from e
-        finally:
-            conn.close()
-        if status != 200:
-            raise EvalError(f"MCP {method}: HTTP {status}: {body[:500]}")
-        self.sid = self.sid or sid
-        if not body.lstrip().startswith("{"):
-            data = [line[5:].strip() for line in body.splitlines() if line.startswith("data:")]
-            body = data[-1] if data else "{}"
-        return json.loads(body)
-
-    def tool(self, name: str, args: dict[str, object]) -> dict[str, object]:
-        raw = self._rpc("tools/call", {"name": name, "arguments": args})
-        if "error" in raw:
-            raise EvalError(f"{name}: JSON-RPC error {raw['error']}")
-        try:
-            out = json.loads(raw["result"]["content"][0]["text"])
-        except (KeyError, IndexError, TypeError, json.JSONDecodeError) as e:
-            raise EvalError(f"{name}: unexpected MCP reply {json.dumps(raw)[:500]}") from e
-        if not out.get("ok"):
-            raise EvalError(f"{name} failed: {json.dumps(out)[:1500]}")
-        return out.get("result") or {}
-
 class SgpClient:
     """Harness-side calls through the same direct SGP CLI used by Track B agents."""
 
@@ -659,17 +586,19 @@ class SgpClient:
 
 
 def sgp_server_address(endpoint: str) -> tuple[str, str]:
-    """Accept a server origin or a repo-scoped MCP/SGP URL."""
+    """Accept a server origin or a repo-scoped SGP URL."""
     parts = urllib.parse.urlsplit(endpoint)
     if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username:
         raise EvalError("SACE URL must be an HTTP(S) server or repository endpoint")
-    match = re.fullmatch(r"/v1/repos/([^/]+)/(?:mcp|sgp)/?", parts.path)
+    match = re.fullmatch(r"/v1/repos/([^/]+)/sgp/?", parts.path)
+    if not match and parts.path not in {"", "/"}:
+        raise EvalError("SACE URL path must be /v1/repos/{repo}/sgp")
     query = dict(urllib.parse.parse_qsl(parts.query))
     repo = urllib.parse.unquote(match.group(1)) if match else query.get("repo", REPO_ID)
     return f"{parts.scheme}://{parts.netloc}", repo
 
 
-def record_coordination(result: models.TrackResult, task_id: str, client: SaceClient | SgpClient,
+def record_coordination(result: models.TrackResult, task_id: str, client: SgpClient,
                         ref: str, base_commit: str | None, agents: list[models.AgentTelemetry],
                         work: Path, config: models.EvalConfig, since_ms: int) -> None:
     """Collect the task's seam verdict and available server metadata before teardown."""
@@ -717,10 +646,7 @@ class WorktreeRunner:
         bench = _bench()
         result = models.TrackResult(track=self.track, model=config.model, fast_mode=config.fast_mode)
         work.mkdir(parents=True, exist_ok=True)
-        no_mcp = work / "no-mcp.json"
-        no_mcp.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
-        extra = ["--strict-mcp-config", "--mcp-config", str(no_mcp),
-                 "--allowedTools", ",".join(WORKTREE_TOOLS)]
+        extra = list(WORKTREE_AGENT_ARGS)
         sampler = bench.Sampler([work])
         cpu0, t0 = bench.rusage_cpu_s(), time.monotonic()
         sampler.start()
@@ -862,21 +788,23 @@ class WorktreeRunner:
 
 def mock_stream(rng: random.Random, track: str, agent_id: str, model: str) -> list[str]:
     """A synthetic, deterministic stream-json transcript (same event shapes as `claude -p`)."""
-    tools = (["mcp__sace__begin_tx", "mcp__sace__search_symbols", "mcp__sace__read_symbol",
-              "mcp__sace__write_symbol", "mcp__sace__run_tests", "mcp__sace__commit"]
-             if track == models.TRACK_SACE else ["Grep", "Read", "Edit", "Bash", "Bash"])
+    tools = ([("Bash", {"command": command}) for command in (
+        "sgp search feature", "sgp read @s1", "sgp edit @s1", "sgp diff",
+        "sgp test", "sgp commit",
+    )] if track == models.TRACK_SACE else
+        [(name, {}) for name in ("Grep", "Read", "Edit", "Bash", "Bash")])
     keys = ("input_tokens", "output_tokens", "cache_read_input_tokens",
             "cache_creation_input_tokens")
     total = dict.fromkeys(keys, 0)
     lines = [json.dumps({"type": "system", "subtype": "init", "model": model,
                          "session_id": f"mock-{agent_id}"})]
-    for n, name in enumerate(tools + [None]):
+    for n, (name, tool_input) in enumerate([*tools, (None, {})]):
         usage = {"input_tokens": rng.randint(50, 400), "output_tokens": rng.randint(40, 300),
                  "cache_read_input_tokens": rng.randint(2000, 9000),
                  "cache_creation_input_tokens": rng.randint(0, 1500)}
         for key in keys:
             total[key] += usage[key]
-        block = ({"type": "tool_use", "id": f"tu_{n}", "name": name, "input": {}} if name
+        block = ({"type": "tool_use", "id": f"tu_{n}", "name": name, "input": tool_input} if name
                  else {"type": "text", "text": "Done (mock)."})
         lines.append(json.dumps({"type": "assistant", "message": {
             "id": f"msg_{agent_id}_{n}", "content": [block], "usage": usage}}))
@@ -939,19 +867,13 @@ class MockRunner:
 
 
 class SaceRunner:
-    """Track B (`sace`, candidate): agents reach code only through `sace-server` MCP (see module
-    docstring). `retries` counts `rebase_tx` calls; `conflicts` counts refused commits seen."""
+    """Track B (`sace`, candidate): agents use the direct SGP CLI on a shared ref."""
 
     track = models.TRACK_SACE
 
-    def __init__(self, tool_profile: str = "core", server_bin: str | None = None,
-                 build: bool = False, workers: int = 4, adapters: list[str] | None = None,
-                 *, direct_sgp: bool = False) -> None:
-        if tool_profile not in SACE_PROFILE_TOOLS:
-            raise EvalError(f"unknown SACE tool profile {tool_profile!r}; "
-                            f"choose from {', '.join(SACE_PROFILE_TOOLS)}")
-        self.tool_profile, self.server_bin, self.build, self.workers = tool_profile, server_bin, build, workers
-        self.direct_sgp = direct_sgp
+    def __init__(self, server_bin: str | None = None, build: bool = False, workers: int = 4,
+                 adapters: list[str] | None = None) -> None:
+        self.server_bin, self.build, self.workers = server_bin, build, workers
         self._configured_adapters = list(adapters or [])
         self._adapter_overrides = os.environ.get("SACE_AB_ADAPTERS", "").split(";")
         self.adapters = self._adapters_for(server_bin)
@@ -978,15 +900,11 @@ class SaceRunner:
                 by_language[language.strip()] = f"{language.strip()}{sep}{command.strip()}"
         return list(by_language.values())
 
-    def allowed_tools(self) -> str:
-        tools = SACE_PROFILE_TOOLS[self.tool_profile]
-        return "mcp__sace" if tools is None else ",".join(f"mcp__sace__{t}" for t in tools)
-
     def run(self, config: models.EvalConfig, tasks: list[models.TaskSpec],
             work: Path) -> models.TrackResult:
         bench = _bench()
         result = models.TrackResult(track=self.track, model=config.model, fast_mode=config.fast_mode)
-        result.notes.append(f"tool profile {self.tool_profile}; server "
+        result.notes.append("direct SGP; server "
                             f"{'live ' + config.sace_url if config.sace_url else 'ephemeral'}")
         work.mkdir(parents=True, exist_ok=True)
         cpu0, t0 = bench.rusage_cpu_s(), time.monotonic()
@@ -997,22 +915,15 @@ class SaceRunner:
         result.cpu_s = round(max(bench.rusage_cpu_s() - cpu0 - overhead, 0.0), 2)
         return result
 
-    def preamble(self, task: models.TaskSpec, i: int, agents: int, ref: str) -> str:
-        cmd = task.check_command or ["<the project's test command>"]
-        if self.tool_profile == "sgp":
-            return (f"You are agent {i} of {agents}. Reach the shared repository only through "
-                    f"the `sgp` MCP tool, on ref `{ref}`. Find the relevant code, stage your "
-                    f"edits, test them with `{shlex.join(cmd)}`, and commit. Rebase and "
-                    "retry if a concurrent commit blocks yours.\n\nTask:\n")
-        return (f"You are agent {i} of {agents} working in parallel on the same repository. The "
-                "code is NOT on local disk: it lives in a shared SACE symbol graph that you reach "
-                "only through the `sace` MCP tools. Work in one transaction: `begin_tx` with "
-                f"agent_id `agent-{i}` and ref `{ref}`; find code with `search_symbols` / "
-                "`read_symbol` / `read_container`; stage edits with `write_symbol`, "
-                "`create_symbol` or `create_container`; verify with `run_tests` on your tx "
-                f"(command {json.dumps(cmd[0])}, args {json.dumps(cmd[1:])}); then `commit`. If the "
-                "commit is refused because another agent landed first, call `rebase_tx` and "
-                "commit again.\n\nTask:\n")
+    @staticmethod
+    def preamble(task: models.TaskSpec, i: int, agents: int, ref: str) -> str:
+        check = (f" Check with `sgp test -- {shlex.join(task.check_command)}`."
+                 if task.check_command else "")
+        return (f"Agent {i} of {agents}. Use Bash only to run `sgp` on ref `{ref}`. "
+                "Use `sgp search` and `sgp read` to find code, then stage changes with `sgp edit`."
+                f"{check} Commit with `sgp commit`. If blocked, rebase with `sgp tx rebase`."
+                "\n\n")
+
 
     def _boot(self, task: models.TaskSpec, work: Path, bench, port: int):
         try:
@@ -1034,11 +945,8 @@ class SaceRunner:
         _sh(register, cwd=work)
         with (work / "server.log").open("wb") as log:
             server = subprocess.Popen(
-                # Non-SGP tracks call canonical tools: keep the pre-`sgp` default `core`
-                # explicitly (the SGP track's agent URL opts into `?profile=sgp`).
                 [server_bin, "serve", "--bind", f"127.0.0.1:{port}", "--data-dir", str(data),
-                 "--insecure-http", "--workers", str(self.workers),
-                 *(["--tool-profile", "core"] if not self.direct_sgp else [])],
+                 "--insecure-http", "--workers", str(self.workers)],
                 stdout=log, stderr=subprocess.STDOUT,
                 env=dict(os.environ, TMPDIR=str(tmp),
                          SACE_TELEMETRY_PATH=str((data / "agent-metrics.jsonl").resolve())))
@@ -1055,14 +963,17 @@ class SaceRunner:
                     raise EvalError("sace-server did not start: "
                                     + (work / "server.log").read_text()[-2000:]) from None
                 time.sleep(0.05)
-        return f"http://127.0.0.1:{port}/v1/repos/{REPO_ID}/mcp", tokens[:-1], tokens[-1], server
+        return f"http://127.0.0.1:{port}/v1/repos/{REPO_ID}/sgp", tokens[:-1], tokens[-1], server
 
     def _run_task(self, config: models.EvalConfig, task: models.TaskSpec, work: Path, bench,
                   result: models.TrackResult, t_track0: float) -> float:
         """Run one task; returns the sampler's own CPU overhead (excluded from cpu_s)."""
         task = fixture_task(task, config)
         work.mkdir(parents=True, exist_ok=True)
-        (work / ".agents").write_text(str(config.agents), encoding="utf-8")
+        from . import fixtures
+
+        workspace = models.TrackWorkspace(self.track, task.task_id, work / "repo",
+                                          extra={"work_dir": str(work)})
         live = bool(config.sace_url)
         port = None if live else bench.free_port()
         sampler = bench.Sampler([] if live else [work],
@@ -1071,45 +982,29 @@ class SaceRunner:
         telemetry_since_ms = time.time_ns() // 1_000_000
         first_agent = len(result.agents)
         sampler.start()
-        server = None
         errors: list[str] = []
         diff = None
         try:
-            if live:
-                token = _read_token(config.sace_token_file)
-                endpoint, tokens, harness_token = config.sace_url, [token] * config.agents, token
-            else:
-                endpoint, tokens, harness_token, server = self._boot(task, work, bench, port)
-            client = SaceClient(endpoint, harness_token)
-            ref = "main"
-            if live:
-                ref = f"ab-eval/{task.task_id}-{time.time_ns()}"
-                client.tool("create_branch", {"name": ref, "from_ref": "main"})
-            base_commit = client.tool("head", {"ref": ref}).get("commit_id")
+            token = _read_token(config.sace_token_file) if live else None
+            fixtures.prepare_sace(workspace, task, config, port=port, live_token=token,
+                                  boot=lambda: self._boot(task, work, bench, port))
+            client = fixtures.sace_client(workspace)
+            ref = workspace.extra["ref"]
+            base_commit = workspace.extra["base_commit"]
             lock = threading.Lock()
 
             def agent(i: int) -> None:
                 agent_id = f"agent-{i}"
                 try:
-                    cwd = work / "agent-cwd" / agent_id
-                    cwd.mkdir(parents=True)
-                    cfg = work / f"mcp-{agent_id}.json"
-                    cfg.write_text(json.dumps({"mcpServers": {"sace": {
-                        "type": "http", "url": sace_agent_endpoint(endpoint, self.tool_profile),
-                        "headers": {"Authorization": f"Bearer {tokens[i]}"}}}}), encoding="utf-8")
-                    cfg.chmod(0o600)
-                    extra = ["--strict-mcp-config", "--mcp-config", str(cfg),
-                             "--allowedTools", self.allowed_tools(),
-                             "--disallowedTools", ",".join(SACE_DISALLOWED_TOOLS)]
-                    prompt = (cold_start_prompt(task, i, config.agents, ref)
-                              if config.zero_instructions else
-                              self.preamble(task, i, config.agents, ref) + task.prompt_for(i))
-                    tel, extras = agent_session(config, task, self.track, agent_id, prompt, cwd,
-                                                extra, work / "logs" / f"{agent_id}.jsonl")
+                    output = run_agent(config, workspace, task, i)
+                    metrics = stream_parser.parse_lines(output.stdout_lines)
+                    tel = stream_parser.to_agent_telemetry(
+                        metrics, agent_id=agent_id, track=self.track, task_id=task.task_id,
+                        model=config.model, fast_mode=config.fast_mode, runner_output=output)
                     with lock:
                         result.agents.append(tel)
-                        result.conflicts += extras["conflict_signals"]
-                        result.retries += tel.tool_calls.get("mcp__sace__rebase_tx", 0)
+                        result.conflicts += metrics.conflicts
+                        result.retries += metrics.rebases
                 except (EvalError, OSError) as e:
                     with lock:
                         errors.append(f"{agent_id}: {e}")
@@ -1128,12 +1023,7 @@ class SaceRunner:
                                                   "timeout_ms": 300000})
                 passed = bool(check.get("passed"))
             result.task_results[task.task_id] = passed
-            log = client.tool("log_commits", {"ref": ref, "limit": 500})
-            entries = log if isinstance(log, list) else log.get("commits") or []
-            for entry in entries:
-                if entry.get("commit_id") == base_commit:
-                    break
-                result.commits += 1
+            result.commits += fixtures.count_sace_commits(workspace)["commits"]
             if not live:
                 diff = self._diff(client, task, work, ref, base_commit, errors)
         except EvalError as e:
@@ -1141,13 +1031,7 @@ class SaceRunner:
             result.task_results.setdefault(task.task_id, False)
         finally:
             sampler.stop()
-            if server is not None and server.poll() is None:
-                server.send_signal(signal.SIGTERM)
-                try:
-                    server.wait(timeout=20)
-                except subprocess.TimeoutExpired:
-                    server.kill()
-                    server.wait()
+            fixtures.stop_server(workspace)
         result.samples += _samples(sampler, offset_s=t_task - t_track0)
         verdict = "passed" if result.task_results.get(task.task_id) else "FAILED"
         diff_text = (f"diff {diff['files_changed']} files +{diff['insertions']}/-{diff['deletions']}"
@@ -1158,7 +1042,7 @@ class SaceRunner:
         return sampler.overhead_cpu_s
 
     @staticmethod
-    def _diff(client: SaceClient, task: models.TaskSpec, work: Path, ref: str,
+    def _diff(client: SgpClient, task: models.TaskSpec, work: Path, ref: str,
               base_commit: str | None, errors: list[str]) -> dict[str, int] | None:
         """Diff minimality: surgical `export_git` of `ref` onto a git copy of the fixture."""
         export = work / "export"
@@ -1190,7 +1074,7 @@ def get_runner(track: str, config: models.EvalConfig, **sace_opts: object):
     if track == models.TRACK_WORKTREE:
         return WorktreeRunner()
     if track == models.TRACK_SACE:
-        return SaceRunner(tool_profile=config.sace_tool_profile, **sace_opts)
+        return SaceRunner(**sace_opts)
     raise EvalError(f"unknown track {track!r}; choose from {', '.join(models.ALL_TRACKS)}")
 
 
@@ -1216,9 +1100,8 @@ def run_agent(config: models.EvalConfig, workspace: models.TrackWorkspace, task:
 
     `mock`: a deterministic synthetic stream-json transcript seeded per (track, task, agent,
     model); no process, git or server. `claude`: one headless `claude -p` session. Worktree
-    track: in the agent's own worktree with the built-in file / shell tools only (empty strict
-    MCP config). SACE track: in an empty scratch dir, reaching the code only through the
-    per-agent MCP config (`workspace.extra["mcp_configs"]`, `["agent_cwds"]`, `["ref"]`).
+    track: in the agent's own worktree with built-in file and shell tools. SACE track: in a
+    scratch directory with a dedicated SGP session on the shared ref.
     A per-agent prompt in `workspace.extra["agent_prompts"]` overrides `task.prompt_for`.
     """
     agent_id = f"agent-{agent_index}"
@@ -1238,41 +1121,21 @@ def run_agent(config: models.EvalConfig, workspace: models.TrackWorkspace, task:
         task = models.TaskSpec.from_dict(dict(task.to_dict(), check_command=check))
     agent_env = workspace.env
     if workspace.track == models.TRACK_WORKTREE:
-        if workspace.mcp_config_path is None:
-            raise EvalError("worktree workspace has no empty MCP config (fixtures.prepare_track)")
-        extra = ["--strict-mcp-config", "--mcp-config", str(workspace.mcp_config_path),
-                 "--allowedTools", ",".join(WORKTREE_TOOLS)]
+        extra = list(WORKTREE_AGENT_ARGS)
         cwd = workspace.agent_dir(agent_index)
         ref = agent_id
         if not config.zero_instructions:
             full_prompt = WorktreeRunner.preamble(task, agent_index, config.agents) + prompt
-    elif workspace.track == models.TRACK_SACE and workspace.extra.get("sgp_envs"):
+    elif workspace.track == models.TRACK_SACE:
+        agent_envs = workspace.extra.get("sgp_envs", [])
+        if agent_index >= len(agent_envs):
+            raise EvalError(f"SACE workspace has no SGP session for {agent_id}")
         cwd = workspace.agent_dir(agent_index)
         ref = workspace.extra["ref"]
-        agent_env = workspace.extra["sgp_envs"][agent_index]
-        extra = ["--strict-mcp-config", "--mcp-config", str(workspace.mcp_config_path),
-                 "--allowedTools", "Bash(sgp *)", "--disallowedTools",
-                 ",".join(tool for tool in SACE_DISALLOWED_TOOLS if tool != "Bash")]
+        agent_env = agent_envs[agent_index]
+        extra = list(SACE_AGENT_ARGS)
         if not config.zero_instructions:
-            full_prompt = (f"Agent {agent_index} of {config.agents}. Read AGENTS.md for the "
-                           f"sgp workflow on ref `{ref}`. Use Bash only to run `sgp`. "
-                           f"Check with `sgp test -- {shlex.join(task.check_command)}` "
-                           "when a check is supplied. Commit your changes with `sgp commit`.\n\n"
-                           + prompt)
-    elif workspace.track == models.TRACK_SACE:
-        configs = workspace.extra.get("mcp_configs") or []
-        cwds = workspace.extra.get("agent_cwds") or []
-        if agent_index >= min(len(configs), len(cwds)):
-            raise EvalError(f"sace workspace has no MCP config / cwd for {agent_id} "
-                            "(fixtures.prepare_track)")
-        runner = SaceRunner(tool_profile=config.sace_tool_profile)
-        extra = ["--strict-mcp-config", "--mcp-config", str(configs[agent_index]),
-                 "--allowedTools", runner.allowed_tools(),
-                 "--disallowedTools", ",".join(SACE_DISALLOWED_TOOLS)]
-        cwd = Path(cwds[agent_index])
-        ref = str(workspace.extra.get("ref") or "main")
-        if not config.zero_instructions:
-            full_prompt = runner.preamble(task, agent_index, config.agents, ref) + prompt
+            full_prompt = SaceRunner.preamble(task, agent_index, config.agents, ref) + prompt
     else:
         raise EvalError(f"unknown track {workspace.track!r}; choose from {', '.join(models.ALL_TRACKS)}")
     if config.zero_instructions:
@@ -1284,14 +1147,3 @@ def run_agent(config: models.EvalConfig, workspace: models.TrackWorkspace, task:
     return run_process(build_claude_cmd(config, task, full_prompt, extra), cwd,
                        config.timeout_s or task.timeout_s, env=env,
                        log_path=log_dir / f"{workspace.track}-{task.task_id}-{agent_id}.jsonl")
-
-
-def sace_agent_endpoint(endpoint: str, tool_profile: str) -> str:
-    """Use the one-tool discovery profile for SGP agent sessions."""
-    if tool_profile != "sgp":
-        return endpoint
-    parts = urllib.parse.urlsplit(endpoint)
-    params = [(key, value) for key, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
-              if key != "profile"]
-    params.append(("profile", "sgp"))
-    return parts._replace(query=urllib.parse.urlencode(params)).geturl()

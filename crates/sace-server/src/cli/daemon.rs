@@ -84,8 +84,8 @@ impl DaemonProcess for std::process::Child {
 /// The local daemon at [`client::bind`], started if it is down. Safe to call concurrently.
 ///
 /// A live daemon is returned without locking. Otherwise this takes `control.lock` and probes
-/// again before spawning, so parallel `sgp`, `sace mcp` and `sace-server proxy --auto-repo`
-/// callers start at most one daemon. A caller that already holds [`lock`] uses [`start`].
+/// again before spawning, so concurrent local callers
+/// start at most one daemon. A caller that already holds [`lock`] uses [`start`].
 pub(crate) async fn ensure_local_started(home: &Path) -> super::Result<LocalDaemonClient> {
     ensure_local_started_at(home, client::bind()?).await
 }
@@ -153,7 +153,7 @@ where
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    // stderr only: `sace mcp` and `sace-server proxy` keep stdout for JSON-RPC frames.
+    // Use stderr so command output on stdout stays machine-readable.
     eprintln!(
         "sace: starting the local SACE daemon at {addr} (log: {})",
         home.join("daemon.log").display()
@@ -346,7 +346,7 @@ mod tests {
             "http://127.0.0.1:8442",
             "http://127.0.0.1:8442/",
             "http://localhost:8442",
-            "http://LOCALHOST:8442/v1/repos/demo/mcp?profile=sgp",
+            "http://LOCALHOST:8442/v1/repos/demo/sgp?repo=demo",
         ] {
             assert!(is_local_managed_bind(url, bind), "{url}");
         }
@@ -358,7 +358,7 @@ mod tests {
             "http://10.0.0.5:8442",
             "http://sace.example:8442",
             "https://sace.example",
-            "https://sace.example:8442/v1/repos/demo/mcp",
+            "https://sace.example:8442/v1/repos/demo/sgp",
             "http://[::1]:8442",
             "not a url",
             "",

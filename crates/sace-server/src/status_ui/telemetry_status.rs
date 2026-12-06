@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const RECENT_TOKEN_WINDOW_MS: u64 = 300_000;
 const RECENT_VELOCITY_WINDOW_MS: u64 = 60_000;
 const MAX_TELEMETRY_TOOLS: usize = 8;
+
 /// `?window=` telemetry spans for `GET /v1/status`; `all` (no cutoff) is the default.
 const TELEMETRY_WINDOWS: [(&str, Option<u64>); 5] = [
     ("15m", Some(900_000)),
@@ -66,7 +67,7 @@ pub(super) struct TelemetryStatus {
     pub(super) all_time_calls: usize,
     /// Working sessions: per-agent session (or repo) streams split on a 15-minute idle gap.
     pub(super) session_count: usize,
-    /// Distinct running agent instances: one per `(token, MCP session tag)`, or per token for
+    /// Distinct running agent instances: one per `(token, SGP session tag)`, or per token for
     /// legacy events without a session id (8 subagents sharing one token count as 8).
     pub(super) agent_count: usize,
     /// Distinct Bearer-token identities (`agent_id`) behind those instances.
@@ -257,7 +258,7 @@ fn telemetry_instance_counts(events: &[MetricEvent]) -> (usize, usize) {
 
 /// Working sessions per agent. Each `(agent, session id)` stream, or `(agent, repo)` for
 /// events without a session id, splits wherever it idles longer than
-/// [`SESSION_IDLE_GAP_MS`], so one long-lived MCP connection reused across days still
+/// [`SESSION_IDLE_GAP_MS`], so one long-lived SGP connection reused across days still
 /// counts as separate working sessions.
 fn telemetry_sessions(events: &[MetricEvent]) -> BTreeMap<&str, usize> {
     let mut streams = BTreeMap::<(&str, bool, &str), Vec<u64>>::new();

@@ -118,10 +118,6 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
             normalize_test_cmd(&mut args)?;
             normalize_test_args(&mut args)?;
         }
-        if op == Op::Merge && crate::branches::validate_branch_name(&self.active_ref).is_ok() {
-            args.entry("target_ref".to_owned())
-                .or_insert_with(|| json!(self.active_ref));
-        }
         let container = match args.remove("scope") {
             None => {
                 matches!(op, Op::Imports)
@@ -146,6 +142,15 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         };
         let tx_id = self.tx.tx_id;
         let tool = op.tool(container, &args, tx_id.is_some());
+        if tool == "merge_branches"
+            && crate::branches::validate_branch_name(&self.active_ref).is_ok()
+        {
+            args.entry("target_ref".to_owned())
+                .or_insert_with(|| json!(self.active_ref));
+        }
+        if tool == "preview_merge" {
+            args.remove("dry_run");
+        }
         if tool == "plan_move_containers" {
             // The dry-run tool has no `dry_run` field: it is implied by the routing above.
             // Nor `validate`: a plan stages nothing to check.

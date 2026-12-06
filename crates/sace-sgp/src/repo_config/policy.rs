@@ -1,5 +1,84 @@
 //! `[policy]` TOML parsing and `SgpServer` policy-loading helpers.
 
+use super::{ConfigIssue, Value, normalize_rel_path};
+use parser::{check_policy_id, check_required_policy_strings, config_json};
+use sace_adapter_text::pattern::Pattern;
+use sace_model::{CleanupGate, ForbidTermRule};
+use std::collections::BTreeSet;
+
+fn check_forbid_terms<'a>(
+    rules: &'a [ForbidTermRule],
+    ids: &mut BTreeSet<&'a str>,
+    issues: &mut Vec<ConfigIssue>,
+) {
+    // @sace-calls check_term_paths
+    // @sace-calls check_scopes
+    for (index, rule) in rules.iter().enumerate() {
+        let key = format!("policy.forbid_terms[{index}]");
+        check_policy_id(&key, &rule.id, ids, issues);
+        check_required_policy_strings(&key, "terms", &rule.terms, false, issues);
+        check_term_paths(&key, &rule.paths, &rule.exclude, issues);
+        check_scopes(&key, &rule.scopes, issues);
+    }
+}
+
+pub(in crate::repo_config) fn parse_cleanups(
+    value: Value,
+    issues: &mut Vec<ConfigIssue>,
+) -> Vec<CleanupGate> {
+    let Value::Array(items) = value else {
+        issues.push(ConfigIssue::new("cleanup", "must be a [[cleanup]] array"));
+        return Vec::new();
+    };
+    let mut cleanups: Vec<CleanupGate> = Vec::new();
+    for (index, item) in items.into_iter().enumerate() {
+        let key = format!("cleanup[{index}]");
+        match serde_json::from_value(config_json(item)) {
+            Ok(cleanup) => cleanups.push(cleanup),
+            Err(error) => issues.push(ConfigIssue::new(key, error.to_string())),
+        }
+    }
+    let mut ids = BTreeSet::new();
+    for (index, cleanup) in cleanups.iter().enumerate() {
+        let key = format!("cleanup[{index}]");
+        check_policy_id(&key, &cleanup.id, &mut ids, issues);
+        check_required_policy_strings(&key, "forbid", &cleanup.forbid, false, issues);
+        check_term_paths(&key, &cleanup.paths, &cleanup.exclude, issues);
+        check_scopes(&key, &cleanup.scopes, issues);
+    }
+    cleanups
+}
+
+fn check_term_paths(
+    key: &str,
+    paths: &[String],
+    exclude: &[String],
+    issues: &mut Vec<ConfigIssue>,
+) {
+    if paths.is_empty() {
+        issues.push(ConfigIssue::new(
+            format!("{key}.paths"),
+            "must not be empty",
+        ));
+    }
+    for (field, globs) in [("paths", paths), ("exclude", exclude)] {
+        for (index, glob) in globs.iter().enumerate() {
+            if let Err(error) = normalize_rel_path(glob).and_then(|_| Pattern::parse(glob)) {
+                issues.push(ConfigIssue::new(format!("{key}.{field}[{index}]"), error));
+            }
+        }
+    }
+}
+
+fn check_scopes(key: &str, scopes: &[sace_model::TermScope], issues: &mut Vec<ConfigIssue>) {
+    if scopes.is_empty() {
+        issues.push(ConfigIssue::new(
+            format!("{key}.scopes"),
+            "must not be empty",
+        ));
+    }
+}
+
 pub(super) mod parser {
     use super::super::{ConfigIssue, Value, normalize_rel_path};
     use std::collections::BTreeSet;
@@ -8,6 +87,7 @@ pub(super) mod parser {
         value: Value,
         issues: &mut Vec<ConfigIssue>,
     ) -> sace_model::RepoPolicy {
+        // @sace-calls check_forbid_terms
         let policy: sace_model::RepoPolicy = match serde_json::from_value(config_json(value)) {
             Ok(policy) => policy,
             Err(error) => {
@@ -41,6 +121,7 @@ pub(super) mod parser {
             check_required_policy_strings(&key, "patterns", &rule.patterns, false, issues);
             check_policy_strings(&format!("{key}.exclude"), &rule.exclude, true, issues);
         }
+        super::check_forbid_terms(&policy.forbid_terms, &mut ids, issues);
         for (index, rule) in policy.adapter_rules.iter().enumerate() {
             let key = format!("policy.adapter_rules[{index}]");
             check_policy_id(&key, &rule.id, &mut ids, issues);
@@ -79,7 +160,7 @@ pub(super) mod parser {
         policy
     }
 
-    fn config_json(value: Value) -> serde_json::Value {
+    pub(super) fn config_json(value: Value) -> serde_json::Value {
         match value {
             Value::String(value) => serde_json::Value::String(value),
             Value::Bool(value) => serde_json::Value::Bool(value),
@@ -96,7 +177,7 @@ pub(super) mod parser {
         }
     }
 
-    fn check_policy_id<'a>(
+    pub(super) fn check_policy_id<'a>(
         key: &str,
         id: &'a str,
         ids: &mut BTreeSet<&'a str>,
@@ -110,7 +191,7 @@ pub(super) mod parser {
         }
     }
 
-    fn check_required_policy_strings(
+    pub(super) fn check_required_policy_strings(
         key: &str,
         field: &str,
         values: &[String],
@@ -152,7 +233,7 @@ mod tools {
     use std::{fs, path::Path};
 
     impl SgpServer {
-        /// Set caller scope from the authenticated host, never from MCP tool arguments.
+        /// Set caller scope from the authenticated host, never from tool arguments.
         pub fn set_caller_policy_scope(&mut self, caller: sace_model::CallerPolicyScope) {
             self.commit_engine.set_caller_policy_scope(caller);
         }

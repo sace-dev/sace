@@ -389,7 +389,7 @@ fn toml_value_parser_reads_escapes_literals_dotted_keys_and_multiline_arrays() {
 }
 
 #[test]
-fn mcp_policy_checks_structural_edits_batch_rollback_and_commit() {
+fn tool_policy_checks_structural_edits_batch_rollback_and_commit() {
     use crate::{SgpServer, ToolRequest};
     use sace_adapter_text::TextAdapter;
     use sace_engine::{MemoryStore, ObjectStore};
@@ -509,7 +509,7 @@ fn mcp_policy_checks_structural_edits_batch_rollback_and_commit() {
 /// nor by caller-supplied conflict `resolutions` with forbidden content. An admin (or in-scope
 /// caller) merges cleanly; a denial never moves the target ref.
 #[test]
-fn mcp_merge_branches_enforces_policy_and_caller_scope() {
+fn merge_branches_tool_enforces_policy_and_caller_scope() {
     use crate::{SgpServer, ToolRequest};
     use sace_adapter_text::TextAdapter;
     use sace_engine::{MemoryStore, ObjectStore};

@@ -126,7 +126,7 @@ impl LanguageAdapter for TestAdapter {
             // Both Phase 1 slice loads evaluate contract peers on the guard adapter.
             assert!(
                 writer.upgrade().unwrap().try_lock().is_ok(),
-                "Phase 1 closure load held the MCP writer mutex"
+                "Phase 1 closure load held the SGP writer mutex"
             );
             self.phase1_checks.fetch_add(1, Ordering::Relaxed);
         }
@@ -245,7 +245,7 @@ fn committer(
 }
 
 #[tokio::test]
-async fn mcp_phase1_closure_reads_release_writer() {
+async fn sgp_phase1_closure_reads_release_writer() {
     let dir = std::env::temp_dir().join(format!("sace-phase1-reader-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let clock: Arc<dyn sace_engine::Clock> = Arc::new(sace_engine::SimClock::new(1));
@@ -265,7 +265,7 @@ async fn mcp_phase1_closure_reads_release_writer() {
     let probe = Arc::new(TestAdapter::default());
     let guard: Arc<dyn LanguageAdapter> = probe.clone();
     let runtime =
-        crate::repo_backend::McpRuntime::open(&entry, &pool, &guard, &clock, 60_000, 100, 0)
+        crate::repo_backend::SgpRuntime::open(&entry, &pool, &guard, &clock, 60_000, 100, 0)
             .unwrap();
     let committer = runtime.committer();
     probe
@@ -319,7 +319,7 @@ async fn tested_snapshot_precondition_refuses_a_moved_tip_and_writes_nothing() {
     let pool = CompilerPool::with_shared_adapter(CompilerPoolConfig::default(), &worker);
     let guard: Arc<dyn LanguageAdapter> = Arc::new(TestAdapter::default());
     let runtime =
-        crate::repo_backend::McpRuntime::open(&entry, &pool, &guard, &clock, 60_000, 100, 0)
+        crate::repo_backend::SgpRuntime::open(&entry, &pool, &guard, &clock, 60_000, 100, 0)
             .unwrap();
     let tx = tx_on_head(
         runtime.committer().store(),
@@ -407,7 +407,7 @@ async fn queued_test_disjoint_receipt_lands_on_the_intervening_commit() {
     let adapter: Arc<dyn LanguageAdapter> = Arc::new(TestAdapter::default());
     let pool = CompilerPool::with_shared_adapter(CompilerPoolConfig::default(), &adapter);
     let runtime =
-        crate::repo_backend::McpRuntime::open(&entry, &pool, &adapter, &clock, 60_000, 100, 0)
+        crate::repo_backend::SgpRuntime::open(&entry, &pool, &adapter, &clock, 60_000, 100, 0)
             .unwrap();
     let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {

@@ -1,4 +1,4 @@
-//! The native `sgp` terminal CLI (#293): plain-text verbs over the canonical `sgp` MCP tool.
+//! The native `sgp` terminal CLI (#293): plain-text verbs over the hosted SGP endpoint.
 //!
 //! `sgp grep foo`, `sgp read @s1`, `sgp edit @s1 <<'EOF'`, `sgp diff`, `sgp commit -m msg` each
 //! build one SGP pipeline, so a shell user never hand-escapes JSON. Three pieces make that work:
@@ -6,10 +6,10 @@
 //! - a dedicated std-only argument parser ([`parse`]) that supports `--` passthrough
 //!   (`sgp test -- cargo test -p foo`), short options (`-m`), `--flag=value`, repeatable options
 //!   and values that start with a dash (`sgp edit @s1 --old --flag --new --other`);
-//! - a sticky MCP session: the `Mcp-Session-Id` and the open `tx_id` persist per
+//! - a sticky SGP session: the `X-Sace-Session` and the open `tx_id` persist per
 //!   `(origin, repo, session key)` under `<sace home>/sgp-sessions/`, so `@sN` handles and
 //!   transaction ownership survive across invocations, and a `SESSION_NOT_FOUND` (`-32002`)
-//!   re-initializes once transparently;
+//!   opens a fresh session once transparently;
 //! - compact plain-text renderers (`path:line  @sN  name  detail`, raw source, unified diffs, test
 //!   pass/fail with an output tail); `--json` prints the raw tool reply instead.
 
@@ -25,7 +25,7 @@ use output::{render, render_tx_status};
 use plan::{Plan, plan, read_stdin_input};
 use serde_json::{Value, json};
 use session::{
-    McpSession, SessionState, can_retry_after_tx_loss, resolve_target, session_key, session_path,
+    SessionState, SgpSession, can_retry_after_tx_loss, resolve_target, session_key, session_path,
     tx_block,
 };
 use std::process::ExitCode;
@@ -63,7 +63,7 @@ async fn run(parsed: &Parsed) -> Result<bool> {
             "use either --branch or --ref with `sgp export-git`, not both",
         ));
     }
-    let mut session = McpSession::open(&home, target, &key)?;
+    let mut session = SgpSession::open(&home, target, &key)?;
     let has_tx = !global.no_tx && (global.tx.is_some() || session.state.tx_id.is_some());
     let plan = plan(parsed, has_tx, &read_stdin_input)?;
     let build = |state: &SessionState| -> Result<Value> {
@@ -146,5 +146,6 @@ pub fn sgp_entry(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests;
+
 #[cfg(test)]
 mod ux_307_tests;

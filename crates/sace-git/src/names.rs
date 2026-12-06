@@ -1,7 +1,7 @@
 //! Validated Git names (#234): the only forms in which a remote, a ref name or a revision reaches
 //! `git` plumbing in this crate.
 //!
-//! Every value is checked once, where it enters the crate (an MCP / REST argument, a
+//! Every value is checked once, where it enters the crate (an SGP / REST argument, a
 //! `[bridges.git]` setting, `PullOptions::from`), and the plumbing helpers take the newtype, so a
 //! raw caller string can never be read by `git` as an option (`--all`, `-q`, `--git-dir=...`,
 //! `--upload-pack=...`). Revisions are additionally passed after `--end-of-options`.

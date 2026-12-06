@@ -61,8 +61,8 @@ pub struct RepoHandle {
     pub(super) compiler_pool: Arc<CompilerPool>,
     pub(super) events: Arc<EventBus>,
     pub(super) active_txs: AtomicUsize,
-    /// MCP JSON-RPC runtime (open MCP txs, warning cursors) over its own writer connection.
-    pub(super) mcp: crate::repo_backend::McpRuntime,
+    /// SGP runtime (open transactions, warning cursors) over its own writer connection.
+    pub(super) sgp: crate::repo_backend::SgpRuntime,
     /// This repo's queued `run_tests` jobs (`queue_on_busy`) and their FIFO dispatcher; the
     /// durable gates live in the repo DB (`tx_test_gates`). Dropped with the handle.
     pub(super) test_queue: Arc<crate::repo_backend::queued_tests::Queue>,
@@ -140,7 +140,7 @@ impl RepoHandle {
             Arc::new(fast_slot.tracked_validation(activity.clone(), scheduler));
         // The legacy commit and non-Tokio preview already hold Compile admission.
         let admitted_guard_adapter = guard_slot.tracked_validation(activity, None);
-        let mcp = crate::repo_backend::McpRuntime::open(
+        let sgp = crate::repo_backend::SgpRuntime::open(
             &entry,
             &compiler_pool,
             &adapter,
@@ -188,21 +188,21 @@ impl RepoHandle {
             compiler_pool: Arc::new(compiler_pool),
             events,
             active_txs: AtomicUsize::new(0),
-            mcp,
+            sgp,
             test_queue,
         };
         // Crash recovery (Model 20 `invAckedStageDurable`): a fresh runtime re-opens every live
-        // durable MCP tx under its own id with its last acknowledged staged state.
-        handle.hydrate_mcp_txs().map_err(|e| RegistryError::Store {
+        // durable SGP tx under its own id with its last acknowledged staged state.
+        handle.hydrate_sgp_txs().map_err(|e| RegistryError::Store {
             repo_id: handle.entry.repo_id.clone(),
-            message: format!("re-opening durable MCP transactions: {e}"),
+            message: format!("re-opening durable SGP transactions: {e}"),
         })?;
         Ok(handle)
     }
 
-    /// This repo's MCP JSON-RPC runtime (see [`crate::repo_backend`]).
-    pub fn mcp(&self) -> &crate::repo_backend::McpRuntime {
-        &self.mcp
+    /// This repo's SGP runtime (see [`crate::repo_backend`]).
+    pub fn sgp(&self) -> &crate::repo_backend::SgpRuntime {
+        &self.sgp
     }
 
     /// This repo's queued `run_tests` jobs ([`crate::repo_backend::queued_tests::Queue`]).

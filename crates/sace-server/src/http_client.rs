@@ -5,7 +5,7 @@
 //! [`HttpClientConfig::max_retries`] times; a keyed `POST` with `Idempotency-Key` also retries
 //! `409` while the server finishes the in-flight execution.
 //!
-//! Zero MCP JSON-RPC 2.0, zero SSE, zero stdio proxy ceremony.
+//! Hosted SGP pipelines use a direct HTTP POST.
 
 use crate::delta::{self, DeltaBundle};
 use bytes::Bytes;

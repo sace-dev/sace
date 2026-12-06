@@ -73,7 +73,7 @@ Commands:
                  [--scratch-root <abs dir> ($SACE_SCRATCH_ROOT; Windows: <drive>:\\.sace\\t, else temp)]:
                    where run_tests projections, target dirs and test-slot workspaces live; keep it
                    short on Windows so deep repo paths stay under the 260-char MAX_PATH
-                 [--tool-profile <ignored>]: deprecated no-op (MCP protocol removed; server serves direct POST /v1/sgp).
+                 [--tool-profile <ignored>]: deprecated no-op (server serves direct POST /v1/sgp).
                    per request with ?profile=. Under core|full|graph, hidden tools stay
                    callable; role checks are unchanged
                  [--group-commit-window-ms <ms> (0)] [--group-commit-max-batch <n> (16)]:
@@ -174,7 +174,7 @@ const TOKENS_FILE: &str = "tokens.json";
 const RESTART_NOTE: &str = "sace-server: note: a running `serve` picks up token changes (incl. \
      revocations) within a few seconds, or at once via `POST /v1/admin/reload`";
 
-/// How often `serve` reaps expired transaction leases (durable rows AND MCP engine txs).
+/// How often `serve` reaps expired transaction leases (durable rows AND SGP engine txs).
 const REAP_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How often `serve` checks `tokens.json` / `registry.json` for out-of-process edits.
@@ -379,11 +379,11 @@ fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
     }
     if let Some(profile) = args.opt("tool-profile") {
         eprintln!(
-            "sace-server: warning: --tool-profile {profile} is deprecated and ignored (MCP protocol removed; server serves direct POST /v1/sgp only)"
+            "sace-server: warning: --tool-profile {profile} is deprecated and ignored (server serves direct POST /v1/sgp only)"
         );
     } else if std::env::var("SACE_TOOL_PROFILE").is_ok_and(|v| !v.trim().is_empty()) {
         eprintln!(
-            "sace-server: warning: SACE_TOOL_PROFILE is deprecated and ignored (MCP protocol removed; server serves direct POST /v1/sgp only)"
+            "sace-server: warning: SACE_TOOL_PROFILE is deprecated and ignored (server serves direct POST /v1/sgp only)"
         );
     }
     let remote_urls: Vec<String> = args
@@ -667,8 +667,7 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
         Arc::new(registry),
         Arc::new(metrics::ServerMetrics::new()),
     )
-    // MCP sessions are stateless HMAC tokens under `{data-dir}/session.key`: they survive this
-    // process. A corrupt key file fails startup instead of being regenerated.
+    // Persist the session signing key across restarts. A corrupt key file fails startup.
     .with_session_key_dir(&config.data_dir)?
     .with_blob_store(Arc::new(blobs));
     let app = build_router(state.clone());
@@ -903,7 +902,7 @@ async fn run(raw: &[String]) -> Result<ExitCode, CliError> {
 }
 
 /// One maintenance pass ([`crate::maintenance_tick`]): lease reaping (durable rows AND
-/// MCP engine txs) over every open repo handle, plus queue / tx gauges.
+/// SGP engine txs) over every open repo handle, plus queue / tx gauges.
 async fn reap_open_repos(state: &AppState) {
     let _report = crate::maintenance_tick(state).await;
 }

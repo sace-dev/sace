@@ -15,12 +15,28 @@ pub(super) fn parse_root(text: &str) -> Result<BTreeMap<String, Value>, Vec<Conf
             format!("file is larger than {MAX_CONFIG_BYTES} bytes"),
         )]);
     }
-    value::parse(text).map_err(|e| {
+    let root = value::parse(text).map_err(|e| {
         vec![ConfigIssue::new(
             "",
             format!("line {}: {}", e.line, e.message),
         )]
-    })
+    })?;
+    if let Some(cleanup) = root.get("cleanup") {
+        let removable = matches!(cleanup, Value::Array(gates) if !gates.is_empty()
+        && sace_adapter_config::toml::partition(text).is_some_and(|parts| {
+            parts.iter()
+                .filter(|part| part.kind == "array_table" && part.path == "cleanup")
+                .count()
+                == gates.len()
+        }));
+        if !removable {
+            return Err(vec![ConfigIssue::new(
+                "cleanup",
+                "declare each cleanup gate as a top-level [[cleanup]] table block so it can be retired or cancelled cleanly",
+            )]);
+        }
+    }
+    Ok(root)
 }
 
 /// Whether `path` is a file of `paths` or a directory holding one.
@@ -749,6 +765,7 @@ pub(super) fn parse_repo_config(
     root: BTreeMap<String, Value>,
     issues: &mut Vec<ConfigIssue>,
 ) -> ParsedRepoConfig {
+    // @sace-calls parse_cleanups
     let mut config = RepoConfig::default();
     let mut generators = BTreeMap::new();
     let mut top = Fields::new(String::new(), root);
@@ -800,11 +817,20 @@ pub(super) fn parse_repo_config(
         config.git = bridges_section(bridges, issues);
     }
     if let Some(value) = top.take("policy") {
+        if matches!(&value, Value::Table(fields) if fields.contains_key("cleanups")) {
+            issues.push(ConfigIssue::new(
+                "policy.cleanups",
+                "use top-level [[cleanup]]",
+            ));
+        }
         config.policy = policy::parser::parse_policy(value, issues);
+    }
+    if let Some(value) = top.take("cleanup") {
+        config.policy.cleanups = policy::parse_cleanups(value, issues);
     }
     top.finish(
         &[
-            "repo", "adapters", "tests", "codegen", "sandbox", "bridges", "policy",
+            "repo", "adapters", "tests", "codegen", "sandbox", "bridges", "policy", "cleanup",
         ],
         issues,
     );

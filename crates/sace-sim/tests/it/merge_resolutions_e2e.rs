@@ -422,7 +422,7 @@ fn descendant_merges_into_main_with_foreign_restored_provenance() {
     assert_eq!(srv.snapshot_at(&head).symbols["s0"].body, edited);
 }
 
-/// Issue #280: a delete-vs-modify conflict is resolved over MCP with `{"delete": true}` (no
+/// Issue #280: a delete-vs-modify conflict is resolved over SGP with `{"delete": true}` (no
 /// forced resurrection), `{"body": ...}` is the object form of a body resolution, and malformed
 /// object shapes fail closed with `main` untouched.
 #[test]

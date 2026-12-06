@@ -166,7 +166,7 @@ enum Landing {
 /// - Phase 1 (parallel, lock-free on the DB): lease a compiler worker, re-extract staged bodies
 ///   and run scoped validation over `base + staged` — holding NO store or commit lock. On a
 ///   delta store (`SqliteStore`) [`load_reanalysis_slice_delta`] and [`load_check_slice_delta`]
-///   cut `O(k)` closure slices. The MCP runtime uses independent WAL read snapshots for these
+///   cut `O(k)` closure slices. The SGP runtime uses independent WAL read snapshots for these
 ///   reads, leaving its writer available to other transactions. No full snapshot is
 ///   loaded for a tx on a ref with a synced `HEAD` index (e.g. `main`), whatever the repo size.
 /// - Phase 2 (serialized by `commit_lock`, ~1 ms, compiler-free): [`phase2_cas_delta`] (an
@@ -320,7 +320,7 @@ impl RepoCommitter {
             .await
     }
 
-    /// [`Self::two_phase_commit`] for a caller already on a blocking thread (the MCP backend
+    /// [`Self::two_phase_commit`] for a caller already on a blocking thread (the SGP backend
     /// runs inside `spawn_blocking`): drives the protocol with `runtime.block_on` and runs each
     /// Phase 1 job inline on the calling thread (still bounded by the pool's worker permits and
     /// `max_queue_depth`), and takes the commit lock without an executor hop.

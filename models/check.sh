@@ -96,7 +96,6 @@ model_for_qnt() {
   return 1
 }
 
-# Append the models whose .qnt changed vs origin/main (called once the check functions exist).
 select_changed_models() {
   local base qnt model total
   local -a changed_models=()
@@ -107,6 +106,7 @@ select_changed_models() {
   base=$(git merge-base origin/main HEAD 2>/dev/null || echo origin/main)
   while read -r qnt; do
     [ -f "$qnt" ] || continue
+    if command -v python3 >/dev/null 2>&1 && ! python3 ./qnt_code_changed.py "$base" "$qnt"; then continue; fi
     if model=$(model_for_qnt "$qnt"); then
       case " ${models[*]:-} ${changed_models[*]:-} " in *" $model "*) ;; *) changed_models+=("$model") ;; esac
     else
@@ -1244,19 +1244,19 @@ check_policy_gate() {
   tlc "$f" "bug: merge_branches skips policy -> denied path lands" policy_gate_merge_bug "DenyPrecedence" violation
   obs "$f" "reachable: a policy-checked merge lands" policy_gate_real "obsMergeLanded"
   obs "$f" "reachable: admin with protected grant deletes a test" policy_gate_real "obsAdminDeletedTest"
-  queue_check verify "$f" "real: adapter enforcement and policy tamper protection" ok "" \
-    logs/policy-gate-adapter-real.log verify "$f" --main adapter_policy_real --backend apalache --max-steps 4 \
-    --invariants HardErrorNeverSilenced StrictestRuleWins ErrorBlocksCommitAndWarnAllows PolicyTamperBlocked
-  queue_check verify "$f" "bug: Off suppresses a hard error" violation "" \
-    logs/policy-gate-adapter-silence-hard-error.log verify "$f" --main adapter_policy_bug_silence_hard_error \
-    --backend apalache --max-steps 2 --invariant HardErrorNeverSilenced
-  queue_check verify "$f" "bug: first matching Off masks Error" violation "" \
-    logs/policy-gate-adapter-first-match.log verify "$f" --main adapter_policy_bug_first_match \
-    --backend apalache --max-steps 2 --invariant StrictestRuleWins
+  queue_check verify "$f" "real: adapter enforcement and policy tamper protection" ok "" logs/policy-gate-adapter-real.log \
+    verify "$f" --main adapter_policy_real --backend apalache --max-steps 4 --invariants HardErrorNeverSilenced StrictestRuleWins ErrorBlocksCommitAndWarnAllows PolicyTamperBlocked
+  queue_check verify "$f" "bug: Off suppresses a hard error" violation "" logs/policy-gate-adapter-silence-hard-error.log \
+    verify "$f" --main adapter_policy_bug_silence_hard_error --backend apalache --max-steps 2 --invariant HardErrorNeverSilenced
+  queue_check verify "$f" "bug: first matching Off masks Error" violation "" logs/policy-gate-adapter-first-match.log \
+    verify "$f" --main adapter_policy_bug_first_match --backend apalache --max-steps 2 --invariant StrictestRuleWins
   obs "$f" "reachable: a rebased advisory at Error is blocked" adapter_policy_real obsRebasedAdvisoryBlocked
   obs "$f" "reachable: a merge publishes with an advisory at Warn" adapter_policy_real obsMergeWarningPublished
   obs "$f" "reachable: a non-admin policy removal is rejected" adapter_policy_real obsNonAdminRemovalBlocked
-  echo
+  tlc cleanup_merge_gate.qnt "real: merges preserve unfinished target cleanups" cleanup_merge_real "UnfinishedCleanupsPreserved" ok
+  tlc cleanup_merge_gate.qnt "bug: a merge skips the cleanup gate" cleanup_merge_bug "UnfinishedCleanupsPreserved" violation
+  tlc cleanup_merge_gate.qnt "real: multiline cleanup counts each match once" cleanup_boundary_real "CountsEachOccurrence" ok
+  tlc cleanup_merge_gate.qnt "bug: symbol-only scanning loses boundary matches" cleanup_boundary_bug "CountsEachOccurrence" violation
 }
 
 check_sgp_pipeline() {

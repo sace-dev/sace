@@ -15,7 +15,7 @@ read [`ARCHITECTURE.md`](./ARCHITECTURE.md). For the formal models read
   sace-store-sqlite  sace-adapter-stdio  sace-git      sace-sim
   (rusqlite, zstd)   (spawns adapters)   (spawns git)  (DST runner, MockAdapter)
           └─────────────┼──────────────┘
-                     sace-sgp             composition root: MCP server lib + `sace-sgp` binary
+                     sace-sgp             composition root: SGP operation dispatch
 
   xtask                                   std-only automation, depends on nothing
 ```
@@ -33,7 +33,7 @@ dependencies, shared by the adapters, `sace-sgp` and `sace-server` for host OS q
 | `sace-adapter-stdio` | `StdioAdapter`: JSON-RPC stdio client for any language sidecar | know any language's semantics |
 | `sace-git` | `export_surgical`, `export_full`, `materialize_slices_{git,dir}`, `sync_from_git` | contain logic that does not need `git` or the filesystem (that goes in `sace_engine::slice`) |
 | `sace-host` | `plain_path`, `canonical_plain`, `link_any`, `resolve_program` / `find_program`, `spawn_bounded` / `wait_bounded` / `kill_tree`: `PATHEXT` `.cmd` shims, verbatim `\\?\` paths, symlink privilege and process-tree kill handled once | be depended on by `sace-model` or `sace-engine`; hold logic that never touches the host |
-| `sace-sgp` | MCP JSON-RPC 2.0 dispatcher (`SgpServer`) + `sace-sgp` binary + the sandboxed `run_tests` runner (`test_runner`: scratch workspace, no-shell test subprocess, timeout + process-group kill, bounded output, RAII cleanup and GC pin) | hold protocol logic (it only routes tools to engine calls; `CommitEngine::tx_overlay_snapshot` builds what a staged tx would commit) |
+| `sace-sgp` | SGP operation dispatcher (`SgpServer`) and sandboxed `run_tests` runner (`test_runner`: scratch workspace, no-shell test subprocess, timeout + process-group kill, bounded output, RAII cleanup and GC pin) | hold protocol logic (it only routes tools to engine calls; `CommitEngine::tx_overlay_snapshot` builds what a staged tx would commit) |
 | `sace-sim` | `SplitMix64`, `MockAdapter`, `SimConfig`/`SimSummary`/`run_seeded_dst`, and the one integration-test binary `tests/it/` | be depended on by production crates |
 
 ## Invariants and what enforces them

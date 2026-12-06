@@ -1,7 +1,7 @@
 //! `POST /v1/repos/{repo}/deps` (#160): SACE-native dependency management over REST. The body is
 //! an [`InstallPackagesRequest`] (`{ "action": "add", "packages": ["left-pad@^1.3.0"], "dev":
 //! false, "manager": null, "branch": "main", "message": null }`); the handler validates it (`400`
-//! before anything runs) and runs the `install_packages` MCP tool as the caller on the blocking
+//! before anything runs) and runs the SGP `install_packages` tool as the caller on the blocking
 //! pool, like every other REST tool call.
 
 use super::{
@@ -20,7 +20,7 @@ use sace_sgp::deps::{
 };
 use serde_json::{Value, json};
 
-/// MCP tool the endpoint runs.
+/// SGP tool the endpoint runs.
 pub(crate) const INSTALL_PACKAGES_TOOL: &str = "install_packages";
 
 /// `POST /v1/repos/{repo}/deps` (`Commit` / `Admin`), body [`InstallPackagesRequest`]:
@@ -56,7 +56,7 @@ pub(crate) async fn manage_deps<B: RestBackend>(
 
 /// `install_packages` for [`AppState::call_tool`]: phases 1-2 (store reads and the
 /// package-manager run, up to [`DEFAULT_DEPS_TIMEOUT`]) on the repo's shared read store with
-/// no lock held, then phase 3 (the commit) on the repo's ONE writer connection under the MCP
+/// no lock held, then phase 3 (the commit) on the repo's ONE writer connection under the SGP
 /// runtime lock, so a minutes-long install never blocks other agents and no second writer
 /// races the WAL.
 pub(crate) fn install_packages_on_runtime(
@@ -82,7 +82,7 @@ pub(crate) fn install_packages_on_runtime(
         .and_then(|prepared| prepared.run(&ctx))
         .map_err(|e| RestError::from_tool_error(&e.to_string()))?;
     let result = handle
-        .mcp()
+        .sgp()
         .with_writer_store(|store| {
             ran.commit_scoped(
                 store,

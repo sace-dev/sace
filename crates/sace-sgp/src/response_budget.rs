@@ -3,7 +3,7 @@
 //! against a [`TokenBudget`]. Replies over its hard ceiling are cut down into valid JSON with
 //! `truncated: true`, `omitted_items`, `total_bytes` and a narrowing `continuation_hint`.
 //!
-//! The server-wide budget comes from `SACE_MCP_MAX_RESPONSE_BYTES` (default 25k tokens / 100 KB,
+//! The server-wide budget comes from `SACE_SGP_MAX_RESPONSE_BYTES` (default 25k tokens / 100 KB,
 //! `0` = off) or [`SgpServer::with_response_budget`]; a call may pass `max_bytes` (advertised) or
 //! `max_tokens` (accepted, not advertised, to keep `tools/list` within its byte budget) to
 //! tighten or widen it. Failed calls and every other tool (`commit`, `preview_tx`, `stage_batch`,
@@ -76,7 +76,7 @@ fn call_max_bytes(params: &Value) -> Option<usize> {
 
 impl SgpServer {
     /// Replace the server-wide response budget (`None` turns the guard off; a call's own
-    /// `max_bytes` / `max_tokens` still apply). Defaults to `SACE_MCP_MAX_RESPONSE_BYTES`, else
+    /// `max_bytes` / `max_tokens` still apply). Defaults to `SACE_SGP_MAX_RESPONSE_BYTES`, else
     /// [`TokenBudget::default`] (25k tokens / 100 KB).
     #[must_use]
     pub fn with_response_budget(mut self, budget: Option<TokenBudget>) -> Self {

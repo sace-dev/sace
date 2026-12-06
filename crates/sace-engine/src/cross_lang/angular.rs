@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Unresolved-key prefix of a template's component member (see the module docs).
 pub const MEMBER_PREFIX: &str = "ng-member:";
+
 /// Unresolved-key prefix of a template's child component tag (see the module docs).
 pub const SELECTOR_PREFIX: &str = "ng-selector:";
 

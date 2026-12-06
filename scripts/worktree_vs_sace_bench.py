@@ -9,7 +9,7 @@ every agent rewrites its own function in a shared module (`shared.py`), adds an 
       branch, then merge the branches into `main` one at a time. A conflicting merge is aborted
       and the agent redoes its work on top of the new `main` (counted as conflict + retry).
   Track B (sace-server): boot ONE server (`--insecure-http`, bounded `--workers`), import the
-      repo once, then N concurrent agents over HTTP MCP: `begin_tx`, `write_symbol`,
+      repo once, then N concurrent agents over direct HTTP SGP: `begin_tx`, `write_symbol`,
       `create_container` + `create_symbol`, `run_tests`, `commit` (on a refused commit:
       `rebase_tx` and retry, counted).
 
@@ -46,6 +46,11 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+
+if __package__:
+    from .bench_12_pillars.sgp_client import SgpClient
+else:
+    from bench_12_pillars.sgp_client import SgpClient
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -401,45 +406,11 @@ def track_worktrees(fixture: Path, work: Path, agents: int) -> dict[str, object]
     return summarize("git worktrees", agents, wall, cpu, sampler, stats)
 
 
-class Mcp:
-    """Minimal MCP-over-HTTP client (one keep-alive connection, one session)."""
-
-    def __init__(self, port: int, token: str, agent: str) -> None:
-        self.port, self.token = port, token
-        self.conn = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
-        self.sid: str | None = None
-        self.calls = 0
-        self._post({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                    "params": {"protocolVersion": "2025-03-26", "capabilities": {},
-                               "clientInfo": {"name": agent, "version": "1"}}})
-
-    def _post(self, body: dict[str, object]) -> bytes:
-        headers = {"Authorization": f"Bearer {self.token}",
-                   "Content-Type": "application/json", "Accept": "application/json"}
-        if self.sid:
-            headers["Mcp-Session-Id"] = self.sid
-        self.conn.request("POST", f"/v1/repos/{REPO_ID}/mcp", json.dumps(body), headers)
-        resp = self.conn.getresponse()
-        data = resp.read()
-        if resp.status != 200:
-            raise BenchError(f"MCP HTTP {resp.status}: {data[:500]!r}")
-        self.sid = self.sid or resp.getheader("Mcp-Session-Id")
-        return data
-
-    def tool(self, name: str, args: dict[str, object]) -> dict[str, object]:
-        self.calls += 1
-        raw = json.loads(self._post({"jsonrpc": "2.0", "id": self.calls + 1,
-                                     "method": "tools/call",
-                                     "params": {"name": name, "arguments": args}}))
-        if "error" in raw:
-            raise BenchError(f"{name}: JSON-RPC error {raw['error']}")
-        return json.loads(raw["result"]["content"][0]["text"])
-
-    def ok(self, name: str, args: dict[str, object]) -> dict[str, object]:
-        out = self.tool(name, args)
-        if not out.get("ok"):
-            raise BenchError(f"{name} failed: {json.dumps(out)[:1500]}")
-        return out["result"]
+def sgp_result(client: SgpClient, operation: str, arguments: dict) -> dict:
+    reply = client.call(operation, arguments)
+    if not reply["ok"]:
+        raise BenchError(f"{operation} failed: {json.dumps(reply)[:1500]}")
+    return reply["result"]
 
 
 def find_server_bin(explicit: str | None, build: bool) -> Path:
@@ -485,9 +456,8 @@ def track_sace(fixture: Path, work: Path, agents: int, server_bin: Path,
         env = dict(os.environ, TMPDIR=str(tmp))
         with (work / "server.log").open("wb") as log:
             server = subprocess.Popen(
-                # Raw canonical tools: keep the pre-`sgp` default `core` profile explicitly.
                 [str(server_bin), "serve", "--bind", f"127.0.0.1:{port}", "--data-dir",
-                 str(data), "--insecure-http", "--workers", str(workers), "--tool-profile", "core"],
+                 str(data), "--insecure-http", "--workers", str(workers)],
                 stdout=log, stderr=subprocess.STDOUT, env=env)
         deadline = time.monotonic() + 30
         while True:
@@ -500,7 +470,9 @@ def track_sace(fixture: Path, work: Path, agents: int, server_bin: Path,
                                      + (work / "server.log").read_text()[-2000:]) from None
                 time.sleep(0.05)
         setup_s = time.monotonic() - t0
-        outline = Mcp(port, tokens[0], "agent-0").ok(
+        url = f"http://127.0.0.1:{port}/v1/repos/{REPO_ID}/sgp"
+        coordinator = SgpClient(url, tokens[0], client_name="coordinator")
+        outline = sgp_result(coordinator,
             "read_container", {"path": "shared.py"})["outline"]
         sym = {entry["name"]: entry["symbol_id"] for entry in outline}
         lock = threading.Lock()
@@ -508,24 +480,24 @@ def track_sace(fixture: Path, work: Path, agents: int, server_bin: Path,
 
         def worker(i: int) -> None:
             try:
-                mcp = Mcp(port, tokens[i], f"agent-{i}")
-                tx = mcp.ok("begin_tx", {"agent_id": f"agent-{i}"})["tx_id"]
-                mcp.ok("write_symbol", {"tx_id": tx, "symbol_id": sym[f"agent_fn_{i}"],
+                client = SgpClient(url, tokens[i], client_name=f"agent-{i}")
+                tx = sgp_result(client, "begin_tx", {})["tx_id"]
+                sgp_result(client, "write_symbol", {"tx_id": tx, "symbol_id": sym[f"agent_fn_{i}"],
                                         "body": shared_fn(i, 1).rstrip("\n")})
                 header, body = agent_module(i)
                 path = f"agents/agent_{i}.py"
-                mcp.ok("create_container", {"tx_id": tx, "path": path, "language": "python",
+                sgp_result(client, "create_container", {"tx_id": tx, "path": path, "language": "python",
                                             "external_imports": [header]})
-                mcp.ok("create_symbol", {"tx_id": tx, "path": path,
+                sgp_result(client, "create_symbol", {"tx_id": tx, "path": path,
                                          "body": body.rstrip("\n")})
-                check = mcp.ok("run_tests", {"tx_id": tx, "command": "python3",
+                check = sgp_result(client, "run_tests", {"tx_id": tx, "command": "python3",
                                              "args": ["-B", "check.py"], "timeout_ms": 300000})
                 with lock:
                     stats["check_runs"] += 1
                 if not check.get("passed"):
                     raise BenchError(f"agent {i}: run_tests failed: {json.dumps(check)[:1500]}")
                 for _attempt in range(COMMIT_RETRIES):
-                    out = mcp.tool("commit", {"tx_id": tx, "message": f"agent {i}: edit"})
+                    out = client.call("commit", {"tx_id": tx, "message": f"agent {i}: edit"})
                     if out.get("ok"):
                         with lock:
                             stats["commits"] += 1
@@ -535,9 +507,9 @@ def track_sace(fixture: Path, work: Path, agents: int, server_bin: Path,
                         stats["retries"] += 1
                         if "conflict" in text:
                             stats["conflicts"] += 1
-                    mcp.ok("rebase_tx", {"tx_id": tx})
+                    sgp_result(client, "rebase_tx", {"tx_id": tx})
                 raise BenchError(f"agent {i}: commit never landed: {json.dumps(out)[:1500]}")
-            except (BenchError, OSError, http.client.HTTPException, KeyError) as e:
+            except (RuntimeError, OSError, http.client.HTTPException, KeyError) as e:
                 errors.append(f"agent {i}: {e!r}")
 
         threads = [threading.Thread(target=worker, args=(i,)) for i in range(agents)]
@@ -547,7 +519,7 @@ def track_sace(fixture: Path, work: Path, agents: int, server_bin: Path,
             t.join()
         if errors:
             raise BenchError("sace track: " + errors[0])
-        final = Mcp(port, tokens[0], "agent-0").ok(
+        final = sgp_result(coordinator,
             "read_container", {"path": "shared.py", "bodies": True})["files"]["shared.py"]
         for i in range(agents):
             if shared_fn(i, 1).rstrip("\n") not in final:

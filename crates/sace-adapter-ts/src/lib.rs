@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 
 pub mod conventions;
 mod extract;
-
 mod lsp;
 mod project;
 mod rename;

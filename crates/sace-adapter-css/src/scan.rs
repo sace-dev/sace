@@ -11,6 +11,7 @@
 mod sass;
 
 use self::sass::{Sass, sass_region_end};
+
 /// Stylesheet dialect, chosen from the file extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum Dialect {

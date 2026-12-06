@@ -8,7 +8,7 @@ body:
       label: Area
       options:
         - "Core (sace-model / sace-engine / sace-store-sqlite / sace-git)"
-        - "Server & MCP (sace-server / sace-mcp)"
+        - "Server & SGP (sace-server / sace-sgp)"
         - "Rust adapter (adapters/rs)"
         - "TypeScript adapter (adapters/ts)"
         - "Python adapter (adapters/py)"

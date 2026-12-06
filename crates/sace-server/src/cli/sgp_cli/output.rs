@@ -140,6 +140,94 @@ fn render_split(result: &Value, out: &mut String) {
     }
 }
 
+fn render_cleanup(result: &Value, out: &mut String) {
+    for action in ["retired", "cancelled"] {
+        if let Some(ids) = result[action].as_array() {
+            let ids: Vec<&str> = ids.iter().filter_map(Value::as_str).collect();
+            if ids.is_empty() {
+                let _ = writeln!(out, "no cleanups {action}");
+            } else {
+                let _ = writeln!(out, "{action} cleanup: {}", ids.join(", "));
+                if let Some(commit) = commit_id(result) {
+                    let _ = writeln!(out, "commit {commit}");
+                }
+            }
+            return;
+        }
+    }
+
+    let Some(cleanups) = result["cleanups"]
+        .as_array()
+        .filter(|items| !items.is_empty())
+    else {
+        out.push_str("no active cleanups\n");
+        return;
+    };
+    let total = result["total_remaining"].as_u64().unwrap_or_default();
+    let ready = result["ready_to_retire"].as_array();
+    let _ = writeln!(
+        out,
+        "{total} remaining across {} cleanup(s)",
+        cleanups.len()
+    );
+    for cleanup in cleanups {
+        let id = text(cleanup, "id");
+        let remaining = cleanup["remaining"].as_u64().unwrap_or_default();
+        let status = if ready.is_some_and(|ids| ids.iter().any(|value| value.as_str() == Some(id)))
+        {
+            "ready to retire"
+        } else if cleanup["complete"] == true {
+            "complete"
+        } else {
+            "in progress"
+        };
+        let _ = writeln!(out, "{id}: {remaining} remaining ({status})");
+
+        let mut dirs: Vec<(&str, u64)> = cleanup["by_directory"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(dir, count)| Some((dir.as_str(), count.as_u64()?)))
+            .collect();
+        dirs.sort_unstable_by_key(|&(dir, count)| (std::cmp::Reverse(count), dir));
+        if !dirs.is_empty() {
+            let _ = writeln!(out, "  top directories:");
+            for (dir, count) in dirs.into_iter().take(5) {
+                let _ = writeln!(out, "    {dir}: {count}");
+            }
+        }
+
+        if let Some(violations) = cleanup["violations"]
+            .as_array()
+            .filter(|items| !items.is_empty())
+        {
+            let _ = writeln!(out, "  sample violations:");
+            for violation in violations {
+                let _ = write!(out, "    {}", text(violation, "path"));
+                let symbol = violation["symbol_name"]
+                    .as_str()
+                    .or_else(|| violation["symbol_id"].as_str());
+                if let Some(symbol) = symbol {
+                    let _ = write!(out, "::{symbol}");
+                }
+                if let Some(line) = violation["line"].as_u64() {
+                    let location = if symbol.is_some() { "symbol" } else { "import" };
+                    let _ = write!(out, " ({location} line {line})");
+                }
+                let _ = writeln!(
+                    out,
+                    "  {} ({})",
+                    text(violation, "matched_term"),
+                    text(violation, "scope")
+                );
+            }
+        }
+        if cleanup["truncated"] == true {
+            let _ = writeln!(out, "  more violations available via --limit");
+        }
+    }
+}
+
 fn render_rename(last: &Value, result: &Value, out: &mut String, err: &mut String) {
     let metadata_only = last["update_references"] == false;
     let suffix = if metadata_only {
@@ -506,6 +594,8 @@ pub(super) fn render(command: &str, body: &Value, passed: bool, json_output: boo
         "search" => render_search(last, out),
         "callers" => render_callers(last, out),
         "split" => render_split(last, out),
+        // @sace-calls render_cleanup
+        "cleanup" => render_cleanup(last, out),
         "list" => render_list(last, out),
         "read" => render_read(last, out),
         "rename" => render_rename(last, result, out, &mut rendered.stderr),

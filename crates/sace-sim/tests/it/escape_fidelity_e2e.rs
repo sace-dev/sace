@@ -11,14 +11,13 @@
 //!    then the real `sace-git` surgical `export_git` into a Git working tree. Rust is the
 //!    hermetic [`BlockAdapter`]; `.ts`, `.json` and `.txt` are whole-file documents of the REAL
 //!    built-in `sace-adapter-text` (router fallback).
-//! 2. Stdio framing: hand-written JSON-RPC lines through `SgpServer::handle_jsonrpc`, the entry
-//!    the `sace-sgp` stdio binary feeds every line to (the binary itself is driven by
-//!    `sace-sgp/tests/mcp_stdio_e2e.rs`).
+//! 2. JSON request and response framing: hand-written requests through `SgpServer::handle`
+//!    and compact JSON responses parsed back to verify the bytes survive serialization.
 //!
 //! The HTTP twin (the real `sace-server` router and built-in config adapter, driven by a raw
 //! `TcpStream` client) is `escape_fidelity_66` in `crates/sace-server/tests/server_e2e.rs`.
 //!
-//! This file is authored through SACE MCP by an agent whose tool-argument layer decodes a lone
+//! The original tool-argument layer decoded a lone
 //! backslash-u-XXXX sequence before SACE ever sees it (the upstream root cause of #66). So every
 //! lone backslash-u escape TEXT is spelled `%U` and expanded by [`fx`] at run time, and every
 //! fixture and expectation is pinned to numeric byte windows ([`assert_fixture_bytes`]) before
@@ -188,45 +187,35 @@ const LITERAL_OLD: &str = r"na\\u00efve";
 /// `replace_in_symbol` `new` on the JSON literal entry.
 const LITERAL_NEW: &str = r"na\\u00efve\\n";
 
-/// JSON-RPC `initialize` (stdio and HTTP). Every wire template below is hand-written JSON TEXT:
-/// its escapes are decoded exactly once, by the server's JSON parser.
-const WIRE_INIT: &str = concat!(
-    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","#,
-    r#""capabilities":{},"clientInfo":{"name":"escape66","version":"1"}}}"#,
-);
+/// Serialized `begin_tx` request. Each template below is hand-written JSON.
+const WIRE_BEGIN: &str = r#"{"session_id":"wire-agent","tool":"begin_tx","params":{}}"#;
 
-/// `tools/call begin_tx`.
-const WIRE_BEGIN: &str = concat!(
-    r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","#,
-    r#""params":{"name":"begin_tx","arguments":{}}}"#,
-);
-
-/// `tools/call create_symbol` (expanded by [`fx`]) whose JSON `body` holds `%U00e9` (decodes to a
+/// `create_symbol` (expanded by [`fx`]) whose JSON `body` holds `%U00e9` (decodes to a
 /// real `é`), an escaped backslash before `u00e9` (decodes to the six-byte TEXT), a doubly
 /// escaped one, `\\n` (decodes to TEXT), `\n` (a real LF) and `%U001b` (a real ESC byte).
 const WIRE_CREATE: &str = concat!(
-    r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_symbol","#,
-    r#""arguments":{"tx_id":TXID,"path":"src/lib.rs","#,
-    r#""body":"pub const WIRE: &str = \"%U00e9 \\u00e9 \\\\u00e9 \\n %U001b x\ny\";"}}}"#,
+    r#"{"session_id":"wire-agent","tool":"create_symbol","#,
+    r#""params":{"tx_id":TXID,"path":"src/lib.rs","#,
+    r#""body":"pub const WIRE: &str = \"%U00e9 \\u00e9 \\\\u00e9 \\n %U001b x\ny\";"}}"#,
 );
 
-/// `tools/call commit` (expanded by [`fx`]): the message holds `%U00e9` (decodes to `é`) and
+/// `commit` (expanded by [`fx`]): the message holds `%U00e9` (decodes to `é`) and
 /// an escaped backslash before `u00e9` (decodes to TEXT).
 const WIRE_COMMIT: &str = concat!(
-    r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"commit","#,
-    r#""arguments":{"tx_id":TXID,"message":"wire caf%U00e9 \\u00e9"}}}"#,
+    r#"{"session_id":"wire-agent","tool":"commit","#,
+    r#""params":{"tx_id":TXID,"message":"wire caf%U00e9 \\u00e9"}}"#,
 );
 
-/// `tools/call read_symbol` on `main`.
+/// `read_symbol` on `main`.
 const WIRE_READ: &str = concat!(
-    r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_symbol","#,
-    r#""arguments":{"symbol_id":"SID"}}}"#,
+    r#"{"session_id":"wire-agent","tool":"read_symbol","#,
+    r#""params":{"symbol_id":"SID"}}"#,
 );
 
-/// `tools/call log_commits` (newest commit only).
+/// `log_commits` (newest commit only).
 const WIRE_LOG: &str = concat!(
-    r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"log_commits","#,
-    r#""arguments":{"limit":1}}}"#,
+    r#"{"session_id":"wire-agent","tool":"log_commits","#,
+    r#""params":{"limit":1}}"#,
 );
 
 /// True when `needle` occurs in `hay` (byte-window search).
@@ -460,14 +449,7 @@ fn assert_fixture_bytes() {
             "fixture pin `{label}`: {text:?}"
         );
     }
-    for template in [
-        WIRE_INIT,
-        WIRE_BEGIN,
-        WIRE_CREATE,
-        WIRE_COMMIT,
-        WIRE_READ,
-        WIRE_LOG,
-    ] {
+    for template in [WIRE_BEGIN, WIRE_CREATE, WIRE_COMMIT, WIRE_READ, WIRE_LOG] {
         assert!(
             template.is_ascii(),
             "wire templates are pure-ASCII JSON: {template}"
@@ -523,7 +505,7 @@ fn holding(snap: &Snapshot, path: &str, needle: &str) -> String {
 }
 
 /// `(path, display_name) -> body` of every live symbol: id-independent, so it compares a
-/// re-import (which re-derives ids) with MCP-created symbols.
+/// re-import (which re-derives ids) with symbols created through SGP.
 fn bodies(snap: &Snapshot) -> BTreeMap<(String, String), String> {
     snap.live_symbols()
         .map(|(_, sv)| {
@@ -541,22 +523,10 @@ fn with_at(mut params: Value, at: &Value) -> Value {
     params
 }
 
-/// The `ToolResponse` a JSON-RPC `tools/call` reply carries in `result.content[0].text`,
-/// asserted successful; returns its `result`.
-fn tool_result(reply: &Value) -> Value {
-    assert!(
-        reply.get("error").is_none() && reply["result"]["isError"].as_bool() != Some(true),
-        "tools/call failed: {reply}"
-    );
-    let text = reply["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no text content: {reply}"));
-    let response: Value = serde_json::from_str(text).unwrap();
-    assert!(
-        response["ok"].as_bool() != Some(false),
-        "tool refused: {response}"
-    );
-    response.get("result").cloned().unwrap_or(response)
+/// Assert success and return the decoded tool result.
+fn tool_result(response: &Value) -> Value {
+    assert_eq!(response["ok"], json!(true), "tool refused: {response}");
+    response["result"].clone()
 }
 
 /// Runs `git` in `dir` with CRLF conversion off and a fixed identity; asserts success.
@@ -663,15 +633,11 @@ impl Local {
             .to_string()
     }
 
-    /// One stdio exchange: a raw request line in, the reply printed as the stdio binary prints
-    /// it (one compact line), parsed back.
-    fn rpc_line(&mut self, line: &str) -> Value {
-        let msg: Value = serde_json::from_str(line).unwrap();
-        let reply = self
-            .server
-            .handle_jsonrpc(&mut self.store, &self.adapter, "stdio-agent", &msg)
-            .unwrap_or_else(|| panic!("no reply to {line}"));
-        let printed = serde_json::to_string(&reply).unwrap();
+    /// Decode a hand-written request and round-trip its response through compact JSON.
+    fn tool_line(&mut self, line: &str) -> Value {
+        let request: ToolRequest = serde_json::from_str(line).unwrap();
+        let response = self.server.handle(&mut self.store, &self.adapter, &request);
+        let printed = serde_json::to_string(&response).unwrap();
         assert!(
             !printed.contains('\n') && !has(printed.as_bytes(), ESC),
             "{printed}"
@@ -682,9 +648,9 @@ impl Local {
 
 /// Rust (hermetic blocks), TypeScript + CRLF text (built-in text adapter) and JSON config
 /// (built-in config adapter) through the in-process `SgpServer` tools, a persistent
-/// `SqliteStore` and the real surgical `export_git`, then hand-written stdio JSON-RPC lines.
+/// `SqliteStore` and the real surgical `export_git`, then hand-written JSON tool requests.
 #[test]
-fn escape_bytes_survive_mcp_tools_sqlite_and_surgical_export() {
+fn escape_bytes_survive_sgp_tools_sqlite_and_surgical_export() {
     assert_fixture_bytes();
     let repo = unique_tmp("escape66_local");
     let repo_str = repo.to_str().unwrap().to_string();
@@ -703,7 +669,7 @@ fn escape_bytes_survive_mcp_tools_sqlite_and_surgical_export() {
     let db = unique_tmp("escape66_local_db").join("sace.db");
     let mut store = SqliteStore::open(db, 8).unwrap();
     let root_cid = store.ensure_root(base.clone(), "main").unwrap();
-    let mut mcp = Local {
+    let mut sgp = Local {
         server: SgpServer::new(2, 16),
         store,
         adapter,
@@ -712,7 +678,7 @@ fn escape_bytes_survive_mcp_tools_sqlite_and_surgical_export() {
 
     // ── Import: every projected file and every symbol read is the fixture's exact bytes ──
     for (path, text) in &fixture {
-        let projected = mcp.projected(path, &main);
+        let projected = sgp.projected(path, &main);
         assert_bytes(
             &format!("imported {path}"),
             projected.as_bytes(),
@@ -720,7 +686,7 @@ fn escape_bytes_survive_mcp_tools_sqlite_and_surgical_export() {
         );
     }
     for (block, name) in lib_blocks().iter().zip(BLOCK_NAMES) {
-        let body = mcp.body(&named(&base, LIB, name), &main);
+        let body = sgp.body(&named(&base, LIB, name), &main);
         assert_bytes(
             &format!("read_symbol {name}"),
             body.as_bytes(),
@@ -740,15 +706,15 @@ fn escape_bytes_survive_mcp_tools_sqlite_and_surgical_export() {
     let config_after = config
         .replacen(&fx(ACCENT_OLD), &fx(ACCENT_NEW), 1)
         .replacen(LITERAL_OLD, LITERAL_NEW, 1);
-    let tx = mcp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+    let tx = sgp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
     let staged = json!({ "tx_id": tx });
-    mcp.ok(
+    sgp.ok(
         "write_symbol",
         json!({
             "tx_id": tx, "symbol_id": id("UNICODE_ESCAPE"), "body": fx(UNICODE_ESCAPE_AFTER),
         }),
     );
-    mcp.ok(
+    sgp.ok(
         "replace_in_symbol",
         json!({
             "tx_id": tx, "symbol_id": id("DOUBLE_BACKSLASH"),
@@ -756,17 +722,17 @@ fn escape_bytes_survive_mcp_tools_sqlite_and_surgical_export() {
         }),
     );
     // Only the escape TEXT is replaced: the real `é` of the same literal is untouched.
-    mcp.ok(
+    sgp.ok(
         "replace_in_symbol",
         json!({
             "tx_id": tx, "symbol_id": id("SIDE_BY_SIDE"), "old": fx("%U00e9"), "new": "\\u{e9}",
         }),
     );
-    mcp.ok(
+    sgp.ok(
         "create_symbol",
         json!({ "tx_id": tx, "path": LIB, "body": CREATED_RS }),
     );
-    mcp.ok(
+    sgp.ok(
         "stage_batch",
         json!({ "tx_id": tx, "ops": [
             { "op": "write_symbol", "symbol_id": id("NEWLINES"), "body": NEWLINES_AFTER },
@@ -780,7 +746,7 @@ fn escape_bytes_survive_mcp_tools_sqlite_and_surgical_export() {
         (&literal, LITERAL_OLD.to_string(), LITERAL_NEW.to_string()),
     ] {
         let edit = json!({ "tx_id": tx, "symbol_id": sid, "old": old, "new": new });
-        mcp.ok("replace_in_symbol", edit);
+        sgp.ok("replace_in_symbol", edit);
     }
 
     // ── Staged reads (`read_symbol` / `read_container` with `tx_id`) are already exact ──
@@ -790,28 +756,28 @@ fn escape_bytes_survive_mcp_tools_sqlite_and_surgical_export() {
         ("NEWLINES", NEWLINES_AFTER.to_string()),
         ("SIDE_BY_SIDE", SIDE_BY_SIDE_AFTER.to_string()),
     ] {
-        let body = mcp.body(&id(name), &staged);
+        let body = sgp.body(&id(name), &staged);
         assert_bytes(&format!("staged {name}"), body.as_bytes(), want.as_bytes());
     }
     for (path, want) in [(TS, &ts_after), (JSON, &config_after), (TXT, &notes_after)] {
-        let projected = mcp.projected(path, &staged);
+        let projected = sgp.projected(path, &staged);
         assert_bytes(
             &format!("staged {path}"),
             projected.as_bytes(),
             want.as_bytes(),
         );
     }
-    mcp.ok(
+    sgp.ok(
         "commit",
         json!({ "tx_id": tx, "message": "#66: escape fidelity" }),
     );
 
     // ── Committed: every symbol on `main` and every projected file is exact ──
-    let (head1, snap1) = mcp.store.head_snapshot("main").unwrap();
+    let (head1, snap1) = sgp.store.head_snapshot("main").unwrap();
     let after1 = lib_after_tx1();
     for block in &after1 {
         let name = decl_name(block);
-        let body = mcp.body(&named(&snap1, LIB, name), &main);
+        let body = sgp.body(&named(&snap1, LIB, name), &main);
         assert_bytes(&format!("main {name}"), body.as_bytes(), block.as_bytes());
     }
     let lib1 = join_blocks(&after1);
@@ -822,7 +788,7 @@ fn escape_bytes_survive_mcp_tools_sqlite_and_surgical_export() {
         (TXT, &notes_after),
     ];
     for (path, want) in files1 {
-        let projected = mcp.projected(path, &main);
+        let projected = sgp.projected(path, &main);
         assert_bytes(
             &format!("main {path}"),
             projected.as_bytes(),
@@ -831,7 +797,7 @@ fn escape_bytes_survive_mcp_tools_sqlite_and_surgical_export() {
     }
 
     // ── Surgical export_git writes exactly those bytes into the Git working tree ──
-    let rep = mcp.ok(
+    let rep = sgp.ok(
         "export_git",
         json!({ "out_dir": repo_str, "surgical": true, "base_ref": root_cid }),
     );
@@ -858,17 +824,17 @@ fn escape_bytes_survive_mcp_tools_sqlite_and_surgical_export() {
     git(&repo, &["commit", "-qam", "tx 1"]);
 
     // ── A body-only edit AFTER multi-byte UTF-8 is spliced in at the right byte offset ──
-    let tx = mcp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
-    mcp.ok(
+    let tx = sgp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+    sgp.ok(
         "replace_in_symbol",
         json!({
             "tx_id": tx, "symbol_id": named(&snap1, LIB, "BRACED_ESCAPE"),
             "old": "\\u{00e9}\"", "new": "\\u{00e9}\\u{00e8}\"",
         }),
     );
-    mcp.ok("commit", json!({ "tx_id": tx, "message": "#66: splice" }));
-    let (head2, _) = mcp.store.head_snapshot("main").unwrap();
-    let rep = mcp.ok(
+    sgp.ok("commit", json!({ "tx_id": tx, "message": "#66: splice" }));
+    let (head2, _) = sgp.store.head_snapshot("main").unwrap();
+    let rep = sgp.ok(
         "export_git",
         json!({ "out_dir": repo_str, "surgical": true, "base_ref": head1.commit_id }),
     );
@@ -890,48 +856,46 @@ fn escape_bytes_survive_mcp_tools_sqlite_and_surgical_export() {
     );
     git(&repo, &["commit", "-qam", "tx 2"]);
 
-    // ── Stdio framing: hand-written JSON-RPC lines through `SgpServer::handle_jsonrpc` ──
-    let init = mcp.rpc_line(&fx(WIRE_INIT));
-    assert_eq!(init["id"], json!(1), "{init}");
-    let tx = tool_result(&mcp.rpc_line(&fx(WIRE_BEGIN)))["tx_id"]
+    // Exercise hand-written JSON tool requests and compact replies.
+    let tx = tool_result(&sgp.tool_line(&fx(WIRE_BEGIN)))["tx_id"]
         .as_u64()
         .unwrap()
         .to_string();
-    tool_result(&mcp.rpc_line(&wire(WIRE_CREATE, &[("TXID", &tx)])));
-    tool_result(&mcp.rpc_line(&wire(WIRE_COMMIT, &[("TXID", &tx)])));
-    let (_, snap3) = mcp.store.head_snapshot("main").unwrap();
+    tool_result(&sgp.tool_line(&wire(WIRE_CREATE, &[("TXID", &tx)])));
+    tool_result(&sgp.tool_line(&wire(WIRE_COMMIT, &[("TXID", &tx)])));
+    let (_, snap3) = sgp.store.head_snapshot("main").unwrap();
     let wire_sid = named(&snap3, LIB, "WIRE");
-    let read = tool_result(&mcp.rpc_line(&wire(WIRE_READ, &[("SID", &wire_sid)])));
+    let read = tool_result(&sgp.tool_line(&wire(WIRE_READ, &[("SID", &wire_sid)])));
     let body = read["symbol"]["body"].as_str().unwrap_or_default();
     assert_bytes(
-        "stdio read_symbol WIRE",
+        "JSON read_symbol WIRE",
         body.as_bytes(),
         wire_body().as_bytes(),
     );
-    let log = tool_result(&mcp.rpc_line(&fx(WIRE_LOG)));
+    let log = tool_result(&sgp.tool_line(&fx(WIRE_LOG)));
     let message = log["commits"][0]["message"].as_str().unwrap_or_default();
     assert_bytes(
-        "stdio commit message",
+        "JSON commit message",
         message.as_bytes(),
         wire_message().as_bytes(),
     );
-    let rep = mcp.ok(
+    let rep = sgp.ok(
         "export_git",
         json!({ "out_dir": repo_str, "surgical": true, "base_ref": head2.commit_id }),
     );
-    eprintln!("[#66] surgical export after the stdio tx: {rep}");
+    eprintln!("[#66] surgical export after the JSON request round trip: {rep}");
     assert_eq!(rep["files_written"], json!([LIB]), "{rep:#}");
     let mut after3 = after2;
     after3.push(wire_body());
     let on_disk = fs::read(repo.join(LIB)).unwrap();
     assert_bytes(
-        "exported stdio-created WIRE",
+        "exported WIRE from a JSON request",
         &on_disk,
         join_blocks(&after3).as_bytes(),
     );
 
     // ── Oracle: re-importing the exported tree reproduces every live body on `main` ──
-    let (_, head) = mcp.store.head_snapshot("main").unwrap();
-    let oracle = mcp.adapter.import_repo(&repo_str).unwrap();
+    let (_, head) = sgp.store.head_snapshot("main").unwrap();
+    let oracle = sgp.adapter.import_repo(&repo_str).unwrap();
     assert_eq!(bodies(&oracle), bodies(&head));
 }

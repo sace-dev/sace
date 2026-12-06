@@ -12,8 +12,10 @@ use std::sync::Arc;
 
 /// Verbatim shape of a Linux 6.x `/proc/meminfo` head.
 const MEMINFO: &str = "MemTotal:       16303428 kB\nMemFree:          501234 kB\nMemAvailable:    8151714 kB\nBuffers:          123456 kB\nCached:          4567890 kB\nSwapCached:            0 kB\nSwapTotal:       2097148 kB\n";
+
 /// Verbatim shape of `/proc/pressure/memory`.
 const PSI_MEMORY: &str = "some avg10=12.34 avg60=5.00 avg300=1.25 total=987654\nfull avg10=3.10 avg60=1.00 avg300=0.50 total=123456\n";
+
 /// `/proc/pressure/cpu` on kernels without a `full` line.
 const PSI_CPU: &str = "some avg10=0.07 avg60=0.10 avg300=0.00 total=42\n";
 

@@ -1,6 +1,6 @@
 """sace-hammer integration: zero-LLM load and chaos runs attached to the benchmark report.
 
-Each run boots a fresh full-profile sace-server on a tiny Python fixture repo, drives
+Each run boots a fresh sace-server on a tiny Python fixture repo, drives
 `sace-hammer --json` at one agent count, and condenses its scorecard: ops/sec, commit-path
 latency percentiles, peak server RSS, disk per landed commit, and lost writes (commits the
 hammer reported as landed that the branch log does not contain).
@@ -214,8 +214,8 @@ def run_hammer(agents: int, *, mock: bool, hammer_bin: str | None = None,
     branch = f"hammer-bench-{agents}a"
     with tempfile.TemporaryDirectory(prefix="bench-hammer-") as temporary:
         workspace = _hammer_fixture(Path(temporary))
-        with boot_sace(workspace, TrackKind.SACE_MCP, {}, server_bin=server_bin,
-                       rust_adapter_bin=rust_adapter_bin, profile="full") as endpoint:
+        with boot_sace(workspace, TrackKind.SACE_SGP, {}, server_bin=server_bin,
+                       rust_adapter_bin=rust_adapter_bin) as endpoint:
             data = [endpoint.data_dir] if endpoint.data_dir else []
             before_mb = disk_usage_mb(data)
             sampler = HostSampler(worktree_paths=data, interval_s=0.25,

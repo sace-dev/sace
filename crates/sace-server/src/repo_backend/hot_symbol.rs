@@ -92,10 +92,10 @@ impl RepoHandle {
         base_snapshot_id: &str,
         symbols: &[String],
     ) -> Option<Value> {
-        let now_ms = self.mcp().clock.now_ms();
+        let now_ms = self.sgp().clock.now_ms();
         let session_tag = crate::session_token::session_tag(session_key);
         let mut tracker = self
-            .mcp()
+            .sgp()
             .hot_symbols
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
