@@ -108,6 +108,9 @@ class CloudInitTests(unittest.TestCase):
                         bootstrap.index("apt-get update"))
         self.assertNotIn("get-parameters", bootstrap)
         self.assertNotIn("ab_agent_eval.py", bootstrap)
+        self.assertIn("--features hammer", bootstrap)
+        self.assertIn("--bin sace-hammer", bootstrap)
+        self.assertIn("{sace,sgp,sace-server,sace-hammer}", bootstrap)
 
     def test_shutdown_stops_runner_exports_and_powers_off(self):
         timer = self.files["/etc/systemd/system/sace-bench-autoshutdown.timer"]

@@ -9,7 +9,7 @@
 #                                                  P1 x3 (both instruction modes), P3A 10/20 x3
 #   phase3        remaining pillars P2,P4,P5,P6,P7,P9,P10,P11,P12 x3
 #
-# Steps: check the NVMe scratch mount, build release binaries (sace, sace-server, sace-hammer,
+# Steps: check the NVMe scratch mount, build release binaries (sace, sgp, sace-server, sace-hammer,
 # adapters/rs), prepare the pinned offline repo caches, run the preset, then export the
 # publishable report to docs/evals/ beside the raw results.json.
 #
@@ -122,15 +122,16 @@ if [[ "$RUNNER" == live ]]; then
 
     # 2. Release binaries.
     if [[ "${BENCH_SKIP_BUILD:-0}" != 1 ]]; then
-        echo "==> building sace, sace-server, sace-hammer (release)" >&2
-        (cd "$ROOT" && cargo build --release --locked -p sace-server --bins)
+        echo "==> building sace, sgp, sace-server, sace-hammer (release)" >&2
+        (cd "$ROOT" && cargo build --release --locked -p sace-server --features hammer --bins)
         echo "==> building adapters/rs (release)" >&2
         (cd "$ROOT/adapters/rs" && cargo build --release --locked)
     fi
+    SGP_BIN="$ROOT/target/release/sgp"
     SERVER_BIN="$ROOT/target/release/sace-server"
     HAMMER_BIN="$ROOT/target/release/sace-hammer"
     ADAPTER_BIN="$ROOT/adapters/rs/target/release/sace-adapter-rs"
-    for binary in "$ROOT/target/release/sace" "$SERVER_BIN" "$HAMMER_BIN" "$ADAPTER_BIN"; do
+    for binary in "$ROOT/target/release/sace" "$SGP_BIN" "$SERVER_BIN" "$HAMMER_BIN" "$ADAPTER_BIN"; do
         [[ -x "$binary" ]] || die "missing release binary $binary"
     done
     export PATH="$ROOT/target/release:$PATH"

@@ -8,6 +8,7 @@
 //! cargo xtask check-clippy-config                        # per-crate clippy.toml must include the root
 //! cargo xtask check-architecture                         # language/async/global-state/proof boundaries
 //! cargo xtask check-ui                                   # dashboard bundle fresh + token-only CSS/HTML
+//! cargo xtask install [options]                          # build & atomically install SACE binaries
 //! ```
 //! The default CI runs the core adapter suites and Lean proofs. Use `--all-adapters` for
 //! experimental adapter suites and `--quint` for the full model suite. With `cargo-nextest` on
@@ -31,6 +32,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 mod arch;
+mod install;
 
 /// Lean tokens that weaken a proof: `sorry`/`admit` leave goals open; a user `axiom` adds an
 /// unproven assumption (the proofs may rely only on Lean core's `propext`/`Quot.sound`/...).
@@ -70,6 +72,8 @@ fn main() -> ExitCode {
         Some("check-ui") => check_ui(&repo_root()).map(|n| {
             println!("check-ui: OK ({n} token-only UI assets, dist/app.js matches src/*.ts)");
         }),
+        // @sace-calls install
+        Some("install") => install::install(&args[1..]),
         Some("-h" | "--help") | None => {
             print_help();
             Ok(())
@@ -111,7 +115,9 @@ fn print_help() {
            (then runs check-architecture)\n  \
          check-architecture    fail on language heuristics in the core, blocking sleeps in\n    \
            async SGP handlers, unlisted process-global statics, or 1-step Quint sims\n  \
-         check-ui              fail if ui/dist/app.js is stale or ui CSS/HTML has a raw `#`"
+         check-ui              fail if ui/dist/app.js is stale or ui CSS/HTML has a raw `#`\n  \
+         install [options]     build & atomically install SACE binaries with backup, rollback,\n    \
+           and orphan cleanup (run `cargo xtask install --help` for options)"
     );
 }
 

@@ -28,6 +28,7 @@ import re
 from dataclasses import dataclass, field, replace
 from .models import ClientKind, PillarId, PillarMetrics, RepoKind, RunMetadata, TrackKind
 from .sgp_client import SgpClient
+from .freshness import ensure_fresh_binary, find_binary as _binary, rust_adapter_source_roots, server_source_roots
 
 @dataclass
 class ProcessResult:
@@ -988,25 +989,11 @@ def run_worktree(context: RunContext, prompts: Sequence[str],
         coordinator_cost_usd=resolver_cost, notes=notes, **phases, **sampler.summary(),
     )
 
-def _binary(name: str, explicit: str | None, candidates: Sequence[Path]) -> str:
-    if explicit is not None:
-        found = shutil.which(explicit)
-        if found:
-            return str(Path(found).resolve())
-        raise RuntimeError(f"configured {name} executable is unavailable: {explicit}")
-    found = shutil.which(name)
-    if found:
-        return str(Path(found).resolve())
-    for path in (*candidates, Path.home() / ".sace" / "bin" / (name + (".exe" if os.name == "nt" else ""))):
-        if path.is_file() and os.access(path, os.X_OK):
-            return str(path.resolve())
-    raise RuntimeError(f"build or configure the {name} executable before live trials")
-
 @contextlib.contextmanager
 def boot_sace(
     workspace: Path, track: TrackKind, env: dict[str, str], *,
     server_bin: str | None = None, rust_adapter_bin: str | None = None,
-    adapter_idle_secs: int = 600, sace_config: str = "",
+    adapter_idle_secs: int = 600, sace_config: str = "", allow_stale: bool = False,
 ) -> Iterator[SaceEndpoint]:
     """Import one fresh checkout and serve it over direct SGP.
 
@@ -1024,10 +1011,18 @@ def boot_sace(
     server = _binary("sace-server", server_bin or os.environ.get("SACE_BENCH_SERVER_BIN"), (
         root / "target/release/sace-server", root / "target/debug/sace-server",
     ))
+    sgp_name = "sgp.exe" if os.name == "nt" else "sgp"
+    sgp = _binary("sgp", env.get("SACE_BENCH_SGP_BIN") or os.environ.get("SACE_BENCH_SGP_BIN"), (
+        Path(server).with_name(sgp_name), root / "target/release/sgp", root / "target/debug/sgp",
+    ))
     rust = _binary("sace-adapter-rs", rust_adapter_bin or os.environ.get("SACE_BENCH_RUST_ADAPTER_BIN"), (
         root / "adapters/rs/target/release/sace-adapter-rs",
         root / "adapters/rs/target/debug/sace-adapter-rs",
     ))
+    server_sources = server_source_roots(root)
+    ensure_fresh_binary(server, root, source_roots=server_sources, allow_stale=allow_stale)
+    ensure_fresh_binary(sgp, root, source_roots=server_sources, allow_stale=allow_stale)
+    ensure_fresh_binary(rust, root, source_roots=rust_adapter_source_roots(root), allow_stale=allow_stale)
     with tempfile.TemporaryDirectory(prefix="server-", dir=workspace.parent) as temporary:
         data = Path(temporary).resolve()
         proc_env = dict(os.environ, **env)

@@ -185,6 +185,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hammer-mode", default="mixed",
                         choices=("mixed", "fast-only", "commit-storm", "test-storm", "poison-commits"))
     parser.add_argument("--hammer-bin")
+    parser.add_argument("--allow-stale-binaries", action="store_true",
+                        help="skip stale-binary mtime and install-manifest checks before live trials")
     parser.add_argument("--export-eval-doc", type=Path, default=None, metavar="PATH",
                         help="also write a publishable Markdown evaluation (e.g. docs/evals/<name>.md)")
     return parser
@@ -240,6 +242,7 @@ def _trial(spec: PillarSpec, row: BenchmarkRow, options: argparse.Namespace, cac
                 rust_adapter_bin=options.rust_adapter_bin,
                 adapter_idle_secs=2 if row.pillar is PillarId.P8 else 600,
                 sace_config=REPOS[row.repo].sace_config,
+                allow_stale=getattr(options, "allow_stale_binaries", False),
             ) as endpoint:
                 context.sgp = endpoint
                 baseline = coordination_baseline(endpoint)
@@ -436,6 +439,7 @@ def _run_hammer(options: argparse.Namespace, agents: Sequence[int]) -> list[dict
         agents, mock=options.runner == "mock", hammer_bin=options.hammer_bin,
         server_bin=options.sace_server_bin, rust_adapter_bin=options.rust_adapter_bin,
         duration_s=options.hammer_duration_secs, mode=options.hammer_mode,
+        allow_stale=getattr(options, "allow_stale_binaries", False),
     )
 
 def main(argv: Sequence[str] | None = None) -> int:
