@@ -129,6 +129,25 @@ parse_args() {
     done
 }
 
+is_loopback_http_url() {
+    ilhu_url="$1"
+    case "$ilhu_url" in
+        'http://127.0.0.1:'*) ilhu_rest="${ilhu_url#'http://127.0.0.1:'}" ;;
+        'http://localhost:'*) ilhu_rest="${ilhu_url#'http://localhost:'}" ;;
+        'http://[::1]:'*)     ilhu_rest="${ilhu_url#'http://[::1]:'}" ;;
+        *) return 1 ;;
+    esac
+    case "$ilhu_rest" in
+        */*) ilhu_port="${ilhu_rest%%/*}" ;;
+        *)   ilhu_port="$ilhu_rest" ;;
+    esac
+    [ -n "$ilhu_port" ] || return 1
+    case "$ilhu_port" in
+        *[!0-9]*) return 1 ;;
+    esac
+    printf '%s\n' "$ilhu_url" | grep -Eq '^http://(127\.0\.0\.1|localhost|\[::1\]):[0-9]+(/|$)'
+}
+
 download() {
     dl_url="$1"
     dl_dest="$2"
@@ -142,29 +161,31 @@ download() {
     esac
 
     if command -v curl >/dev/null 2>&1; then
-        case "$dl_url" in
-            http://127.0.0.1:*|http://localhost:*|http://\[::1\]:*)
-                curl --proto '=http' -fsSL "$dl_url" -o "$dl_dest"
-                ;;
-            https://*)
-                curl --proto '=https' --tlsv1.2 -fsSL "$dl_url" -o "$dl_dest"
-                ;;
-            *)
-                err "refusing insecure download URL (expected https://, localhost http://, or file://): ${dl_url}"
-                ;;
-        esac
+        if is_loopback_http_url "$dl_url"; then
+            curl --proto '=http' -fsSL "$dl_url" -o "$dl_dest"
+        else
+            case "$dl_url" in
+                https://*)
+                    curl --proto '=https' --tlsv1.2 -fsSL "$dl_url" -o "$dl_dest"
+                    ;;
+                *)
+                    err "refusing insecure download URL (expected https://, localhost http://, or file://): ${dl_url}"
+                    ;;
+            esac
+        fi
     elif command -v wget >/dev/null 2>&1; then
-        case "$dl_url" in
-            http://127.0.0.1:*|http://localhost:*|http://\[::1\]:*)
-                wget -qO "$dl_dest" "$dl_url"
-                ;;
-            https://*)
-                wget --https-only --secure-protocol=TLSv1_2 -qO "$dl_dest" "$dl_url"
-                ;;
-            *)
-                err "refusing insecure download URL (expected https://, localhost http://, or file://): ${dl_url}"
-                ;;
-        esac
+        if is_loopback_http_url "$dl_url"; then
+            wget -qO "$dl_dest" "$dl_url"
+        else
+            case "$dl_url" in
+                https://*)
+                    wget --https-only --secure-protocol=TLSv1_2 -qO "$dl_dest" "$dl_url"
+                    ;;
+                *)
+                    err "refusing insecure download URL (expected https://, localhost http://, or file://): ${dl_url}"
+                    ;;
+            esac
+        fi
     else
         err "either 'curl' or 'wget' is required to download SACE"
     fi
@@ -329,6 +350,10 @@ find_archive_binary() {
         return 0
     fi
     for fab_candidate in "${fab_root}"/*/"${fab_name}"; do
+        fab_parent="${fab_candidate%/*}"
+        if [ -L "$fab_parent" ]; then
+            continue
+        fi
         if [ -f "$fab_candidate" ] && [ ! -L "$fab_candidate" ]; then
             printf '%s\n' "$fab_candidate"
             return 0
@@ -346,6 +371,10 @@ discover_archive_binaries() {
     done
 
     for dab_cand in "${dab_root}"/sace-adapter-* "${dab_root}"/*/sace-adapter-*; do
+        dab_parent="${dab_cand%/*}"
+        if [ -L "$dab_parent" ]; then
+            continue
+        fi
         if [ ! -f "$dab_cand" ] || [ -L "$dab_cand" ]; then
             continue
         fi
@@ -601,6 +630,7 @@ main() {
     need_cmd tar
     need_cmd mktemp
     need_cmd awk
+    need_cmd grep
     need_cmd sed
     need_cmd sort
     need_cmd date

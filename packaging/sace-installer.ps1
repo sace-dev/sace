@@ -39,7 +39,7 @@ function Get-SweepTargets([string]$Dir) {
 }
 function Get-ExtractDirs([string]$Root) {
     $dirs = [System.Collections.Generic.List[string]]::new(); $dirs.Add($Root)
-    foreach ($s in (Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction SilentlyContinue)) { if ($s -and $s.FullName) { $dirs.Add($s.FullName) } }
+    foreach ($s in (Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction SilentlyContinue)) { if ($s -and $s.FullName -and (($s.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) { $dirs.Add($s.FullName) } }
     return ,$dirs.ToArray()
 }
 function Find-ArchiveBin([string]$Root, [string]$Name) {
@@ -95,10 +95,10 @@ try {
     $suffix = "-$target.zip"; $expectedSha = $null; $archiveName = $null
     foreach ($raw in (Get-Content -Path $sumsPath)) {
         if ($raw.Trim() -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
-            $f = [System.IO.Path]::GetFileName($Matches[2].Trim())
+            $candidateSha = $Matches[1].ToLowerInvariant(); $f = [System.IO.Path]::GetFileName($Matches[2].Trim())
             if ($f.StartsWith("sace-") -and $f.EndsWith($suffix)) {
                 if ($f -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$' -or $f.Contains("..")) { throw "Unsafe archive name: $f" }
-                $expectedSha = $Matches[1].ToLowerInvariant(); $archiveName = $f; break
+                $expectedSha = $candidateSha; $archiveName = $f; break
             }
         }
     }
@@ -113,7 +113,7 @@ try {
     $zip = [System.IO.Compression.ZipFile]::OpenRead($archivePath)
     try {
         if ($zip.Entries.Count -eq 0) { throw "Release archive is empty: $archiveName" }
-        foreach ($e in $zip.Entries) { $res = [System.IO.Path]::GetFullPath((Join-Path $extractDir $e.FullName)); if (-not $res.StartsWith($destRoot, [System.StringComparison]::OrdinalIgnoreCase) -and -not $res.Equals($destBase, [System.StringComparison]::OrdinalIgnoreCase)) { throw "Unsafe path in archive: $($e.FullName)" } }
+        foreach ($e in $zip.Entries) { $entryName = $e.FullName; if ([string]::IsNullOrEmpty($entryName) -or $entryName.StartsWith("/") -or $entryName.StartsWith("\") -or [System.IO.Path]::IsPathRooted($entryName)) { throw "Unsafe path in archive: $entryName" }; $res = [System.IO.Path]::GetFullPath((Join-Path $extractDir $entryName)); if (-not $res.StartsWith($destRoot, [System.StringComparison]::OrdinalIgnoreCase) -and -not $res.Equals($destBase, [System.StringComparison]::OrdinalIgnoreCase)) { throw "Unsafe path in archive: $entryName" } }
     } finally { $zip.Dispose() }
     Expand-Archive -LiteralPath $archivePath -DestinationPath $extractDir -Force
     foreach ($req in $ReqBins) { if ($null -eq (Find-ArchiveBin $extractDir $req)) { throw "Required binary '$req' missing from $archiveName" } }

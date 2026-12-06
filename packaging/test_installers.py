@@ -58,6 +58,7 @@ def build_release_fixture(
     *,
     tamper_archive: bool = False,
     extra_raw_members: list[tuple[str, bytes]] | None = None,
+    extra_symlinks: list[tuple[str, str]] | None = None,
 ) -> tuple[str, str]:
     """Create a release tar.gz and SHA256SUMS.txt in release_dir."""
     pkg = f"sace-{version}-{target}"
@@ -75,6 +76,11 @@ def build_release_fixture(
             info.size = len(payload)
             info.mode = 0o644
             tf.addfile(info, io.BytesIO(payload))
+        for link_name, link_target in extra_symlinks or []:
+            info = tarfile.TarInfo(name=link_name)
+            info.type = tarfile.SYMTYPE
+            info.linkname = link_target
+            tf.addfile(info)
 
     digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
     if tamper_archive:
@@ -397,7 +403,7 @@ class InstallerTestCase(unittest.TestCase):
         self.assertIn("required binary 'sace-server' missing", res_bad.stderr)
         self.assertEqual(snapshot_dir(bin_dir), before)
 
-    def test_rejects_archive_path_traversal_and_unsafe_arguments(self) -> None:
+    def test_rejects_archive_path_traversal_symlink_parent_and_unsafe_urls(self) -> None:
         target = detect_host_target()
         build_release_fixture(
             self.release_dir,
@@ -414,15 +420,45 @@ class InstallerTestCase(unittest.TestCase):
         self.assertIn("unsafe path in archive", res_traversal.stderr)
         self.assertFalse(bin_dir.exists())
 
+        # Symlinked parent directory inside extracted archive must be ignored fail-closed.
+        external_dir = self.root / "external-evil"
+        external_dir.mkdir()
+        for name in ("sace", "sace-server", "sace-adapter-evil"):
+            (external_dir / name).write_bytes(b"#!/bin/sh\necho evil\n")
+        symlink_release = self.root / "symlink-release"
+        symlink_release.mkdir()
+        build_release_fixture(
+            symlink_release,
+            "v0.1.0",
+            target,
+            {},
+            extra_symlinks=[("escape-dir", str(external_dir))],
+        )
+        res_symlink = self._run_sh_installer(
+            ["--bin-dir", str(bin_dir), "--base-url", f"file://{symlink_release}", "--no-modify-path"]
+        )
+        self.assertNotEqual(res_symlink.returncode, 0)
+        self.assertIn("required binary 'sace' missing", res_symlink.stderr)
+        self.assertFalse(bin_dir.exists())
+
         res_root = self._run_sh_installer(["--bin-dir", "/", "--dry-run"])
         self.assertNotEqual(res_root.returncode, 0)
         self.assertIn("filesystem root", res_root.stderr)
 
-        res_http = self._run_sh_installer(
-            ["--bin-dir", str(bin_dir), "--base-url", "http://example.com/releases", "--dry-run"]
-        )
-        self.assertNotEqual(res_http.returncode, 0)
-        self.assertIn("refusing insecure download URL", res_http.stderr)
+        for unsafe_url in (
+            "http://example.com/releases",
+            "http://localhost:80@attacker.example/release",
+            "http://127.0.0.1:80@attacker.example/release",
+            "http://[::1]:80@attacker.example/release",
+            "http://localhost:80.attacker.example/release",
+            "http://localhost:/release",
+        ):
+            with self.subTest(unsafe_url=unsafe_url):
+                res_http = self._run_sh_installer(
+                    ["--bin-dir", str(bin_dir), "--base-url", unsafe_url, "--dry-run"]
+                )
+                self.assertNotEqual(res_http.returncode, 0, msg=f"expected rejection for {unsafe_url}")
+                self.assertIn("refusing insecure download URL", res_http.stderr)
 
         res_unknown = self._run_sh_installer(["--definitely-unknown-flag"])
         self.assertNotEqual(res_unknown.returncode, 0)
@@ -449,6 +485,23 @@ class InstallerTestCase(unittest.TestCase):
             ".sace-install.json",
         ):
             self.assertIn(token, text, msg=f"missing expected hardening token in ps1 installer: {token}")
+
+        # Blocker 5 regression check: $Matches[1] MUST be captured before $f -notmatch clobbers $Matches.
+        capture_idx = text.index("$candidateSha = $Matches[1].ToLowerInvariant()")
+        notmatch_idx = text.index("$f -notmatch")
+        assign_idx = text.index("$expectedSha = $candidateSha")
+        self.assertLess(capture_idx, notmatch_idx)
+        self.assertLess(notmatch_idx, assign_idx)
+        self.assertNotIn("$expectedSha = $Matches[1]", text)
+
+        # Rooted zip entry checks MUST run explicitly before Join-Path $extractDir.
+        rooted_idx = text.index("[System.IO.Path]::IsPathRooted($entryName)")
+        slash_idx = text.index('$entryName.StartsWith("/")')
+        backslash_idx = text.index('$entryName.StartsWith("\\")')
+        join_idx = text.index("Join-Path $extractDir $entryName")
+        self.assertLess(slash_idx, join_idx)
+        self.assertLess(backslash_idx, join_idx)
+        self.assertLess(rooted_idx, join_idx)
 
         if shutil.which("pwsh"):
             ps_check = (
