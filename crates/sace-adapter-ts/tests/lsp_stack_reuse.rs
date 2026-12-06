@@ -298,7 +298,19 @@ fn four_slices_reuse_one_warm_lsp_with_zero_leaked_state_and_baseline_invalidati
         "all 4 slices must share 1 warm LSP"
     );
 
-    let events = read_lines(&fixture.0.join(".lsp-events.log"));
+    // `didClose` is a one-way JSON-RPC notification, so allow the child fake LSP
+    // process to drain its stdin pipe and flush `.lsp-events.log`.
+    let events_log = fixture.0.join(".lsp-events.log");
+    let mut events = Vec::new();
+    for attempt in 0..200 {
+        events = read_lines(&events_log);
+        let opens = events.iter().filter(|e| e.starts_with("open:")).count();
+        let closes = events.iter().filter(|e| e.starts_with("close:")).count();
+        if (opens >= 4 && opens == closes) || attempt == 199 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let opens = events.iter().filter(|e| e.starts_with("open:")).count();
     let closes = events.iter().filter(|e| e.starts_with("close:")).count();
     assert!(opens >= 4, "expected didOpen events, got {events:?}");
