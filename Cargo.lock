@@ -2294,6 +2294,7 @@ dependencies = [
  "sace-adapter-sql",
  "sace-adapter-stdio",
  "sace-adapter-text",
+ "sace-adapter-ts",
  "sace-engine",
  "sace-git",
  "sace-host",
