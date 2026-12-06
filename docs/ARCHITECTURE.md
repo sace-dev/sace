@@ -55,3 +55,11 @@ flowchart TD
 | `gc_pins` | Active transaction and session snapshot pins | Protects open transactions |
 
 During `gc_sweep()`, `SqliteStore` compacts synced delta `HEAD` snapshots in-place from `head_symbols` / `head_containers`, marks the reflexive-transitive delta-parent closure of all refs and pins, and deletes every unreachable snapshot and blob.
+
+### Test Result Cache Sidecar
+
+`SqliteStore` stores passing test results in a dedicated sibling SQLite WAL database (`<repo>.test-cache.db`, derived exclusively via `sace_store_sqlite::sidecar_path_for`), keeping cache writes, debounced LRU touches (`60s`), zstd-compressed stdout/stderr tails, and eviction off the main `<repo>.sace.db` write lock and WAL:
+
+- **Schema & durability:** Runs with `journal_mode = WAL`, `synchronous = NORMAL`, `auto_vacuum = INCREMENTAL`, and `CHECK (exit_code = 0)` (`NoCachedFailure`). Opening a file-backed store performs a best-effort one-time migration of legacy `test_result_cache` rows out of `<repo>.sace.db` and fails open on corrupt or unwritable sidecar files so commits and test runs are never blocked.
+- **Byte-budgeted LRU, TTL, and auto-sizing:** Evicts oldest LRU entries atomically whenever `stored_bytes > max_bytes` or `entries > max_entries` (default `100,000`), skips storing single entries larger than `max_bytes`, and expires entries untouched for more than 14 days (`ttl_ms = 14d`; `0` disables expiry). The byte budget auto-sizes to `5%` of available disk space clamped to `256 MiB`–`10 GiB` (fallback `1 GiB` when free space is unknown), overridable via `SACE_TEST_CACHE_MAX_BYTES`, `SACE_TEST_CACHE_MAX_ENTRIES`, and `SACE_TEST_CACHE_TTL_SECS`.
+- **CLI & CI bundles:** `sace cache stats|clear|prune|export|import` inspects cache utilization, clears entries, triggers immediate TTL/budget pruning (`--max-bytes`, `--max-age`), and exports/imports passing entries as portable versioned zstd (`.zst`) CI bundles.

@@ -294,6 +294,9 @@ impl SqliteStore {
             conn: Mutex::new(conn),
             cache: Mutex::new(BoundedSnapshotCache::new(cache_cap)),
             readers: ReadPool::disabled(),
+            test_cache: Mutex::new(crate::test_cache::TestCacheSidecar::open_in_memory(
+                crate::test_cache::test_cache_config_from_env(None),
+            )),
         })
     }
 }

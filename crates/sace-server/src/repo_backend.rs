@@ -348,10 +348,14 @@ impl SgpRuntime {
         tx_warn_threshold: usize,
     ) -> Result<Self, RegistryError> {
         let open = |cap: usize| {
-            SqliteStore::open(&entry.db_path, cap).map_err(|e| RegistryError::Store {
-                repo_id: entry.repo_id.clone(),
-                message: e.to_string(),
-            })
+            let store =
+                SqliteStore::open(&entry.db_path, cap).map_err(|e| RegistryError::Store {
+                    repo_id: entry.repo_id.clone(),
+                    message: e.to_string(),
+                })?;
+            let free = sace_host::available_disk_bytes(&entry.db_path);
+            store.set_test_cache_config(sace_store_sqlite::test_cache_config_from_env(free));
+            Ok(store)
         };
         let store = Arc::new(Mutex::new(open(SGP_STORE_CACHE_CAP)?));
         let commit_store: SharedStore = store.clone();

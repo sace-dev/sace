@@ -14,6 +14,7 @@ mod new_cmd;
 
 use std::path::Path;
 
+mod cache;
 mod options;
 mod uninstall;
 mod up;
@@ -51,8 +52,8 @@ pub async fn entry(args: &[String]) -> ExitCode {
         "impacted-tests" => return impacted::entry(args.to_vec()).await,
         "down" if args.is_empty() => {}
         "doctor" | "status" | "stats" | "up" | "init" | "connect" | "pr" | "diff" | "share"
-        | "join" | "service" | "uninstall" | "new" | "deps" | "ui" | "dashboard" | "sgp"
-        | "agent" => {}
+        | "join" | "service" | "uninstall" | "cache" | "new" | "deps" | "ui" | "dashboard"
+        | "sgp" | "agent" => {}
         _ => {
             eprintln!("sace: unknown command or arguments. See sace --help.");
             return ExitCode::from(2);
@@ -112,6 +113,8 @@ sace <command> [options]\n\n\
                   Open the Swarm Observatory dashboard (alias: dashboard)\n\
   stats [--since <duration>] [--repo <id>] [--agent <id>] [--file <path>] [--json]\n\
                   Summarize local tool activity\n\
+  cache <stats|clear|prune|export|import> [--repo <id>] [--db <path>] [--json]\n\
+                  Inspect, prune, clear, export, or import the per-repo test cache\n\
   down            Stop the managed daemon\n\
   service         Manage the per-user server\n\
   uninstall       Remove SACE services, binaries, sessions, and optional data/project setup\n\
@@ -126,6 +129,8 @@ async fn run(command: &str, args: &[String]) -> Result<()> {
         "service" => crate::service::run(args)?,
         // @sace-calls run
         "uninstall" => uninstall::run(&home, args).await?,
+        // @sace-calls run
+        "cache" => cache::run(&home, args).await?,
         "up" | "init" => {
             let options = Options::parse(
                 args,

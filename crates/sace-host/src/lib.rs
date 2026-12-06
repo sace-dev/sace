@@ -35,6 +35,7 @@ pub use path::validate_lexical_path;
 pub use program::{python_command, resolve_python};
 
 mod discovery;
+mod disk;
 mod link;
 mod member_slots;
 mod parallel;
@@ -48,6 +49,7 @@ pub use discovery::{
     DEFAULT_GIT_TIMEOUT, GitListing, Listing, Loaded, Rejection, RootGitignore, WorkspaceDiscovery,
     git_check_ignore, git_ls_files, under_skipped_dir,
 };
+pub use disk::{available_disk_bytes, parse_df_pk_available_bytes};
 pub use link::{junction, link_any};
 pub use member_slots::{
     Cut, MemberLayout, SLOT_RANK_FLAG, cut_children, is_slot_rank, place_children, slot_separator,

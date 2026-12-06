@@ -1,4 +1,4 @@
-//! Individual architecture ratchet rule evaluators (Rules A through L).
+//! Individual architecture ratchet rule evaluators (Rules A through N).
 
 use std::fs;
 use std::path::Path;
@@ -811,4 +811,46 @@ pub(super) fn workspace_crate_taxonomy(root: &Path) -> Result<Vec<String>> {
         }
     }
     Ok(errors)
+}
+
+/// Rule N (#359): enforce test-cache sidecar encapsulation and `sace-engine` purity.
+///
+/// - No production code outside `crates/sace-store-sqlite/` may embed `.test-cache.db` directly;
+///   sidecar paths must come from `sace_store_sqlite::sidecar_path_for` / `TestCacheStore`.
+/// - No production code in `crates/sace-engine/` may reference `SACE_TEST_CACHE_*` env vars;
+///   host/storage layers read env vars and pass `TestCacheConfig` in.
+pub(super) fn test_cache_boundary(src: &RustSource) -> Vec<Finding> {
+    let check_sidecar = !src.path.starts_with("crates/sace-store-sqlite/")
+        && src.views.strings.contains(".test-cache.db");
+    let check_env = src.path.starts_with("crates/sace-engine/")
+        && src.views.strings.contains("SACE_TEST_CACHE_");
+    if !check_sidecar && !check_env {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (idx, line) in src.views.strings.lines().enumerate() {
+        let line_no = idx + 1;
+        if src.is_test_line(line_no) {
+            continue;
+        }
+        if check_sidecar && line.contains(".test-cache.db") {
+            out.push(Finding::new(
+                line_no,
+                ".test-cache.db",
+                "direct `.test-cache.db` path outside `sace-store-sqlite`; use \
+                 `sace_store_sqlite::sidecar_path_for` or `TestCacheStore` (#359)"
+                    .into(),
+            ));
+        }
+        if check_env && line.contains("SACE_TEST_CACHE_") {
+            out.push(Finding::new(
+                line_no,
+                "SACE_TEST_CACHE_",
+                "`SACE_TEST_CACHE_*` env var reference in `sace-engine`; keep `sace-engine` pure \
+                 and pass `TestCacheConfig` from `sace-store-sqlite` / host layer (#359)"
+                    .into(),
+            ));
+        }
+    }
+    out
 }

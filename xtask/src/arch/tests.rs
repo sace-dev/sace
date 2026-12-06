@@ -2,7 +2,8 @@ use super::rules::{
     blocking_sleeps, global_statics, hardcoded_python, language_boundary, lean_soundness_errors,
     nested_live_symbol_scans, production_file_line_cap, production_file_size, quint_tautologies,
     raw_rest_canonicalize, sgp_deferred_staging, shell_words, single_http_client,
-    single_scratch_dir, unix_scope, unix_test_commands, workspace_crate_taxonomy,
+    single_scratch_dir, test_cache_boundary, unix_scope, unix_test_commands,
+    workspace_crate_taxonomy,
 };
 use super::{Finding, PRODUCTION_FILE_MAX_LINES, RustSource};
 
@@ -442,4 +443,56 @@ fn rule_m_enforces_workspace_crate_taxonomy() {
             .iter()
             .any(|e| e.contains("does not match directory"))
     );
+}
+
+#[test]
+fn rule_n_enforces_test_cache_sidecar_and_engine_purity() {
+    let sidecar_src = r##"
+// Mentions `<repo>.test-cache.db` in a comment only (allowed).
+fn leak(p: &std::path::Path) -> std::path::PathBuf {
+    p.with_file_name("repo.test-cache.db")
+}
+fn raw_leak() -> &'static str {
+    r#"foo.test-cache.db"#
+}
+#[cfg(test)]
+fn fixture() {
+    let _ = "repo.test-cache.db";
+}
+"##;
+    let findings = |path: &str, src: &str| {
+        test_cache_boundary(&RustSource::parse(path, src))
+            .into_iter()
+            .map(|f| (f.line, f.key))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        findings("crates/sace-server/src/cli/cache.rs", sidecar_src),
+        vec![
+            (4, ".test-cache.db".to_string()),
+            (7, ".test-cache.db".to_string()),
+        ]
+    );
+    assert!(findings("crates/sace-store-sqlite/src/test_cache.rs", sidecar_src).is_empty());
+
+    let env_src = r#"
+// SACE_TEST_CACHE_MAX_BYTES in a comment is allowed.
+fn impure() -> Option<String> {
+    std::env::var("SACE_TEST_CACHE_MAX_BYTES").ok()
+}
+const TTL_ENV: &'static str = "SACE_TEST_CACHE_TTL_SECS";
+#[cfg(test)]
+fn env_fixture() {
+    let _ = "SACE_TEST_CACHE_MAX_ENTRIES";
+}
+"#;
+    assert_eq!(
+        findings("crates/sace-engine/src/store/test_cache.rs", env_src),
+        vec![
+            (4, "SACE_TEST_CACHE_".to_string()),
+            (6, "SACE_TEST_CACHE_".to_string()),
+        ]
+    );
+    assert!(findings("crates/sace-store-sqlite/src/test_cache.rs", env_src).is_empty());
+    assert!(findings("crates/sace-server/src/cli/cache.rs", env_src).is_empty());
 }

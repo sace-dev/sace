@@ -256,18 +256,23 @@ pub fn import_fail_closed_with(
     result
 }
 
-/// `db_path` and the `SQLite` side files it may own.
-pub(super) fn sqlite_files(db_path: &std::path::Path) -> [std::path::PathBuf; 4] {
-    let with_suffix = |suffix: &str| {
-        let mut name = db_path.as_os_str().to_os_string();
+/// `db_path`, its test-cache sidecar, and the `SQLite` side files each may own.
+pub(super) fn sqlite_files(db_path: &std::path::Path) -> [std::path::PathBuf; 8] {
+    let with_suffix = |base: &std::path::Path, suffix: &str| {
+        let mut name = base.as_os_str().to_os_string();
         name.push(suffix);
         std::path::PathBuf::from(name)
     };
+    let sidecar = sace_store_sqlite::sidecar_path_for(db_path);
     [
         db_path.to_path_buf(),
-        with_suffix("-wal"),
-        with_suffix("-shm"),
-        with_suffix("-journal"),
+        with_suffix(db_path, "-wal"),
+        with_suffix(db_path, "-shm"),
+        with_suffix(db_path, "-journal"),
+        sidecar.clone(),
+        with_suffix(&sidecar, "-wal"),
+        with_suffix(&sidecar, "-shm"),
+        with_suffix(&sidecar, "-journal"),
     ]
 }
 

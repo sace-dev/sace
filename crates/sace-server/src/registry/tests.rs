@@ -41,10 +41,12 @@ fn register(reg: &RepoRegistry, repo_id: &str) {
 }
 
 fn assert_no_import_files(path: &Path) {
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let mut file = path.as_os_str().to_os_string();
-        file.push(suffix);
-        assert!(!Path::new(&file).exists(), "leftover SQLite file: {file:?}");
+    let sidecar = sace_store_sqlite::sidecar_path_for(path);
+    for base in [path, sidecar.as_path()] {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let file = PathBuf::from(format!("{}{suffix}", base.display()));
+            assert!(!file.exists(), "leftover SQLite file: {file:?}");
+        }
     }
 }
 
@@ -81,20 +83,17 @@ fn registry_restart_recovers_unpublished_import_files() {
     let mut db = FreshImportDb::reserve(&path, Some(&marker))
         .unwrap()
         .unwrap();
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut sidecar = path.as_os_str().to_os_string();
-        sidecar.push(suffix);
-        fs::write(sidecar, "interrupted import").unwrap();
+    let sc = sace_store_sqlite::sidecar_path_for(&path);
+    for s in ["", "-wal", "-shm", "-journal"] {
+        if !s.is_empty() {
+            fs::write(format!("{}{s}", path.display()), "x").unwrap();
+        }
+        fs::write(format!("{}{s}", sc.display()), "x").unwrap();
     }
-    // A concurrent registry must leave an active reservation alone.
-    assert!(registry(&dir, 1).get_entry("interrupted").is_none());
-    assert!(path.exists());
-    // Leave the reservation marker on disk as an abrupt exit would.
-    db.marker = None;
-    db.published = true;
+    assert!(registry(&dir, 1).get_entry("interrupted").is_none() && path.exists());
+    (db.marker, db.published) = (None, true);
     drop(db);
-    drop(marker);
-    drop(initial);
+    drop((marker, initial));
 
     let recovered = registry(&dir, 1);
     assert!(recovered.get_entry("interrupted").is_none());
@@ -108,8 +107,7 @@ fn registry_restart_recovers_unpublished_import_files() {
     // Emulate a crash immediately after publication but before clearing the marker.
     let marker = recovered.import_lock("interrupted").unwrap().unwrap();
     marker.set_len(1).unwrap();
-    drop(marker);
-    drop(recovered);
+    drop((marker, recovered));
 
     let recovered = registry(&dir, 1);
     assert!(recovered.get_entry("interrupted").is_some());

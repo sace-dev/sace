@@ -465,8 +465,8 @@ macro_rules! __object_store_methods {
                     fn lookup_export_provenance(&self, _symbol_id: &str, _version_hash: &str) -> Result<Option<ExportProvenance>, StoreError> { Ok(None) }
                     /// Whether this store supports true O(k) atomic delta commits (`commit_delta`).
                     fn supports_delta_commit(&self) -> bool { false }
-                    /// Look up a cached passing test result (`models/test_cache.qnt`).
                     fn get_cached_test_result(&self, _cache_key: &str) -> Result<Option<CachedTestResult>, StoreError> { Ok(None) }
+                    fn get_cached_test_result_at(&self, cache_key: &str, _now_ms: u64) -> Result<Option<CachedTestResult>, StoreError> { self.get_cached_test_result(cache_key) }
                 }
             }
             writes {

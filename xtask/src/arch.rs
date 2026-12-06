@@ -25,6 +25,9 @@
 //!   through the shared index without rescanning every live symbol for each iteration.
 //! - **M, workspace crate taxonomy:** crate directories follow registered naming families and
 //!   match the package names in their manifests.
+//! - **N, test-cache sidecar & purity boundary (#359):** no production code outside
+//!   `crates/sace-store-sqlite/` references `.test-cache.db` directly, and no production code
+//!   in `crates/sace-engine/` reads `SACE_TEST_CACHE_*` environment variables.
 //!
 //! Test code is exempt: `#[cfg(test)]` / `#[cfg(all(test, ...))]` items and the files of
 //! out-of-line `#[cfg(test)] mod x;` modules. An allowlist entry that no longer matches anything
@@ -47,7 +50,7 @@ use rules::{
     blocking_sleeps, global_statics, hardcoded_python, language_boundary, lean_soundness_errors,
     nested_live_symbol_scans, production_file_line_cap, production_file_size, quint_tautologies,
     raw_rest_canonicalize, sgp_deferred_staging, single_http_client, single_scratch_dir,
-    unix_scope, unix_test_commands, workspace_crate_taxonomy,
+    test_cache_boundary, unix_scope, unix_test_commands, workspace_crate_taxonomy,
 };
 
 /// A documented exception: `(repo-relative path, matched key, why it is allowed)`.
@@ -214,6 +217,7 @@ pub(crate) fn check_architecture(root: &Path) -> Result<usize> {
         report.add('H', src, single_http_client(src), &[]);
         report.add('I', src, hardcoded_python(src), &[]);
         report.add('J', src, raw_rest_canonicalize(src), &[]);
+        report.add('N', src, test_cache_boundary(src), &[]);
     }
     for src in rust_sources(root, &["xtask/src"])? {
         production_count += 1;

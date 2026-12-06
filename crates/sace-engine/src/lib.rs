@@ -59,9 +59,13 @@ pub use search::{ScoredSymbol, SearchFilter};
 pub use slice::{MemberIndex, PrSlice, SliceError, SlicePlan};
 pub use split_suggest::{SplitBoundarySymbol, SplitCluster, SplitSuggestion, suggest_split};
 pub use store::{
-    CachedTestResult, CommitPins, DeltaCommit, ExportProvenance, GitSyncLanding,
-    MAX_TEST_CACHE_ENTRIES, MemoryStore, ObjectStore, StoreError, check_cacheable_test_result,
-    normalized_git_sha,
+    CachedTestResult, CommitPins, DEFAULT_TEST_CACHE_MAX_BYTES, DEFAULT_TEST_CACHE_TTL_MS,
+    DeltaCommit, EPOCH_MS_THRESHOLD, ExportProvenance, GitSyncLanding, MAX_AUTO_TEST_CACHE_BYTES,
+    MAX_TEST_CACHE_ENTRIES, MIN_AUTO_TEST_CACHE_BYTES, MemoryStore, ObjectStore, StoreError,
+    TEST_CACHE_ROW_OVERHEAD_BYTES, TEST_CACHE_TOUCH_DEBOUNCE_MS, TestCacheConfig,
+    TestCacheExportEntry, TestCachePruneOptions, TestCachePruneReport, TestCacheStats,
+    TestCacheStore, cached_test_raw_bytes, check_cacheable_test_result, is_cache_entry_expired,
+    normalized_git_sha, parse_byte_size, parse_duration_ms,
 };
 pub use warnings::{StaleItem, WarningCursor, WarningDelivery};
 

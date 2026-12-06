@@ -146,15 +146,18 @@ impl Graph {
     }
 }
 
-/// Remove the cache database and its `SQLite` side files.
+/// Remove the cache database, its test-cache sidecar, and their `SQLite` side files.
 fn remove_db(db: &Path) -> Result<()> {
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let mut name = db.as_os_str().to_os_string();
-        name.push(suffix);
-        match fs::remove_file(PathBuf::from(name)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+    let sidecar = sace_store_sqlite::sidecar_path_for(db);
+    for base in [db, sidecar.as_path()] {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut name = base.as_os_str().to_os_string();
+            name.push(suffix);
+            match fs::remove_file(PathBuf::from(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
         }
     }
     Ok(())
