@@ -1,77 +1,48 @@
-"""Exercise concurrent Lean edits over the SACE server MCP endpoint."""
+"""Exercise concurrent Lean edits over the SACE server's SGP endpoint."""
 import argparse
+from functools import partial
 import json
 from pathlib import Path
 import socket
 import subprocess
 import tempfile
 import time
-from urllib import request
+from urllib import error, request
 
 
-class Session:
-    def __init__(self, endpoint, token):
-        self.endpoint = endpoint
-        self.headers = {
+def pipeline(endpoint, token, session, op, *, tx_id=None, ok=True, **args):
+    tx = {"ref": "main", "keep_tx_on_error": True}
+    if tx_id is not None:
+        tx["tx_id"] = tx_id
+    message = {"tx": tx, "steps": [{"op": op, **args}]}
+    req = request.Request(
+        endpoint,
+        data=json.dumps(message).encode(),
+        headers={
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-        }
-        self.counter = 0
-        result = self.call(
-            "initialize",
-            {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": {"name": "sace-lean-e2e", "version": "1"},
-            },
-        )
-        self.headers["MCP-Protocol-Version"] = result["protocolVersion"]
-        self.call("notifications/initialized", {}, notification=True)
+            "X-Sace-Session": session,
+        },
+        method="POST",
+    )
+    try:
+        response = request.urlopen(req, timeout=30)
+    except error.HTTPError as exc:
+        response = exc
+    with response:
+        reply = json.load(response)
+    assert reply.get("ok") is ok, reply
+    return reply["result"]
 
-    def call(self, method, params, *, notification=False):
-        self.counter += 1
-        message = {"jsonrpc": "2.0", "method": method, "params": params}
-        if not notification:
-            message["id"] = self.counter
-        req = request.Request(
-            self.endpoint,
-            data=json.dumps(message).encode(),
-            headers=self.headers,
-            method="POST",
-        )
-        with request.urlopen(req, timeout=30) as response:
-            session = response.headers.get("Mcp-Session-Id")
-            if session:
-                self.headers["Mcp-Session-Id"] = session
-            if notification:
-                return None
-            if "text/event-stream" in response.headers.get("Content-Type", ""):
-                for line in response:
-                    if line.startswith(b"data:"):
-                        reply = json.loads(line[5:])
-                        if reply.get("id") == self.counter:
-                            break
-                else:
-                    raise AssertionError("MCP stream ended without a response")
-            else:
-                reply = json.load(response)
-        assert "error" not in reply, reply
-        return reply["result"]
 
-    def tool(self, name, *, ok=True, **arguments):
-        message = self.call("tools/call", {"name": name, "arguments": arguments})
-        response = json.loads(message["content"][0]["text"])
-        assert response["ok"] == ok, response
-        return response["result"]
-
+def step(send, op, **args):
+    return send(op, **args)["steps"][0]["result"]
 
 
 def port_for_fixture():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
-
 
 
 def boot(server, data, port):
@@ -97,7 +68,6 @@ def boot(server, data, port):
         raise
 
 
-
 def stop(process):
     if process.poll() is None:
         process.terminate()
@@ -108,34 +78,30 @@ def stop(process):
         process.wait()
 
 
-
 def check(endpoint, token, source):
-    left = Session(endpoint, token)
-    right = Session(endpoint, token)
-    outline = left.tool("read_container", path="Sample.lean")["outline"]
+    left = partial(pipeline, endpoint, token, "lean-left")
+    right = partial(pipeline, endpoint, token, "lean-right")
+    outline = step(left, "read", scope="container", path="Sample.lean")["outline"]
     ids = {item["name"]: item["symbol_id"] for item in outline}
     proof_one = "theorem one : True := by\n  exact True.intro\n\n"
     proof_two = "theorem two : True := by\n  exact True.intro\n"
-    left_tx = left.tool("begin_tx", ref="main")["tx_id"]
-    right_tx = right.tool("begin_tx", ref="main")["tx_id"]
-    left.tool("write_symbol", tx_id=left_tx, symbol_id=ids["one"], body=proof_one)
-    right.tool("write_symbol", tx_id=right_tx, symbol_id=ids["two"], body=proof_two)
-    left.tool("commit", tx_id=left_tx)
-    rebase = right.tool("rebase_tx", tx_id=right_tx)
+    left_tx = left("edit", target=ids["one"], body=proof_one)["tx_id"]
+    right_tx = right("edit", target=ids["two"], body=proof_two)["tx_id"]
+    step(left, "commit", tx_id=left_tx)
+    rebase = step(right, "rebase", tx_id=right_tx)
     assert not rebase["conflicting_symbols"] and not rebase["conflicting_containers"], rebase
-    right.tool("commit", tx_id=right_tx)
-    source_after = left.tool("read_container", path="Sample.lean", bodies=True)
+    step(right, "commit", tx_id=right_tx)
+    source_after = step(left, "read", scope="file", path="Sample.lean", bodies=True)
     assert source_after["files"]["Sample.lean"] == proof_one + proof_two, source_after
 
-    bad = left.tool("begin_tx", ref="main")["tx_id"]
-    left.tool("write_symbol", tx_id=bad, symbol_id=ids["one"],
-              body="theorem one : True := by\n  exact 7\n\n")
-    rejected = left.tool("commit", tx_id=bad, ok=False)
+    bad = left("edit", target=ids["one"],
+               body="theorem one : True := by\n  exact 7\n\n")["tx_id"]
+    rejected = left("commit", tx_id=bad, ok=False)["error"]["detail"]
     assert any(d["symbol_id"] == ids["one"] and d["line"] == 2
                for d in rejected.get("diagnostics", [])), rejected
+    step(left, "abort", tx_id=bad)
     assert source.read_text() == "theorem one : True := by\n  trivial\n\ntheorem two : True := by\n  trivial\n"
     print("Both concurrent theorem edits committed. Lake rejected the type error at theorem one, line 2.")
-
 
 
 def main():
@@ -144,7 +110,7 @@ def main():
     parser.add_argument("--adapter", required=True, type=Path)
     args = parser.parse_args()
     toolchain = Path("proofs/lean-toolchain").read_text()
-    with tempfile.TemporaryDirectory(prefix="sace-lean-mcp-") as directory:
+    with tempfile.TemporaryDirectory(prefix="sace-lean-sgp-") as directory:
         base = Path(directory)
         data = base / "data"
         root = base / "proofs"
@@ -173,12 +139,10 @@ def main():
         port = port_for_fixture()
         process = boot(args.server, data, port)
         try:
-            check(f"http://127.0.0.1:{port}/v1/repos/lean-fixture/mcp", token, source)
+            check(f"http://127.0.0.1:{port}/v1/repos/lean-fixture/sgp", token, source)
         finally:
             stop(process)
 
 
-
 if __name__ == "__main__":
     main()
-

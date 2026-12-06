@@ -1,8 +1,9 @@
-//! Declarative orchestration over canonical MCP tools.
+//! Declarative orchestration over SACE tools.
 
 mod pipeline;
 mod schema;
 mod targets;
+
 #[cfg(test)]
 mod tests;
 
@@ -94,16 +95,20 @@ pub(crate) enum Op {
     WriteFile,
     Pr,
     Merge,
+    Gc,
     Move,
     Preview,
     Impacted,
     ExportGit,
     AuditBloat,
     Split,
+    Cleanup,
+    CleanupRetire,
+    CleanupCancel,
 }
 
 impl Op {
-    pub(crate) const NAMES: [&str; 28] = [
+    pub(crate) const NAMES: [&str; 32] = [
         "list",
         "head",
         "branch",
@@ -126,13 +131,26 @@ impl Op {
         "write_file",
         "pr",
         "merge",
+        "gc",
         "move",
         "preview",
         "impacted",
         "export_git",
         "audit_bloat",
         "split",
+        "cleanup",
+        "cleanup_retire",
+        "cleanup_cancel",
     ];
+
+    /// Cleanup tools use step `id` as their selector. Their optional result binding is `step_id`.
+    pub(super) const fn binding_key(self) -> &'static str {
+        // @sace-calls binding_key
+        match self {
+            Self::Cleanup | Self::CleanupRetire | Self::CleanupCancel => "step_id",
+            _ => "id",
+        }
+    }
 
     pub(super) fn needs_tx(self) -> bool {
         matches!(
@@ -196,7 +214,14 @@ impl Op {
             Self::Abort => "abort",
             Self::WriteFile => "write_file",
             Self::Pr => "export_pr",
+            Self::Merge if args.get("dry_run").and_then(Value::as_bool) == Some(true) => {
+                "preview_merge"
+            }
             Self::Merge => "merge_branches",
+            Self::Gc => "gc_sweep",
+            Self::Move if args.contains_key("symbol_id") && args.contains_key("container_id") => {
+                "move_symbol"
+            }
             Self::Move if args.get("dry_run").and_then(Value::as_bool) == Some(true) => {
                 "plan_move_containers"
             }
@@ -206,6 +231,9 @@ impl Op {
             Self::ExportGit => "export_git",
             Self::AuditBloat => "audit_bloat",
             Self::Split => "suggest_split",
+            Self::Cleanup => "cleanup_status",
+            Self::CleanupRetire => "cleanup_retire",
+            Self::CleanupCancel => "cleanup_cancel",
         }
     }
 }
@@ -415,7 +443,7 @@ pub(crate) fn host_dispatch_required() -> ToolResponse {
                 "step_index": 0,
                 "op": "pipeline",
                 "reason": "this host does not provide authorized dispatch for SGP",
-                "fix_hint": "Use this host's individual canonical MCP tools.",
+                "fix_hint": "Use this host's individual canonical tools.",
                 "valid_ops": Op::NAMES,
             },
             "tx_alive": false,
@@ -501,15 +529,7 @@ fn run_pipeline(
     for (index, mut raw) in request.steps.into_iter().enumerate() {
         let op = raw["op"].as_str().unwrap_or("").to_owned();
         let outcome = (|| {
-            if let Some(fields) = raw.as_object_mut() {
-                for (key, value) in fields {
-                    if key != "op" && key != "id" {
-                        resolve_refs(value, &pipeline.prior, &pipeline.results)?;
-                    }
-                }
-            }
-            let step: Step =
-                serde_json::from_value(raw).map_err(|error| Failure::input(error.to_string()))?;
+            let step = parse_step(&mut raw, &pipeline.prior, &pipeline.results)?;
             if open_tx && !matches!(step.op, Op::Head | Op::Branch) {
                 begin_pipeline_tx(&mut pipeline)?;
                 open_tx = false;
@@ -567,6 +587,37 @@ fn run_pipeline(
     response
 }
 
+fn parse_step(
+    raw: &mut Value,
+    prior: &BTreeMap<String, usize>,
+    results: &[Value],
+) -> Result<Step, Failure> {
+    // @sace-calls parse_step
+    let op: Op = serde_json::from_value(raw["op"].clone())
+        .map_err(|error| Failure::input(error.to_string()))?;
+    let fields = raw
+        .as_object_mut()
+        .ok_or_else(|| Failure::input("step must be an object"))?;
+    let binding_key = op.binding_key();
+    let id = fields.remove(binding_key);
+    for (key, value) in fields {
+        if key != "op" {
+            resolve_refs(value, prior, results)?;
+        }
+    }
+    let mut step: Step = serde_json::from_value(std::mem::take(raw))
+        .map_err(|error| Failure::input(error.to_string()))?;
+    if binding_key == "step_id" {
+        // Step's serde envelope consumes `id`; put the cleanup selector back into its args.
+        if let Some(selector) = step.id.take() {
+            step.args.insert("id".into(), json!(selector));
+        }
+    }
+    step.id = serde_json::from_value(id.unwrap_or(Value::Null))
+        .map_err(|error| Failure::input(error.to_string()))?;
+    Ok(step)
+}
+
 /// Canonical single-step staging tools whose compiler-backed advisory validation
 /// (`validate_scoped`) is deferred via [`StageMode::Deferred`] under SGP pipelines unless
 /// the step explicitly sets `"validate": true` (#313).
@@ -589,12 +640,12 @@ pub(crate) fn is_deferred_stage_tool(tool: &str) -> bool {
 
 /// RAII drop guard restoring [`StageMode`] and rolling back the per-step checkpoint when a
 /// deferred staging call fails, returns early, or panics (#313).
-struct DeferredMcpStage<'a> {
+struct DeferredSgpStage<'a> {
     server: &'a mut SgpServer,
     stage: Option<DeferredStage>,
 }
 
-impl Drop for DeferredMcpStage<'_> {
+impl Drop for DeferredSgpStage<'_> {
     fn drop(&mut self) {
         if let Some(stage) = self.stage.take() {
             let _ = self.server.commit_engine.abandon_deferred(stage);
@@ -658,7 +709,7 @@ impl SgpServer {
             }
         };
         debug_assert_eq!(self.commit_engine.stage_mode(), StageMode::Deferred);
-        let mut guard = DeferredMcpStage {
+        let mut guard = DeferredSgpStage {
             server: self,
             stage: Some(stage),
         };

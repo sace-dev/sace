@@ -1,11 +1,12 @@
-//! Full MCP JSON-RPC 2.0 server & tool dispatcher for SACE v3 (§4).
+//! Symbol Graph Protocol server and tool dispatcher for SACE.
 //!
-//! Exposes the language-agnostic symbol DAG over standard MCP (`initialize`, `tools/list`,
-//! `tools/call`) with automatic piggybacked stale-contract warnings on EVERY call.
+//! Exposes the language-agnostic symbol graph and includes stale-contract warnings
+//! in tool replies.
 
 pub mod adapter_catalog;
 pub mod branches;
 pub mod cargo_manifest;
+mod cleanup;
 pub mod deps;
 mod diff_refs;
 pub mod graph_audit;
@@ -14,10 +15,9 @@ mod read_neighborhood;
 mod read_symbols;
 pub mod repo_config;
 mod response_budget;
-pub mod runtime_trace;
-
 pub mod runner_impact;
 mod runner_port;
+pub mod runtime_trace;
 mod rust_cross_crate;
 mod seam_signals;
 pub mod stage_batch;
@@ -25,12 +25,11 @@ pub mod stage_batch;
 // Deferred to #310 split / #135 consolidation: crates/sace-sgp/src/test_runner.rs is owned by #310.
 pub mod test_runner;
 
+mod server_tools;
 pub mod token_budget;
 pub mod tool_registry;
 pub mod tx_diff;
 pub mod tx_preview;
-
-mod server_tools;
 
 use sace_engine::{
     CommitEngine, LanguageAdapter, ObjectStore, TxHandle, WarningCursor, WarningDelivery,
@@ -67,7 +66,7 @@ pub struct ToolResponse {
 pub(crate) const REF_PARAM_DESC: &str =
     "Ref, SACE commit id or recorded Git SHA (>= 7 chars); default main";
 
-/// Stateful MCP server bridging agents to any `ObjectStore` (`SqliteStore` in prod, `MemoryStore`
+/// Stateful SGP server bridging agents to any `ObjectStore` (`SqliteStore` in prod, `MemoryStore`
 /// in DST), any `LanguageAdapter` (`StdioAdapter` with `tsgo`, Go, Python, etc.), `CommitEngine`,
 /// `MergeEngine`, and bounded per-session [`WarningCursor`]s.
 #[derive(Debug)]
@@ -82,8 +81,6 @@ pub struct SgpServer {
     /// Commit author forced by the operator (`--agent-id` / `SACE_AGENT_ID`): wins over
     /// everything except a per-tx `begin_tx(agent_id)`.
     forced_agent: Option<String>,
-    /// Per-session MCP `initialize` `clientInfo.name` (default author of that session's commits).
-    client_agents: BTreeMap<String, String>,
     /// Source of `Commit::timestamp_ms` ([`SystemClock`] unless a test injects one).
     clock: ClockHandle,
     /// Read-only, lockfile-keyed external dependency index (`include_deps`, `read_dependency`):
@@ -104,7 +101,7 @@ pub struct SgpServer {
     local_config_path: Option<PathBuf>,
     /// Standalone dispatch owns every nested call. Policy-enforcing hosts supply their own dispatcher.
     standalone_sgp: bool,
-    /// Server-wide response budget of the unbounded read tools (`SACE_MCP_MAX_RESPONSE_BYTES`,
+    /// Server-wide response budget of the unbounded read tools (`SACE_SGP_MAX_RESPONSE_BYTES`,
     /// default 25k tokens / 100 KB, `None` = off; `response_budget.rs`, #72).
     response_budget: Option<token_budget::TokenBudget>,
 }
@@ -183,7 +180,6 @@ impl SgpServer {
             max_sessions: max_sessions.max(1),
             repo_root: None,
             forced_agent: None,
-            client_agents: BTreeMap::new(),
             clock: ClockHandle(std::sync::Arc::new(SystemClock)),
             deps: SharedDepCache::new(),
             tx_warn_threshold: stage_batch::DEFAULT_TX_WARN_THRESHOLD,
@@ -290,12 +286,10 @@ impl SgpServer {
         self
     }
 
-    /// Commit author for `session_id`: forced agent id > the session's MCP `clientInfo.name` >
-    /// the session id itself. Independent of the warning-cursor session key.
+    /// Commit author for `session_id`, using the configured agent id when present.
     pub fn author_for(&self, session_id: &str) -> String {
         self.forced_agent
             .clone()
-            .or_else(|| self.client_agents.get(session_id).cloned())
             .unwrap_or_else(|| session_id.to_string())
     }
 
@@ -311,7 +305,7 @@ impl SgpServer {
     }
 
     /// Read-only view of the commit engine (open txs' base snapshot + staged overlay), e.g. for
-    /// `sace-server`'s VM delta bundles of an open MCP transaction.
+    /// `sace-server`'s VM delta bundles of an open SGP transaction.
     pub fn commit_engine(&self) -> &CommitEngine {
         &self.commit_engine
     }
@@ -425,11 +419,7 @@ impl SgpServer {
         let mut returned_reads: BTreeSet<SymbolId> = BTreeSet::new();
         // Extra structured fields merged into an error `result` (e.g. commit diagnostics).
         let mut failure_detail: Option<Value> = None;
-        let ref_name = req
-            .params
-            .get("ref")
-            .and_then(Value::as_str)
-            .unwrap_or("main");
+        let ref_name = str_param(&req.params, "ref").unwrap_or("main");
 
         let warning_ref = ref_name;
         // Keep the read and its observation on the same immutable snapshot, including
@@ -572,6 +562,9 @@ impl SgpServer {
             }
             "suggest_split" => {
                 split_suggest::suggest_split_tool(self, store, &req.params, ref_name)
+            }
+            "cleanup_status" | "cleanup_retire" | "cleanup_cancel" => {
+                self.cleanup_tool(store, adapter, req)
             }
             "diff_tx" => self.diff_tx(store, adapter, &req.params),
             "preview_tx" => self.preview_tx(store, adapter, &req.params),
@@ -741,10 +734,9 @@ mod impact_tools;
 
 pub use dep_index::SharedDepCache;
 
-mod tx_reads;
-
 mod codegen;
 pub mod sgp;
+mod tx_reads;
 
 /// Affected-tests metadata for Git PR exports.
 mod affected_tests;

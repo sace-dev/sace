@@ -94,7 +94,7 @@ missing_panics_doc = "allow"
 #   builder; real must-use types (Result) are already enforced by rustc.
 must_use_candidate = "allow"
 return_self_not_must_use = "allow"
-# - too_many_lines: the MCP tool dispatcher and the commit engine are deliberately single,
+# - too_many_lines: the SGP tool dispatcher and the commit engine are deliberately single,
 #   linear state machines mirroring the Quint/Lean models step-for-step.
 too_many_lines = "allow"
 

@@ -250,7 +250,7 @@ fn doctor_detects_language_and_project_manifest() -> TestResult<()> {
 }
 
 #[tokio::test]
-async fn stats_summarizes_private_mcp_telemetry() -> TestResult<()> {
+async fn stats_summarizes_private_sgp_telemetry() -> TestResult<()> {
     use sace_server::http_client::{HttpClient, HttpClientConfig};
     use serde_json::json;
     use std::time::Duration;

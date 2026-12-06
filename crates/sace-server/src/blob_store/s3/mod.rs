@@ -18,6 +18,7 @@ mod response;
 mod tls;
 mod transfer;
 mod transport;
+
 pub use tls::CA_BUNDLE_ENV;
 
 use super::sigv4::ParsedEndpoint;
@@ -711,6 +712,7 @@ impl S3BlobStore {
         })
     }
 }
+
 /// Bucket names: non-empty, at most 255 bytes of `[A-Za-z0-9._-]` (path-style safe).
 fn validate_bucket(bucket: &str) -> Result<(), BlobError> {
     let valid = !bucket.is_empty()

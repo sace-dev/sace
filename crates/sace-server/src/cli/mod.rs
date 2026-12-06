@@ -1,25 +1,33 @@
 use std::process::ExitCode;
+
 mod detection;
+
 use std::path::PathBuf;
+
 mod client;
 mod daemon;
 mod deps_cmd;
 mod hook_guard;
 mod impacted;
+mod init_skills;
 mod new_cmd;
+
 use std::path::Path;
+
 mod options;
 mod up;
+
 use options::Options;
+
 pub(crate) mod git;
 mod project;
-
 pub mod sgp_cli;
 mod sgp_cmd;
 mod share;
 
 #[cfg(feature = "experimental-ui")]
 mod ui;
+
 pub use share::serve_shared;
 
 #[tokio::main]
@@ -76,18 +84,17 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 
 const USAGE: &str = "\
 sace <command> [options]\n\n\
-  up [path-or-url] [--profile sgp|core|graph|full] [--no-agent-md]\n\
+  up [path-or-url] [--no-agent-md]\n\
                   Start the daemon and register a Git checkout or remote\n\
   new <name> [--template empty|typescript|react|nextjs|angular|rust|python] [--description <text>]\n\
                   [--init-git] [--url <url>] [--token <tok>] [--json]  Create a zero-Git project\n\
   deps add|remove <pkg>... | deps sync [--dev] [--manager <pm>] [--repo <id>] [--branch <ref>]\n\
                   [--url <url>] [--token <tok>] [--json]  Manage dependencies as SACE commits\n\
   share [--repo <id>]  Print an invitation for another computer\n\
-  join <invite>   Connect this project to a shared repository\n\
-  connect [client] [--profile sgp|core|graph|full] [--no-agent-md]\n\
-                  Refresh the registered project's MCP config\n\
-                  Both commands use SACE_TOOL_PROFILE or sgp when --profile is omitted.\n\
-                  --no-agent-md skips AGENTS.md and CLAUDE.md.\n\
+  join <invite>   Connect this project to a shared repository and install agent setup\n\
+  connect [--repo <id>] [--no-agent-md]\n\
+                  Install repo-scoped sgp hooks, agent rules, and onboarding skills\n\
+                  --no-agent-md skips writing agent rule files.\n\
   agent list | agent template <worker|reviewer|consolidator> [--agent <id>] [--repo <id>]\n\
                   [--task <text>] [--scope <paths>] [--json]  Built-in agent prompt templates\n\
   sgp [--file <path> | --json <str>] [--server <url>] [--repo <id>] [--token-file <path>]\n\
@@ -102,7 +109,7 @@ sace <command> [options]\n\n\
   ui [--url <url>] [--data-dir <dir>] [--token <tok>] [--no-open] [--copy] [--json]\n\
                   Open the Swarm Observatory dashboard (alias: dashboard)\n\
   stats [--since <duration>] [--repo <id>] [--agent <id>] [--file <path>] [--json]\n\
-                  Summarize local MCP tool activity\n\
+                  Summarize local tool activity\n\
   down            Stop the managed daemon\n\
   service         Manage the per-user server\n\
   server          Run the low-level server commands";
@@ -118,14 +125,7 @@ async fn run(command: &str, args: &[String]) -> Result<()> {
             let options = Options::parse(
                 args,
                 &["prompt", "json", "no-agent-md"],
-                &[
-                    "repo",
-                    "token",
-                    "token-env",
-                    "username",
-                    "auto-sync-secs",
-                    "profile",
-                ],
+                &["repo", "token", "token-env", "username", "auto-sync-secs"],
                 1,
             )?;
             up::up(&home, &options).await?;

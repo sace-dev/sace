@@ -16,6 +16,7 @@ fn toy() -> VocabAdapter {
         ..VocabAdapter::default()
     }
 }
+
 const OTHER: &str = "c_other";
 
 fn sym(id: &str, container: &str, visibility: &str) -> SymbolVersion {

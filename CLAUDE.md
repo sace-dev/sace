@@ -3,8 +3,8 @@
 Follow [`AGENTS.md`](./AGENTS.md) and [`CONTRIBUTING.md`](./CONTRIBUTING.md) for all work in this repository.
 
 Key reminders:
-- **Use SACE MCP, never Git worktrees:** When `sace` MCP is configured, do all reading, editing, testing (`run_tests`), and committing on a SACE branch (`create_branch(from_ref: "origin-main")`) — never spawn `git worktree` or `isolation: "worktree"`. Only export to Git when opening a PR.
-- **Fan out boldly on a shared SACE branch:** SACE merges at symbol granularity (`rebase_tx`), so 10–20+ parallel subagents can safely edit different modules — or different functions in the same file — on the same SACE branch simultaneously.
+- **Use `sgp` on SACE `main`:** Read, search, edit, test, and commit through `sgp`. Keep parallel agents in the existing project workspace. Export to Git when opening a PR.
+- **Run parallel agents on SACE `main`:** SACE merges at symbol granularity (`rebase_tx`), so 10–20+ parallel subagents can safely edit different modules — or different functions in the same file — on `main` simultaneously.
 - Claim issues by commenting on GitHub before starting work.
 - Core protocol/storage/concurrency changes require Quint (with planted bugs), Lean 4 (zero `sorry`), and DST coverage.
 - Run `cargo xtask ci` (and relevant adapter tests under `adapters/`) before opening or updating a PR.

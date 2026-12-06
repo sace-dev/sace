@@ -73,6 +73,9 @@ pub(super) enum ActionKind {
 }
 
 pub(super) fn extract_tool_name(payload: &Value) -> Result<Option<&str>, ()> {
+    if let Some(call) = payload.get("toolCall") {
+        return call.get("name").and_then(Value::as_str).map(Some).ok_or(());
+    }
     if let Some(raw) = payload.get("tool_name") {
         return raw.as_str().map(Some).ok_or(());
     }
@@ -81,14 +84,13 @@ pub(super) fn extract_tool_name(payload: &Value) -> Result<Option<&str>, ()> {
 
 pub(super) fn is_sace_tool(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower == "sgp"
-        || lower == "sace"
-        || lower.starts_with("mcp__sace__")
-        || lower.starts_with("sace_")
-        || lower.starts_with("sace.")
+    lower == "sgp" || lower == "sace" || lower.starts_with("sace_") || lower.starts_with("sace.")
 }
 
 pub(super) fn extract_input(payload: &Value) -> Option<&Value> {
+    if let Some(call) = payload.get("toolCall") {
+        return call.get("args").filter(|args| args.is_object());
+    }
     for key in ["tool_input", "input", "arguments", "params"] {
         if let Some(value) = payload.get(key) {
             return value.is_object().then_some(value);
@@ -106,10 +108,15 @@ pub(super) fn extract_cwd(
         .get("cwd")
         .and_then(Value::as_str)
         .is_some_and(str::is_empty);
-    if explicit_empty_cwd && env.cwd.is_none() {
-        return Err(());
-    }
     let payload_cwd = input_str(payload, &["cwd", "workspace_root"])
+        .or_else(|| {
+            payload
+                .get("workspacePaths")
+                .and_then(Value::as_array)
+                .and_then(|paths| paths.first())
+                .and_then(Value::as_str)
+                .filter(|path| !path.is_empty())
+        })
         .or_else(|| {
             payload
                 .get("workspace_roots")
@@ -118,6 +125,9 @@ pub(super) fn extract_cwd(
                 .filter(|value| !value.is_empty())
         })
         .or_else(|| input_str(input, &["cwd", "Cwd", "working_directory", "workdir"]));
+    if explicit_empty_cwd && payload_cwd.is_none() && env.cwd.is_none() {
+        return Err(());
+    }
     let resolved = match (payload_cwd, env.cwd.as_deref()) {
         (Some(cwd), base) => Some(resolve(base.unwrap_or(Path::new("")), cwd)),
         (None, Some(base)) => Some(canonical_best_effort(&lexical(base))),
@@ -189,7 +199,13 @@ pub(super) fn classify_action(tool_name: Option<&str>, input: &Value) -> Option<
             let lower = name.to_ascii_lowercase();
             matches!(
                 lower.as_str(),
-                "read" | "read_file" | "view_file" | "beforereadfile" | "list_dir"
+                "read"
+                    | "read_file"
+                    | "view_file"
+                    | "view_file_outline"
+                    | "view_code_item"
+                    | "beforereadfile"
+                    | "list_dir"
             )
         })
     {

@@ -159,13 +159,13 @@ impl LanguageAdapter for StandIn {
     }
 }
 
-struct Mcp<'a> {
+struct Sgp<'a> {
     server: SgpServer,
     store: SqliteStore,
     adapter: &'a RouterAdapter,
 }
 
-impl Mcp<'_> {
+impl Sgp<'_> {
     fn tool(&mut self, agent: &str, tool: &str, params: Value) -> (bool, Value) {
         let resp = self.server.handle(
             &mut self.store,
@@ -246,7 +246,7 @@ fn ids(list: &[&str]) -> BTreeSet<String> {
 const RULES: &str = "# Custom event bus: TypeScript publishes, Python subscribes.\n[[rule]]\nname = \"bus-publish\"\nlanguages = [\"typescript\"]\nrole = \"consumes\"\nkind = \"event\"\nprefix = \"eventBus.publish(\"\n\n[[rule]]\nname = \"bus-subscribe\"\nlanguages = [\"python\"]\nrole = \"provides\"\nkind = \"event\"\nprefix = \"@bus.subscribe(\"\n";
 
 #[test]
-fn boundary_keys_link_sql_http_env_and_custom_events_across_languages_through_mcp() {
+fn boundary_keys_link_sql_http_env_and_custom_events_across_languages_through_sgp() {
     // (symbol, language, container, container path, body)
     let fixture: Vec<(&str, &str, &str, &str, &str)> = vec![
         (
@@ -412,7 +412,7 @@ fn boundary_keys_link_sql_http_env_and_custom_events_across_languages_through_mc
         .expect("fixture is valid");
     let mut store = SqliteStore::open_in_memory(0).unwrap(); // no LRU: real closure slices
     store.ensure_root(root, "main").unwrap();
-    let mut mcp = Mcp {
+    let mut sgp = Sgp {
         server: SgpServer::new(2, 10),
         store,
         adapter: &router,
@@ -420,33 +420,33 @@ fn boundary_keys_link_sql_http_env_and_custom_events_across_languages_through_mc
 
     // ── 1. `callers` on `CREATE TABLE orders` finds the Rust, Python and TypeScript queries ──
     assert_eq!(
-        mcp.callers("sql_orders"),
+        sgp.callers("sql_orders"),
         ids(&["py_report", "rs_list_orders", "ts_orders_query"])
     );
 
     // ── 2. `callers` on FastAPI / Axum / Express routes finds the TS fetch / axios clients ──
-    assert_eq!(mcp.callers("py_get_order"), ids(&["ts_fetch_order"]));
-    assert_eq!(mcp.callers("rs_router"), ids(&["ts_load_cart"]));
-    assert_eq!(mcp.callers("ts_express"), ids(&["ts_create_order"]));
+    assert_eq!(sgp.callers("py_get_order"), ids(&["ts_fetch_order"]));
+    assert_eq!(sgp.callers("rs_router"), ids(&["ts_load_cart"]));
+    assert_eq!(sgp.callers("ts_express"), ids(&["ts_create_order"]));
 
     // ── 3. `callers` on `.env` `STRIPE_KEY` finds the Rust, Python and TypeScript readers ──
     assert_eq!(
-        mcp.callers("cfg_stripe_key"),
+        sgp.callers("cfg_stripe_key"),
         ids(&["py_charge", "rs_stripe", "ts_stripe"])
     );
 
     // ── 4. A `.sace/bridges.toml` event-bus rule links the TS publisher to the Python
     //    subscriber; `callers` on the rule lists every symbol it binds ──
-    assert_eq!(mcp.callers("py_on_created"), ids(&["ts_publish"]));
+    assert_eq!(sgp.callers("py_on_created"), ids(&["ts_publish"]));
     assert_eq!(
-        mcp.callers("cfg_rules"),
+        sgp.callers("cfg_rules"),
         ids(&["py_on_created", "ts_publish"])
     );
 
     // ── Incremental: brand-new consumers in containers with NO stored path to their providers
     //    are linked at stage time (seeds pull the `.env` / schema / route files into the slice) ──
-    let tx = mcp.begin("agent-ts");
-    let ts_links = mcp.write(
+    let tx = sgp.begin("agent-ts");
+    let ts_links = sgp.write(
         "agent-ts",
         tx,
         "ts_placeholder",
@@ -457,9 +457,9 @@ fn boundary_keys_link_sql_http_env_and_custom_events_across_languages_through_mc
         ids(&["cfg_stripe_key", "py_get_order", "sql_orders"]),
         "TS env + SQL + HTTP consumer linked at stage time"
     );
-    mcp.ok("agent-ts", "commit", json!({ "tx_id": tx }));
-    let tx = mcp.begin("agent-rs");
-    let rs_links = mcp.write(
+    sgp.ok("agent-ts", "commit", json!({ "tx_id": tx }));
+    let tx = sgp.begin("agent-rs");
+    let rs_links = sgp.write(
         "agent-rs",
         tx,
         "rs_placeholder",
@@ -470,9 +470,9 @@ fn boundary_keys_link_sql_http_env_and_custom_events_across_languages_through_mc
         ids(&["cfg_stripe_key"]),
         "adapter `consumes` lines of the FRESH contract link at stage time"
     );
-    mcp.ok("agent-rs", "commit", json!({ "tx_id": tx }));
+    sgp.ok("agent-rs", "commit", json!({ "tx_id": tx }));
     assert_eq!(
-        mcp.callers("cfg_stripe_key"),
+        sgp.callers("cfg_stripe_key"),
         ids(&[
             "py_charge",
             "rs_placeholder",
@@ -481,24 +481,24 @@ fn boundary_keys_link_sql_http_env_and_custom_events_across_languages_through_mc
             "ts_stripe"
         ])
     );
-    assert!(mcp.callers("sql_orders").contains("ts_placeholder"));
+    assert!(sgp.callers("sql_orders").contains("ts_placeholder"));
 
     // ── Incremental: re-staging the publisher keeps its repo-rule edges (its rule edge puts
     //    `.sace/bridges.toml` in its closure slice) ──
-    let tx = mcp.begin("agent-ts");
-    let pub_links = mcp.write(
+    let tx = sgp.begin("agent-ts");
+    let pub_links = sgp.write(
         "agent-ts",
         tx,
         "ts_publish",
         "export function checkout(o: Order) {\n  audit(o);\n  eventBus.publish(\"order.created\", o);\n}",
     );
     assert_eq!(pub_links, ids(&["cfg_rules", "py_on_created"]));
-    mcp.ok("agent-ts", "commit", json!({ "tx_id": tx }));
-    assert_eq!(mcp.callers("py_on_created"), ids(&["ts_publish"]));
+    sgp.ok("agent-ts", "commit", json!({ "tx_id": tx }));
+    assert_eq!(sgp.callers("py_on_created"), ids(&["ts_publish"]));
 
     // ── A malformed rules file is refused with a diagnostic on the rule symbol ──
-    let tx = mcp.begin("agent-cfg");
-    mcp.write(
+    let tx = sgp.begin("agent-cfg");
+    sgp.write(
         "agent-cfg",
         tx,
         "cfg_rules",
@@ -507,7 +507,7 @@ fn boundary_keys_link_sql_http_env_and_custom_events_across_languages_through_mc
             "kind = \"queue\"\nprefix = \"eventBus",
         ),
     );
-    let (ok, refused) = mcp.tool("agent-cfg", "commit", json!({ "tx_id": tx }));
+    let (ok, refused) = sgp.tool("agent-cfg", "commit", json!({ "tx_id": tx }));
     assert!(!ok, "a malformed rules file must be refused: {refused}");
     let diags: Vec<Diagnostic> =
         serde_json::from_value(refused["diagnostics"].clone()).unwrap_or_default();
@@ -517,5 +517,5 @@ fn boundary_keys_link_sql_http_env_and_custom_events_across_languages_through_mc
             && d.message.contains("unknown kind `queue`")),
         "{diags:?}"
     );
-    let _ = mcp.tool("agent-cfg", "abort", json!({ "tx_id": tx }));
+    let _ = sgp.tool("agent-cfg", "abort", json!({ "tx_id": tx }));
 }

@@ -110,7 +110,7 @@ impl WarningDelivery {
     }
 }
 
-/// Per-MCP-session read-set cursor.
+/// Per-session read-set cursor.
 #[derive(Debug, Clone, Default)]
 pub struct WarningCursor {
     max_shown: usize,
@@ -243,7 +243,7 @@ impl WarningCursor {
     }
 
     /// `O(|read_set`|) RAM variant of `on_tool_call` querying ONLY tracked `symbol_id` versions from
-    /// `store` (never loads a full 100k-symbol `Snapshot` on every MCP call!). Also piggybacks the
+    /// `store` (never loads a full 100k-symbol `Snapshot` on every tool call). Also piggybacks the
     /// session's pending `sibling_additions` (#184), scanned per tracked ref, not `snapshot_id`.
     pub fn on_tool_call_store(
         &mut self,

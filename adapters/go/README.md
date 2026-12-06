@@ -1,6 +1,6 @@
 # Go Language Adapter (`adapters/go/`)
 
-The Go adapter is a stdio JSON sidecar, written in Go, that speaks the same `LanguageAdapter` protocol as the TypeScript, Rust, PHP and Python adapters (`crates/sace-adapter-stdio/src/lib.rs`). It runs on the unchanged `sace-engine`, `sace-mcp` and `sace-server`; the only Go-specific code in the Rust core is test classification (`crates/sace-engine/src/impact.rs`) and `go test` narrowing (`crates/sace-mcp/src/test_runner.rs`).
+The Go adapter is a stdio JSON sidecar, written in Go, that speaks the same `LanguageAdapter` protocol as the TypeScript, Rust, PHP and Python adapters (`crates/sace-adapter-stdio/src/lib.rs`). It runs on the unchanged `sace-engine` and `sace-server`; the only Go-specific code in the Rust core is test classification (`crates/sace-engine/src/impact.rs`) and `go test` narrowing (`crates/sace-sgp/src/test_runner.rs`).
 
 - **Language id:** `go`. **Files:** `.go`, including `*_test.go`.
 - **Standard library only:** `go/parser`, `go/ast`, `go/types`, `go/printer`, `go/format`. Validation shells out to the `go` command (`go list`, optionally `go vet` / `go build`), so new Go syntax arrives with a toolchain bump rather than a parser rewrite. `go.mod` has no `require` lines.
@@ -35,7 +35,7 @@ Containers map one-to-one to files. File-level comments, build constraints, the 
 
 ## Symbol Model
 
-Ids are minted at import time: containers are `ctr_go_<first 16 hex of sha256(path)>`, symbols are `go:<path>::<display name>` (for example `go:pkg/math/add.go::Add`, `go:pkg/math/add.go::(*Accumulator).Push`). Symbols created later through MCP get ids from the core.
+Ids are minted at import time: containers are `ctr_go_<first 16 hex of sha256(path)>`, symbols are `go:<path>::<display name>` (for example `go:pkg/math/add.go::Add`, `go:pkg/math/add.go::(*Accumulator).Push`). Symbols created later through SGP get ids from the core.
 
 | Go construct | SACE kind | Display name | Notes |
 | --- | --- | --- | --- |
@@ -94,28 +94,19 @@ Register a Go module (or a polyglot repo) with `sace-server`; repeat `--adapter`
   --import --agent setup
 ```
 
-Or run the single-repo `sace-mcp` server directly:
-
-```bash
-sace-mcp --db ./go.sace.db \
-         --adapter go=$HOME/.sace/bin/sace-adapter-go \
-         --adapter markdown=builtin \
-         --import ./path/to/go/module
-```
-
 The raw sidecar reads one JSON request per stdin line and writes one response per stdout line (`{"id":1,"method":"import_repo","params":{"repo_root":"/abs/module"}}`), so it can also be driven by hand:
 
 ```bash
 ~/.sace/bin/sace-adapter-go < requests.jsonl
 ```
 
-See [MCP setup](../../docs/MCP_SETUP.md) for tokens, client configuration and running `sace-server` as a service.
+See [SGP setup](../../docs/SGP_SETUP.md) for tokens, client configuration and running `sace-server` as a service.
 
 ### Environment
 
 | Variable | Effect |
 | --- | --- |
-| `SACE_REPO_ROOT` | Repository root for `validate_scoped` / `analyze_symbol` / `plan_move_containers` when this process has not imported the repo itself (`sace-mcp` and `sace-server` set it). |
+| `SACE_REPO_ROOT` | Repository root for `validate_scoped` / `analyze_symbol` / `plan_move_containers` when this process has not imported the repo itself (`sace-server` sets it). |
 | `SACE_GO_BIN` | The `go` command used for validation (default: `go` on `PATH`). The usual `GOFLAGS`, `GOPROXY`, `GOPRIVATE`, `GOCACHE`, `GOMODCACHE` and `GOTOOLCHAIN` apply. |
 | `SACE_GO_ENGINE` | Validation backend: `auto` (default: `go/types`, falling back to `go vet` for cgo packages), `types`, `vet` or `build`. |
 | `SACE_GO_SCRATCH_DIR` | Persistent parent directory for validation mirrors (default: a per-process temp dir, removed on exit). |
@@ -167,7 +158,7 @@ The full command runs instead (and `impact_note` says why) when the impact plan 
 cargo test -p sace-sim --test it go_adapter -- --nocapture
 ```
 
-`cmd/sace-adapter-go/main_test.go` drives every protocol method through the real request loop and registered backends against `testdata/sample-mod` (import, refs, impact, contracts, byte-exact projection, `go/types` validation of a breaking change, renames and a cross-package move that type-checks). The `sace-sim` suite (`crates/sace-sim/tests/it/go_adapter_e2e.rs`) drives the fixture through the unchanged engine and MCP server (concurrent same-file edits, breaking-signature rejection at exact caller lines, renames, surgical `export_git`, `run_tests` on staged sources, hostile bodies) and, with a Go toolchain, the real sidecar. Set `SACE_GO` to the `go` binary and `SACE_GO_ADAPTER` to a prebuilt sidecar to skip the in-test `go build`; without `go` on `PATH` the live steps print a `SKIP` line.
+`cmd/sace-adapter-go/main_test.go` drives every protocol method through the real request loop and registered backends against `testdata/sample-mod` (import, refs, impact, contracts, byte-exact projection, `go/types` validation of a breaking change, renames and a cross-package move that type-checks). The `sace-sim` suite (`crates/sace-sim/tests/it/go_adapter_e2e.rs`) drives the fixture through the engine and in-process SGP runtime (concurrent same-file edits, breaking-signature rejection at exact caller lines, renames, surgical `export_git`, `run_tests` on staged sources, hostile bodies) and, with a Go toolchain, the real sidecar. Set `SACE_GO` to the `go` binary and `SACE_GO_ADAPTER` to a prebuilt sidecar to skip the in-test `go build`; without `go` on `PATH` the live steps print a `SKIP` line.
 
 ## Limitations
 
@@ -182,4 +173,4 @@ cargo test -p sace-sim --test it go_adapter -- --nocapture
 
 - [Writing a SACE Language Adapter](../../docs/WRITING_AN_ADAPTER.md)
 - [Maintenance Surface: Ring 1 inventory](../../docs/MAINTENANCE_SURFACE.md#ring-1-maintenance-inventory-language-adapters)
-- [MCP setup](../../docs/MCP_SETUP.md)
+- [SGP setup](../../docs/SGP_SETUP.md)

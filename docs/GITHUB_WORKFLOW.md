@@ -10,7 +10,7 @@ This guide covers a public GitHub repository where human teammates merge PRs int
 
 Never commit to `origin-main` yourself, and never run `sync_from_git` directly onto `main`.
 
-The `pull_from_git` MCP tool (#55), export receipts (#56), `merge_branches` / `preview_merge` `resolutions` (#57), ref names such as `origin-main` in `commits` (#54), and the `sace-server git status|pull` CLI with its REST endpoints (#58) are all available. Older builds can use the [manual pull](#manual-pull-without-pull_from_git) below.
+The `pull_from_git` operation (#55), export receipts (#56), `merge_branches` / `preview_merge` `resolutions` (#57), ref names such as `origin-main` in `commits` (#54), and the `sace-server git status|pull` CLI with its REST endpoints (#58) are all available. Older builds can use the [manual pull](#manual-pull-without-pull_from_git) below.
 
 ## 1. Setup
 
@@ -28,7 +28,7 @@ git clone git@github.com:acme/app.git /abs/path/to/app
   --import --agent setup
 ```
 
-Start the server and connect your agents as described in [MCP_SETUP.md](./MCP_SETUP.md). Agents work through `begin_tx` / `write_symbol` / `commit` on `main`; they never edit the checkout on disk.
+Start the server and connect your agents as described in [SGP_SETUP.md](./SGP_SETUP.md). Agents use `sgp edit`, `sgp test`, and `sgp commit` on `main`; they never edit the checkout on disk.
 
 ## 2. GitHub Repository Settings
 
@@ -51,15 +51,9 @@ sace-server git status --url http://127.0.0.1:8443 --repo app   # what is new on
 sace-server git pull   --url http://127.0.0.1:8443 --repo app   # fetch + sync + merge
 ```
 
-The token is read from `--token` or `$SACE_TOKEN`, and an `https://` server also needs `--ca <pem>`. `git pull` needs the `commit` (alias `agent`) or `admin` role; `git status` only `read`. The MCP `pull_from_git` tool below takes an arbitrary host `repo` path, so it (like `export_git`, `sync_from_git` and `slice_pr`) needs `admin`. Agents with a `commit` token pull through `git pull` / `POST /v1/repos/{repo}/git/pull`, which only touches the repo's registered `repo_root`. `git pull` also takes `--remote origin`, `--branch main`, `--tracking-ref origin-main`, `--target-ref main`, `--from <sha>` and `--no-fetch`; `git status` takes `--target-ref` and `--tracking-ref`. `git pull` exits `0` when `main` contains `origin/main`, `2` when it stopped on conflicts (each conflicting `symbol_id` is printed to stderr), and `1` on any other error.
+The token is read from `--token` or `$SACE_TOKEN`, and an `https://` server also needs `--ca <pem>`. `git pull` needs the `commit` (alias `agent`) or `admin` role; `git status` only `read`. The REST pull route only touches the repo's registered `repo_root`. `git pull` also takes `--remote origin`, `--branch main`, `--tracking-ref origin-main`, `--target-ref main`, `--from <sha>` and `--no-fetch`; `git status` takes `--target-ref` and `--tracking-ref`. `git pull` exits `0` when `main` contains `origin/main`, `2` when it stopped on conflicts (each conflicting `symbol_id` is printed to stderr), and `1` on any other error.
 
-The CLI calls `GET /v1/repos/{repo}/git/status` and `POST /v1/repos/{repo}/git/pull` (body fields `remote`, `branch`, `tracking_ref`, `target_ref`, `from`, `fetch`, all optional). Agents can do the same through MCP; note that the tool names the branch `remote_branch`:
-
-```json
-{ "name": "pull_from_git", "arguments": { "repo": "/abs/path/to/app", "remote": "origin", "remote_branch": "main" } }
-```
-
-`pull_from_git` also accepts `tracking_ref`, `target_ref`, `from`, `fetch` and `max_cas_retries`; only `repo` is required.
+For direct REST calls, use `GET /v1/repos/{repo}/git/status` or `POST /v1/repos/{repo}/git/pull`. All pull body fields are optional (`remote`, `branch`, `tracking_ref`, `target_ref`, `from`, `fetch`). For example, pass `{"remote":"origin","branch":"main"}`.
 
 A pull does three things:
 
@@ -67,7 +61,7 @@ A pull does three things:
 2. Incrementally imports only the files that changed between the stored cursor and `origin/main` onto `origin-main`, then advances the cursor.
 3. Merges `origin-main` into `main` with the symbol-level DAG merge, retrying on contention with active agents.
 
-A pull through `sace-server` (`git pull` / `POST /v1/repos/{repo}/git/pull`) then fast-forwards the registered `repo_root` checkout to the pulled commit, so `run_tests` never overlays the new symbols onto stale files SACE does not model (`.lean`, `.qnt`, fixtures, `Cargo.lock`). It only ever fast-forwards: when the checkout has uncommitted edits to tracked files, is not a fast-forward of the pulled commit, or the pull conflicted or targeted a ref other than `main`, the checkout is left untouched and the skip is reported. The MCP `pull_from_git` tool does the same when its `repo` is the server's registered `repo_root`, and never touches any other `repo` working tree. After resolving a conflicted pull with `merge_branches`, run `git pull` again so `repo_root` catches up.
+A pull through `sace-server` (`git pull` / `POST /v1/repos/{repo}/git/pull`) then fast-forwards the registered `repo_root` checkout to the pulled commit, so `run_tests` never overlays the new symbols onto stale files SACE does not model (`.lean`, `.qnt`, fixtures, `Cargo.lock`). It only ever fast-forwards: when the checkout has uncommitted edits to tracked files, is not a fast-forward of the pulled commit, or the pull conflicted or targeted a ref other than `main`, the checkout is left untouched and the skip is reported. After resolving a conflicted pull with `merge_branches`, run `git pull` again so `repo_root` catches up.
 
 The result is a `PullReport`: `fetched`, `tracking_ref`, `target_ref`, `sync` (the incremental import: `git_from`, `git_to`, `changes`, `symbols_written`, `provenance_restored`, ...), `tracking_commit_id`, `merged`, `outcome` (`merged`, `fast_forward`, `up_to_date` or `conflicted`), `merge_commit`, `conflicts` and `cas_retries`, plus `worktree` from `sace-server`: `{ "status": "advanced", "from", "to" }`, `{ "status": "up_to_date", "head" }` or `{ "status": "skipped", "reason" }`. Over REST it is wrapped as `{ "ok": true, "repo": "app", "report": { ... } }`; a conflicted pull answers HTTP `409` with `{ "ok": false, "error": { "code": "merge_conflict", "message": "..." }, "repo": "app", "report": { ... } }`.
 

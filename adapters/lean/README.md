@@ -1,6 +1,6 @@
 # Lean 4 adapter
 
-Build the standalone sidecar and register its absolute executable path with either SACE server or MCP.
+Build the standalone sidecar and register its absolute executable path with `sace-server`.
 
 ```sh
 cargo build --manifest-path adapters/lean/Cargo.toml
@@ -21,10 +21,10 @@ warnings as errors.
 cargo test --manifest-path adapters/lean/Cargo.toml
 ```
 
-Run the HTTP MCP fixture with local builds of the server and sidecar.
+Run the HTTP SGP fixture with local builds of the server and sidecar.
 
 ```sh
-python3 adapters/lean/tests/mcp_e2e.py \
+python3 adapters/lean/tests/sgp_e2e.py \
   --server /absolute/path/to/sace-server \
   --adapter /absolute/path/to/sace-adapter-lean
 ```

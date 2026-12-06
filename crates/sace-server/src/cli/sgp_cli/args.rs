@@ -19,6 +19,9 @@ Read:
   callers <target>                                  Who references a symbol
   read <target>... [--no-bodies] [--scope file|symbol]
   split <file>                                      Plan a cohesive module split
+  cleanup [--id <id>] [--limit <n>]                  Show cleanup progress and sample violations
+  cleanup retire [<id>]                             Retire completed cleanups
+  cleanup cancel <id> --reason <text>               Cancel a cleanup as an administrator
 Write (staged in the sticky transaction on `main` by default):
   edit <target> [--old <s> --new <s> | --body <s> | --file <p> | stdin]
   write-file <path> [--file <p> | stdin] [--overwrite]
@@ -191,6 +194,12 @@ const COMMANDS: &[Command] = &[
     command("callers", NO_OPTS, 1, 1),
     command("read", READ_OPTS, 0, usize::MAX),
     command("split", NO_OPTS, 1, 1),
+    command(
+        "cleanup",
+        &[Opt::value("id"), Opt::value("limit"), Opt::value("reason")],
+        0,
+        2,
+    ),
     command("edit", EDIT_OPTS, 1, 1),
     command("write-file", WRITE_FILE_OPTS, 1, 1),
     command("rename", RENAME_OPTS, 2, 2),

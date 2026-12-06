@@ -1,6 +1,6 @@
 # Swift Language Adapter (`adapters/swift/`)
 
-The Swift adapter (Issue #11) is a stdio sidecar that implements the same JSON-RPC `LanguageAdapter` protocol as the other sidecars ([`crates/sace-adapter-stdio/src/lib.rs`](../../crates/sace-adapter-stdio/src/lib.rs)) for Swift and SwiftPM codebases. It runs on the unchanged `sace-engine` and `sace-mcp`: nothing in the Rust core depends on this package, and every symbol, container and contract it emits carries `language: "swift"`.
+The Swift adapter (Issue #11) is a stdio sidecar that implements the same JSON-RPC `LanguageAdapter` protocol as the other sidecars ([`crates/sace-adapter-stdio/src/lib.rs`](../../crates/sace-adapter-stdio/src/lib.rs)) for Swift and SwiftPM codebases. It runs on the unchanged `sace-engine` and `sace-server`: nothing in the Rust core depends on this package, and every symbol, container and contract it emits carries `language: "swift"`.
 
 - **Parser:** Apple's [`swift-syntax`](https://github.com/swiftlang/swift-syntax) (Apache-2.0), `600.0.0..<602.0.0`. Its major versions track Swift compiler releases, so new Swift syntax usually arrives with a dependency bump. A zero-dependency build replaces it with a hand-written lexer.
 - **Static only:** the adapter parses source. It never builds or runs the code it imports or validates.
@@ -21,7 +21,7 @@ The binary is `adapters/swift/.build/release/sace-adapter-swift`. Scaffold mode 
 
 ## Run
 
-Register the sidecar under the `swift` key, next to the other adapters (see [`docs/MCP_SETUP.md`](../../docs/MCP_SETUP.md)):
+Register the sidecar under the `swift` key, next to the other adapters (see [`docs/SGP_SETUP.md`](../../docs/SGP_SETUP.md)):
 
 ```bash
 ~/.sace/bin/sace-server repo register \
@@ -59,7 +59,7 @@ One JSON request per stdin line, one JSON response per stdout line, answered str
 
 ## Test Impact
 
-`find_impacted_tests` and `run_tests(impacted_only: true)` treat Swift as follows. These are engine rules in `crates/sace-engine/src/impact.rs` and `crates/sace-mcp/src/test_runner.rs`, pinned by `swift_adapter_e2e`.
+`find_impacted_tests` and `run_tests(impacted_only: true)` treat Swift as follows. These are engine rules in `crates/sace-engine/src/impact.rs` and `crates/sace-sgp/src/test_runner.rs`, pinned by `swift_adapter_e2e`.
 
 - **Test classification:** `classify_test` recognizes Swift tests under the `swift` runner: Swift Testing `@Test` functions (any file), `XCTestCase` `func test*()` instance methods without parameters (in test files: `*Tests.swift`, `*Test.swift`, or under a `Tests/` / `*Tests/` directory), and test-bearing types (`XCTestCase` subclasses, `@Suite`s, types declaring `@Test` functions, test-file types and extensions declaring `XCTest` methods), which select all of their tests by name. Methods qualified by the adapter as `Suite.method` keep that name. Polyglot repositories are covered too: an edit reaching only Swift tests selects those Swift tests even when the snapshot also holds Rust, Python, PHP or JS tests.
 - **Manifests force a full run:** editing `Package.swift` or an Xcode `project.pbxproj` always sets `fallback_to_full`, because those files are build inputs for every target.
@@ -83,7 +83,7 @@ Run the Rust end-to-end suite (no Swift toolchain needed):
 cargo test -p sace-sim --test it swift_adapter
 ```
 
-[`crates/sace-sim/tests/it/swift_adapter_e2e.rs`](../../crates/sace-sim/tests/it/swift_adapter_e2e.rs) slices the fixture's declarations into a `swift` snapshot and drives the in-process MCP server over SQLite. It checks commit, conflict and rebase, `callers` across targets, `find_impacted_tests` soundness for Swift seeds (including a mixed Rust + Swift snapshot, where editing `Money` must select the Swift suites under the `swift` runner), the `Package.swift` fallback, and `swift test` / `xcodebuild` narrowing. When `swift` is on `PATH`, it also runs `swift build`, `swift run App` and `swift test` on a scratch copy of the fixture. When the adapter binary is also built (or `SACE_SWIFT_ADAPTER` points to it), it imports the fixture through the real sidecar. Without a toolchain, those live checks print `SKIP` and pass.
+[`crates/sace-sim/tests/it/swift_adapter_e2e.rs`](../../crates/sace-sim/tests/it/swift_adapter_e2e.rs) slices the fixture's declarations into a `swift` snapshot and drives the in-process SGP runtime over SQLite. It checks commit, conflict and rebase, `callers` across targets, `find_impacted_tests` soundness for Swift seeds (including a mixed Rust + Swift snapshot, where editing `Money` must select the Swift suites under the `swift` runner), the `Package.swift` fallback, and `swift test` / `xcodebuild` narrowing. When `swift` is on `PATH`, it also runs `swift build`, `swift run App` and `swift test` on a scratch copy of the fixture. When the adapter binary is also built (or `SACE_SWIFT_ADAPTER` points to it), it imports the fixture through the real sidecar. Without a toolchain, those live checks print `SKIP` and pass.
 
 ## Maintenance
 

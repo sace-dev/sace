@@ -467,3 +467,54 @@ fn rebase_advances_and_returns_advisory_diagnostics_on_hard_error_with_adapter_r
         assert!(preview["policy_violation"].is_object());
     });
 }
+
+#[test]
+fn merge_candidate_policy_denial_preserves_head_on_both_stores() {
+    for_each_store("# no policy\n", |store| {
+        let adapter = adapter();
+        let head = store.get_ref("main").unwrap();
+        store.cas_ref("peer", None, head.clone()).unwrap();
+        let mut engine = CommitEngine::new(3);
+        let tx = engine.begin_tx(store, "author", "peer").unwrap();
+        stage(
+            &mut engine,
+            store,
+            &adapter,
+            tx,
+            "example",
+            "candidate edit\n",
+        )
+        .unwrap();
+        let incoming = engine.commit(store, &adapter, tx).unwrap();
+
+        let policy = SgpServer::load_repo_policy(store, "main").unwrap();
+        let caller = CallerPolicyScope::default();
+        let context =
+            PolicyContext::caller(&policy, &caller).with_snapshot_check(|before, after| {
+                assert_eq!(before.symbols["sym_txt_example"].body, "clean\n");
+                assert_eq!(after.symbols["sym_txt_example"].body, "candidate edit\n");
+                Err(Box::new(sace_model::PolicyViolation {
+                    rule_id: "candidate-check".into(),
+                    code: "candidate_rejected".into(),
+                    path: "src/example.txt".into(),
+                    symbol_id: Some("sym_txt_example".into()),
+                    reason: "test repository rejected the candidate".into(),
+                    fix_hint: "keep the original text".into(),
+                }))
+            });
+        let conflicts = MergeEngine::merge_into_ref(
+            store,
+            &adapter,
+            &[incoming.commit_id],
+            "main",
+            "merger",
+            &context,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(&conflicts[..], [MergeConflict::PolicyDenied(v)] if v.code == "candidate_rejected")
+        );
+        assert_eq!(store.get_ref("main").unwrap(), head);
+    });
+}

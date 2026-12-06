@@ -1,12 +1,12 @@
-//! Pooled read-only store view, runtime-traced `run_tests`, and crash-durable MCP transactions.
+//! Pooled read-only store view, runtime-traced `run_tests`, and crash-durable SGP transactions.
 
-use super::{Counted, LeaseLink, McpRuntime, TxBusy, presence, tool_ok, with_result_fields};
+use super::{Counted, LeaseLink, SgpRuntime, TxBusy, presence, tool_ok, with_result_fields};
 use crate::registry::RepoHandle;
 use crate::sgp_http::{rpc_code, rpc_error};
 use crate::tx_store::TxStoreError;
 use sace_engine::{LanguageAdapter, TxHandle};
 use sace_store_sqlite::SqliteStore;
-use sace_store_sqlite::durable_tx::{McpTxRow, McpTxState};
+use sace_store_sqlite::durable_tx::{SgpTxRow, SgpTxState};
 use serde_json::{Map, Value, json};
 
 /// [`ObjectStore`] view of the repo's shared pooled-reader store for the pooled read path
@@ -43,7 +43,7 @@ pub(super) mod pooled_reads {
     }
 }
 
-impl McpRuntime {
+impl SgpRuntime {
     /// Phase 1 of `run_tests(record_runtime_edges: true)` under the server lock and the store
     /// mutex; returns with both released (see [`sace_sgp::runtime_trace`]).
     pub(super) fn prepare_traced_run(
@@ -67,7 +67,7 @@ impl McpRuntime {
     }
 
     /// Run `call` on this repo's ONE writer connection, under the same `inner` -> `store` lock
-    /// order as MCP tool calls, so a server-side writer (REST `git/pull`) never races the
+    /// order as SGP tool calls, so a server-side writer (REST `git/pull`) never races the
     /// committer with a second writer connection.
     pub fn with_writer_store<R>(&self, call: impl FnOnce(&mut SqliteStore) -> R) -> R {
         let _inner = self.lock();
@@ -76,23 +76,23 @@ impl McpRuntime {
     }
 }
 
-/// Durable `(agent, session)` bindings, persist-before-ack staging and crash hydration of MCP
+/// Durable `(agent, session)` bindings, persist-before-ack staging and crash hydration of SGP
 /// txs (Model 20, `models/durable_tx_restart.qnt`; `proofs/SACE/DurableTxRestart.lean`). Every
-/// issued `tx_id` has one `mcp_txs` row: its owner `(agent_id, session_id)`, its leased
+/// issued `tx_id` has one `sgp_txs` row: its owner `(agent_id, session_id)`, its leased
 /// `active_txs` row and the serialized staged tx, written BEFORE the corresponding call is
 /// acknowledged and tombstoned (never deleted while live) on commit / abort / expiry.
 impl RepoHandle {
     pub(super) fn durable_now_ms(&self) -> u64 {
-        self.mcp().clock.now_ms()
+        self.sgp().clock.now_ms()
     }
 
-    /// Persist `tx` (serialized staged state and base) into its OPEN `mcp_txs` row. A tx with no
+    /// Persist `tx` (serialized staged state and base) into its OPEN `sgp_txs` row. A tx with no
     /// open row (unbound, or closed meanwhile: its lease check refuses it) has nothing to persist.
     pub(super) fn persist_staged(&self, tx: &TxHandle) -> Result<(), String> {
         let bytes = serde_json::to_vec(tx).map_err(|e| e.to_string())?;
         self.tx_store()
             .store()
-            .save_mcp_tx_staged(
+            .save_sgp_tx_staged(
                 tx.tx_id,
                 &tx.base_snapshot_id,
                 &bytes,
@@ -103,7 +103,7 @@ impl RepoHandle {
     }
 
     /// Bind freshly opened `tx` to `(agent, session_key)` with its (empty) staged state.
-    pub(super) fn bind_mcp_tx(
+    pub(super) fn bind_sgp_tx(
         &self,
         tx: &TxHandle,
         session_key: &str,
@@ -111,7 +111,7 @@ impl RepoHandle {
         lease_ms: u64,
     ) -> Result<(), String> {
         let now = self.durable_now_ms();
-        let row = McpTxRow {
+        let row = SgpTxRow {
             engine_tx_id: tx.tx_id,
             agent_id: tx.agent_id.clone(),
             session_id: session_key.to_string(),
@@ -119,13 +119,13 @@ impl RepoHandle {
             base_snapshot_id: tx.base_snapshot_id.clone(),
             durable_tx_id: durable_tx_id.to_string(),
             lease_ms,
-            state: McpTxState::Open,
+            state: SgpTxState::Open,
             staged_tx: serde_json::to_vec(tx).map_err(|e| e.to_string())?,
             staged_version: 0,
             created_at_ms: now,
             updated_at_ms: now,
         };
-        match self.tx_store().store().insert_mcp_tx(&row) {
+        match self.tx_store().store().insert_sgp_tx(&row) {
             Ok(true) => Ok(()),
             Ok(false) => Err(format!("tx id {} is already bound", tx.tx_id)),
             Err(e) => Err(e.to_string()),
@@ -133,12 +133,12 @@ impl RepoHandle {
     }
 
     /// Tombstone `tx_id`'s binding (best effort: logged on failure).
-    pub(super) fn close_binding(&self, tx_id: u64, state: McpTxState) {
-        self.mcp().lock().presence.remove(&tx_id);
+    pub(super) fn close_binding(&self, tx_id: u64, state: SgpTxState) {
+        self.sgp().lock().presence.remove(&tx_id);
         if let Err(e) = self
             .tx_store()
             .store()
-            .close_mcp_tx(tx_id, state, self.durable_now_ms())
+            .close_sgp_tx(tx_id, state, self.durable_now_ms())
         {
             eprintln!(
                 "sace-server: repo `{}`: closing the durable binding of tx {tx_id} failed: {e}",
@@ -149,16 +149,16 @@ impl RepoHandle {
         }
     }
 
-    /// The durable binding of MCP tx `tx_id` (any state).
-    pub fn mcp_tx_binding(&self, tx_id: u64) -> Option<McpTxRow> {
-        self.tx_store().store().get_mcp_tx(tx_id).ok().flatten()
+    /// The durable binding of SGP tx `tx_id` (any state).
+    pub fn sgp_tx_binding(&self, tx_id: u64) -> Option<SgpTxRow> {
+        self.tx_store().store().get_sgp_tx(tx_id).ok().flatten()
     }
 
-    /// Open MCP txs durably bound to `session_id`.
-    pub fn mcp_session_txs(&self, session_id: &str) -> Vec<u64> {
+    /// Open SGP transactions durably bound to `session_id`.
+    pub fn sgp_session_txs(&self, session_id: &str) -> Vec<u64> {
         self.tx_store()
             .store()
-            .list_mcp_txs(Some(McpTxState::Open))
+            .list_sgp_txs(Some(SgpTxState::Open))
             .unwrap_or_default()
             .into_iter()
             .filter(|row| row.session_id == session_id)
@@ -167,20 +167,20 @@ impl RepoHandle {
     }
 
     /// Crash recovery (a server restart, or an LRU reopen of this handle): re-open every OPEN
-    /// durable MCP tx in the fresh runtime under its own id, with exactly its last acknowledged
+    /// durable SGP tx in the fresh runtime under its own id, with exactly its last acknowledged
     /// staged state, its lease link and its base pinned. A tx whose lease is dead (or whose row is
     /// unreadable) is tombstoned `Expired` (every later call answers `410`); a tx that crashed
     /// mid-commit is too, since its commit may have landed (at most one commit per tx). Returns
     /// how many txs were re-opened.
-    pub(crate) fn hydrate_mcp_txs(&self) -> Result<usize, TxStoreError> {
+    pub(crate) fn hydrate_sgp_txs(&self) -> Result<usize, TxStoreError> {
         let store = self.tx_store().store();
         let now = self.durable_now_ms();
         // Gates of txs that can never commit again (no live binding row) are dead weight; a
         // live tx's gate survives so its recovered commit fails closed until re-tested.
         store.prune_orphan_tx_test_gates()?;
-        for row in store.list_mcp_txs(Some(McpTxState::Committing))? {
-            store.close_mcp_tx(row.engine_tx_id, McpTxState::Expired, now)?;
-            self.mcp().release_tx_pin(row.engine_tx_id);
+        for row in store.list_sgp_txs(Some(SgpTxState::Committing))? {
+            store.close_sgp_tx(row.engine_tx_id, SgpTxState::Expired, now)?;
+            self.sgp().release_tx_pin(row.engine_tx_id);
             let _ = store.delete_active_tx(&row.durable_tx_id, None);
             eprintln!(
                 "sace-server: repo `{}`: tx {} crashed mid-commit; its outcome is unknown, so it \
@@ -190,17 +190,17 @@ impl RepoHandle {
             );
         }
         let mut hydrated = 0;
-        for row in store.list_mcp_txs(Some(McpTxState::Open))? {
+        for row in store.list_sgp_txs(Some(SgpTxState::Open))? {
             let tx_id = row.engine_tx_id;
-            if self.mcp().tx_snapshot(tx_id).is_some() {
+            if self.sgp().tx_snapshot(tx_id).is_some() {
                 continue;
             }
             let lease = store
                 .get_active_tx(&row.durable_tx_id)?
                 .filter(|lease| lease.lease_expires_at_ms > now);
             let Some(lease) = lease else {
-                store.close_mcp_tx(tx_id, McpTxState::Expired, now)?;
-                self.mcp().release_tx_pin(tx_id);
+                store.close_sgp_tx(tx_id, SgpTxState::Expired, now)?;
+                self.sgp().release_tx_pin(tx_id);
                 let _ = store.delete_active_tx(&row.durable_tx_id, None);
                 continue;
             };
@@ -208,7 +208,7 @@ impl RepoHandle {
                 .map_err(|e| e.to_string())
                 .and_then(|tx| {
                     if tx.tx_id == tx_id && tx.agent_id == row.agent_id {
-                        self.mcp().hydrate_tx(tx, &row.session_id)
+                        self.sgp().hydrate_tx(tx, &row.session_id)
                     } else {
                         Err("stored tx does not match its binding".to_string())
                     }
@@ -218,12 +218,12 @@ impl RepoHandle {
                     "sace-server: repo `{}`: could not re-open tx {tx_id} ({e}); expiring it",
                     self.repo_id()
                 );
-                store.close_mcp_tx(tx_id, McpTxState::Expired, now)?;
-                self.mcp().release_tx_pin(tx_id);
+                store.close_sgp_tx(tx_id, SgpTxState::Expired, now)?;
+                self.sgp().release_tx_pin(tx_id);
                 let _ = store.delete_active_tx(&row.durable_tx_id, None);
                 continue;
             }
-            self.mcp().link_lease(
+            self.sgp().link_lease(
                 tx_id,
                 LeaseLink {
                     durable_tx_id: row.durable_tx_id.clone(),
@@ -239,10 +239,10 @@ impl RepoHandle {
     }
 }
 
-/// Crash-durable MCP transactions (Model 20, `models/durable_tx_restart.qnt`): explicit-id
+/// Crash-durable SGP transactions (Model 20, `models/durable_tx_restart.qnt`): explicit-id
 /// `begin_tx`, persist-before-ack staging and crash hydration, each inside ONE critical section
 /// of the runtime lock.
-impl McpRuntime {
+impl SgpRuntime {
     /// Run a `begin_tx` message so the engine opens exactly `tx_id` (allocated from the repo's
     /// crash-durable sequence): reserve and begin under one hold of the server lock.
     pub(super) fn begin_with_id(

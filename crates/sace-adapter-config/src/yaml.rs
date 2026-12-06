@@ -14,6 +14,7 @@
 //! self-referencing and cyclic job `needs` at the offending entry.
 
 use crate::part::{Issue, line_spans};
+
 mod scalars;
 mod workflow;
 

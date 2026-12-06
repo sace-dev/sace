@@ -121,7 +121,7 @@ impl CompilerPool {
     }
 
     /// Run `job` on one leased worker adapter ON THE CALLING THREAD, for a caller already on a
-    /// blocking thread (the MCP backend runs inside `spawn_blocking`): the lease is taken with
+    /// blocking thread (the SGP backend runs inside `spawn_blocking`): the lease is taken with
     /// `runtime.block_on` under the same backpressure as a commit's Phase 1 (at most
     /// `max_workers` jobs at once; beyond `max_queue_depth` waiters the call fails fast with
     /// [`CompilerPoolError::Overloaded`]) and released when `job` returns. The caller must hold
@@ -460,6 +460,7 @@ impl WorkerLease {
 }
 
 mod committer;
+
 #[cfg(test)]
 mod tests;
 

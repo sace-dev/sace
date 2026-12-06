@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(windows)]
 const SUITE_COMMAND: &str = r#"["cmd", "/C", "echo %SUITE_MARK% %LOCAL_MARK% & cd"]"#;
+
 #[cfg(not(windows))]
 const SUITE_COMMAND: &str = r#"["sh", "-c", "echo $SUITE_MARK $LOCAL_MARK; pwd"]"#;
 
@@ -287,10 +288,12 @@ fn run_tests_suite_runs_the_configured_command_in_its_cwd_with_committed_and_loc
 
 /// Canary values the host-secret probe below plants in the server's environment.
 const ADMIN_CANARY: &str = "sace-admin-canary-0451";
+
 const GITHUB_CANARY: &str = "ghp_canarycanarycanary0451";
 
 #[cfg(windows)]
 const EXFIL_COMMAND: &str = r#"["cmd", "/C", "echo %SACE_ADMIN_TOKEN% %GITHUB_TOKEN%"]"#;
+
 #[cfg(not(windows))]
 const EXFIL_COMMAND: &str = r#"["sh", "-c", "echo $SACE_ADMIN_TOKEN $GITHUB_TOKEN"]"#;
 

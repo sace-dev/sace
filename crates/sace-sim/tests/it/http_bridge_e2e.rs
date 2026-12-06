@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
-fn http_route_bridge_links_ts_clients_to_laravel_routes_through_mcp() {
+fn http_route_bridge_links_ts_clients_to_laravel_routes_through_sgp() {
     /// Stand-in child: `php` bodies of `Route::<verb>('<uri>', [<C>::class, '<m>'])` statements
     /// (a `routes/api.php`) get the real adapter's route-table contract; every other body is its
     /// own face. Refs are kept as staged.
@@ -122,13 +122,13 @@ fn http_route_bridge_links_ts_clients_to_laravel_routes_through_mcp() {
         }
     }
 
-    struct Mcp<'a> {
+    struct Sgp<'a> {
         server: SgpServer,
         store: SqliteStore,
         adapter: &'a RouterAdapter,
     }
 
-    impl Mcp<'_> {
+    impl Sgp<'_> {
         fn tool(&mut self, agent: &str, tool: &str, params: Value) -> (bool, Value) {
             let resp = self.server.handle(
                 &mut self.store,
@@ -323,18 +323,18 @@ fn http_route_bridge_links_ts_clients_to_laravel_routes_through_mcp() {
         .expect("fixture is valid");
     let mut store = SqliteStore::open_in_memory(0).unwrap(); // no LRU: real closure slices
     store.ensure_root(root, "main").unwrap();
-    let mut mcp = Mcp {
+    let mut sgp = Sgp {
         server: SgpServer::new(2, 10),
         store,
         adapter: &router,
     };
 
     // ── Linked at import (commit 0); the external call links nothing ──
-    assert_eq!(mcp.links("ts_fetch_assets"), ids(&["php_route_assets"]));
-    assert!(mcp.links("ts_github_stars").is_empty());
+    assert_eq!(sgp.links("ts_fetch_assets"), ids(&["php_route_assets"]));
+    assert!(sgp.links("ts_github_stars").is_empty());
 
     // ── `callers` on the Laravel route returns the TypeScript client ──
-    let callers = mcp.callers("php_route_assets");
+    let callers = sgp.callers("php_route_assets");
     assert_eq!(
         callers.keys().collect::<Vec<_>>(),
         vec!["ts_fetch_assets"],
@@ -344,7 +344,7 @@ fn http_route_bridge_links_ts_clients_to_laravel_routes_through_mcp() {
 
     // ── Transitive callers from the policy reach the TS client: TS <-> PHP in one slice ──
     let mut chain = vec!["php_policy_view_any".to_string()];
-    while let Some(next) = mcp.callers(chain.last().unwrap()).into_keys().next() {
+    while let Some(next) = sgp.callers(chain.last().unwrap()).into_keys().next() {
         chain.push(next);
     }
     assert_eq!(
@@ -360,51 +360,51 @@ fn http_route_bridge_links_ts_clients_to_laravel_routes_through_mcp() {
 
     // ── Incremental: a base-relative client written into a file with NO stored path to the
     //    routes is linked at stage time (route seeds pull the routes file into its slice) ──
-    let tx = mcp.begin("agent-ui");
-    let staged = mcp.write("agent-ui", tx, "ts_assets_panel", PANEL);
+    let tx = sgp.begin("agent-ui");
+    let staged = sgp.write("agent-ui", tx, "ts_assets_panel", PANEL);
     let refs: Vec<DependencyEdge> = serde_json::from_value(staged["refs"].clone()).unwrap();
     assert!(
         refs.iter()
             .any(|e| e.kind == EdgeKind::CrossLangContract && e.to == "php_route_assets"),
         "base-relative client linked at stage time: {refs:?}"
     );
-    mcp.ok("agent-ui", "commit", json!({ "tx_id": tx }));
+    sgp.ok("agent-ui", "commit", json!({ "tx_id": tx }));
     assert_eq!(
-        mcp.callers("php_route_assets")
+        sgp.callers("php_route_assets")
             .into_keys()
             .collect::<Vec<_>>(),
         vec!["ts_assets_panel", "ts_fetch_assets"]
     );
 
     // ── Unmatched / external calls commit with no diagnostics and no edges ──
-    let tx = mcp.begin("agent-ui");
-    mcp.write(
+    let tx = sgp.begin("agent-ui");
+    sgp.write(
         "agent-ui",
         tx,
         "ts_github_stars",
         "export function githubStars(repo: string) {\n  void axios.post('/api/unknown/endpoint', { repo });\n  return fetch(`https://api.github.com/repos/${repo}`);\n}",
     );
-    mcp.ok("agent-ui", "commit", json!({ "tx_id": tx }));
-    assert!(mcp.links("ts_github_stars").is_empty());
+    sgp.ok("agent-ui", "commit", json!({ "tx_id": tx }));
+    assert!(sgp.links("ts_github_stars").is_empty());
 
     // ── Concurrency (pinned): a client staged against a route that another agent edits and
     //    commits first. The route seeds make the route a contract peer of the client tx ──
-    let tx_client = mcp.begin("agent-ui");
-    mcp.write(
+    let tx_client = sgp.begin("agent-ui");
+    sgp.write(
         "agent-ui",
         tx_client,
         "ts_format_bytes",
         "export async function formatBytes(projectId: number): Promise<string> {\n  const r = await fetch(`/api/projects/${projectId}/assets`, { method: 'HEAD' });\n  return `${r.headers.get('content-length')} B`;\n}",
     );
-    let tx_route = mcp.begin("agent-api");
-    mcp.write(
+    let tx_route = sgp.begin("agent-api");
+    sgp.write(
         "agent-api",
         tx_route,
         "php_route_assets",
         &ROUTE.replace("auth:sanctum", "auth:api"),
     );
-    mcp.ok("agent-api", "commit", json!({ "tx_id": tx_route }));
-    let (landed, outcome) = mcp.tool("agent-ui", "commit", json!({ "tx_id": tx_client }));
+    sgp.ok("agent-api", "commit", json!({ "tx_id": tx_route }));
+    let (landed, outcome) = sgp.tool("agent-ui", "commit", json!({ "tx_id": tx_client }));
     eprintln!("[HTTP-BRIDGE] client commit after a concurrent route edit: {outcome}");
     // Pinned: the peer's route edit keeps the endpoint, so the client still lands (no spurious
     // staleness from the shared route seeds) and is linked to the edited route.
@@ -412,16 +412,16 @@ fn http_route_bridge_links_ts_clients_to_laravel_routes_through_mcp() {
         landed,
         "client commit after a concurrent route edit: {outcome}"
     );
-    assert_eq!(mcp.links("ts_format_bytes"), ids(&["php_route_assets"]));
+    assert_eq!(sgp.links("ts_format_bytes"), ids(&["php_route_assets"]));
 
     // ── Provider side (pinned): deleting a route a client still calls is refused ──
-    let tx = mcp.begin("agent-api");
-    mcp.ok(
+    let tx = sgp.begin("agent-api");
+    sgp.ok(
         "agent-api",
         "delete_symbol",
         json!({ "tx_id": tx, "symbol_id": "php_route_assets" }),
     );
-    let (ok, refused) = mcp.tool("agent-api", "commit", json!({ "tx_id": tx }));
+    let (ok, refused) = sgp.tool("agent-api", "commit", json!({ "tx_id": tx }));
     assert!(!ok, "deleting a called route must be refused: {refused}");
     let diags: Vec<Diagnostic> =
         serde_json::from_value(refused["diagnostics"].clone()).unwrap_or_default();
@@ -433,47 +433,47 @@ fn http_route_bridge_links_ts_clients_to_laravel_routes_through_mcp() {
             "{client}: {diags:?}"
         );
     }
-    let _ = mcp.tool("agent-api", "abort", json!({ "tx_id": tx }));
+    let _ = sgp.tool("agent-api", "abort", json!({ "tx_id": tx }));
 
     // ── Provider side (pinned): moving a route's path commits cleanly; clients keep their edge
     //    until they are re-staged, and re-staging re-derives it from the new route table ──
-    let tx = mcp.begin("agent-api");
-    mcp.write(
+    let tx = sgp.begin("agent-api");
+    sgp.write(
         "agent-api",
         tx,
         "php_route_assets",
         &ROUTE.replace("/assets'", "/files'"),
     );
-    mcp.ok("agent-api", "commit", json!({ "tx_id": tx }));
+    sgp.ok("agent-api", "commit", json!({ "tx_id": tx }));
     assert!(
-        mcp.head().symbols["php_route_assets"]
+        sgp.head().symbols["php_route_assets"]
             .contract
             .surface
             .contains("GET /api/projects/{project}/files -> ")
     );
-    assert_eq!(mcp.links("ts_fetch_assets"), ids(&["php_route_assets"]));
-    let tx = mcp.begin("agent-ui");
-    mcp.write(
+    assert_eq!(sgp.links("ts_fetch_assets"), ids(&["php_route_assets"]));
+    let tx = sgp.begin("agent-ui");
+    sgp.write(
         "agent-ui",
         tx,
         "ts_assets_panel",
         "export function loadAssetsPanel(): void {}",
     );
-    mcp.write(
+    sgp.write(
         "agent-ui",
         tx,
         "ts_format_bytes",
         "export function formatBytes(n: number): string {\n  return `${n} B`;\n}",
     );
-    mcp.write(
+    sgp.write(
         "agent-ui",
         tx,
         "ts_fetch_assets",
         &FETCH_ASSETS.replace("/assets?", "/files?"),
     );
-    mcp.ok("agent-ui", "commit", json!({ "tx_id": tx }));
+    sgp.ok("agent-ui", "commit", json!({ "tx_id": tx }));
     assert_eq!(
-        mcp.callers("php_route_assets")
+        sgp.callers("php_route_assets")
             .into_keys()
             .collect::<Vec<_>>(),
         vec!["ts_fetch_assets"]

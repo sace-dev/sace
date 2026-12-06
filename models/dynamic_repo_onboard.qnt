@@ -14,7 +14,7 @@
 //       reload and a crash-restart never rebuild / evict an open handle under an active tx or
 //       lease (the tx stays attached to the CURRENT handle of its repo);
 //   (4) fail-closed rollback: a failed initial import (or a failed registry write) removes the
-//       half-imported data dir and the in-memory entry; MCP/REST route resolution only ever
+//       half-imported data dir and the in-memory entry; SGP/REST route resolution only ever
 //       resolves a Ready, fully imported repo; nothing half-imported is ever routed or persisted;
 //   (5) duplicate `repo_id` rejection: `POST /v1/repos` answers 409 while the id is Importing /
 //       persisting OR already Ready (at most one onboarding per id in flight, none for an open id);
@@ -88,7 +88,7 @@ module onboard_core {
     reloadKeptTx: false, crashRecovered: false,
   }
 
-  // MCP / REST route resolution. real: Ready only. BUG: Importing / persisting entries too.
+  // SGP / REST route resolution. real: Ready only. BUG: Importing / persisting entries too.
   pure def routable(m: str -> Rp, r: str): bool = {
     val st = m.get(r).st
     st == "ready" or (BUG_EXPOSE_IMPORTING and (st == "importing" or st == "persisting"))

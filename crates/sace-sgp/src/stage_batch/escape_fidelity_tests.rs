@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// One ASCII backslash (`0x5c`).
 const BS: char = '\\';
+
 /// U+00E9, what a lone backslash-u-`00e9` escape decodes to.
 const E_ACUTE: char = '\u{e9}';
 
@@ -179,32 +180,25 @@ fn body(server: &mut SgpServer, store: &mut MemoryStore, sid: &str, tx: Option<u
         .to_string()
 }
 
-/// One `tools/call`, serialized to wire text and parsed back exactly like a transport does.
+/// Round-trip the request and reply through compact JSON to exercise escape handling.
 fn rpc_call(
     server: &mut SgpServer,
     store: &mut MemoryStore,
     tool: &str,
     arguments: &Value,
 ) -> Value {
-    let request = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": { "name": tool, "arguments": arguments },
-    });
+    let request = ToolRequest {
+        session_id: "s".into(),
+        tool: tool.into(),
+        params: arguments.clone(),
+    };
     let wire = serde_json::to_string(&request).expect("encode request");
-    let msg: Value = serde_json::from_str(&wire).expect("decode request");
-    let reply = server
-        .handle_jsonrpc(store, &OpenAdapter, "s", &msg)
-        .expect("reply");
-    let reply_wire = serde_json::to_string(&reply).expect("encode reply");
-    let reply: Value = serde_json::from_str(&reply_wire).expect("decode reply");
-    let text = reply["result"]["content"][0]["text"]
-        .as_str()
-        .expect("text content");
-    let resp: Value = serde_json::from_str(text).expect("tool response JSON");
-    assert_eq!(resp["ok"], json!(true), "{tool}: {resp}");
-    resp["result"].clone()
+    let request = serde_json::from_str(&wire).expect("decode request");
+    let response = server.handle(store, &OpenAdapter, &request);
+    let wire = serde_json::to_string(&response).expect("encode reply");
+    let response: ToolResponse = serde_json::from_str(&wire).expect("decode reply");
+    assert!(response.ok, "{tool}: {}", response.result);
+    response.result
 }
 
 #[test]

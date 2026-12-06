@@ -201,15 +201,14 @@ fn no_journal(_: &Commit) -> Result<(), PromotionError> {
 }
 
 const SCHEMA: &str = "-- core schema\nCREATE TABLE users (\n  id INT PRIMARY KEY,\n  email TEXT NOT NULL\n);\n\nCREATE TABLE orders (\n  id INT PRIMARY KEY,\n  user_id INT REFERENCES users(id),\n  total_cents INT NOT NULL\n);\n\nCREATE INDEX orders_by_user ON orders (user_id);\n";
-
 const NOTES: &str = "release notes\n- nothing yet\n";
 
-struct Mcp {
+struct Sgp {
     server: SgpServer,
     store: SqliteStore,
 }
 
-impl Mcp {
+impl Sgp {
     fn tool(
         &mut self,
         adapter: &dyn LanguageAdapter,
@@ -253,31 +252,31 @@ fn passthrough_file_promotes_live_to_sql_ast_with_mvcc_safety() {
     store
         .ensure_root(day0_snapshot("text", &files), "main")
         .unwrap();
-    let mut mcp = Mcp {
+    let mut sgp = Sgp {
         server: SgpServer::new(2, 10),
         store,
     };
     // Day 0: the router only knows the opaque passthrough.
     let day0 = text_router();
-    let (_, before) = head_of(&mcp.store);
+    let (_, before) = head_of(&sgp.store);
     let schema_doc = by_path(&before, "db/schema.sql").members[0].clone();
     let notes_doc = by_path(&before, "NOTES.txt").members[0].clone();
     assert_eq!(before.symbols[&schema_doc].kind, "document");
 
     // Two agents are mid-flight when the promotion lands.
-    let tx_unrelated = mcp.ok(&day0, "agent-a", "begin_tx", json!({}))["tx_id"]
+    let tx_unrelated = sgp.ok(&day0, "agent-a", "begin_tx", json!({}))["tx_id"]
         .as_u64()
         .unwrap();
-    mcp.ok(
+    sgp.ok(
         &day0,
         "agent-a",
         "replace_in_symbol",
         json!({ "tx_id": tx_unrelated, "symbol_id": notes_doc, "old": "nothing yet", "new": "sql promoted" }),
     );
-    let tx_promoted = mcp.ok(&day0, "agent-b", "begin_tx", json!({}))["tx_id"]
+    let tx_promoted = sgp.ok(&day0, "agent-b", "begin_tx", json!({}))["tx_id"]
         .as_u64()
         .unwrap();
-    mcp.ok(
+    sgp.ok(
         &day0,
         "agent-b",
         "replace_in_symbol",
@@ -287,7 +286,7 @@ fn passthrough_file_promotes_live_to_sql_ast_with_mvcc_safety() {
     // Live promotion (the registry's hot swap is `combined` from here on).
     let combined = combined_router();
     let plan = promote::plan_promotion(
-        head_of(&mcp.store),
+        head_of(&sgp.store),
         &combined,
         &sql_only(),
         &sql_langs(),
@@ -296,7 +295,7 @@ fn passthrough_file_promotes_live_to_sql_ast_with_mvcc_safety() {
     .unwrap();
     assert_eq!(plan.promoted.len(), 1);
     let commit = promote::commit_promotion(
-        &mut mcp.store,
+        &mut sgp.store,
         &plan,
         "promoter",
         "promote sql",
@@ -304,7 +303,7 @@ fn passthrough_file_promotes_live_to_sql_ast_with_mvcc_safety() {
         &mut no_journal,
     )
     .unwrap();
-    let (head, after) = head_of(&mcp.store);
+    let (head, after) = head_of(&sgp.store);
     assert_eq!(head.commit_id, commit.commit_id);
     let sql_ctr = by_path(&after, "db/schema.sql");
     assert_eq!(sql_ctr.language, "sql");
@@ -324,7 +323,7 @@ fn passthrough_file_promotes_live_to_sql_ast_with_mvcc_safety() {
     assert_eq!(by_path(&after, "NOTES.txt"), by_path(&before, "NOTES.txt"));
 
     // Symbol-level queries work immediately.
-    let found = mcp.ok(
+    let found = sgp.ok(
         &combined,
         "reader",
         "search_symbols",
@@ -345,7 +344,7 @@ fn passthrough_file_promotes_live_to_sql_ast_with_mvcc_safety() {
         .unwrap()
         .symbol_id
         .clone();
-    let callers = mcp.ok(
+    let callers = sgp.ok(
         &combined,
         "reader",
         "callers",
@@ -357,7 +356,7 @@ fn passthrough_file_promotes_live_to_sql_ast_with_mvcc_safety() {
     );
 
     // Unrelated concurrent tx: rebases and commits cleanly.
-    let (ok, result) = mcp.tool(
+    let (ok, result) = sgp.tool(
         &combined,
         "agent-a",
         "commit",
@@ -365,7 +364,7 @@ fn passthrough_file_promotes_live_to_sql_ast_with_mvcc_safety() {
     );
     assert!(ok, "unrelated tx must commit: {result}");
     // Concurrent edit of the promoted container: refused (never silently overwrites the AST).
-    let (ok, result) = mcp.tool(
+    let (ok, result) = sgp.tool(
         &combined,
         "agent-b",
         "commit",
@@ -379,7 +378,7 @@ fn passthrough_file_promotes_live_to_sql_ast_with_mvcc_safety() {
         result.to_string().to_ascii_lowercase().contains("conflict"),
         "{result}"
     );
-    let (_, now) = head_of(&mcp.store);
+    let (_, now) = head_of(&sgp.store);
     assert_eq!(
         combined
             .project_container(&now, &by_path(&now, "db/schema.sql").container_id)
@@ -391,17 +390,17 @@ fn passthrough_file_promotes_live_to_sql_ast_with_mvcc_safety() {
     assert!(now.symbols[&notes_doc].body.contains("sql promoted"));
 
     // A fresh tx edits the promoted AST at symbol level, validated by the SQL adapter.
-    let tx = mcp.ok(&combined, "agent-b", "begin_tx", json!({}))["tx_id"]
+    let tx = sgp.ok(&combined, "agent-b", "begin_tx", json!({}))["tx_id"]
         .as_u64()
         .unwrap();
-    mcp.ok(
+    sgp.ok(
         &combined,
         "agent-b",
         "replace_in_symbol",
         json!({ "tx_id": tx, "symbol_id": users, "old": "email TEXT NOT NULL", "new": "email TEXT NOT NULL,\n  name TEXT" }),
     );
-    mcp.ok(&combined, "agent-b", "commit", json!({ "tx_id": tx }));
-    let (_, edited) = head_of(&mcp.store);
+    sgp.ok(&combined, "agent-b", "commit", json!({ "tx_id": tx }));
+    let (_, edited) = head_of(&sgp.store);
     assert!(edited.symbols[&users].body.contains("name TEXT"));
     let _ = fs::remove_dir_all(&tmp);
 }

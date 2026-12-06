@@ -242,11 +242,11 @@ impl UpgradeHost for RealHost {
         let failed: Vec<String> = report
             .checks
             .iter()
-            .filter(|c| matches!(c.name, "server" | "mcp") && c.status != CheckStatus::Ok)
+            .filter(|c| c.name == "server" && c.status != CheckStatus::Ok)
             .map(|c| format!("{}: {}", c.name, c.detail))
             .collect();
         if failed.is_empty() {
-            Ok("running server passes server + mcp".to_string())
+            Ok("running server passes the doctor health check".to_string())
         } else {
             Err(failed.join("; "))
         }

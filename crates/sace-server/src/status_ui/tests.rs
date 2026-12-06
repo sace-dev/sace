@@ -81,7 +81,7 @@ fn live_lease_labels_distinguish_workers_sharing_an_owner() {
     let mut labels = Vec::new();
     for label in ["sol-01", "sol_02.dev", "shared", "../other", ""] {
         let metadata = serde_json::to_vec(&serde_json::json!({
-            "kind": "mcp",
+            "kind": "sgp",
             "display_sub_agent": label,
         }))
         .unwrap();

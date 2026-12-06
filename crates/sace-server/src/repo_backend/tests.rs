@@ -116,12 +116,12 @@ fn lease_deadline(handle: &RepoHandle, durable: &str) -> u64 {
 }
 
 #[test]
-fn mcp_lease_expiry_refuses_late_commit_then_reaper_tears_down_both_sides() {
+fn sgp_lease_expiry_refuses_late_commit_then_reaper_tears_down_both_sides() {
     let (clock, _reg, h, dir) = repo("lease-expiry");
     let pins_before = h.store().stats().active_pins;
     let (tx_id, durable) = begin(&h, 100);
     assert_eq!(
-        h.mcp_lease(tx_id),
+        h.sgp_lease(tx_id),
         Some(LeaseLink {
             durable_tx_id: durable.clone(),
             agent_id: "vm-1".into(),
@@ -131,7 +131,7 @@ fn mcp_lease_expiry_refuses_late_commit_then_reaper_tears_down_both_sides() {
     assert_eq!(lease_deadline(&h, &durable), T0 + 100);
     // Engine pin + durable pin, and the handle is busy (never LRU-evicted).
     assert_eq!(h.store().stats().active_pins, pins_before + 2);
-    assert_eq!((h.mcp().open_tx_count(), h.active_txs()), (1, 1));
+    assert_eq!((h.sgp().open_tx_count(), h.active_txs()), (1, 1));
 
     // While more than half the lease is left, activity costs no SQLite write ...
     clock.advance(40);
@@ -154,7 +154,7 @@ fn mcp_lease_expiry_refuses_late_commit_then_reaper_tears_down_both_sides() {
     );
     assert_eq!(error_code(&late_write), Some(rpc_code::LEASE_EXPIRED));
     assert_eq!(h.tx_store().list_active(None).unwrap().len(), 1);
-    assert_eq!(h.mcp().open_tx_count(), 1, "the reaper owns the teardown");
+    assert_eq!(h.sgp().open_tx_count(), 1, "the reaper owns the teardown");
 
     // One reaper tick releases the durable row AND aborts + unpins the engine tx.
     let tick = h.reaper_tick().unwrap();
@@ -162,14 +162,14 @@ fn mcp_lease_expiry_refuses_late_commit_then_reaper_tears_down_both_sides() {
         tick,
         ReaperTick {
             leases_reaped: 1,
-            mcp_txs_aborted: 1,
+            sgp_txs_aborted: 1,
             live_leases: 0,
         }
     );
     assert!(h.tx_store().list_active(None).unwrap().is_empty());
-    assert_eq!((h.mcp().open_tx_count(), h.active_txs()), (0, 0));
+    assert_eq!((h.sgp().open_tx_count(), h.active_txs()), (0, 0));
     assert_eq!(h.store().stats().active_pins, pins_before, "no pin leaks");
-    assert_eq!(h.mcp_lease(tx_id), None);
+    assert_eq!(h.sgp_lease(tx_id), None);
     // Idempotent: a second tick has nothing left to do.
     assert_eq!(h.reaper_tick().unwrap(), ReaperTick::default());
     drop(h);
@@ -181,7 +181,7 @@ fn abort_and_out_of_band_row_deletion_close_both_sides() {
     let (clock, _reg, h, dir) = repo("lease-abort");
     let pins_before = h.store().stats().active_pins;
 
-    // `abort` over MCP deletes the durable row too.
+    // `abort` over SGP deletes the durable row too.
     let (tx_id, _durable) = begin(&h, 10_000);
     let aborted = call(&h, "abort", &json!({ "tx_id": tx_id }));
     assert_eq!(tool_response(&aborted).unwrap()["ok"], json!(true));
@@ -189,7 +189,7 @@ fn abort_and_out_of_band_row_deletion_close_both_sides() {
     assert_eq!(h.store().stats().active_pins, pins_before);
     assert_eq!(h.active_txs(), 0);
 
-    // A row deleted behind MCP's back (REST `DELETE /tx/{id}`, another reaper): the next
+    // A row deleted behind SGP's back (REST `DELETE /tx/{id}`, another reaper): the next
     // call is refused, and the reaper reconciles the orphaned engine tx.
     let (tx_id, durable) = begin(&h, 10_000);
     h.tx_store().abort_tx(&durable, "vm-1").unwrap();
@@ -197,8 +197,8 @@ fn abort_and_out_of_band_row_deletion_close_both_sides() {
     let refused = call(&h, "rebase_tx", &json!({ "tx_id": tx_id }));
     assert_eq!(error_code(&refused), Some(rpc_code::LEASE_EXPIRED));
     let tick = h.reaper_tick().unwrap();
-    assert_eq!((tick.leases_reaped, tick.mcp_txs_aborted), (0, 1));
-    assert_eq!((h.mcp().open_tx_count(), h.active_txs()), (0, 0));
+    assert_eq!((tick.leases_reaped, tick.sgp_txs_aborted), (0, 1));
+    assert_eq!((h.sgp().open_tx_count(), h.active_txs()), (0, 0));
     assert_eq!(h.store().stats().active_pins, pins_before);
 
     // Invalid lease lengths are refused before any tx is opened.
@@ -218,7 +218,7 @@ fn abort_and_out_of_band_row_deletion_close_both_sides() {
             "{reply}"
         );
     }
-    assert_eq!(h.mcp().open_tx_count(), 0);
+    assert_eq!(h.sgp().open_tx_count(), 0);
     drop(h);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -227,7 +227,7 @@ fn abort_and_out_of_band_row_deletion_close_both_sides() {
 fn calls_on_a_committing_tx_are_refused_busy() {
     let (_clock, _reg, h, dir) = repo("lease-busy");
     let (tx_id, _durable) = begin(&h, 10_000);
-    let (guard, snapshot) = h.mcp().begin_commit(tx_id).unwrap();
+    let (guard, snapshot) = h.sgp().begin_commit(tx_id).unwrap();
     assert_eq!(snapshot.map(|tx| tx.tx_id), Some(tx_id));
     for tool in ["write_symbol", "commit", "abort"] {
         let reply = call(
@@ -242,13 +242,13 @@ fn calls_on_a_committing_tx_are_refused_busy() {
         );
     }
     // The reaper never tears down a tx mid-commit, even when its row is gone.
-    let durable = h.mcp_lease(tx_id).unwrap().durable_tx_id;
+    let durable = h.sgp_lease(tx_id).unwrap().durable_tx_id;
     h.tx_store().abort_tx(&durable, "vm-1").unwrap();
-    assert_eq!(h.reaper_tick().unwrap().mcp_txs_aborted, 0);
-    assert_eq!(h.mcp().open_tx_count(), 1);
+    assert_eq!(h.reaper_tick().unwrap().sgp_txs_aborted, 0);
+    assert_eq!(h.sgp().open_tx_count(), 1);
     drop(guard);
-    assert_eq!(h.reaper_tick().unwrap().mcp_txs_aborted, 1);
-    assert_eq!(h.mcp().open_tx_count(), 0);
+    assert_eq!(h.reaper_tick().unwrap().sgp_txs_aborted, 1);
+    assert_eq!(h.sgp().open_tx_count(), 0);
     drop(h);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -429,8 +429,8 @@ mod read_pool_tests {
             // A stateful call in flight: the server lock AND the runtime's one writer
             // connection are held until every pooled read below has answered. (Inside the
             // scope closure, so a failed assertion releases them before the scope joins.)
-            let inner = h.mcp().lock();
-            let writer = h.mcp().store_lock();
+            let inner = h.sgp().lock();
+            let writer = h.sgp().store_lock();
             // Meanwhile another agent commits 8 times through its own writer connection.
             let committer = scope.spawn(|| {
                 for i in 0..8 {
@@ -445,7 +445,7 @@ mod read_pool_tests {
                 let sent = sent.clone();
                 let (h, calls) = (&h, &calls);
                 scope.spawn(move || {
-                    // Every 4th reader shares ONE session (parallel calls on one MCP session).
+                    // Every 4th reader shares ONE session (parallel calls on one SGP session).
                     let session = if reader % 4 == 0 {
                         "shared-session".to_string()
                     } else {
@@ -502,7 +502,7 @@ mod read_pool_tests {
         let read = json!({ "symbol_id": "alpha", "tx_id": tx_id });
         let (sent, received) = mpsc::channel();
         std::thread::scope(|scope| {
-            let inner = h.mcp().lock();
+            let inner = h.sgp().lock();
             let (h, read) = (&h, &read);
             scope.spawn(move || {
                 let _ = sent.send(call_as(h, "s", "read_symbol", read));
@@ -652,6 +652,7 @@ mod read_pool_tests {
             ("graph_health", json!({ "top": 1, "ref": "no-such-ref" })),
             ("audit_bloat", json!({})),
             ("suggest_split", json!({ "path": "src/a.test" })),
+            ("cleanup_status", json!({ "limit": 1 })),
             ("list_unresolved", json!({})),
             (
                 "list_unresolved",
@@ -667,12 +668,11 @@ mod read_pool_tests {
                 "{tool}"
             );
             covered.insert(*tool);
-            // Fresh sessions on both sides: identical (empty) cursors.
             let pooled = h.handle_jsonrpc(&format!("pooled-{i}"), &request).unwrap();
-            if i >= cases.len() {
+            if i >= cases.len() || *tool == "cleanup_status" {
                 let _ = ok_response(tool, &pooled);
             }
-            let (stateful, _, _) = h.mcp().dispatch_runtime_rpc(
+            let (stateful, _, _) = h.sgp().dispatch_runtime_rpc(
                 h.adapter().as_ref(),
                 &format!("stateful-{i}"),
                 &request,
@@ -700,7 +700,7 @@ mod read_pool_tests {
                            "params": { "name": "log_commits" } });
         let pooled = h.handle_jsonrpc("bare-1", &bare);
         let (stateful, _, _) = h
-            .mcp()
+            .sgp()
             .dispatch_runtime_rpc(h.adapter().as_ref(), "bare-2", &bare);
         assert_eq!(pooled, stateful);
         drop(h);
@@ -817,8 +817,8 @@ mod read_pool_tests {
         let (sent, received) = mpsc::channel();
         std::thread::scope(|scope| {
             // A stateful call holds the server lock and the writer: the export still answers.
-            let inner = h.mcp().lock();
-            let writer = h.mcp().store_lock();
+            let inner = h.sgp().lock();
+            let writer = h.sgp().store_lock();
             let sent_first = sent.clone();
             let (hr, export_ref) = (&h, &export);
             scope.spawn(move || {
@@ -830,7 +830,7 @@ mod read_pool_tests {
             drop(writer);
             drop(inner);
             // Same reply as the stateful path gives (fresh sessions, same out_dir).
-            let (stateful, _, _) = h.mcp().dispatch_runtime_rpc(
+            let (stateful, _, _) = h.sgp().dispatch_runtime_rpc(
                 h.adapter().as_ref(),
                 "admin-stateful",
                 &msg("export_git", &export),
@@ -838,7 +838,7 @@ mod read_pool_tests {
             let pooled_text = tool_response(&pooled).unwrap();
             assert_eq!(Some(pooled_text), stateful.as_ref().and_then(tool_response));
             // While one export runs (its slot is held), a second export queues ...
-            let slot = h.mcp().export_slot();
+            let slot = h.sgp().export_slot();
             scope.spawn(move || {
                 let _ = sent.send(call_as(hr, "admin-2", "export_git", export_ref));
             });
@@ -864,7 +864,7 @@ mod read_pool_tests {
     /// runtime's server lock and writer connection; slow adapter work runs on a compiler-pool
     /// worker; the same tx is staged by one call at a time.
     mod detached_tx {
-        use super::super::{MCP_MAX_IDLE_READERS, MCP_MAX_RETRIES, registered_tools};
+        use super::super::{SGP_MAX_IDLE_READERS, SGP_MAX_RETRIES, registered_tools};
         use super::{call_as, ok_response, seed_snapshot};
         use crate::compiler_pool::CompilerPoolConfig;
         use crate::registry::{LiveRouters, RegistryConfig, RepoHandle, RepoRegistry};
@@ -1288,7 +1288,7 @@ mod read_pool_tests {
                 ),
             );
             assert_eq!(theirs["result"]["symbol"]["body"], json!("fn alpha() {}"));
-            assert_eq!(g.h.mcp().open_tx_count(), 2);
+            assert_eq!(g.h.sgp().open_tx_count(), 2);
         }
 
         /// #281: a slow `plan_move_containers` (a dry run over a 44-crate workspace) ran under
@@ -1342,7 +1342,7 @@ mod read_pool_tests {
                 assert_eq!(plan["result"]["dry_run"], json!(true));
             });
             // The dry run staged nothing and left both txs open.
-            assert_eq!(g.h.mcp().open_tx_count(), 2);
+            assert_eq!(g.h.sgp().open_tx_count(), 2);
         }
 
         #[test]
@@ -1438,7 +1438,7 @@ mod read_pool_tests {
                 ),
             );
             assert_eq!(main["result"]["symbol"]["body"], json!("fn alpha() { 1 }"));
-            assert_eq!(g.h.mcp().open_tx_count(), 0);
+            assert_eq!(g.h.sgp().open_tx_count(), 0);
         }
 
         #[test]
@@ -1456,7 +1456,7 @@ mod read_pool_tests {
                 g.next_entered();
                 let aborted = g.unblocked("agent-a", "abort", &json!({ "tx_id": tx }));
                 ok_response("abort", &aborted);
-                assert_eq!(g.h.mcp().open_tx_count(), 0);
+                assert_eq!(g.h.sgp().open_tx_count(), 0);
                 g.gate.release();
                 let reply = staged.recv_timeout(PATIENCE).unwrap();
                 let resp = tool_response(&reply).unwrap();
@@ -1466,7 +1466,7 @@ mod read_pool_tests {
                     json!(format!("tx not found: {tx}"))
                 );
             });
-            assert_eq!(g.h.mcp().open_tx_count(), 0);
+            assert_eq!(g.h.sgp().open_tx_count(), 0);
             // Nothing leaked: `main` is untouched and a fresh tx stages and reads normally.
             let main = ok_response(
                 "read_symbol",
@@ -1499,7 +1499,7 @@ mod read_pool_tests {
             let _ctx = g.rt.enter();
             let tx = g.begin("agent-a");
             let pool = g.h.compiler_pool();
-            let scheduler = g.h.mcp().scheduler();
+            let scheduler = g.h.sgp().scheduler();
             std::thread::scope(|scope| {
                 let staged = g.spawn_call(scope, "agent-a", "write_file", json!({
                     "tx_id": tx, "path": "src/metrics.test", "content": "fn metrics() {}", "validate": true
@@ -1611,8 +1611,8 @@ mod read_pool_tests {
                 });
 
                 // Move the dependency every time the slow commit validates, through the
-                // initial attempt and all optimistic retries. Each edit lands through MCP.
-                for attempt in 0..=MCP_MAX_RETRIES {
+                // initial attempt and all optimistic retries. Each edit lands through SGP.
+                for attempt in 0..=SGP_MAX_RETRIES {
                     let CommitValidation::Paused(resume) = events.recv_timeout(PATIENCE).unwrap()
                     else {
                         panic!("commit stopped before validation attempt {attempt}");
@@ -1701,7 +1701,7 @@ mod read_pool_tests {
                 );
                 assert_eq!(reply["error"]["data"]["tx_alive"], json!(true), "{reply}");
             }
-            assert_eq!(g.h.mcp().open_tx_count(), 1);
+            assert_eq!(g.h.sgp().open_tx_count(), 1);
             drop(held);
             // The refused stage left no busy mark behind: the retry stages.
             ok_response(
@@ -1820,7 +1820,7 @@ mod read_pool_tests {
             let tx = g.begin("agent-a");
             let (h, rt) = (&g.h, g.rt.handle());
             std::thread::scope(|scope| {
-                for i in 0..4 * MCP_MAX_IDLE_READERS {
+                for i in 0..4 * SGP_MAX_IDLE_READERS {
                     scope.spawn(move || {
                         let _ctx = rt.enter();
                         let args = if i % 2 == 0 {
@@ -1835,12 +1835,12 @@ mod read_pool_tests {
                     });
                 }
             });
-            let idle = g.h.mcp().idle_readers();
+            let idle = g.h.sgp().idle_readers();
             assert!(
-                (1..=MCP_MAX_IDLE_READERS).contains(&idle),
+                (1..=SGP_MAX_IDLE_READERS).contains(&idle),
                 "{idle} idle readers"
             );
-            assert!(g.h.mcp().readers_share_dep_cache());
+            assert!(g.h.sgp().readers_share_dep_cache());
         }
     }
 }
@@ -1893,7 +1893,7 @@ mod sibling_additions_tests {
         resp
     }
 
-    /// `call` from a blocking thread inside the Tokio runtime, as `sace-server` runs MCP calls,
+    /// `call` from a blocking thread inside the Tokio runtime, as `sace-server` runs SGP calls,
     /// so `commit` takes the two-phase `RepoCommitter` path.
     async fn call_pooled(
         handle: &Arc<RepoHandle>,
@@ -2255,7 +2255,7 @@ mod test_slot_tests {
         }
     }
 
-    /// Use MCP dispatch so explicit commands and named suites both exercise slot selection.
+    /// Use SGP dispatch so explicit commands and named suites both exercise slot selection.
     fn run_tests(handle: &RepoHandle, session: &str, args: &Value) -> Value {
         let message = json!({
             "jsonrpc": "2.0",
@@ -2365,10 +2365,10 @@ mod test_slot_tests {
         let second = spawn_held(&handle, "second", &exe, &meet, "2");
         wait_for(&meet.join("started-1"));
         wait_for(&meet.join("started-2"));
-        assert_eq!(handle.mcp().cargo_slots.available(), 1);
+        assert_eq!(handle.sgp().cargo_slots.available(), 1);
         assert_eq!(
-            handle.mcp().other_slots.available(),
-            handle.mcp().other_slots.capacity() - 2,
+            handle.sgp().other_slots.available(),
+            handle.sgp().other_slots.capacity() - 2,
         );
         std::fs::write(meet.join("release"), "").unwrap();
 
@@ -2398,14 +2398,14 @@ mod test_slot_tests {
         let (_reg, h, dir) = slotted_repo("two-slots", 2);
         let meet = dir.join("meet");
         std::fs::create_dir_all(&meet).unwrap();
-        assert_eq!(h.mcp().cargo_slots.capacity(), 2);
+        assert_eq!(h.sgp().cargo_slots.capacity(), 2);
         let cargo = cargo_probe(&dir);
         let first = spawn_held(&h, "s1", &cargo, &meet, "1");
         let second = spawn_held(&h, "s2", &cargo, &meet, "2");
         // Rendezvous: both commands are running while neither may finish yet.
         wait_for(&meet.join("started-1"));
         wait_for(&meet.join("started-2"));
-        assert_eq!(h.mcp().cargo_slots.available(), 0);
+        assert_eq!(h.sgp().cargo_slots.available(), 0);
         let third = spawn_held(&h, "s3", &cargo, &meet, "3");
         assert!(
             third.recv_timeout(Duration::from_millis(300)).is_err(),
@@ -2425,7 +2425,7 @@ mod test_slot_tests {
             assert_passed(&run.recv_timeout(PATIENCE).unwrap());
         }
         assert!(slots.contains(&started_dir(&meet, "3")));
-        assert_eq!(h.mcp().cargo_slots.available(), 2);
+        assert_eq!(h.sgp().cargo_slots.available(), 2);
         drop(h);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2435,8 +2435,8 @@ mod test_slot_tests {
     #[test]
     fn non_cargo_runs_never_wait_for_busy_cargo_slots() {
         let (_reg, h, dir) = slotted_repo("bypass", 2);
-        let held: Vec<_> = (0..2).map(|_| h.mcp().cargo_slots.acquire()).collect();
-        assert_eq!(h.mcp().cargo_slots.available(), 0);
+        let held: Vec<_> = (0..2).map(|_| h.sgp().cargo_slots.acquire()).collect();
+        assert_eq!(h.sgp().cargo_slots.available(), 0);
         let exe = std::env::current_exe().unwrap();
         let quick = spawn_run(&h, "n1", &exe, &["print"]);
         let report = quick

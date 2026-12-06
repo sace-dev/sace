@@ -1,4 +1,5 @@
 //! Vitest: impacted test files appended relative to the tool's working directory.
+
 use super::{Narrowed, RunnerBackend, ToolCall, file_changes_discovery, relative_to, safe_arg};
 use crate::repo_config::ResolvedSuite;
 use crate::runner_impact::ImpactTestPlan;

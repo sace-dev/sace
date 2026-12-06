@@ -181,8 +181,11 @@ pub(super) async fn share(home: &Path, options: &Options<'_>) -> Result<()> {
     Ok(())
 }
 
+// @sace-calls join_project_root
+// @sace-calls update_remote_registry
 pub(super) async fn join(home: &Path, uri: &str) -> Result<()> {
     let invite = Invite::parse(uri)?;
+    let root = join_project_root(&std::env::current_dir()?)?;
     invite.verify().await?;
     let _lock = daemon::lock(home)?;
     let path = home.join("remotes.toml");
@@ -191,20 +194,35 @@ pub(super) async fn join(home: &Path, uri: &str) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error.into()),
     };
-    let key = sha256_hex(format!("{}/{}", invite.authority, invite.repo).as_bytes());
+    let text = update_remote_registry(&old, &root, uri)?;
+    write_private(&path, text.as_bytes())?;
+    project::configure(&root, true)?;
+    println!("Connected to {} on {}", invite.repo, invite.authority);
+    Ok(())
+}
+
+fn join_project_root(current: &Path) -> Result<PathBuf> {
+    let current = sace_host::canonical_plain(current)?;
+    let root = current
+        .ancestors()
+        .find(|candidate| candidate.join(".git").exists() || candidate.join("sace.toml").is_file())
+        .unwrap_or(&current);
+    Ok(root.to_path_buf())
+}
+
+fn update_remote_registry(old: &str, root: &Path, uri: &str) -> Result<String> {
+    use std::fmt::Write as _;
+
+    let key = root.to_str().ok_or("repository path is not valid UTF-8")?;
+    // The JSON string escapes are valid in a TOML basic string once DEL is escaped.
+    let key = serde_json::to_string(key)?.replace('\u{7f}', "\\u007F");
     let prefix = format!("{key} = ");
     let mut text = String::new();
     for line in old.lines().filter(|line| !line.starts_with(&prefix)) {
-        text.push_str(line);
-        text.push('\n');
+        writeln!(text, "{line}")?;
     }
-    text.push_str(&prefix);
-    text.push_str(&serde_json::to_string(uri)?);
-    text.push('\n');
-    write_private(&path, text.as_bytes())?;
-    project::configure(&std::env::current_dir()?, true)?;
-    println!("Connected to {} on {}", invite.repo, invite.authority);
-    Ok(())
+    writeln!(text, "{prefix}{}", serde_json::to_string(uri)?)?;
+    Ok(text)
 }
 
 pub async fn serve_shared(app: Router, mut stop: watch::Receiver<bool>) -> Result<()> {
@@ -326,7 +344,7 @@ async fn serve_listener(
 
 #[cfg(test)]
 mod tests {
-    use super::{Invite, TOKEN_PREFIX};
+    use super::{Invite, Result, TOKEN_PREFIX, join_project_root, update_remote_registry};
 
     #[test]
     fn invite_rejects_ambiguous_or_malformed_parameters() {
@@ -340,5 +358,22 @@ mod tests {
         assert!(Invite::parse(&valid.replace("fp=", "unknown=")).is_err());
         assert!(Invite::parse(&valid.replace("/example?", "/../example?")).is_err());
         assert!(Invite::parse(&valid.replace("8443", "0")).is_err());
+    }
+
+    #[test]
+    fn joined_remote_uses_a_checkout_key_and_preserves_legacy_entries() -> Result<()> {
+        let old = "a123 = \"sace://legacy\"\n";
+        let current = std::env::current_dir()?;
+        let root = join_project_root(&current)?;
+        assert!(root.is_absolute());
+        let root = root.join("checkout with spaces");
+        let key = root.to_str().ok_or("test root is not valid UTF-8")?;
+        let updated = update_remote_registry(old, &root, "sace://first")?;
+        let updated = update_remote_registry(&updated, &root, "sace://second")?;
+        assert_eq!(
+            updated,
+            format!("{old}{} = \"sace://second\"\n", serde_json::to_string(key)?)
+        );
+        Ok(())
     }
 }

@@ -422,20 +422,20 @@ fn fixture_snapshot() -> Snapshot {
     snap
 }
 
-struct Mcp<'a> {
+struct Sgp<'a> {
     server: SgpServer,
     store: SqliteStore,
     adapter: &'a SwiftStandIn,
 }
 
-impl Mcp<'_> {
-    fn new(adapter: &SwiftStandIn) -> Mcp<'_> {
-        Mcp::with_snapshot(adapter, fixture_snapshot())
+impl Sgp<'_> {
+    fn new(adapter: &SwiftStandIn) -> Sgp<'_> {
+        Sgp::with_snapshot(adapter, fixture_snapshot())
     }
-    fn with_snapshot(adapter: &SwiftStandIn, snapshot: Snapshot) -> Mcp<'_> {
+    fn with_snapshot(adapter: &SwiftStandIn, snapshot: Snapshot) -> Sgp<'_> {
         let mut store = SqliteStore::open_in_memory(0).unwrap();
         store.ensure_root(snapshot, "main").unwrap();
-        Mcp {
+        Sgp {
             server: SgpServer::new(2, 10),
             store,
             adapter,
@@ -590,16 +590,16 @@ fn swift_adapter_fixture_is_a_multi_target_swiftpm_package() {
 #[test]
 fn swift_adapter_commit_protocol_conflicts_and_rebase_on_sqlite() {
     let adapter = SwiftStandIn;
-    let mut mcp = Mcp::new(&adapter);
-    let base = mcp.ok("reader", "head", json!({}))["commit_id"].clone();
+    let mut sgp = Sgp::new(&adapter);
+    let base = sgp.ok("reader", "head", json!({}))["commit_id"].clone();
 
     // Two agents race on `Money`; another edits `Ledger` (disjoint).
-    let tx_a = mcp.begin("agent-a");
-    let tx_b = mcp.begin("agent-b");
-    let tx_c = mcp.begin("agent-c");
+    let tx_a = sgp.begin("agent-a");
+    let tx_b = sgp.begin("agent-b");
+    let tx_c = sgp.begin("agent-c");
     let new_money = money_with_subtracting();
-    mcp.write("agent-a", tx_a, "swift_money", &new_money);
-    mcp.write(
+    sgp.write("agent-a", tx_a, "swift_money", &new_money);
+    sgp.write(
         "agent-b",
         tx_b,
         "swift_money",
@@ -609,14 +609,14 @@ fn swift_adapter_commit_protocol_conflicts_and_rebase_on_sqlite() {
         "    public var balance",
         "    public var count: Int {\n        entries.count\n    }\n\n    public var balance",
     );
-    mcp.write("agent-c", tx_c, "swift_ledger", &ledger);
+    sgp.write("agent-c", tx_c, "swift_ledger", &ledger);
 
-    mcp.ok(
+    sgp.ok(
         "agent-a",
         "commit",
         json!({ "tx_id": tx_a, "message": "Money.subtracting" }),
     );
-    let (ok, err) = mcp.tool(
+    let (ok, err) = sgp.tool(
         "agent-b",
         "commit",
         json!({ "tx_id": tx_b, "message": "racing Money edit" }),
@@ -625,30 +625,30 @@ fn swift_adapter_commit_protocol_conflicts_and_rebase_on_sqlite() {
         !ok,
         "a concurrent write to the same Swift symbol must not commit: {err}"
     );
-    mcp.ok("agent-b", "abort", json!({ "tx_id": tx_b }));
+    sgp.ok("agent-b", "abort", json!({ "tx_id": tx_b }));
 
     // Disjoint Swift edit: rebase onto the new HEAD, then commit.
-    mcp.ok("agent-c", "rebase_tx", json!({ "tx_id": tx_c }));
-    mcp.ok(
+    sgp.ok("agent-c", "rebase_tx", json!({ "tx_id": tx_c }));
+    sgp.ok(
         "agent-c",
         "commit",
         json!({ "tx_id": tx_c, "message": "Ledger.count" }),
     );
 
-    let head = mcp.ok("reader", "head", json!({}))["commit_id"].clone();
+    let head = sgp.ok("reader", "head", json!({}))["commit_id"].clone();
     assert_ne!(head, base);
-    let body_of = |mcp: &mut Mcp<'_>, sid: &str| {
-        mcp.ok("reader", "read_symbol", json!({ "symbol_id": sid }))["symbol"]["body"]
+    let body_of = |sgp: &mut Sgp<'_>, sid: &str| {
+        sgp.ok("reader", "read_symbol", json!({ "symbol_id": sid }))["symbol"]["body"]
             .as_str()
             .unwrap()
             .to_string()
     };
-    assert_eq!(body_of(&mut mcp, "swift_money"), new_money);
-    assert_eq!(body_of(&mut mcp, "swift_ledger"), ledger);
+    assert_eq!(body_of(&mut sgp, "swift_money"), new_money);
+    assert_eq!(body_of(&mut sgp, "swift_ledger"), ledger);
 
     // Callers of `Money` span all three targets (Core, App, CoreTests).
     let callers: BTreeSet<String> =
-        mcp.ok("reader", "callers", json!({ "symbol_id": "swift_money" }))["callers"]
+        sgp.ok("reader", "callers", json!({ "symbol_id": "swift_money" }))["callers"]
             .as_array()
             .unwrap()
             .iter()
@@ -670,22 +670,22 @@ fn swift_adapter_commit_protocol_conflicts_and_rebase_on_sqlite() {
 #[test]
 fn swift_adapter_impacted_tests_are_sound_for_swift_seeds() {
     let adapter = SwiftStandIn;
-    let mut mcp = Mcp::new(&adapter);
+    let mut sgp = Sgp::new(&adapter);
     let all_tests = ["swift_model_tests", "swift_checkout_tests"];
 
     // Core model edit: both XCTest and Swift Testing suites are reverse-reachable.
-    let tx = mcp.begin("agent");
-    mcp.write("agent", tx, "swift_money", &money_with_subtracting());
-    let plan = mcp.impacted("agent", json!({ "tx_id": tx }));
+    let tx = sgp.begin("agent");
+    sgp.write("agent", tx, "swift_money", &money_with_subtracting());
+    let plan = sgp.impacted("agent", json!({ "tx_id": tx }));
     assert_sound(&plan, &all_tests, "edit Money");
     assert!(
         plan["visited_symbols"].as_u64().unwrap() >= 8,
         "BFS must reach the Core, App and test symbols: {plan}"
     );
-    mcp.ok("agent", "abort", json!({ "tx_id": tx }));
+    sgp.ok("agent", "abort", json!({ "tx_id": tx }));
 
     // Extension seed (`Array.total()`): reached through the `Ledger` actor and both suites.
-    let plan = mcp.impacted(
+    let plan = sgp.impacted(
         "reader",
         json!({ "ref": "main", "symbol_ids": ["swift_array_total"] }),
     );
@@ -693,7 +693,7 @@ fn swift_adapter_impacted_tests_are_sound_for_swift_seeds() {
 
     // `@Sendable` tax closure in the executable target: no test reaches it, so a narrowed plan
     // must select NO Swift test (or fall back).
-    let plan = mcp.impacted(
+    let plan = sgp.impacted(
         "reader",
         json!({ "ref": "main", "symbol_ids": ["swift_sales_tax"] }),
     );
@@ -705,23 +705,23 @@ fn swift_adapter_impacted_tests_are_sound_for_swift_seeds() {
     }
 
     // Seeds inside the test file itself.
-    let plan = mcp.impacted(
+    let plan = sgp.impacted(
         "reader",
         json!({ "ref": "main", "symbol_ids": ["swift_model_tests_ext"] }),
     );
     assert_sound(&plan, &["swift_model_tests"], "seed extension ModelTests");
-    let plan = mcp.impacted(
+    let plan = sgp.impacted(
         "reader",
         json!({ "ref": "main", "symbol_ids": ["swift_checkout_tests"] }),
     );
     assert_sound(&plan, &["swift_checkout_tests"], "seed CheckoutTests");
 
     // `Package.swift` is a build input of every target: always a full run, naming the file.
-    let tx = mcp.begin("agent");
+    let tx = sgp.begin("agent");
     let manifest = decl(&fixture(MANIFEST), "let package = Package(")
         .replace("name: \"SamplePkg\"", "name: \"SamplePkg2\"");
-    mcp.write("agent", tx, "swift_manifest", &manifest);
-    let plan = mcp.impacted("agent", json!({ "tx_id": tx }));
+    sgp.write("agent", tx, "swift_manifest", &manifest);
+    let plan = sgp.impacted("agent", json!({ "tx_id": tx }));
     assert_eq!(plan["fallback_to_full"], json!(true), "{plan}");
     assert!(
         plan["fallback_reason"]
@@ -730,7 +730,7 @@ fn swift_adapter_impacted_tests_are_sound_for_swift_seeds() {
             .contains("Package.swift"),
         "{plan}"
     );
-    mcp.ok("agent", "abort", json!({ "tx_id": tx }));
+    sgp.ok("agent", "abort", json!({ "tx_id": tx }));
 }
 
 /// The fixture snapshot plus an unrelated Rust crate with one `#[cfg(test)] mod tests`, so the
@@ -796,19 +796,19 @@ fn mixed_rust_and_swift_snapshot() -> Snapshot {
 #[test]
 fn swift_adapter_mixed_rust_and_swift_snapshot_selects_swift_tests() {
     let adapter = SwiftStandIn;
-    let mut mcp = Mcp::with_snapshot(&adapter, mixed_rust_and_swift_snapshot());
+    let mut sgp = Sgp::with_snapshot(&adapter, mixed_rust_and_swift_snapshot());
 
     // The Rust test is classified on its own (`cargo`), so the snapshot is never test-free.
-    let plan = mcp.impacted(
+    let plan = sgp.impacted(
         "reader",
         json!({ "ref": "main", "symbol_ids": ["rs_billing_tests"] }),
     );
     assert_eq!(plan["fallback_to_full"], json!(false), "{plan}");
     assert_eq!(selected(&plan), BTreeSet::from(["rs_billing_tests".into()]));
 
-    let tx = mcp.begin("agent");
-    mcp.write("agent", tx, "swift_money", &money_with_subtracting());
-    let plan = mcp.impacted("agent", json!({ "tx_id": tx }));
+    let tx = sgp.begin("agent");
+    sgp.write("agent", tx, "swift_money", &money_with_subtracting());
+    let plan = sgp.impacted("agent", json!({ "tx_id": tx }));
     assert_eq!(
         plan["fallback_to_full"],
         json!(false),
@@ -849,7 +849,7 @@ fn swift_adapter_mixed_rust_and_swift_snapshot_selects_swift_tests() {
         run.tests,
         Some(vec!["CheckoutTests".to_string(), "ModelTests".to_string()])
     );
-    mcp.ok("agent", "abort", json!({ "tx_id": tx }));
+    sgp.ok("agent", "abort", json!({ "tx_id": tx }));
 }
 
 fn swift_test(id: &str, kind: &str, name: &str) -> ImpactedTest {

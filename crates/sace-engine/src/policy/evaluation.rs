@@ -325,6 +325,8 @@ pub(crate) fn is_active(policy: &RepoPolicy, caller: &CallerPolicyScope) -> bool
         || policy.deny_test_weakening
         || !policy.forbid_imports.is_empty()
         || !policy.forbid_patterns.is_empty()
+        || !policy.forbid_terms.is_empty()
+        || !policy.cleanups.is_empty()
         || !caller.allow_paths.is_empty()
         || !caller.deny_paths.is_empty()
 }
@@ -420,19 +422,15 @@ pub(crate) fn check_tx(
         symbol_ids.extend(symbol.resolved_deps());
     }
     let base_symbols = store.get_symbols_in_snapshot(snapshot_id, &symbol_ids)?;
-    let mut container_ids = tx.container_ops().touched();
-    container_ids.extend(tx.order_touched.iter().cloned());
-    container_ids.extend(writes.values().map(|sv| sv.container_id.clone()));
-    container_ids.extend(base_symbols.values().map(|sv| sv.container_id.clone()));
-    for container in tx.container_writes.values() {
-        container_ids.extend(
-            container
-                .dep_order
-                .iter()
-                .map(|dep| dep.container_id.clone()),
-        );
-    }
-    let base = store.get_containers_in_snapshot(snapshot_id, &container_ids)?;
+    let base = load_policy_containers(
+        store,
+        tx,
+        snapshot_id,
+        &writes,
+        &base_symbols,
+        derived,
+        policy,
+    )?;
     let after_container = |id| tx.container_writes.get(id).or_else(|| base.get(id));
     for (id, after) in writes {
         let before = base_symbols.get(id).filter(|sv| sv.alive);
@@ -585,10 +583,10 @@ pub(crate) fn check_snapshot_change(
 ) -> Result<(), Box<PolicyViolation>> {
     use std::collections::BTreeSet;
 
-    // Unrestricted administrators with no write rules need no snapshot diff.
     if !is_active(policy, caller) {
         return Ok(());
     }
+    check_term_policy_change(before, after, policy)?;
     let container_after = |id: &str| {
         after
             .containers
@@ -750,6 +748,75 @@ pub(crate) fn check_snapshot_change(
         evaluate_stage_policy(policy, caller, &edit)?;
     }
     Ok(())
+}
+
+/// Read only containers required by explicit and derived writes and their dependencies.
+fn load_policy_containers(
+    store: &dyn crate::ObjectStore,
+    tx: &crate::TxHandle,
+    snapshot_id: &str,
+    writes: &std::collections::BTreeMap<&sace_model::SymbolId, &SymbolVersion>,
+    base_symbols: &std::collections::BTreeMap<sace_model::SymbolId, SymbolVersion>,
+    derived: &std::collections::BTreeMap<sace_model::SymbolId, SymbolVersion>,
+    policy: &RepoPolicy,
+) -> Result<
+    std::collections::BTreeMap<sace_model::ContainerId, sace_model::Container>,
+    crate::CommitError,
+> {
+    use crate::CommitError;
+
+    // @sace-calls load_policy_containers
+    // @sace-calls check_term_policy_change
+    let mut container_ids = tx.container_ops().touched();
+    container_ids.extend(tx.order_touched.iter().cloned());
+    container_ids.extend(writes.values().map(|sv| sv.container_id.clone()));
+    if !policy.forbid_terms.is_empty() || !policy.cleanups.is_empty() {
+        container_ids.extend(
+            writes
+                .keys()
+                .filter_map(|id| base_symbols.get(*id))
+                .map(|symbol| symbol.container_id.clone()),
+        );
+        let before = store.get_container_slice(snapshot_id, &container_ids)?;
+        let after = crate::apply_overlay_full(
+            &before,
+            &tx.writes,
+            derived,
+            tx.container_ops(),
+            &tx.order_touched,
+            0,
+            None,
+        );
+        check_term_policy_change(&before, &after, policy).map_err(CommitError::PolicyDenied)?;
+    }
+    container_ids.extend(base_symbols.values().map(|sv| sv.container_id.clone()));
+    for container in tx.container_writes.values() {
+        container_ids.extend(
+            container
+                .dep_order
+                .iter()
+                .map(|dep| dep.container_id.clone()),
+        );
+    }
+    store
+        .get_containers_in_snapshot(snapshot_id, &container_ids)
+        .map_err(CommitError::from)
+}
+
+// These calls cross the policy and cleanup modules.
+// @sace-calls check_forbid_terms
+// @sace-calls check_cleanup_ratchet
+fn check_term_policy_change(
+    before: &sace_model::Snapshot,
+    after: &sace_model::Snapshot,
+    policy: &RepoPolicy,
+) -> Result<(), Box<PolicyViolation>> {
+    match crate::cleanup::check_forbid_terms(before, after, &policy.forbid_terms)
+        .or_else(|| crate::cleanup::check_cleanup_ratchet(before, after, &policy.cleanups))
+    {
+        Some(violation) => Err(Box::new(violation)),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]

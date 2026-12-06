@@ -112,6 +112,7 @@ fn helpers_are_exact_trimmed_and_case_insensitive() {
 }
 
 struct Rejecting(VocabAdapter);
+
 crate::delegate_language_adapter! {
     impl LanguageAdapter for Rejecting => |this| this.0;
     fn validate_scoped(
@@ -129,6 +130,7 @@ crate::delegate_language_adapter! {
 }
 
 struct View<'a>(&'a dyn LanguageAdapter);
+
 crate::delegate_language_adapter! {
     impl LanguageAdapter for View<'_> => |this| this.0;
 }

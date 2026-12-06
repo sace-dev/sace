@@ -111,7 +111,7 @@ fn seed_snapshot() -> Snapshot {
     Snapshot::from_maps(symbols, containers)
 }
 
-/// One MCP `tools/call` on `handle`'s backend, as `session`.
+/// One tool request on the repository backend, using `session`.
 fn call(handle: &RepoHandle, session: &str, tool: &str, args: &Value) -> Value {
     let msg = json!({
         "jsonrpc": "2.0", "id": 9, "method": "tools/call",

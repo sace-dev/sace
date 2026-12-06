@@ -7,8 +7,9 @@
 //! and content hashing are 100% deterministic across runs, machines, and DST replays.
 
 pub use policy::{
-    CallerPolicyScope, ForbidImportRule, ForbidPatternRule, PolicyEnforcement, PolicyViolation,
-    RepoPolicy,
+    CallerPolicyScope, CleanupGate, CleanupItemReport, CleanupReport, CleanupViolation,
+    ForbidImportRule, ForbidPatternRule, ForbidTermRule, PolicyEnforcement, PolicyViolation,
+    RepoPolicy, TermScope,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

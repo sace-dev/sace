@@ -17,7 +17,7 @@
 //! 2. TypeScript (`tsgo`) through `sace-sgp`: `orderTotal` gains a new `calculateTax(100, 0.08)` call
 //!    while `calculateTax(number, number)` becomes `calculateTax(Money, number)` with no
 //!    `contract_surface`. Both commit orders. Stale commit rejected with an exact
-//!    `orderTotal:2` TS2322 diagnostic in the MCP `commit` reply; `main` stays clean.
+//!    `orderTotal:2` TS2322 diagnostic in the SGP `commit` reply; `main` stays clean.
 //! 3. Python (`adapters/py`) through `sace-sgp`: the same scenario with an arity-changing
 //!    signature (`calculate_tax(amount, rate)` -> `calculate_tax(amount, rate, region)`).
 //!
@@ -32,7 +32,7 @@ use sace_model::{
     Container, ContainerId, Contract, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer,
     Snapshot, SymbolId, SymbolVersion,
 };
-use sace_sgp::SgpServer;
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_sim::SplitMix64;
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
@@ -561,7 +561,7 @@ fn dst_negative_controls_skipping_either_extraction_land_unsound_commits() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// Shared MCP harness (in-process `SgpServer` + on-disk `SqliteStore` + real adapter sidecar)
+// Shared SGP harness (in-process `SgpServer` + on-disk `SqliteStore` + real adapter sidecar)
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
 fn workspace_root() -> PathBuf {
@@ -616,15 +616,14 @@ fn spawn_py_adapter() -> StdioAdapter {
     .expect("spawn Python adapter sidecar")
 }
 
-struct Mcp {
+struct Sgp {
     server: SgpServer,
     store: SqliteStore,
     adapter: Ablated<StdioAdapter>,
-    next_rpc_id: u64,
     dir: PathBuf,
 }
 
-impl Mcp {
+impl Sgp {
     fn boot(label: &str, files: &[(&str, &str)], adapter: StdioAdapter, mode: Extraction) -> Self {
         let dir = unique_temp_dir(label);
         let repo = dir.join("repo");
@@ -641,36 +640,22 @@ impl Mcp {
                 inner: adapter,
                 mode,
             },
-            next_rpc_id: 1,
             dir,
         }
     }
 
-    /// Full MCP JSON-RPC 2.0 `tools/call` round trip; returns the decoded `ToolResponse`.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "ergonomic test helper accepting json!(...) by value"
-    )]
+    /// Dispatch an SGP tool and return its serialized response for assertions.
     fn call(&mut self, session: &str, tool: &str, arguments: Value) -> Value {
-        let id = self.next_rpc_id;
-        self.next_rpc_id += 1;
-        let msg = json!({
-            "jsonrpc": "2.0", "id": id, "method": "tools/call",
-            "params": { "name": tool, "arguments": arguments }
-        });
-        let reply = self
-            .server
-            .handle_jsonrpc(&mut self.store, &self.adapter, session, &msg)
-            .expect("tools/call must reply");
-        let text = reply["result"]["content"][0]["text"]
-            .as_str()
-            .expect("text content");
-        let resp: Value = serde_json::from_str(text).expect("ToolResponse JSON");
-        assert_eq!(
-            reply["result"]["isError"].as_bool().unwrap(),
-            !resp["ok"].as_bool().unwrap()
+        let response = self.server.handle(
+            &mut self.store,
+            &self.adapter,
+            &ToolRequest {
+                session_id: session.into(),
+                tool: tool.into(),
+                params: arguments,
+            },
         );
-        resp
+        serde_json::to_value(response).expect("encode tool response")
     }
 
     #[expect(
@@ -733,7 +718,7 @@ impl Mcp {
     }
 }
 
-impl Drop for Mcp {
+impl Drop for Sgp {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
     }
@@ -798,7 +783,7 @@ fn run_scenario(
     mode: Extraction,
     label: &str,
 ) -> Outcome {
-    let mut m = Mcp::boot(label, sc.files, adapter, mode);
+    let mut m = Sgp::boot(label, sc.files, adapter, mode);
     let callee = m.symbol_id(sc.callee);
     let known = m.symbol_id(sc.known_caller);
     let new_caller = m.symbol_id(sc.new_caller);
@@ -906,10 +891,10 @@ fn assert_rejected_cleanly(o: &Outcome, order: Order, expect_code: &str, line: u
         diags.iter().any(|(sid, l, msg)| sid == &o.new_caller_id
             && *l == line
             && msg.contains(expect_code)),
-        "{order:?}: expected exact {}:{line} {expect_code} in the MCP commit reply, got {diags:?}",
+        "{order:?}: expected exact {}:{line} {expect_code} in the SGP commit reply, got {diags:?}",
         o.new_caller_id
     );
-    eprintln!("[{order:?}] stale commit rejected over MCP with diagnostics {diags:?}");
+    eprintln!("[{order:?}] stale commit rejected over SGP with diagnostics {diags:?}");
     assert_eq!(o.main_diags, vec![], "{order:?}: main must stay sound");
     assert_ne!(o.head_main, o.root_main);
     if order == Order::CallerFirst {
@@ -1006,7 +991,7 @@ fn ts_analyze_symbol_reproduces_imported_refs_and_contracts_exactly() {
 }
 
 #[test]
-fn ts_new_call_vs_concurrent_signature_change_rejected_over_mcp_both_orders() {
+fn ts_new_call_vs_concurrent_signature_change_rejected_over_sgp_both_orders() {
     for order in [Order::CalleeFirst, Order::CallerFirst] {
         let o = run_scenario(
             &TS_SCENARIO,
@@ -1090,7 +1075,7 @@ fn py_analyze_symbol_reproduces_imported_refs_and_contracts_exactly() {
 }
 
 #[test]
-fn py_new_call_vs_concurrent_signature_change_rejected_over_mcp_both_orders() {
+fn py_new_call_vs_concurrent_signature_change_rejected_over_sgp_both_orders() {
     for order in [Order::CalleeFirst, Order::CallerFirst] {
         let o = run_scenario(
             &PY_SCENARIO,
@@ -1206,7 +1191,7 @@ fn edges(v: &Value) -> BTreeSet<(String, String)> {
 
 #[test]
 fn ts_edit_then_revert_in_one_tx_restores_imported_refs_and_contract() {
-    let mut m = Mcp::boot(
+    let mut m = Sgp::boot(
         "ts_revert",
         TS_FILES,
         spawn_tsgo_adapter(),
@@ -1279,7 +1264,7 @@ const TS_BIND_FILES: &[(&str, &str)] = &[
     ),
 ];
 
-fn orders_ctr(m: &mut Mcp) -> String {
+fn orders_ctr(m: &mut Sgp) -> String {
     let res = m.ok("lead", "list_containers", json!({}));
     res["containers"]
         .as_array()
@@ -1294,7 +1279,7 @@ fn orders_ctr(m: &mut Mcp) -> String {
 
 #[test]
 fn ts_binding_added_later_in_the_same_tx_is_reresolved_at_commit() {
-    let mut m = Mcp::boot(
+    let mut m = Sgp::boot(
         "ts_bind_tx",
         TS_BIND_FILES,
         spawn_tsgo_adapter(),
@@ -1335,7 +1320,7 @@ fn ts_binding_added_later_in_the_same_tx_is_reresolved_at_commit() {
 
 #[test]
 fn ts_binding_added_on_main_is_reresolved_by_rebase_tx() {
-    let mut m = Mcp::boot(
+    let mut m = Sgp::boot(
         "ts_bind_rebase",
         TS_BIND_FILES,
         spawn_tsgo_adapter(),

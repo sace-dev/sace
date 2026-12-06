@@ -191,7 +191,7 @@ impl Fixture {
         }
     }
 
-    /// One MCP tool call as `session` (each agent is its own session).
+    /// One SGP tool call as `session` (each agent is its own session).
     fn call(&mut self, session: &str, tool: &str, params: Value) -> (bool, Value) {
         let resp = self.server.handle(
             &mut self.store,

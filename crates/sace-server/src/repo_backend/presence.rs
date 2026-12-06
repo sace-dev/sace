@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use sace_engine::ObjectStore;
 use serde_json::{Value, json};
 
-use super::{McpInner, RepoHandle, TxHandle, TxPresence};
+use super::{RepoHandle, SgpInner, TxHandle, TxPresence};
 
 fn sanitize_tx_intent(raw: &str) -> Option<String> {
     if raw.contains(crate::auth::TOKEN_PREFIX) || raw.contains("s1.") {
@@ -62,7 +62,7 @@ fn presence_intent(presence: &TxPresence) -> &str {
         .unwrap_or("No staged changes")
 }
 
-fn sibling_presences(inner: &McpInner, tx_id: u64) -> impl Iterator<Item = &TxPresence> {
+fn sibling_presences(inner: &SgpInner, tx_id: u64) -> impl Iterator<Item = &TxPresence> {
     let own = inner
         .presence
         .get(&tx_id)
@@ -75,7 +75,7 @@ fn sibling_presences(inner: &McpInner, tx_id: u64) -> impl Iterator<Item = &TxPr
     })
 }
 
-pub(super) fn active_sibling_summaries(inner: &McpInner, tx_id: u64) -> Vec<Value> {
+pub(super) fn active_sibling_summaries(inner: &SgpInner, tx_id: u64) -> Vec<Value> {
     sibling_presences(inner, tx_id)
         .take(8)
         .map(|sibling| {
@@ -118,7 +118,7 @@ fn presence_intents_are_bounded_display_text() {
 }
 
 pub(super) fn in_flight_overlaps(
-    inner: &McpInner,
+    inner: &SgpInner,
     tx_id: u64,
     changed: &BTreeSet<String>,
 ) -> Vec<sace_engine::warnings::InFlightOverlap> {
@@ -161,6 +161,6 @@ pub(super) fn staged_symbol_arguments<'a>(tool: &str, args: &'a Value) -> BTreeS
 
 impl RepoHandle {
     pub(crate) fn active_tx_siblings(&self, tx_id: u64) -> Vec<Value> {
-        active_sibling_summaries(&self.mcp().lock(), tx_id)
+        active_sibling_summaries(&self.sgp().lock(), tx_id)
     }
 }

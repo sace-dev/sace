@@ -1,4 +1,5 @@
 //! Receiver hints tied to Oxc's lexical bindings and class nodes.
+
 use std::collections::BTreeMap;
 
 use oxc_ast::{

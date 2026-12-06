@@ -1,4 +1,4 @@
-//! External dependency symbols over MCP: `search_symbols(include_deps: true)` and
+//! External dependency symbols in SGP: `search_symbols(include_deps: true)` and
 //! `read_dependency` (also `read_symbol` with a `dep:` id), served from the read-only,
 //! lockfile-keyed `sace_store_sqlite::dep_index` cache next to (never inside) the repo store.
 //!

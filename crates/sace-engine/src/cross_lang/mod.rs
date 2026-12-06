@@ -55,6 +55,7 @@ mod schema;
 
 #[cfg(test)]
 mod directive_scanner_tests;
+
 #[cfg(test)]
 mod http_tests;
 

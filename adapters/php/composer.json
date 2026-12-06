@@ -14,7 +14,7 @@
     },
     "scripts": {
         "test": "php tests/run.php",
-        "test:e2e": "php tests/e2e/mcp_e2e.php"
+        "test:e2e": "php tests/e2e/sgp_e2e.php"
     },
     "config": {
         "sort-packages": true,

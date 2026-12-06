@@ -1,8 +1,10 @@
 mod publish;
 mod pull;
 mod stack;
+
 #[cfg(test)]
 mod tests;
+
 mod transport;
 
 pub use crate::names::is_plain_git_name;
@@ -39,7 +41,7 @@ use transport::prepare_pr_checkout;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "PR requests expose independent flags in the MCP and REST wire format"
+    reason = "PR requests expose independent flags in the SGP and REST wire format"
 )]
 #[serde(default, deny_unknown_fields)]
 pub struct ExportPrRequest {

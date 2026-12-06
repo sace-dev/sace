@@ -1,4 +1,4 @@
-//! [`RepoHandle`] MCP JSON-RPC dispatch, pooled reads, detached tx staging, and `run_tests` execution.
+//! [`RepoHandle`] SGP dispatch, pooled reads, detached tx staging, and `run_tests` execution.
 
 use super::super::{
     ToolCall, TxBusy, WarmTestSlot, call_arguments, descriptor, detached_reply, is_cargo_run,
@@ -22,7 +22,7 @@ impl RepoHandle {
         session_key: &str,
         call: &ToolCall<'_>,
     ) -> Value {
-        let Some(_target_reservation) = self.mcp().reserve_test_target() else {
+        let Some(_target_reservation) = self.sgp().reserve_test_target() else {
             return tool_reply(
                 call.id.clone(),
                 false,
@@ -30,7 +30,7 @@ impl RepoHandle {
                 json!({ "error": "server is shutting down" }),
             );
         };
-        let pending = match self.mcp().begin_run_tests(
+        let pending = match self.sgp().begin_run_tests(
             self.adapter().as_ref(),
             session_key,
             call.args,
@@ -40,7 +40,7 @@ impl RepoHandle {
             Err(TxBusy) => return tx_busy_error(call.id.clone(), call.tx_id.unwrap_or_default()),
         };
         let is_cargo = planned_run_is_cargo(&pending);
-        let slot = self.mcp().test_slot(self.repo_id(), is_cargo);
+        let slot = self.sgp().test_slot(self.repo_id(), is_cargo);
         if let Some(tx_id) = call.tx_id
             && let Err(refusal) = self.lease_check(&call.id, tx_id)
         {
@@ -69,7 +69,7 @@ impl RepoHandle {
         if let Err(refusal) = self.lease_check(&call.id, tx_id) {
             return Some(refusal);
         }
-        let Some(tx) = self.mcp().tx_snapshot(tx_id) else {
+        let Some(tx) = self.sgp().tx_snapshot(tx_id) else {
             return self.locked_tx_call(session_key, msg, call, tx_id);
         };
         let store: &dyn sace_engine::ObjectStore = self.store().as_ref();
@@ -106,11 +106,11 @@ impl RepoHandle {
     ) -> Option<Value> {
         let adapter = self.adapter().as_ref();
         let ran = if descriptor(call.tool).tx_detached_read() {
-            self.mcp()
+            self.sgp()
                 .handle_tx_jsonrpc(adapter, session_key, msg, tx_id)
         } else {
             // A call that may stage: its result is persisted before it is acknowledged.
-            self.mcp().handle_tx_jsonrpc_durable(
+            self.sgp().handle_tx_jsonrpc_durable(
                 adapter,
                 session_key,
                 msg,
@@ -144,8 +144,8 @@ impl RepoHandle {
         Option<sace_sgp::sgp_session::SessionCursor>,
     ) {
         let tx_id = tx.tx_id;
-        let mcp = self.mcp();
-        let mut reader = mcp.checkout_reader();
+        let sgp = self.sgp();
+        let mut reader = sgp.checkout_reader();
         reader.set_caller_policy_scope(scope);
         reader.adopt_detached_tx(tx);
         let store: &dyn sace_engine::ObjectStore = self.store().as_ref();
@@ -156,7 +156,7 @@ impl RepoHandle {
             args,
         );
         let copy = reader.release_detached_tx(tx_id);
-        mcp.return_reader(reader);
+        sgp.return_reader(reader);
         (response, reads, copy, observed)
     }
 
@@ -172,7 +172,7 @@ impl RepoHandle {
         observed: Option<sace_sgp::sgp_session::SessionCursor>,
     ) -> Value {
         let store: &dyn sace_engine::ObjectStore = self.store().as_ref();
-        let slot = self.mcp().cursor_slot(session_key);
+        let slot = self.sgp().cursor_slot(session_key);
         let mut cursor = slot.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(observed) = observed {
             cursor.merge_observations(&observed);
@@ -196,7 +196,7 @@ impl RepoHandle {
         call: &ToolCall<'_>,
         tx_id: u64,
     ) -> Option<Value> {
-        let tx = match self.mcp().detach_tx(tx_id, false) {
+        let tx = match self.sgp().detach_tx(tx_id, false) {
             Ok(Some((tx, _))) => tx,
             Ok(None) => return self.locked_tx_call(session_key, msg, call, tx_id),
             Err(TxBusy) => return Some(tx_busy_error(call.id.clone(), tx_id)),
@@ -233,7 +233,7 @@ impl RepoHandle {
         call: &ToolCall<'_>,
         tx_id: u64,
     ) -> Option<Value> {
-        let (tx, guard) = match self.mcp().detach_tx(tx_id, true) {
+        let (tx, guard) = match self.sgp().detach_tx(tx_id, true) {
             Ok(Some((tx, Some(guard)))) => (tx, guard),
             Ok(_) => return self.locked_tx_call(session_key, msg, call, tx_id),
             Err(TxBusy) => return Some(tx_busy_error(call.id.clone(), tx_id)),
@@ -327,7 +327,7 @@ impl RepoHandle {
             && let Some(tx_id) = call.tx_id
         {
             let queue = self.test_queue();
-            let runtime = self.mcp();
+            let runtime = self.sgp();
             let inner = runtime.lock();
             if let Some(tx) = inner.server.commit_engine().active_tx(tx_id)
                 && let Err(refusal) =
@@ -339,7 +339,7 @@ impl RepoHandle {
         if let Some(tx_id) = queue_tx {
             return Some(queued_tests::schedule(owned?, session_key, &call, tx_id));
         }
-        let _permit = match self.mcp().admit_lane(lane, class) {
+        let _permit = match self.sgp().admit_lane(lane, class) {
             Ok(permit) => permit,
             Err(refused) => {
                 return Some(crate::scheduler::admission_rejected_reply(
@@ -364,7 +364,7 @@ impl RepoHandle {
             ("export_pr" | "pull_from_git", None) => {
                 let execute = || {
                     let entry = self.entry();
-                    let bridge = self.mcp().git_bridge_strict(self.store().as_ref())?;
+                    let bridge = self.sgp().git_bridge_strict(self.store().as_ref())?;
                     let mut host = crate::cli::git::RepoGitHost(self);
                     let agent = call.claims.map(|claims| claims.agent_id.as_str());
                     if call.tool == "pull_from_git" {
@@ -430,9 +430,9 @@ impl RepoHandle {
                 }
             }
             _ => {
-                let mcp = self.mcp();
-                let counted = mcp.run_locked_guarded(
-                    &mut mcp.lock(),
+                let sgp = self.sgp();
+                let counted = sgp.run_locked_guarded(
+                    &mut sgp.lock(),
                     self.adapter().as_ref(),
                     session_key,
                     msg,
@@ -461,8 +461,8 @@ impl RepoHandle {
     ) -> Value {
         let args = call_arguments(msg);
         let store: &dyn sace_engine::ObjectStore = self.store().as_ref();
-        let mcp = self.mcp();
-        let mut reader = mcp.checkout_reader();
+        let sgp = self.sgp();
+        let mut reader = sgp.checkout_reader();
         reader.set_caller_policy_scope(call.policy_scope());
         let (mut response, reads, observed) = reader.handle_detached_read_with_observations(
             &mut pooled_reads::PooledReads(store),
@@ -471,13 +471,13 @@ impl RepoHandle {
             &args,
         );
         after(&mut reader, &mut response);
-        mcp.return_reader(reader);
+        sgp.return_reader(reader);
         self.reply_with_session_warnings(session_key, call, &args, response, &reads, observed)
     }
 
     /// `export_git` (Admin) without a `tx_id`: store READS plus an adapter projection of a whole
     /// snapshot (or a surgical diff) and file writes under `out_dir`, the slowest adapter-bound
-    /// call of all. It runs on the pooled read path, so no other MCP call of the repo waits for
+    /// call of all. It runs on the pooled read path, so no other SGP call of the repo waits for
     /// it, and only other exports of the repo queue behind it (`export_slot`).
     ///
     /// The pooled store refuses writes, so the export's receipts (#56) are drained from the
@@ -489,7 +489,7 @@ impl RepoHandle {
         msg: &Value,
         call: &ToolCall<'_>,
     ) -> Value {
-        let _slot = self.mcp().export_slot();
+        let _slot = self.sgp().export_slot();
         self.sgp_pooled_read_then(session_key, msg, call, |reader, response| {
             let pending = reader.take_pending_export_receipts();
             if pending.is_empty() {
@@ -497,7 +497,7 @@ impl RepoHandle {
             }
             let n = pending.len();
             let recorded = sace_engine::ObjectStore::record_export_provenance(
-                &mut *self.mcp().store_lock(),
+                &mut *self.sgp().store_lock(),
                 &pending,
             );
             let summary = match recorded {
@@ -516,7 +516,7 @@ impl RepoHandle {
     /// per-slot Cargo target dirs), the command runs holding NO server or store lock; only
     /// planning and the final edge recording take them.
     pub(in crate::repo_backend) fn sgp_run_tests_traced(&self, call: &ToolCall<'_>) -> Value {
-        let Some(_target_reservation) = self.mcp().reserve_test_target() else {
+        let Some(_target_reservation) = self.sgp().reserve_test_target() else {
             return tool_reply(
                 call.id.clone(),
                 false,
@@ -525,10 +525,10 @@ impl RepoHandle {
             );
         };
         let is_cargo = is_cargo_run(call.args);
-        let slot = self.mcp().test_slot(self.repo_id(), is_cargo);
+        let slot = self.sgp().test_slot(self.repo_id(), is_cargo);
         let adapter = self.adapter();
         let result = self
-            .mcp()
+            .sgp()
             .prepare_traced_run(call.args)
             .map(|run| run.with_warm_workspace_slot(&slot.workspace, &slot.state))
             .map(|run| match &slot.cargo_target {
@@ -536,7 +536,7 @@ impl RepoHandle {
                 None => run,
             })
             .and_then(|run| run.execute(adapter.as_ref()))
-            .and_then(|outcome| self.mcp().record_traced_run(outcome, adapter.as_ref()));
+            .and_then(|outcome| self.sgp().record_traced_run(outcome, adapter.as_ref()));
         match result {
             Ok(value) => tool_reply(call.id.clone(), true, no_warnings(), value),
             Err(msg) => tool_reply(

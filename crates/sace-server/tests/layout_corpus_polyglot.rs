@@ -67,7 +67,7 @@ async fn tool(
     sgp_extract(name, &reply)
 }
 
-fn layout_mcp_with_adapters(
+fn layout_sgp_with_adapters(
     root: &Path,
     data: PathBuf,
     adapters: Vec<(String, Vec<String>)>,
@@ -97,9 +97,9 @@ fn layout_mcp_with_adapters(
     (router, token, session)
 }
 
-fn layout_mcp(root: &Path, data: PathBuf) -> (Router, String, String) {
+fn layout_sgp(root: &Path, data: PathBuf) -> (Router, String, String) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/py/sace_adapter_py.py");
-    layout_mcp_with_adapters(
+    layout_sgp_with_adapters(
         root,
         data,
         vec![
@@ -254,7 +254,7 @@ async fn multi_app_polyglot_round_trip() {
     ];
     seed_checkout(&root, &files);
 
-    let (mut router, token, session) = layout_mcp(&root, data);
+    let (mut router, token, session) = layout_sgp(&root, data);
     let session = session.as_str();
 
     let base = tool(&mut router, &token, session, "head", json!({})).await;
@@ -374,7 +374,7 @@ async fn multi_app_python_builtin_round_trip() {
     ];
     seed_checkout(&root, &files);
 
-    let (mut router, token, session) = layout_mcp_with_adapters(
+    let (mut router, token, session) = layout_sgp_with_adapters(
         &root,
         data,
         vec![

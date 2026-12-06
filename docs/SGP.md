@@ -4,23 +4,23 @@ The Symbol Graph Protocol lets clients describe a sequence of SACE graph operati
 
 ## Why SGP
 
-In the first real Claude Opus 5.5 A/B run (`20261202-194557-57401b`), SACE passed four of four tasks with zero conflicts. The worktree track passed three of four with three conflicts. SACE spent $5.38 and took 106 turns, compared with $2.60 and 61 turns for worktrees. The roughly 25-tool MCP surface deferred 20–24 tools behind Claude Code's `ToolSearch`, adding 18 lookup calls and 2.16 times the cache-write tokens. The individual transaction, edit, test, and commit tools also required serial round trips. SGP addresses both costs with a one-tool discovery profile and a pipeline that can carry each step's output to later steps. [A/B evaluation #37](https://github.com/sace-dev/sace/issues/37) [Run findings and design #201](https://github.com/sace-dev/sace/issues/201)
+In the first real Claude Opus 5.5 A/B run (`20261202-194557-57401b`), SACE passed four of four tasks with zero conflicts. The worktree track passed three of four with three conflicts. SACE spent $5.38 and took 106 turns, compared with $2.60 and 61 turns for worktrees. Tool discovery added 18 lookup calls, and transaction, edit, test, and commit took separate round trips. With SGP, a pipeline can carry each step's output to later steps. [A/B evaluation #37](https://github.com/sace-dev/sace/issues/37) [Run findings and design #201](https://github.com/sace-dev/sace/issues/201)
 
 ## Layer 1 transports
 
-SGP uses the `sgp` MCP tool. Select `--tool-profile sgp` or `SACE_TOOL_PROFILE=sgp` for stdio, or `?profile=sgp` for Streamable HTTP. The SGP profile advertises one tool. On a server with SGP enabled, initialize the MCP session and send a `tools/call` for `sgp` with the pipeline in `arguments`.
+Send the pipeline as an `application/json` body to `POST /v1/repos/{repo}/sgp` or `POST /v1/sgp`. Use bearer authentication and reuse `X-Sace-Session` to continue a session. See [Direct HTTP SGP Endpoint](./SGP_SETUP.md#3-direct-http-sgp-endpoint) for headers and a request example.
 
-The CLI handles the MCP exchange and prints the decoded SACE response as a single JSON value. A failed pipeline exits nonzero. `--file`, `--json`, and stdin are alternative input sources. The CLI defaults to the local daemon, selects a repository from the current directory or `--repo`, and uses the local admin token file unless `--token-file` is supplied. For an explicit `--server`, provide `--token-file`. The URL can be a server origin or a full `/v1/repos/<id>/mcp` endpoint. For HTTPS, set `SACE_CA_PEM` to the trusted CA bundle.
+Use `sgp run` to submit a pipeline and print its JSON response. A failed pipeline exits nonzero. Pass `--file`, `--json`, or pipe the pipeline on stdin. The CLI defaults to the local daemon and selects the repository from the current directory or `--repo`. For a remote server, pass its origin or a full SGP endpoint as `--server` and provide a token using `--token-file` or `SACE_TOKEN`. Set `SACE_CA_PEM` for a custom TLS CA.
 
 ```sh
-sace sgp --file pipeline.json --repo sample
-sace sgp --json '{"steps":[{"op":"search","query":"parseConfig"}]}'
-sace sgp --server https://sace.example --repo sample --token-file ./token < pipeline.json
+sgp run --file pipeline.json --repo sample
+sgp run --json='{"steps":[{"op":"search","query":"parseConfig"}]}'
+sgp run --server https://sace.example --repo sample --token-file ./token < pipeline.json
 ```
 
 ## Pipeline schema
 
-An input object contains `steps` and optionally `tx`. Steps execute in the order given. Each step contains an `op`, an optional unique `id` used for bindings, and operation-specific fields at the same level. Operations that wrap existing MCP tools take the canonical tool arguments for filters, pagination, output limits, and edit metadata.
+An input object contains `steps` and optionally `tx`. Steps execute in the order given. Each step contains an `op`, an optional unique `id` used for bindings, and operation-specific fields at the same level. Operations that wrap existing SACE operations take their canonical arguments for filters, pagination, output limits, and edit metadata.
 
 | `tx` field | Meaning |
 | --- | --- |
@@ -39,6 +39,9 @@ An input object contains `steps` and optionally `tx`. Steps execute in the order
 | `grep` | Canonical `grep_graph` pattern and filters. Use `prefix` to narrow by path. |
 | `callers` | Symbol `target` plus canonical caller options such as `depth`. |
 | `split` | Plan a cohesive split for one container (`suggest_split`) via `target` (path or `container_id`). Separates tests, clusters connected symbol groups, and lists cross-cluster visibility boundaries. |
+| `cleanup` | Run `cleanup_status` on the selected snapshot. Optional `id` filters to one cleanup. `limit` defaults to 200. Pass `0` for counts only. |
+| `cleanup_retire` | Run `cleanup_retire` to remove all completed entries in a commit. Pass an optional `id` to target one completed cleanup. Requires Commit scope. |
+| `cleanup_cancel` | Run `cleanup_cancel` with a cleanup `id` and a non-empty `reason` to cancel early in an audited commit. Requires Admin scope. |
 | `read` | `target` or `targets` for symbols. For `scope: "container"`, use `path` or `paths`, `container_id` or `container_ids`, or `target` or `targets`. Containers return an outline unless you pass `bodies: true`. |
 | `neighborhood` | Symbol `target` or `targets` plus the canonical neighborhood options. |
 | `edit` | Symbol `target` with replacement `body` or exact `old` and `new` text. Use `path` with `old` and `new` for file-level routing. |
@@ -54,7 +57,9 @@ An input object contains `steps` and optionally `tx`. Steps execute in the order
 | `commit` | Optional `message`. Finishes the transaction and must be the last step. |
 | `abort` | Discards the transaction and must be the last step. |
 | `pr` | Run `export_pr` on the active ref with its canonical options, such as `dry_run`. |
-| `merge` | Run `merge_branches` with source `commits`. Pass `target_ref` to override the active branch. |
+| `merge` | Run `merge_branches` with source `commits`. Pass `target_ref` to override the active branch. With `dry_run: true`, run `preview_merge` on the supplied `commits` and omit `target_ref`. |
+| `gc` | Run `gc_sweep` to reclaim unreachable snapshots and blobs. Requires Admin scope. |
+| `move` | Stage `move_symbol` with `symbol_id` and destination `container_id`, or stage container relocations with `moves` (`from_path` and `to_path` pairs). For container moves, `dry_run: true` returns a plan. |
 
 File-level `edit(path, old, new)` stages a replacement in the one symbol containing the exact `old` text, preserving symbol-level MVCC. When no symbol matches, it can replace a unique slice of the import header. If multiple symbols match, SGP returns `ambiguous_edit_target`. If neither a symbol nor a unique import slice matches, it returns `edit_target_not_found`. Both errors stop the step before it stages a change.
 
@@ -62,7 +67,7 @@ File-level `edit(path, old, new)` stages a replacement in the one symbol contain
 
 Symbol targets accept raw `symbol_id` values, `path::SymbolName`, `path::Type::method`, `path::namespace::name`, and `@sN` handles such as `@s1`. Ambiguous selectors return up to three candidates. Missing names can return up to three fuzzy suggestions. Use a returned selector, handle, or symbol ID to retry.
 
-On hosted HTTP, reuse the same `Mcp-Session-Id` across calls to retain handles and the active ref. The session remembers a successfully selected `tx.ref` or a branch created by SGP. It retains up to 256 handles and evicts the least recently used handle when full. Handle indices increase monotonically and are never reused within the live cache. An evicted handle returns `stale_handle`. Re-read the symbol to get a new handle. The in-memory state resets when the session ends or is rehydrated after cache eviction or server restart.
+On hosted HTTP, reuse the same `X-Sace-Session` across calls to retain handles and the active ref. The session remembers a successfully selected `tx.ref` or a branch created by SGP. It retains up to 256 handles and evicts the least recently used handle when full. Handle indices increase monotonically and are never reused within the live cache. An evicted handle returns `stale_handle`. Re-read the symbol to get a new handle. The in-memory state resets when the session ends or is rehydrated after cache eviction or server restart.
 
 `test` accepts `cmd: "cargo test -p sace-server"` as shorthand for one executable and its arguments. The parser supports quoting and backslash escapes. It rejects unquoted shell operators and command substitution and executes the resulting arguments directly. Use `commands` to run more than one executable.
 
@@ -77,11 +82,29 @@ A string such as `$found.symbol_ids` substitutes a complete field from an earlie
 }
 ```
 
+## Cleanup commands
+
+~~~sh
+sgp cleanup
+sgp cleanup --id remove-old-queue --limit 20
+sgp cleanup retire remove-old-queue
+sgp cleanup cancel remove-old-queue --reason "Keeping this queue for an active integration"
+~~~
+
+Status shows the remaining count, busiest directories, sample paths and symbols, and which
+cleanups are ready to retire. `--json` returns the raw reply, including the full directory
+counts and bounded violation list. Retirement removes completed gates from `sace.toml`.
+See [repository configuration](REPO_CONFIG.md#permanent-term-bans-and-temporary-cleanups)
+for defaults, commit enforcement, and cancellation.
+
+In raw SGP steps, `id` selects a cleanup for these three operations. Use `step_id`
+to bind the result of a cleanup step for use later in the pipeline.
+
 ## Queued hosted tests
 
 If a staged test cannot get a test-lane permit, hosted SGP can queue it. The response includes a `test_barrier` with the job ID and status. The transaction stays open, and SGP defers later steps in the pipeline.
 
-Reuse the same `Mcp-Session-Id`, transaction ID, and job ID to wait for the result and commit.
+Reuse the same `X-Sace-Session`, transaction ID, and job ID to wait for the result and commit.
 
 ```json
 {

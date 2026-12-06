@@ -139,13 +139,13 @@ fn seed_laravel_monorepo(root: &Path) {
     assert!(git(root, &["status", "--porcelain=v1"]).is_empty());
 }
 
-struct McpClient {
+struct SgpClient {
     router: Router,
     token: String,
     session: String,
 }
 
-impl McpClient {
+impl SgpClient {
     fn start(root: &Path, data: PathBuf, adapters: Vec<(String, Vec<String>)>) -> Self {
         let repo = registry::RepoRegistry::open(
             registry::RegistryConfig::new(data.clone()),
@@ -319,10 +319,10 @@ async fn laravel_multi_app_builtin_round_trip() {
     let adapters =
         registry::parse_adapter_specs(&["config=builtin", "html=builtin", "text=builtin:.php"])
             .unwrap();
-    let mut mcp = McpClient::start(&root, data, adapters);
-    let base = mcp.call("head", json!({})).await;
+    let mut sgp = SgpClient::start(&root, data, adapters);
+    let base = sgp.call("head", json!({})).await;
 
-    let listed = mcp.call("list_containers", json!({})).await;
+    let listed = sgp.call("list_containers", json!({})).await;
     let containers = listed["containers"].as_array().unwrap();
     for &(ignored, _) in IGNORED_CACHE_FILES {
         assert!(
@@ -332,7 +332,7 @@ async fn laravel_multi_app_builtin_round_trip() {
     }
 
     assert_eq!(
-        mcp.call(
+        sgp.call(
             "read_container",
             json!({ "path": "apps/billing/composer.json" })
         )
@@ -340,7 +340,7 @@ async fn laravel_multi_app_builtin_round_trip() {
         "config"
     );
     assert_eq!(
-        mcp.call(
+        sgp.call(
             "read_container",
             json!({ "path": "apps/admin/composer.json" })
         )
@@ -348,49 +348,49 @@ async fn laravel_multi_app_builtin_round_trip() {
         "config"
     );
     assert_eq!(
-        mcp.call("read_container", json!({ "path": ADMIN_VIEW }))
+        sgp.call("read_container", json!({ "path": ADMIN_VIEW }))
             .await["language"],
         "html"
     );
     assert_eq!(
-        mcp.call("read_container", json!({ "path": BILLING_CONTROLLER }))
+        sgp.call("read_container", json!({ "path": BILLING_CONTROLLER }))
             .await["language"],
         "text"
     );
 
-    let admin_ctrl_sym = mcp
+    let admin_ctrl_sym = sgp
         .symbol_containing(ADMIN_CONTROLLER, "return 'admin-v1';")
         .await;
-    let admin_ctrl_before = mcp
+    let admin_ctrl_before = sgp
         .call("read_symbol", json!({ "symbol_id": admin_ctrl_sym }))
         .await["symbol"]
         .clone();
-    mcp.assert_comment_probe_clean(
+    sgp.assert_comment_probe_clean(
         &admin_ctrl_sym,
         "return 'admin-v1';",
         "// layout-corpus probe\n        return 'admin-v1';",
     )
     .await;
 
-    let billing_ctrl_sym = mcp
+    let billing_ctrl_sym = sgp
         .symbol_containing(BILLING_CONTROLLER, "return 'billing-v1';")
         .await;
-    let admin_view_sym = mcp.symbol_containing(ADMIN_VIEW, "Operations view").await;
-    mcp.assert_comment_probe_clean(
+    let admin_view_sym = sgp.symbol_containing(ADMIN_VIEW, "Operations view").await;
+    sgp.assert_comment_probe_clean(
         &admin_view_sym,
         "<p>Operations view</p>",
         "<!-- layout-corpus probe -->\n  <p>Operations view</p>",
     )
     .await;
 
-    mcp.commit_replace(
+    sgp.commit_replace(
         BILLING_CONTROLLER,
         &billing_ctrl_sym,
         "return 'billing-v1';",
         "return 'billing-v2';",
     )
     .await;
-    mcp.commit_replace(
+    sgp.commit_replace(
         ADMIN_VIEW,
         &admin_view_sym,
         "Operations view",
@@ -399,12 +399,12 @@ async fn laravel_multi_app_builtin_round_trip() {
     .await;
 
     assert_eq!(
-        mcp.call("read_symbol", json!({ "symbol_id": admin_ctrl_sym }))
+        sgp.call("read_symbol", json!({ "symbol_id": admin_ctrl_sym }))
             .await["symbol"],
         admin_ctrl_before
     );
 
-    mcp.assert_surgical_export(
+    sgp.assert_surgical_export(
         &root,
         &base,
         &[
@@ -466,27 +466,27 @@ async fn laravel_multi_app_php_adapter_round_trip() {
         ("config".to_owned(), vec!["builtin".to_owned()]),
         ("html".to_owned(), vec!["builtin".to_owned()]),
     ];
-    let mut mcp = McpClient::start(&root, data, adapters);
-    let base = mcp.call("head", json!({})).await;
+    let mut sgp = SgpClient::start(&root, data, adapters);
+    let base = sgp.call("head", json!({})).await;
 
-    let billing_outline = mcp
+    let billing_outline = sgp
         .call("read_container", json!({ "path": BILLING_CONTROLLER }))
         .await;
     assert_eq!(billing_outline["language"], "php", "{billing_outline}");
-    let admin_outline = mcp
+    let admin_outline = sgp
         .call("read_container", json!({ "path": ADMIN_CONTROLLER }))
         .await;
     assert_eq!(admin_outline["language"], "php", "{admin_outline}");
 
     // #40 regression check: sibling Laravel apps declaring the same controller FQCN must
     // resolve route edges to their own app's controller symbol, never across app roots.
-    let billing_route_sym = mcp.symbol_containing(BILLING_ROUTES, "/projects").await;
-    let admin_route_sym = mcp.symbol_containing(ADMIN_ROUTES, "/projects").await;
-    let billing_route_deps = mcp
+    let billing_route_sym = sgp.symbol_containing(BILLING_ROUTES, "/projects").await;
+    let admin_route_sym = sgp.symbol_containing(ADMIN_ROUTES, "/projects").await;
+    let billing_route_deps = sgp
         .call("read_symbol", json!({ "symbol_id": billing_route_sym }))
         .await["symbol"]["dependencies"]
         .clone();
-    let admin_route_deps = mcp
+    let admin_route_deps = sgp
         .call("read_symbol", json!({ "symbol_id": admin_route_sym }))
         .await["symbol"]["dependencies"]
         .clone();
@@ -501,18 +501,18 @@ async fn laravel_multi_app_php_adapter_round_trip() {
         "admin route must resolve inside apps/admin (#40): {admin_route_deps}"
     );
 
-    let audit_sym = mcp.symbol_containing(ADMIN_AUDIT, "return 'audit';").await;
-    mcp.assert_comment_probe_clean(
+    let audit_sym = sgp.symbol_containing(ADMIN_AUDIT, "return 'audit';").await;
+    sgp.assert_comment_probe_clean(
         &audit_sym,
         "return 'audit';",
         "// layout-corpus probe\n        return 'audit';",
     )
     .await;
 
-    let billing_ctrl_sym = mcp
+    let billing_ctrl_sym = sgp
         .symbol_containing(BILLING_CONTROLLER, "return 'billing-v1';")
         .await;
-    mcp.commit_replace(
+    sgp.commit_replace(
         BILLING_CONTROLLER,
         &billing_ctrl_sym,
         "return 'billing-v1';",
@@ -520,7 +520,7 @@ async fn laravel_multi_app_php_adapter_round_trip() {
     )
     .await;
 
-    mcp.assert_surgical_export(
+    sgp.assert_surgical_export(
         &root,
         &base,
         &[(

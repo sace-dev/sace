@@ -5,7 +5,7 @@ import SACE.Adapter
 
 Proves 5 unbounded synchronization invariants matching `models/sync.qnt`,
 `crates/sace-adapter-stdio/src/lib.rs`, `adapters/ts/src/ts_engine.ts`,
-and `crates/sace-mcp/src/lib.rs`:
+and `crates/sace-sgp/src/lib.rs`:
 
 1. `slice_validation_equiv` — Validating a dependency-closed slice of an arbitrarily large
    monorepo snapshot produces the exact same semantic result as validating the full snapshot.

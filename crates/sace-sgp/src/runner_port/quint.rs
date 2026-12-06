@@ -1,4 +1,5 @@
 //! Quint: `quint test <module>.qnt` narrowed to the impacted `run` definitions of that module.
+
 use super::{Narrowed, RunnerBackend, ToolCall, join_rel, module_call};
 use crate::repo_config::ResolvedSuite;
 use crate::runner_impact::{ImpactTestPlan, runner_filter_args};

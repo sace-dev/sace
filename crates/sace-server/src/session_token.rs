@@ -1,4 +1,4 @@
-//! Stateless HMAC-SHA256 `Mcp-Session-Id` tokens (Model 20 `invSessionSurvivesRestart`,
+//! Stateless HMAC-SHA256 session tokens (Model 20 `invSessionSurvivesRestart`,
 //! `models/durable_tx_restart.qnt`; `proofs/SACE/DurableTxRestart.lean` Theorem 5).
 //!
 //! A session id is `s1.<hex payload>.<hex tag>`. The payload is the length-prefixed fields
@@ -80,10 +80,9 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Hex characters in a [`session_tag`].
 pub const SESSION_TAG_LEN: usize = 12;
 
-/// A stable, NON-secret tag for one MCP session: the first [`SESSION_TAG_LEN`] lowercase hex
+/// A stable, NON-secret tag for one SGP session: the first [`SESSION_TAG_LEN`] lowercase hex
 /// characters of `SHA-256(raw_session_id)`. Telemetry and `/v1/status` identify a running agent
-/// by this tag; the raw signed `Mcp-Session-Id` (a bearer credential for the session) is never
-/// logged or exposed.
+/// by this tag and keep the raw session ID out of logs and status responses.
 pub fn session_tag(raw_session_id: &str) -> String {
     let digest = Sha256::digest(raw_session_id.as_bytes());
     let mut tag = hex_encode(&digest);
@@ -91,10 +90,10 @@ pub fn session_tag(raw_session_id: &str) -> String {
     tag
 }
 
-/// Longest accepted MCP `clientInfo.name` (display only).
+/// Longest accepted SGP `client_name` (display only).
 pub const MAX_CLIENT_NAME_LEN: usize = 48;
 
-/// A display-safe MCP `clientInfo.name` (e.g. `claude-code`): trimmed, restricted to ASCII
+/// A display-safe SGP `client_name` (e.g. `claude-code`): trimmed, restricted to ASCII
 /// letters, digits and `-_.@/:+ `, capped at [`MAX_CLIENT_NAME_LEN`] characters. `None` when
 /// nothing displayable remains or the name looks like a credential.
 pub fn sanitize_client_name(raw: &str) -> Option<String> {
@@ -175,7 +174,7 @@ pub enum SessionKeyError {
     /// automatically: a new key would invalidate every live session token.
     #[error(
         "session key `{path}` is corrupt ({len} bytes, expected {SESSION_KEY_LEN}); refusing to \
-         regenerate it (that would invalidate every live MCP session) - restore or delete it"
+         regenerate it (that would invalidate every live SGP session) - restore or delete it"
     )]
     Corrupt { path: String, len: usize },
     #[error("operating-system randomness is unavailable")]
@@ -189,7 +188,7 @@ fn key_io(path: &Path, e: &std::io::Error) -> SessionKeyError {
     }
 }
 
-/// The 32-byte HMAC secret signing every `Mcp-Session-Id`.
+/// The 32-byte HMAC secret used to sign session tokens.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SessionKey([u8; SESSION_KEY_LEN]);
 
@@ -291,14 +290,14 @@ pub struct SessionClaims {
 /// Why a presented session id was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TokenError {
-    #[error("malformed MCP session id")]
+    #[error("malformed SGP session id")]
     Malformed,
     /// Tampered, forged, or signed under another server key.
-    #[error("MCP session id signature mismatch")]
+    #[error("SGP session id signature mismatch")]
     BadSignature,
 }
 
-/// Mints and verifies stateless `Mcp-Session-Id`s under one [`SessionKey`].
+/// Mints and verifies stateless session tokens under one [`SessionKey`].
 #[derive(Debug, Clone)]
 pub struct SessionSigner {
     key: SessionKey,

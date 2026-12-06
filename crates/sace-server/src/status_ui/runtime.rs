@@ -20,17 +20,17 @@ pub(super) const MAX_RECENT_CLIENTS: usize = 256;
 /// The machine one agent last called a repo from (`X-Sace-Host` and / or the TCP peer).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct ClientSeen {
-    /// Bearer-token identity (unchanged meaning: several MCP sessions of one token share it).
+    /// Bearer-token identity (unchanged meaning: several SGP sessions of one token share it).
     pub(super) agent_id: String,
     pub(super) repo_id: String,
-    /// Display label of this running agent: `agent_id` for plain REST calls; for a verified MCP
+    /// Display label of this running agent: `agent_id` for plain REST calls; for a verified SGP
     /// session `agent_id/<begin_tx label>` (as its lease is labelled), else
     /// `agent_id/<client name> · <tag6>` or `agent_id/<tag6>`.
     pub(super) label: String,
-    /// Non-secret 12-hex session tag (MCP sessions only; never the signed `Mcp-Session-Id`).
+    /// Non-secret 12-hex tag for an SGP session. The raw session ID stays private.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) session_id: Option<String>,
-    /// Sanitized MCP `clientInfo.name` of the session.
+    /// Sanitized SGP `client_name` of the session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) client_name: Option<String>,
     /// Validated `begin_tx` `agent_id` label the session named itself with.
@@ -169,7 +169,7 @@ impl StatusRuntime {
 
     pub(super) fn lease_display_agent(agent_id: &str, staged_json: &[u8]) -> String {
         if let Ok(metadata) = serde_json::from_slice::<Value>(staged_json)
-            && metadata["kind"] == "mcp"
+            && metadata["kind"] == "sgp"
             && let Some(sub_agent) = metadata["display_sub_agent"].as_str()
             && Self::valid_sub_agent(agent_id, sub_agent)
         {
@@ -216,7 +216,7 @@ impl StatusRuntime {
         seen.calls = seen.calls.saturating_add(1);
     }
 
-    /// Remember one VERIFIED MCP session as its own live agent, so several subagents sharing
+    /// Remember one VERIFIED SGP session as its own live agent, so several subagents sharing
     /// one Bearer token count separately. Its machine is copied from the identity's plain entry,
     /// which the request middleware refreshed for this very request.
     pub(crate) fn record_session_client(&self, seen: &crate::sgp_http::SgpSessionSeen<'_>) {
@@ -273,8 +273,8 @@ impl StatusRuntime {
     /// Clients that called `repo_id` within [`LIVE_AGENT_WINDOW_MS`] of `now_ms`, most recent
     /// first (`git-sync:*` excluded).
     ///
-    /// Every live MCP session is its own agent; an identity's plain (non-session) entry only
-    /// counts while none of its sessions is live (its MCP traffic is already those sessions).
+    /// Every live SGP session is its own agent; an identity's plain (non-session) entry only
+    /// counts while none of its sessions is live (its SGP traffic is already those sessions).
     pub(super) fn live_clients(&self, repo_id: &str, now_ms: u64) -> Vec<String> {
         let mut live: Vec<ClientSeen> = self
             .clients
@@ -310,7 +310,7 @@ impl StatusRuntime {
         F: Fn(&str) -> bool,
     {
         let guard = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
-        // Latest activity of each `(identity, repo)`'s MCP sessions.
+        // Latest activity of each `(identity, repo)`'s SGP sessions.
         let mut session_seen = BTreeMap::<(&str, &str), u64>::new();
         for seen in guard.values().filter(|seen| seen.session_id.is_some()) {
             let last = session_seen

@@ -9,7 +9,7 @@
 //!   `LanguageAdapter` for `language = "go"` that understands exactly the fixture's Go subset
 //!   (top-level `func` / method / `type` / `var` / `const` splitting, same-package and
 //!   module-local cross-package call edges, call arity checks). It is routed through
-//!   `RouterAdapter`, so every MCP tool below (`create_container`, `create_symbol`,
+//!   `RouterAdapter`, so every SGP tool below (`create_container`, `create_symbol`,
 //!   `write_symbol`, `rename_symbol`, `commit`, `export_git`, `run_tests`) runs the real
 //!   Go-language code paths of the engine without needing a Go toolchain.
 //! - **Live Go (runs only when `go` is on PATH).** `go test ./...` / `go vet ./...` on staged
@@ -1014,7 +1014,7 @@ fn copy_dir(src: &Path, dst: &Path) {
     }
 }
 
-/// A private copy of the fixture module (`repo_root` of the MCP server; never mutated).
+/// A private copy of the fixture module (`repo_root` of the SGP server; never mutated).
 fn fixture_copy(tag: &str) -> PathBuf {
     let dir = unique_tmp(&format!("go_{tag}"));
     let repo = dir.join("sample-mod");
@@ -1035,7 +1035,7 @@ fn go_bin() -> Option<String> {
             eprintln!(
                 "SKIP(go_adapter_e2e): `{bin}` is not installed on PATH (set SACE_GO to a Go \
                  toolchain); live `go test` / `go vet` / real-adapter steps are skipped, the \
-                 Rust/MCP protocol plumbing is still verified"
+                 Rust/SGP protocol plumbing is still verified"
             );
         }
         ok.then_some(bin)
@@ -1069,7 +1069,7 @@ enum StoreKind {
 }
 
 /// In-process `sace-sgp` server + store + the Go fixture adapter behind the polyglot router.
-struct GoMcp {
+struct GoSgp {
     server: SgpServer,
     store: Box<dyn ObjectStore>,
     adapter: RouterAdapter,
@@ -1078,7 +1078,7 @@ struct GoMcp {
     root_commit: String,
 }
 
-impl GoMcp {
+impl GoSgp {
     fn new(tag: &str, kind: StoreKind) -> Self {
         let repo = fixture_copy(tag);
         let go = GoFixtureAdapter::from_go_mod(&repo);
@@ -1093,7 +1093,7 @@ impl GoMcp {
             }
         };
         let adapter = RouterAdapter::new().with("go", Box::new(go));
-        let mut mcp = Self {
+        let mut sgp = Self {
             server: SgpServer::new(3, 64).with_repo_root(&repo),
             store,
             adapter,
@@ -1101,8 +1101,8 @@ impl GoMcp {
             root,
             root_commit: String::new(),
         };
-        mcp.root_commit = mcp.head_commit();
-        mcp
+        sgp.root_commit = sgp.head_commit();
+        sgp
     }
 
     fn call(&mut self, agent: &str, tool: &str, params: Value) -> (bool, Value) {
@@ -1166,7 +1166,7 @@ impl GoMcp {
         proj.files[path].clone()
     }
 
-    /// `go <args>` through MCP `run_tests` (staged tx or committed ref); `None` without `go`.
+    /// `go <args>` through SGP `run_tests` (staged tx or committed ref); `None` without `go`.
     fn go_run_tests(&mut self, tx: Option<u64>, args: &[&str]) -> Option<Value> {
         let go = go_bin()?;
         let mut params = json!({
@@ -1322,8 +1322,8 @@ fn go_adapter_fixtures_cover_build_tags_embed_tests_and_hostile_inputs() {
 
 #[test]
 fn go_adapter_imports_multi_package_module_with_zero_diagnostics() {
-    let mcp = GoMcp::new("import", StoreKind::Memory);
-    let snap = &mcp.root;
+    let sgp = GoSgp::new("import", StoreKind::Memory);
+    let snap = &sgp.root;
     let paths: BTreeSet<&str> = snap
         .containers
         .values()
@@ -1343,7 +1343,7 @@ fn go_adapter_imports_multi_package_module_with_zero_diagnostics() {
         "every .go file (and nothing from testdata/) is one container"
     );
     assert!(snap.containers.values().all(|c| c.language == "go"));
-    assert_eq!(mcp.adapter.validate_scoped(snap, &all_live(snap)), Ok(()));
+    assert_eq!(sgp.adapter.validate_scoped(snap, &all_live(snap)), Ok(()));
 
     // Kinds, namespaces, visibility.
     assert_eq!(sym(snap, PUSH_ID).kind, "method");
@@ -1437,19 +1437,19 @@ fn go_adapter_imports_multi_package_module_with_zero_diagnostics() {
     // Exact, byte-for-byte round trip of every file through the router.
     for path in paths {
         assert_eq!(
-            mcp.projected(snap, path),
+            sgp.projected(snap, path),
             original(path),
             "round trip of `{path}`"
         );
     }
     assert_eq!(
-        mcp.adapter.language_for_path("pkg/math/mul.go").as_deref(),
+        sgp.adapter.language_for_path("pkg/math/mul.go").as_deref(),
         Some("go")
     );
 
-    // The same graph is visible through MCP reads.
-    let mut mcp = mcp;
-    let callers = mcp.ok("agent", "callers", json!({ "symbol_id": CLAMP_ID }));
+    // The same graph is visible through SGP reads.
+    let mut sgp = sgp;
+    let callers = sgp.ok("agent", "callers", json!({ "symbol_id": CLAMP_ID }));
     let text = callers.to_string();
     for caller in [ADD_ID, SUB_ID, TEST_CLAMP_ID] {
         assert!(
@@ -1457,7 +1457,7 @@ fn go_adapter_imports_multi_package_module_with_zero_diagnostics() {
             "callers of clamp miss `{caller}`: {callers:#}"
         );
     }
-    let outline = mcp.ok(
+    let outline = sgp.ok(
         "agent",
         "read_container",
         json!({ "path": MAIN_GO, "bodies": true }),
@@ -1466,7 +1466,7 @@ fn go_adapter_imports_multi_package_module_with_zero_diagnostics() {
         outline.to_string().contains("//go:embed banner.txt"),
         "{outline:#}"
     );
-    mcp.cleanup();
+    sgp.cleanup();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────
@@ -1479,78 +1479,78 @@ const SUB_BOB: &str = "// Sub returns a-b clamped to [MinValue, MaxValue].\nfunc
 
 fn concurrent_same_file_suite(kind: StoreKind) {
     let ctx = format!("[{kind:?}]");
-    let mut mcp = GoMcp::new("concurrent", kind);
-    let base = mcp.head_commit();
-    let alice = mcp.begin("alice");
-    let bob = mcp.begin("bob");
-    let w = mcp.write("alice", alice, ADD_ID, ADD_ALICE);
+    let mut sgp = GoSgp::new("concurrent", kind);
+    let base = sgp.head_commit();
+    let alice = sgp.begin("alice");
+    let bob = sgp.begin("bob");
+    let w = sgp.write("alice", alice, ADD_ID, ADD_ALICE);
     assert_eq!(w["advisory_diagnostics"], json!([]), "{ctx} {w:#}");
-    let w = mcp.write("bob", bob, SUB_ID, SUB_BOB);
+    let w = sgp.write("bob", bob, SUB_ID, SUB_BOB);
     assert_eq!(w["advisory_diagnostics"], json!([]), "{ctx} {w:#}");
-    let c1 = mcp.ok(
+    let c1 = sgp.ok(
         "alice",
         "commit",
         json!({ "tx_id": alice, "message": "alice: Add" }),
     );
     // bob's tx is now based on a stale HEAD but touches a different function: no conflict,
     // no rebase needed.
-    let c2 = mcp.ok(
+    let c2 = sgp.ok(
         "bob",
         "commit",
         json!({ "tx_id": bob, "message": "bob: Sub" }),
     );
     assert_ne!(c1["commit_id"], c2["commit_id"]);
-    let head = mcp.head();
+    let head = sgp.head();
     assert_eq!(sym(&head, ADD_ID).body, ADD_ALICE, "{ctx}");
     assert_eq!(sym(&head, SUB_ID).body, SUB_BOB, "{ctx}");
     assert_eq!(
-        mcp.adapter.validate_scoped(&head, &all_live(&head)),
+        sgp.adapter.validate_scoped(&head, &all_live(&head)),
         Ok(()),
         "{ctx}"
     );
     let expected = original(ADD_GO)
-        .replace(sym(&mcp.root, ADD_ID).body.as_str(), ADD_ALICE)
-        .replace(sym(&mcp.root, SUB_ID).body.as_str(), SUB_BOB);
+        .replace(sym(&sgp.root, ADD_ID).body.as_str(), ADD_ALICE)
+        .replace(sym(&sgp.root, SUB_ID).body.as_str(), SUB_BOB);
     assert_eq!(
-        mcp.projected(&head, ADD_GO),
+        sgp.projected(&head, ADD_GO),
         expected,
         "{ctx} both edits in one file"
     );
-    assert_ne!(mcp.head_commit(), base);
+    assert_ne!(sgp.head_commit(), base);
 
     // Control: two agents writing the SAME function do conflict (the guard is not vacuous).
-    let carol = mcp.begin("carol");
-    let dave = mcp.begin("dave");
+    let carol = sgp.begin("carol");
+    let dave = sgp.begin("dave");
     let describe = sym(&head, DESCRIBE_ID).body.clone();
-    mcp.write(
+    sgp.write(
         "carol",
         carol,
         DESCRIBE_ID,
         &describe.replace("%s(%d, %d)", "%s[%d, %d]"),
     );
-    mcp.write(
+    sgp.write(
         "dave",
         dave,
         DESCRIBE_ID,
         &describe.replace("%s(%d, %d)", "%s<%d, %d>"),
     );
-    mcp.ok("carol", "commit", json!({ "tx_id": carol }));
-    let lost = mcp.err("dave", "commit", json!({ "tx_id": dave }));
+    sgp.ok("carol", "commit", json!({ "tx_id": carol }));
+    let lost = sgp.err("dave", "commit", json!({ "tx_id": dave }));
     assert!(
         lost.to_string().to_lowercase().contains("conflict"),
         "{ctx} same-symbol race must conflict: {lost:#}"
     );
-    mcp.ok("dave", "abort", json!({ "tx_id": dave }));
+    sgp.ok("dave", "abort", json!({ "tx_id": dave }));
 
-    if let Some(run) = mcp.go_run_tests(None, &["test", "./..."]) {
+    if let Some(run) = sgp.go_run_tests(None, &["test", "./..."]) {
         assert_eq!(run["passed"], true, "{ctx} go test on HEAD: {run:#}");
     }
     assert_eq!(
-        tree_digest(&mcp.repo),
+        tree_digest(&sgp.repo),
         tree_digest(&fixture_root()),
         "{ctx} repo_root mutated"
     );
-    mcp.cleanup();
+    sgp.cleanup();
 }
 
 #[test]
@@ -1571,11 +1571,11 @@ const ADD_3_ARGS: &str = "// Add returns a+b+c clamped to [MinValue, MaxValue].\
 
 #[test]
 fn go_adapter_breaking_signature_change_is_rejected_at_exact_caller_lines() {
-    let mut mcp = GoMcp::new("breaking", StoreKind::Sqlite);
-    let head0 = mcp.head_commit();
-    let tx = mcp.begin("agent");
-    mcp.write("agent", tx, ADD_ID, ADD_3_ARGS);
-    let rejected = mcp.err("agent", "commit", json!({ "tx_id": tx }));
+    let mut sgp = GoSgp::new("breaking", StoreKind::Sqlite);
+    let head0 = sgp.head_commit();
+    let tx = sgp.begin("agent");
+    sgp.write("agent", tx, ADD_ID, ADD_3_ARGS);
+    let rejected = sgp.err("agent", "commit", json!({ "tx_id": tx }));
     assert_eq!(rejected["tx_alive"], true, "{rejected:#}");
     let diags: BTreeSet<(String, u64, String)> = commit_diags(&rejected).into_iter().collect();
     let want = |sid: &str, line: u64, callee: &str| {
@@ -1598,13 +1598,13 @@ fn go_adapter_breaking_signature_change_is_rejected_at_exact_caller_lines() {
         "{rejected:#}"
     );
     assert_eq!(
-        mcp.head_commit(),
+        sgp.head_commit(),
         head0,
         "a rejected commit never moves HEAD"
     );
 
     // Fix every caller in the SAME tx and the commit goes through.
-    let head = mcp.head();
+    let head = sgp.head();
     let fixes = [
         (MAIN_ID, "math.Add(2, 3)", "math.Add(2, 3, 0)"),
         (PUSH_ID, "Add(a.Total, v)", "Add(a.Total, v, 0)"),
@@ -1612,31 +1612,31 @@ fn go_adapter_breaking_signature_change_is_rejected_at_exact_caller_lines() {
     ];
     for (sid, old, new) in fixes {
         let body = sym(&head, sid).body.replacen(old, new, 1);
-        let w = mcp.write("agent", tx, sid, &body);
+        let w = sgp.write("agent", tx, sid, &body);
         assert_eq!(w["advisory_diagnostics"], json!([]), "{w:#}");
     }
-    if let Some(run) = mcp.go_run_tests(Some(tx), &["vet", "./..."]) {
+    if let Some(run) = sgp.go_run_tests(Some(tx), &["vet", "./..."]) {
         assert_eq!(run["passed"], true, "go vet on the staged fix: {run:#}");
     }
-    mcp.ok(
+    sgp.ok(
         "agent",
         "commit",
         json!({ "tx_id": tx, "message": "Add: third operand" }),
     );
-    let head = mcp.head();
+    let head = sgp.head();
     assert_eq!(
         sym(&head, ADD_ID).contract.surface,
         "func Add(a, b, c int) int"
     );
-    assert_eq!(mcp.adapter.validate_scoped(&head, &all_live(&head)), Ok(()));
-    if let Some(run) = mcp.go_run_tests(None, &["test", "./..."]) {
+    assert_eq!(sgp.adapter.validate_scoped(&head, &all_live(&head)), Ok(()));
+    if let Some(run) = sgp.go_run_tests(None, &["test", "./..."]) {
         assert_eq!(run["passed"], true, "go test on the fixed HEAD: {run:#}");
     }
 
     // Cross-package misuse of an unexported name / unknown name is rejected too.
-    let tx = mcp.begin("agent");
+    let tx = sgp.begin("agent");
     let main = sym(&head, MAIN_ID).body.clone();
-    mcp.write(
+    sgp.write(
         "agent",
         tx,
         MAIN_ID,
@@ -1645,15 +1645,15 @@ fn go_adapter_breaking_signature_change_is_rejected_at_exact_caller_lines() {
             "fmt.Print(banner, math.clamp(1, 0, 2))",
         ),
     );
-    let rejected = mcp.err("agent", "commit", json!({ "tx_id": tx }));
+    let rejected = sgp.err("agent", "commit", json!({ "tx_id": tx }));
     assert!(
         commit_diags(&rejected)
             .iter()
             .any(|(s, l, m)| s == MAIN_ID && *l == 2 && m == "name math.clamp not exported"),
         "{rejected:#}"
     );
-    mcp.ok("agent", "abort", json!({ "tx_id": tx }));
-    mcp.cleanup();
+    sgp.ok("agent", "abort", json!({ "tx_id": tx }));
+    sgp.cleanup();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────
@@ -1662,20 +1662,20 @@ fn go_adapter_breaking_signature_change_is_rejected_at_exact_caller_lines() {
 
 #[test]
 fn go_adapter_rename_rewrites_callers_but_not_literals_or_comments() {
-    let mut mcp = GoMcp::new("rename", StoreKind::Memory);
-    let tx = mcp.begin("agent");
-    let r = mcp.ok(
+    let mut sgp = GoSgp::new("rename", StoreKind::Memory);
+    let tx = sgp.begin("agent");
+    let r = sgp.ok(
         "agent",
         "rename_symbol",
         json!({ "tx_id": tx, "symbol_id": CLAMP_ID, "new_name": "clampInt" }),
     );
     assert!(r.to_string().contains("clampInt"), "{r:#}");
-    mcp.ok(
+    sgp.ok(
         "agent",
         "commit",
         json!({ "tx_id": tx, "message": "rename clamp" }),
     );
-    let head = mcp.head();
+    let head = sgp.head();
     let clamp = sym(&head, CLAMP_ID);
     assert_eq!(
         clamp.display_name, "clampInt",
@@ -1713,17 +1713,17 @@ fn go_adapter_rename_rewrites_callers_but_not_literals_or_comments() {
     // ...while the raw-string trap that LOOKS like `func clamp(...)` is byte-identical.
     assert_eq!(
         sym(&head, CLAMP_DOC_ID).body,
-        sym(&mcp.root, CLAMP_DOC_ID).body
+        sym(&sgp.root, CLAMP_DOC_ID).body
     );
     assert!(
         has_edge(&head, ADD_ID, CLAMP_ID, &EdgeKind::Calls),
         "edge survives the rename"
     );
-    assert_eq!(mcp.adapter.validate_scoped(&head, &all_live(&head)), Ok(()));
-    if let Some(run) = mcp.go_run_tests(None, &["test", "./..."]) {
+    assert_eq!(sgp.adapter.validate_scoped(&head, &all_live(&head)), Ok(()));
+    if let Some(run) = sgp.go_run_tests(None, &["test", "./..."]) {
         assert_eq!(run["passed"], true, "go test after the rename: {run:#}");
     }
-    mcp.cleanup();
+    sgp.cleanup();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────
@@ -1734,16 +1734,16 @@ const MUL: &str = "// Mul returns a*b clamped to [MinValue, MaxValue].\nfunc Mul
 
 #[test]
 fn go_adapter_surgical_export_git_writes_only_changed_files() {
-    let mut mcp = GoMcp::new("export", StoreKind::Sqlite);
-    let tx = mcp.begin("agent");
-    mcp.write("agent", tx, SUB_ID, SUB_BOB);
-    let ctr = mcp.ok(
+    let mut sgp = GoSgp::new("export", StoreKind::Sqlite);
+    let tx = sgp.begin("agent");
+    sgp.write("agent", tx, SUB_ID, SUB_BOB);
+    let ctr = sgp.ok(
         "agent",
         "create_container",
         json!({ "tx_id": tx, "path": "pkg/math/mul.go", "language": "go", "external_imports": ["package math"] }),
     );
     let cid = ctr["container_id"].as_str().unwrap().to_string();
-    let created = mcp.ok(
+    let created = sgp.ok(
         "agent",
         "create_symbol",
         json!({ "tx_id": tx, "container_id": cid, "body": MUL }),
@@ -1752,7 +1752,7 @@ fn go_adapter_surgical_export_git_writes_only_changed_files() {
     assert_eq!(created["advisory_diagnostics"], json!([]), "{created:#}");
     let mul_id = created["symbol_id"].as_str().unwrap().to_string();
     // A malformed declaration is refused by parse_symbol, staging nothing.
-    let bad = mcp.err(
+    let bad = sgp.err(
         "agent",
         "create_symbol",
         json!({ "tx_id": tx, "container_id": cid, "body": "func Broken(a int {\n}" }),
@@ -1762,21 +1762,21 @@ fn go_adapter_surgical_export_git_writes_only_changed_files() {
         bad.contains("not one parseable declaration") && bad.contains("unclosed ("),
         "{bad}"
     );
-    mcp.ok(
+    sgp.ok(
         "agent",
         "commit",
         json!({ "tx_id": tx, "message": "Sub + Mul" }),
     );
-    let head = mcp.head();
+    let head = sgp.head();
     assert_eq!(sym(&head, &mul_id).kind, "function");
     assert!(has_edge(&head, &mul_id, CLAMP_ID, &EdgeKind::Calls));
 
-    let out = mcp.repo.parent().unwrap().join("export");
+    let out = sgp.repo.parent().unwrap().join("export");
     copy_dir(&fixture_root(), &out);
-    let report = mcp.ok(
+    let report = sgp.ok(
         "agent",
         "export_git",
-        json!({ "out_dir": out.to_str().unwrap(), "surgical": true, "base_ref": mcp.root_commit }),
+        json!({ "out_dir": out.to_str().unwrap(), "surgical": true, "base_ref": sgp.root_commit }),
     );
     let mut written: Vec<&str> = report["files_written"]
         .as_array()
@@ -1787,7 +1787,7 @@ fn go_adapter_surgical_export_git_writes_only_changed_files() {
     written.sort_unstable();
     assert_eq!(written, [ADD_GO, "pkg/math/mul.go"], "{report:#}");
     // add.go: exactly one declaration spliced, everything else byte-identical.
-    let add_root = sym(&mcp.root, SUB_ID).body.clone();
+    let add_root = sym(&sgp.root, SUB_ID).body.clone();
     assert_eq!(
         fs::read_to_string(out.join(ADD_GO)).unwrap(),
         original(ADD_GO).replace(&add_root, SUB_BOB)
@@ -1811,7 +1811,7 @@ fn go_adapter_surgical_export_git_writes_only_changed_files() {
         go_native_ok(&go, &out, &["test", "./..."]);
         go_native_ok(&go, &out, &["build", "./..."]);
     }
-    mcp.cleanup();
+    sgp.cleanup();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────
@@ -1820,14 +1820,14 @@ fn go_adapter_surgical_export_git_writes_only_changed_files() {
 
 #[test]
 fn go_adapter_run_tests_projects_staged_go_sources() {
-    let mut mcp = GoMcp::new("run_tests", StoreKind::Memory);
-    let digest0 = tree_digest(&mcp.repo);
-    let tx = mcp.begin("agent");
+    let mut sgp = GoSgp::new("run_tests", StoreKind::Memory);
+    let digest0 = tree_digest(&sgp.repo);
+    let tx = sgp.begin("agent");
     // A runtime bug that still type-checks: Add is off by one.
-    let buggy = sym(&mcp.root, ADD_ID)
+    let buggy = sym(&sgp.root, ADD_ID)
         .body
         .replace("fastAdd(a, b), MinValue", "fastAdd(a, b)+1, MinValue");
-    let w = mcp.write("agent", tx, ADD_ID, &buggy);
+    let w = sgp.write("agent", tx, ADD_ID, &buggy);
     assert_eq!(w["advisory_diagnostics"], json!([]), "{w:#}");
 
     // Plumbing (no Go toolchain needed): the staged body, untouched sources, go.mod and the
@@ -1845,7 +1845,7 @@ fn go_adapter_run_tests_projects_staged_go_sources() {
         ),
     ];
     for (cmd, args) in probes {
-        let run = mcp.ok(
+        let run = sgp.ok(
             "agent",
             "run_tests",
             json!({ "tx_id": tx, "command": cmd, "args": args }),
@@ -1858,28 +1858,28 @@ fn go_adapter_run_tests_projects_staged_go_sources() {
         );
     }
     // The committed ref still has the original body.
-    let committed = mcp.ok(
+    let committed = sgp.ok(
         "agent",
         "run_tests",
         json!({ "command": "grep", "args": ["-qF", "fastAdd(a, b)+1", ADD_GO] }),
     );
     assert_eq!(committed["passed"], false, "{committed:#}");
 
-    match mcp.go_run_tests(Some(tx), &["test", "./..."]) {
+    match sgp.go_run_tests(Some(tx), &["test", "./..."]) {
         Some(red) => {
             assert_eq!(
                 red["passed"], false,
                 "buggy staged Add must fail go test: {red:#}"
             );
             assert_eq!(red["timed_out"], false);
-            let fixed = sym(&mcp.root, ADD_ID).body.clone();
-            mcp.write(
+            let fixed = sym(&sgp.root, ADD_ID).body.clone();
+            sgp.write(
                 "agent",
                 tx,
                 ADD_ID,
                 &fixed.replace("fastAdd(a, b)", "fastAdd(b, a)"),
             );
-            let green = mcp
+            let green = sgp
                 .go_run_tests(Some(tx), &["test", "-run", "^TestAdd$", "./pkg/math"])
                 .unwrap();
             assert_eq!(green["passed"], true, "fixed staged Add: {green:#}");
@@ -1889,20 +1889,20 @@ fn go_adapter_run_tests_projects_staged_go_sources() {
              staged tx skipped (`go` not on PATH); projection plumbing verified above"
         ),
     }
-    mcp.ok("agent", "abort", json!({ "tx_id": tx }));
-    assert_eq!(tree_digest(&mcp.repo), digest0, "repo_root was mutated");
-    mcp.cleanup();
+    sgp.ok("agent", "abort", json!({ "tx_id": tx }));
+    assert_eq!(tree_digest(&sgp.repo), digest0, "repo_root was mutated");
+    sgp.cleanup();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────
-// 8. Hostile bodies through MCP fail closed
+// 8. Hostile bodies through SGP fail closed
 // ─────────────────────────────────────────────────────────────────────────────────────────
 
 #[test]
-fn go_adapter_hostile_bodies_through_mcp_fail_closed() {
-    let mut mcp = GoMcp::new("hostile", StoreKind::Memory);
-    let head0 = mcp.head_commit();
-    let add = sym(&mcp.root, ADD_ID).body.clone();
+fn go_adapter_hostile_bodies_through_sgp_fail_closed() {
+    let mut sgp = GoSgp::new("hostile", StoreKind::Memory);
+    let head0 = sgp.head_commit();
+    let add = sym(&sgp.root, ADD_ID).body.clone();
     let cases: [(&str, String); 4] = [
         ("unbalanced brace", add.trim_end_matches('}').to_string()),
         ("two declarations", format!("{add}\n\nfunc Extra() {{}}")),
@@ -1913,14 +1913,14 @@ fn go_adapter_hostile_bodies_through_mcp_fail_closed() {
         ),
     ];
     for (what, body) in cases {
-        let tx = mcp.begin("agent");
-        let (ok, staged) = mcp.call(
+        let tx = sgp.begin("agent");
+        let (ok, staged) = sgp.call(
             "agent",
             "write_symbol",
             json!({ "tx_id": tx, "symbol_id": ADD_ID, "body": body }),
         );
         if ok {
-            let rejected = mcp.err("agent", "commit", json!({ "tx_id": tx }));
+            let rejected = sgp.err("agent", "commit", json!({ "tx_id": tx }));
             assert!(
                 commit_diags(&rejected)
                     .iter()
@@ -1930,12 +1930,12 @@ fn go_adapter_hostile_bodies_through_mcp_fail_closed() {
         } else {
             assert!(staged["error"].is_string(), "{what}: {staged:#}");
         }
-        mcp.ok("agent", "abort", json!({ "tx_id": tx }));
-        assert_eq!(mcp.head_commit(), head0, "{what}: HEAD moved");
+        sgp.ok("agent", "abort", json!({ "tx_id": tx }));
+        assert_eq!(sgp.head_commit(), head0, "{what}: HEAD moved");
     }
     // An unterminated raw string cannot even be analyzed: refused at stage time.
-    let tx = mcp.begin("agent");
-    let raw = mcp.err(
+    let tx = sgp.begin("agent");
+    let raw = sgp.err(
         "agent",
         "write_symbol",
         json!({ "tx_id": tx, "symbol_id": CLAMP_DOC_ID, "body": "var clampDoc = `never closed" }),
@@ -1945,8 +1945,8 @@ fn go_adapter_hostile_bodies_through_mcp_fail_closed() {
             .contains("raw string literal not terminated"),
         "{raw:#}"
     );
-    mcp.ok("agent", "abort", json!({ "tx_id": tx }));
-    mcp.cleanup();
+    sgp.ok("agent", "abort", json!({ "tx_id": tx }));
+    sgp.cleanup();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────

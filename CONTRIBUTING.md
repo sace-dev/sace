@@ -13,7 +13,7 @@ Pull requests targeting `main` require at least one maintainer approval (`.githu
 
 1. **Zero `unsafe` code:** `unsafe_code = "forbid"` applies across all workspace crates.
 2. **Zero Clippy warnings:** `cargo clippy --workspace --all-targets -- -D warnings` with pedantic lints (`unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `dbg_macro`, `wildcard_imports` denied in production code).
-3. **Harness boundary:** `test = false` crates (`sace-model`, `sace-adapter-stdio`, `sace-mcp`, `sace-sim` lib) must not contain `#[cfg(test)]` modules (`cargo xtask check-harness`).
+3. **Harness boundary:** `test = false` crates (`sace-model`, `sace-adapter-stdio`, `sace-sim` lib) must not contain `#[cfg(test)]` modules (`cargo xtask check-harness`).
 4. **Minimal-dependency bias:** Strongly prefer Rust/language stdlib and existing workspace crates over adding new third-party dependencies. `rusqlite` and `zstd` belong only in `crates/sace-store-sqlite` (`deny.toml`). Any proposed new dependency must justify why stdlib is insufficient, use a permissive license (MIT, Apache-2.0, BSD, ISC, Zlib, or Public Domain; no GPL, LGPL, or AGPL), and get maintainer approval.
 5. **Language-agnostic core:** Never put language-specific logic (TypeScript, Rust, PHP/Laravel, Python, etc.) in `sace-model` or `sace-engine`. See [`docs/WRITING_AN_ADAPTER.md`](./docs/WRITING_AN_ADAPTER.md).
 6. **Clean PR boundaries:** Keep each PR focused on one issue. Do not modify `.github/workflows/` inside a feature or bug-fix PR (CI changes belong in their own PR). Never commit scratch files, `.claude/`, `.cursor/`, secrets, or pass `--no-verify`.

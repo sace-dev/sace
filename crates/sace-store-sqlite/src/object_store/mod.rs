@@ -19,6 +19,7 @@ const SYMBOL_BLOB_QUERIES: [&str; 2] = [
     "SELECT ss.symbol_id, ss.version_hash, sb.payload FROM snapshot_sym_deltas ss
      LEFT JOIN symbol_blobs sb ON sb.version_hash = ss.version_hash WHERE ss.snapshot_id = ?1",
 ];
+
 const CONTAINER_BLOB_QUERIES: [&str; 2] = [
     "SELECT sc.container_id, sc.container_hash, cb.payload FROM snapshot_containers sc
      LEFT JOIN container_blobs cb ON cb.container_hash = sc.container_hash WHERE sc.snapshot_id = ?1",

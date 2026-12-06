@@ -122,7 +122,7 @@ impl ServerMetrics {
         let counters: [(&str, &str, &AtomicU64); 9] = [
             (
                 "sace_requests_total",
-                "HTTP/MCP requests received.",
+                "HTTP requests received.",
                 &self.requests_total,
             ),
             (
@@ -474,6 +474,7 @@ pub fn rate_limit_response(retry_after_secs: u64) -> Response {
 }
 
 mod process;
+
 #[cfg(test)]
 mod tests;
 

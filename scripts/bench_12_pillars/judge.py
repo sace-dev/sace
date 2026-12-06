@@ -32,7 +32,7 @@ _SUBSTITUTIONS = (
     # Branch names that reveal the track.
     (re.compile(r"\b(?:agent|candidate|worker)-\d+\b"), "<branch>"),
     (re.compile(r"\bbenchmark/[\w./-]+"), "<branch>"),
-    (re.compile(r"\b(?:worktree_shared_target|worktree|sace_mcp|sace_sgp)\b", re.IGNORECASE), "<track>"),
+    (re.compile(r"\b(?:worktree_shared_target|worktree|sace_sgp)\b", re.IGNORECASE), "<track>"),
     # SACE identifiers, markers, and object IDs.
     (re.compile(r"\bsym_[a-z]{1,5}_\w+"), "<id>"),
     (re.compile(r"\bctr_[0-9a-f]{8,}\b"), "<id>"),

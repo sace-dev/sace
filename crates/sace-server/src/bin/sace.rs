@@ -1,5 +1,6 @@
 use sace_server::cli;
 use std::process::ExitCode;
+
 fn main() -> ExitCode {
     // Cargo runs this executable as `RUSTC_WRAPPER` for the in-process Rust adapter's flag
     // capture: answer that before any argument parsing.

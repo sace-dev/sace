@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 pub(super) const MAX_RECENT_COMMITS: usize = 100;
+
 #[derive(PartialEq, Eq)]
 pub(super) struct GraphKey {
     pub(super) db_path: PathBuf,

@@ -1,6 +1,5 @@
-//! The real `sace-sgp` binary with `--adapter markdown=builtin` (in-process Markdown / Cursor
-//! rules adapter, no sidecar) over the persistent `SQLite` store: import, search, `callers`,
-//! heading renames caught through closure slices, `.mdc` frontmatter validation.
+//! Built-in Markdown and Cursor rules over `SQLite` through the in-process SGP server.
+//! Covers import, search, callers, and heading renames across closure slices.
 
 #![allow(
     clippy::unwrap_used,
@@ -19,13 +18,13 @@ use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::fs;
 
-struct McpClient {
+struct SgpClient {
     server: SgpServer,
     store: SqliteStore,
     adapter: Box<dyn LanguageAdapter>,
 }
 
-impl McpClient {
+impl SgpClient {
     fn spawn(args: &[&str]) -> Self {
         let mut db_path: Option<String> = None;
         let mut import_dir: Option<String> = None;
@@ -138,16 +137,6 @@ impl McpClient {
         }
     }
 
-    fn call(&mut self, method: &str, params: &Value) -> Value {
-        let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        let resp = self
-            .server
-            .handle_jsonrpc(&mut self.store, self.adapter.as_ref(), "test", &msg)
-            .expect("jsonrpc reply");
-        assert!(resp.get("error").is_none(), "jsonrpc error: {resp}");
-        resp["result"].clone()
-    }
-
     fn tool(&mut self, name: &str, arguments: &Value) -> Value {
         let resp = self.server.handle(
             &mut self.store,
@@ -201,7 +190,7 @@ fn sace_sgp_markdown_builtin_end_to_end() {
     fs::write(proj.join("c.md"), C_MD).unwrap();
     fs::write(proj.join(".cursor/rules/docs.mdc"), RULE_MDC).unwrap();
     let db = base.join("md.sace.db");
-    let mut c = McpClient::spawn(&[
+    let mut c = SgpClient::spawn(&[
         "--db",
         db.to_str().unwrap(),
         "--import",
@@ -211,11 +200,6 @@ fn sace_sgp_markdown_builtin_end_to_end() {
         "--cache-cap",
         "0",
     ]);
-    c.call(
-        "initialize",
-        &json!({ "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "md", "version": "0" } }),
-    );
-
     let id = |path: &str, section: &str| {
         let hash = sace_model::sha256_hex(path.as_bytes());
         format!("sym_md_{hash}__{section}")
@@ -294,7 +278,7 @@ fn markdown_source_line_matches_exact_1_based_file_lines() {
     )
     .unwrap();
 
-    let mut c = McpClient::spawn(&[
+    let mut c = SgpClient::spawn(&[
         "--db",
         base.join("sace.db").to_str().unwrap(),
         "--import",
@@ -349,7 +333,7 @@ fn all_wave1_builtin_adapters_import_via_sace_sgp() {
     )
     .unwrap();
 
-    let mut c = McpClient::spawn(&[
+    let mut c = SgpClient::spawn(&[
         "--db",
         base.join("sace.db").to_str().unwrap(),
         "--import",
@@ -419,7 +403,7 @@ fn polyglot_default_text_fallback_can_be_disabled_or_overridden() {
             "markdown=builtin",
         ];
         args.extend_from_slice(options);
-        let mut client = McpClient::spawn(&args);
+        let mut client = SgpClient::spawn(&args);
         let result = client.tool("list_containers", &json!({}));
         assert_eq!(result["ok"], json!(true), "{result}");
         let containers = result["result"]["containers"].as_array().unwrap();
@@ -446,7 +430,7 @@ fn hcl_builtin_imports_projects_and_renames_via_sace_sgp() {
     fs::write(repo.join("infra/main.tf"), MAIN_TF).unwrap();
     fs::write(repo.join("infra/prod.tfvars"), "region = \"eu-west-1\"\n").unwrap();
 
-    let mut c = McpClient::spawn(&[
+    let mut c = SgpClient::spawn(&[
         "--db",
         base.join("sace.db").to_str().unwrap(),
         "--import",

@@ -1,4 +1,4 @@
-//! Local, metadata-only MCP workflow telemetry.
+//! Local, metadata-only SGP workflow telemetry.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,7 +15,7 @@ const QUEUE_CAPACITY: usize = 1024;
 
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-/// A bounded queue for best-effort logging off the MCP request path.
+/// A bounded queue for best-effort logging off the SGP request path.
 #[derive(Debug)]
 pub struct TelemetryLogger {
     pending: SyncSender<MetricEvent>,
@@ -109,12 +109,12 @@ fn append_event(path: &Path, event: &MetricEvent, rotate_bytes: u64) -> io::Resu
 pub(crate) struct MetricEvent {
     pub ts_ms: u64,
     pub repo: String,
-    /// Non-secret [`crate::session_token::session_tag`] of the MCP session (12 hex chars; older
+    /// Non-secret [`crate::session_token::session_tag`] of the SGP session (12 hex chars; older
     /// logs hold the full SHA-256 hex). Empty when absent, so lines that predate the field parse.
     #[serde(default)]
     pub session_id: String,
     pub agent_id: String,
-    /// Sanitized MCP `clientInfo.name` of the session (e.g. `claude-code`), when it sent one.
+    /// Sanitized SGP `client_name` of the session (e.g. `claude-code`), when it sent one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
     pub tool: String,

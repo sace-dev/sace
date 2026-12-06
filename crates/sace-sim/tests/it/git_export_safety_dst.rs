@@ -254,7 +254,7 @@ fn init_py_repo(tag: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf, String)
     (root, repo, sha)
 }
 
-fn mcp_call(
+fn sgp_call(
     srv: &mut SgpServer,
     store: &mut SqliteStore,
     adapter: &MultiSymAdapter,
@@ -283,7 +283,7 @@ fn snapshot_tree(dir: &Path, files: &[&str]) -> BTreeMap<String, Option<String>>
         .collect()
 }
 
-/// #307: When `HEAD` has drifted past `base_ref`'s recorded Git SHA, MCP `export_git(surgical=true)`
+/// #307: When `HEAD` has drifted past `base_ref`'s recorded Git SHA, SGP `export_git(surgical=true)`
 /// refuses with ZERO files written even when the touched files would splice cleanly, while
 /// `git_branch` anchored export succeeds without touching the drifted working tree.
 #[test]
@@ -314,7 +314,7 @@ fn dst_drifted_head_refuses_surgical_export_with_zero_writes() {
 
     // Agent edits alpha.py and beta.py in SACE `main`.
     let mut srv = SgpServer::new(2, 10);
-    let tx = mcp_call(
+    let tx = sgp_call(
         &mut srv,
         &mut store,
         &adapter,
@@ -336,7 +336,7 @@ fn dst_drifted_head_refuses_surgical_export_with_zero_writes() {
         .unwrap()
         .0
         .clone();
-    let staged = mcp_call(
+    let staged = sgp_call(
         &mut srv,
         &mut store,
         &adapter,
@@ -350,7 +350,7 @@ fn dst_drifted_head_refuses_surgical_export_with_zero_writes() {
         }),
     );
     assert_eq!(staged["ok"], true, "{staged}");
-    let c = mcp_call(
+    let c = sgp_call(
         &mut srv,
         &mut store,
         &adapter,
@@ -368,7 +368,7 @@ fn dst_drifted_head_refuses_surgical_export_with_zero_writes() {
     let before = snapshot_tree(&repo, &["alpha.py", "beta.py", "gamma.py"]);
 
     // 1. Surgical export into drifted worktree MUST fail closed with zero files written.
-    let exp = mcp_call(
+    let exp = sgp_call(
         &mut srv,
         &mut store,
         &adapter,
@@ -391,7 +391,7 @@ fn dst_drifted_head_refuses_surgical_export_with_zero_writes() {
     assert!(git(&repo, &["status", "--porcelain"]).trim().is_empty());
 
     // 2. Base-anchored branch export via `git_branch` succeeds without touching working tree.
-    let anchored = mcp_call(
+    let anchored = sgp_call(
         &mut srv,
         &mut store,
         &adapter,

@@ -22,6 +22,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 
 const TARGET_REF: &str = "main";
+
 fn status_snapshot(state: &AppState, claims: Option<&AgentClaims>, window: Option<&str>) -> Value {
     let now_ms = state.clock.now_ms();
     let metrics = &state.metrics;
@@ -232,5 +233,6 @@ fn auth_summary<'a>(auth: &crate::auth::TokenStore, caller: &'a AgentClaims) -> 
 
 #[cfg(test)]
 mod session_agent_tests;
+
 #[cfg(test)]
 mod tests;

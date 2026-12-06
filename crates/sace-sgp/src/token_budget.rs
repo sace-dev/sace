@@ -1,4 +1,4 @@
-//! MCP response token-budget estimator and structured truncation guard.
+//! SGP response token-budget estimator and structured truncation guard.
 //!
 //! One unbounded tool reply (`search_symbols`, `grep_graph`, `read_container` with bodies, ...)
 //! can exceed an agent's whole context window. [`TokenBudget`] estimates the token cost of a JSON
@@ -39,7 +39,7 @@ pub const DEFAULT_CONTINUATION_HINT: &str = "the reply exceeded the response tok
 
 /// Environment variable overriding the server-wide hard response ceiling, in bytes: unset, blank
 /// or unparsable keeps [`TokenBudget::default`], `0` turns the guard off ([`budget_from_setting`]).
-pub const RESPONSE_BUDGET_ENV: &str = "SACE_MCP_MAX_RESPONSE_BYTES";
+pub const RESPONSE_BUDGET_ENV: &str = "SACE_SGP_MAX_RESPONSE_BYTES";
 
 /// Root keys the truncation marker adds. A reply that is not an object, or already uses one of
 /// these keys, is wrapped as `{"value": <reply>}` before it is cut down.
@@ -85,7 +85,7 @@ pub struct BudgetLimits {
 }
 
 impl Default for BudgetLimits {
-    /// 10k soft / 25k hard tokens (the common MCP client output cap), with byte ceilings above
+    /// 10k soft / 25k hard tokens, with byte ceilings above
     /// them so the token ceilings govern at the default 4 bytes per token.
     fn default() -> Self {
         Self {

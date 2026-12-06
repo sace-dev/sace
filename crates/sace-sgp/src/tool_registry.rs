@@ -1,10 +1,10 @@
-//! The single, exhaustive MCP tool registry (issue #215).
+//! The single, exhaustive SGP tool registry (issue #215).
 //!
-//! Every MCP tool is one [`McpTool`] variant, and [`McpTool::descriptor`] is an exhaustive
+//! Every SGP tool is one [`SgpTool`] variant, and [`SgpTool::descriptor`] is an exhaustive
 //! `match`: a new tool cannot compile without declaring the role it needs, its scheduler lane,
 //! whether its writes are checked against the repository's `sace.toml` policy, and how a host
 //! runs it relative to the runtime / writer lock. `sace-server` derives its role check
-//! (`mcp_http::required_role`), lane admission (`scheduler::tool_lane`) and off-lock routing
+//! (`sgp_http::required_role`), lane admission (`scheduler::tool_lane`) and off-lock routing
 //! (`repo_backend`) from this table, and [`SgpServer::handle`](crate::SgpServer::handle) loads the
 //! repository policy for exactly the tools that declare [`ToolDescriptor::requires_repo_policy`].
 //! A name that is not a registered tool fails closed: [`ToolDescriptor::UNKNOWN`] (admin only,
@@ -54,7 +54,7 @@ pub enum OffLockMode {
     Dedicated,
 }
 
-/// What a host must know about one tool. Built only by [`McpTool::descriptor`].
+/// What a host must know about one tool. Built only by [`SgpTool::descriptor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ToolDescriptor {
     pub required_role: ToolRole,
@@ -81,7 +81,7 @@ impl ToolDescriptor {
     /// The descriptor of `name`, [`Self::UNKNOWN`] for an unregistered name.
     #[must_use]
     pub fn of(name: &str) -> Self {
-        McpTool::from_name(name).map_or(Self::UNKNOWN, McpTool::descriptor)
+        SgpTool::from_name(name).map_or(Self::UNKNOWN, SgpTool::descriptor)
     }
 
     /// Runs on the lock-free pooled read path without a `tx_id`.
@@ -110,15 +110,15 @@ impl ToolDescriptor {
     }
 }
 
-macro_rules! mcp_tools {
+macro_rules! sgp_tools {
     ($($variant:ident => $name:literal,)+) => {
-        /// Every MCP tool a SACE host serves.
+        /// Every SGP tool a SACE host serves.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub enum McpTool {
+        pub enum SgpTool {
             $($variant,)+
         }
 
-        impl McpTool {
+        impl SgpTool {
             /// Every tool, in declaration order.
             pub const ALL: &'static [Self] = &[$(Self::$variant,)+];
 
@@ -142,7 +142,7 @@ macro_rules! mcp_tools {
     };
 }
 
-mcp_tools! {
+sgp_tools! {
     Sgp => "sgp",
     Head => "head",
     ListContainers => "list_containers",
@@ -163,6 +163,9 @@ mcp_tools! {
     ListUnresolved => "list_unresolved",
     AuditBloat => "audit_bloat",
     SuggestSplit => "suggest_split",
+    CleanupStatus => "cleanup_status",
+    CleanupRetire => "cleanup_retire",
+    CleanupCancel => "cleanup_cancel",
     ListBranches => "list_branches",
     BeginTx => "begin_tx",
     WriteSymbol => "write_symbol",
@@ -198,7 +201,7 @@ mcp_tools! {
     GcSweep => "gc_sweep",
 }
 
-impl McpTool {
+impl SgpTool {
     /// The tool's [`ToolDescriptor`]. Exhaustive: a new variant must declare all of it.
     #[must_use]
     pub const fn descriptor(self) -> ToolDescriptor {
@@ -228,6 +231,7 @@ impl McpTool {
                 | Self::ListUnresolved
                 | Self::AuditBloat
                 | Self::SuggestSplit
+                | Self::CleanupStatus
                 | Self::ListBranches => (Read, FastAst, false, PooledOrTxDetached, false),
                 Self::DiffRefs => (Read, FastAst, false, PooledRead, false),
                 // A plan is a pure dry run over a detached tx copy (#281): never under the
@@ -255,18 +259,22 @@ impl McpTool {
                     (Commit, FastAst, false, Dedicated, false)
                 }
                 // `merge_branches` builds its mandatory policy context itself (issue #212).
-                Self::Abort | Self::CreateBranch | Self::DeleteBranch | Self::MergeBranches => {
-                    (Commit, FastAst, false, Locked, false)
-                }
+                Self::Abort
+                | Self::CreateBranch
+                | Self::DeleteBranch
+                | Self::MergeBranches
+                | Self::CleanupRetire => (Commit, FastAst, false, Locked, false),
                 Self::RunTests => (Commit, Test, false, Dedicated, false),
                 // Generators run on a detached tx copy (no runtime lock / writer connection for
                 // up to their timeout) and stage their outputs under the repository policy.
                 Self::RunCodegen => (Commit, Test, true, TxDetached, true),
-                Self::InstallPackages => (Admin, FastAst, false, Locked, false),
                 Self::ExportGit => (Admin, FastAst, false, Dedicated, false),
-                Self::SyncFromGit | Self::PullFromGit | Self::SlicePr | Self::GcSweep => {
-                    (Admin, FastAst, false, Locked, false)
-                }
+                Self::CleanupCancel
+                | Self::InstallPackages
+                | Self::SyncFromGit
+                | Self::PullFromGit
+                | Self::SlicePr
+                | Self::GcSweep => (Admin, FastAst, false, Locked, false),
             };
         ToolDescriptor {
             required_role,
@@ -278,7 +286,7 @@ impl McpTool {
     }
 }
 
-impl fmt::Display for McpTool {
+impl fmt::Display for SgpTool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
     }
@@ -286,19 +294,19 @@ impl fmt::Display for McpTool {
 
 #[cfg(test)]
 mod tests {
-    use super::{McpTool, OffLockMode, ToolDescriptor, ToolLane, ToolRole};
+    use super::{OffLockMode, SgpTool, ToolDescriptor, ToolLane, ToolRole};
     use crate::SgpServer;
     use serde_json::Value;
     use std::collections::BTreeSet;
 
     #[test]
     fn names_round_trip_and_are_unique() {
-        let names: BTreeSet<&str> = McpTool::ALL.iter().map(|t| t.name()).collect();
-        assert_eq!(names.len(), McpTool::ALL.len());
-        for tool in McpTool::ALL {
-            assert_eq!(McpTool::from_name(tool.name()), Some(*tool));
+        let names: BTreeSet<&str> = SgpTool::ALL.iter().map(|t| t.name()).collect();
+        assert_eq!(names.len(), SgpTool::ALL.len());
+        for tool in SgpTool::ALL {
+            assert_eq!(SgpTool::from_name(tool.name()), Some(*tool));
         }
-        assert_eq!(McpTool::from_name("no_such_tool"), None);
+        assert_eq!(SgpTool::from_name("no_such_tool"), None);
         assert_eq!(ToolDescriptor::of("no_such_tool"), ToolDescriptor::UNKNOWN);
         assert_eq!(ToolDescriptor::UNKNOWN.required_role, ToolRole::Admin);
     }
@@ -313,7 +321,7 @@ mod tests {
         for tool in tools {
             let name = tool["name"].as_str().unwrap_or_default();
             assert!(
-                McpTool::from_name(name).is_some(),
+                SgpTool::from_name(name).is_some(),
                 "unregistered tool `{name}`"
             );
         }
@@ -321,7 +329,7 @@ mod tests {
 
     #[test]
     fn run_codegen_is_a_policy_checked_off_lock_commit_tool() {
-        let d = McpTool::RunCodegen.descriptor();
+        let d = SgpTool::RunCodegen.descriptor();
         assert_eq!(d.required_role, ToolRole::Commit);
         assert_eq!(d.scheduler_lane, ToolLane::Test);
         assert!(d.requires_repo_policy);
@@ -332,7 +340,7 @@ mod tests {
     /// #281: a move plan is a pure dry run, served off the runtime lock on a detached tx copy.
     #[test]
     fn plan_move_containers_is_a_detached_tx_read() {
-        let d = McpTool::PlanMoveContainers.descriptor();
+        let d = SgpTool::PlanMoveContainers.descriptor();
         assert_eq!(d.off_lock_mode, OffLockMode::TxDetached);
         assert!(d.tx_detached_read() && !d.tx_detached_stage() && !d.pooled_read());
         assert!(!d.requires_repo_policy);
@@ -340,14 +348,14 @@ mod tests {
 
     #[test]
     fn stage_tools_are_detached_and_policy_checked() {
-        for tool in McpTool::ALL {
+        for tool in SgpTool::ALL {
             let d = tool.descriptor();
             if d.is_tx_stage_tool {
                 assert_eq!(d.off_lock_mode, OffLockMode::TxDetached, "{tool}");
                 assert!(d.required_role >= ToolRole::Commit, "{tool}");
                 // A batch is checked per op.
                 assert!(
-                    d.requires_repo_policy || *tool == McpTool::StageBatch,
+                    d.requires_repo_policy || *tool == SgpTool::StageBatch,
                     "{tool}"
                 );
             }

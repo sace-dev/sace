@@ -47,7 +47,7 @@ fn make_sym(id: &str, language: &str, body: &str) -> SymbolVersion {
 #[test]
 fn strings_and_fixtures_emit_zero_contract_or_audit_directives() {
     let cases: &[(&str, &str, &str)] = &[
-        // Rust double-quoted strings (matching mcp_stdio_e2e.rs & polyglot_and_fts_e2e.rs)
+        // Rust double-quoted strings
         (
             "rs_double_quote_newline",
             "rust",

@@ -3,7 +3,7 @@
 /// SACE Model 20: crash-durable transactions, monotonic unreusable `tx_id`s, session binding and
 /// restart-transparent HMAC sessions (issues #98 / #99; `crates/sace-server`).
 ///
-/// Several MCP sessions (`s1`, `s2`) may authenticate with the SAME bearer token, i.e. share one
+/// Several SGP sessions (`s1`, `s2`) may authenticate with the SAME bearer token, i.e. share one
 /// `agent_id`. Every session holds a stateless HMAC-signed session token naming
 /// `(agent_id, session_id)`. The server keeps:
 ///

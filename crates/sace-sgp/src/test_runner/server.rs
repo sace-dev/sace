@@ -1,4 +1,4 @@
-//! MCP tool entry points (`prepare_run_tests`, `begin_run_tests`, `RunTestsCall`) and
+//! SGP tool entry points (`prepare_run_tests`, `begin_run_tests`, `RunTestsCall`) and
 //! `commands` batch parsing for `run_tests`.
 
 use super::{

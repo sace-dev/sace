@@ -268,8 +268,8 @@ pub(super) fn list_stale_proxies(
         .collect()
 }
 
-/// `true` for a stdio MCP proxy command line: `sace-server[.exe] proxy ...`,
-/// `sace[.exe] server proxy ...` or `sace[.exe] mcp ...` (Windows or Unix paths on any host).
+/// `true` for a stdio proxy command line: `sace-server[.exe] proxy ...`,
+/// `sace[.exe] server proxy ...` (Windows or Unix paths on any host).
 pub(super) fn is_proxy_command(command: &str) -> bool {
     let words = split_command(command);
     let Some((program, rest)) = words.split_first() else {
@@ -283,7 +283,7 @@ pub(super) fn is_proxy_command(command: &str) -> bool {
     let name = name.strip_suffix(".exe").unwrap_or(&name);
     let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
     match name {
-        "sace" => matches!(rest.as_slice(), ["mcp", ..] | ["server", "proxy", ..]),
+        "sace" => matches!(rest.as_slice(), ["server", "proxy", ..]),
         _ if name.starts_with("sace-server") => {
             matches!(rest.as_slice(), ["proxy", ..] | ["server", "proxy", ..])
         }

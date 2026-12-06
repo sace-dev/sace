@@ -27,12 +27,10 @@ Sources of truth (`StreamMetrics.usage_source`):
 Counters: `llm_turns` = distinct assistant `message.id`s (split into `main_turns` and
 `subagent_turns` by `parent_tool_use_id`; CLI-synthesized `<synthetic>` messages are not turns;
 the CLI's own count is kept as `reported_num_turns`), `tool_calls_by_name` = distinct `tool_use`
-ids per full tool name as emitted (e.g. `mcp__sace__write_symbol`), `tool_errors` = `tool_result`s
-with `is_error`, `conflicts` = tool results reporting a conflict, scoped by tool so that output which
-merely mentions one never counts: Bash output is matched against Git merge / rebase markers only;
-SACE tools (`mcp__sace*`) against SACE conflict markers only, and only for error results or
-`commit` / `merge_branches` output; any other tool only when `is_error`. `rebases` = SACE
-`rebase_tx` calls plus `git rebase` starts in Bash commands. Unknown event types are counted in
+ids per tool. Direct SGP Bash calls are labeled by operation (like `sgp edit`).
+Conflicts are scoped by tool. SGP errors and commit or merge results are checked for SACE
+markers. Other Bash results are checked for Git markers. Other tools only count errors.
+Rebases count `sgp tx rebase` and `git rebase` starts. Unknown event types are counted in
 `ignored_events`; non-JSON lines in `malformed_lines`.
 
 Usage (from `scripts/`):
@@ -45,6 +43,7 @@ import argparse
 import copy
 import json
 import re
+import shlex
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -266,9 +265,23 @@ def _content_blocks(message: Any) -> list[dict[str, Any]]:
     return [block for block in content if isinstance(block, dict)]
 
 
-def _tool_is(tool_name: str, short_name: str) -> bool:
-    """`tool_name` is `short_name` itself or an MCP tool of that name (`mcp__<server>__<name>`)."""
-    return tool_name == short_name or tool_name.endswith("__" + short_name)
+def sgp_tool_name(command: str) -> str | None:
+    """Label a direct SGP invocation without confusing ordinary shell output with SGP."""
+    try:
+        words = shlex.split(command.partition("\n")[0])
+    except ValueError:
+        return None
+    if not words or Path(words[0]).name != "sgp":
+        return None
+    arguments = iter(words[1:])
+    for arg in arguments:
+        if arg in {"--ref", "--repo", "--server", "--token", "--token-file", "--session", "--tx"}:
+            next(arguments, None)
+        elif not arg.startswith("-"):
+            if arg == "tx":
+                arg = next(arguments, "tx")
+            return f"sgp {arg}"
+    return None
 
 
 def tool_result_text(content: Any) -> str:
@@ -299,15 +312,11 @@ def has_sace_conflict(text: str) -> bool:
 
 
 def result_reports_conflict(tool_name: str, is_error: bool, text: str) -> bool:
-    """Whether one tool result counts as a conflict, scoped by tool (see the module docstring):
-    Bash -> Git markers; SACE (`mcp__sace*`) error / `commit` / `merge_branches` results -> SACE
-    markers; any other tool -> either marker set, error results only."""
+    """Count conflict markers in the output of the operation that could have produced them."""
     if tool_name == "Bash":
         return has_git_conflict(text)
-    if tool_name.startswith("mcp__sace"):
-        scanned = (is_error or _tool_is(tool_name, "commit")
-                   or _tool_is(tool_name, "merge_branches"))
-        return scanned and has_sace_conflict(text)
+    if tool_name.startswith("sgp "):
+        return (is_error or tool_name in {"sgp commit", "sgp merge"}) and has_sace_conflict(text)
     return is_error and (has_git_conflict(text) or has_sace_conflict(text))
 
 
@@ -423,6 +432,10 @@ class StreamParser:
         m = self._m
         name = block.get("name")
         name = name if isinstance(name, str) and name else UNKNOWN_TOOL
+        tool_input = block.get("input")
+        command = tool_input.get("command") if isinstance(tool_input, dict) else None
+        if name == "Bash" and isinstance(command, str):
+            name = sgp_tool_name(command) or name
         tool_id = block.get("id")
         if isinstance(tool_id, str) and tool_id:
             if tool_id in self._tool_names:
@@ -430,13 +443,10 @@ class StreamParser:
             self._tool_names[tool_id] = name
         m.tool_calls += 1
         _bump(m.tool_calls_by_name, name)
-        if _tool_is(name, "rebase_tx"):
+        if name == "sgp rebase":
             m.rebases += 1
-        elif name == "Bash":
-            tool_input = block.get("input")
-            command = tool_input.get("command") if isinstance(tool_input, dict) else None
-            if isinstance(command, str):
-                m.rebases += count_git_rebases(command)
+        elif name == "Bash" and isinstance(command, str):
+            m.rebases += count_git_rebases(command)
 
     def _on_user(self, event: dict[str, Any]) -> None:
         m = self._m

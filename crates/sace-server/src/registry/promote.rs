@@ -190,7 +190,7 @@ impl RepoRegistry {
             let pins_after = new_pins.clone();
             let mut intended: Option<Commit> = None;
             let now = self.clock.now_ms();
-            let landed = handle.mcp().with_writer_store(|store| {
+            let landed = handle.sgp().with_writer_store(|store| {
                 let mut journal = |commit: &Commit| -> Result<(), PromotionError> {
                     intended = Some(commit.clone());
                     if !persist {

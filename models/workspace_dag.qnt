@@ -1,12 +1,11 @@
 // -*- mode: Bluespec; -*-
 // SACE v3 — Model 9: the SACE Rust workspace itself as a verified crate DAG
 //
-// Mirrors the 7-crate split (`sace-model`, `sace-engine`, `sace-store-sqlite`,
-// `sace-adapter-stdio`, `sace-git`, `sace-mcp`, `sace-sim`) and is proven unbounded, for ANY crate
-// DAG and ANY test suite, in `proofs/SACE/WorkspaceDag.lean`. The DAG below is a hand-written copy
-// of the crates' `Cargo.toml` files: update it whenever a `[dependencies]` or `[dev-dependencies]`
-// table changes. Edges are deps ∪ dev-deps, because a test build links dev-deps too, so
-// acyclicity and impact-scoped test selection are only sound over the union.
+// Models seven workspace crates (`sace-model`, `sace-engine`, `sace-store-sqlite`,
+// `sace-adapter-stdio`, `sace-git`, `sace-sgp`, `sace-sim`). The unbounded proof in
+// `proofs/SACE/WorkspaceDag.lean` applies to any crate DAG and test suite.
+// The edges between these crates come from their `Cargo.toml` files. Include both
+// `[dependencies]` and `[dev-dependencies]`, since test builds link both.
 //
 // Exhaustively verifies, over EVERY sequence of up to MAX_EDITS proposed edits (any root crate,
 // contract preserved or changed, with or without a local bug, ANY subset of reverse-dependents
@@ -47,10 +46,10 @@ module dag_core {
   pure val STORE = "sace-store-sqlite"
   pure val ADAPTER = "sace-adapter-stdio"
   pure val GIT = "sace-git"
-  pure val MCP = "sace-mcp"
+  pure val SGP = "sace-sgp"
   pure val SIM = "sace-sim"
 
-  pure val CRATES: Set[str] = Set(MODEL, ENGINE, STORE, ADAPTER, GIT, MCP, SIM)
+  pure val CRATES: Set[str] = Set(MODEL, ENGINE, STORE, ADAPTER, GIT, SGP, SIM)
   pure val PURE_CRATES: Set[str] = Set(MODEL, ENGINE)
 
   // crate -> workspace crates it depends on ([dependencies] ∪ [dev-dependencies]).
@@ -60,8 +59,8 @@ module dag_core {
     STORE -> Set(MODEL, ENGINE),
     ADAPTER -> Set(MODEL, ENGINE),
     GIT -> Set(MODEL, ENGINE),
-    MCP -> Set(MODEL, ENGINE, STORE, ADAPTER, GIT),
-    SIM -> Set(MODEL, ENGINE, STORE, ADAPTER, GIT, MCP), // store..mcp are dev-deps
+    SGP -> Set(MODEL, ENGINE, STORE, ADAPTER, GIT),
+    SIM -> Set(MODEL, ENGINE, STORE, ADAPTER, GIT, SGP), // store, adapter, git, and sgp are dev-deps
   )
 
   // External crates / std modules each crate uses, and the capabilities they grant.
@@ -89,7 +88,7 @@ module dag_core {
     STORE -> Set("serde", "serde_json", "rusqlite", "zstd"),
     ADAPTER -> Set("serde", "serde_json", "std::process"),
     GIT -> Set("serde", "thiserror", "std::fs", "std::env", "std::process"),
-    MCP -> Set("serde", "serde_json", "std::fs", "std::env", "std::process"),
+    SGP -> Set("serde", "serde_json", "std::fs", "std::env", "std::process"),
     SIM -> Set("serde", "serde_json", "proptest", "rusqlite"),
   )
 
@@ -117,7 +116,7 @@ module dag_core {
     "store::delta_gc" -> STORE,
     "adapter::slice_closure" -> ADAPTER,
     "git::surgical_export" -> GIT,
-    "mcp::dispatch" -> MCP,
+    "sgp::dispatch" -> SGP,
     "sim::memory_gc" -> SIM,
     "sim::swarm_e2e" -> SIM,
   )
@@ -127,7 +126,7 @@ module dag_core {
     "store::delta_gc" -> Set(STORE, ENGINE, MODEL),
     "adapter::slice_closure" -> Set(ADAPTER, MODEL),
     "git::surgical_export" -> Set(GIT, ENGINE, MODEL),
-    "mcp::dispatch" -> Set(MCP, STORE, ADAPTER, GIT, ENGINE),
+    "sgp::dispatch" -> Set(SGP, STORE, ADAPTER, GIT, ENGINE),
     "sim::memory_gc" -> Set(SIM, STORE, ENGINE, MODEL),
     "sim::swarm_e2e" -> CRATES,
   )

@@ -310,9 +310,9 @@ impl TestServer {
         self.state.registry.open_or_get(repo_id).unwrap()
     }
 
-    /// Open an MCP Streamable HTTP session on `repo_id` with `token`.
-    async fn mcp(&self, repo_id: &str, token: &str) -> McpClient {
-        McpClient::connect(&self.client, repo_id, token)
+    /// Open a direct SGP HTTP session on `repo_id` with `token`.
+    async fn sgp(&self, repo_id: &str, token: &str) -> SgpClient {
+        SgpClient::connect(&self.client, repo_id, token)
             .await
             .unwrap()
     }
@@ -595,8 +595,8 @@ fn write_fixture_repo(root: &Path) {
 
 /// One direct SGP HTTP client (`POST /v1/repos/{repo}/sgp`) of one Bearer-token agent.
 /// Translates both direct `"sgp"` pipelines and single-operation helper calls into direct SGP
-/// HTTP requests with `X-Sace-Session` and optional `Idempotency-Key` headers (zero MCP JSON-RPC).
-struct McpClient {
+/// HTTP requests with `X-Sace-Session` and optional `Idempotency-Key` headers.
+struct SgpClient {
     client: HttpsClient,
     repo_id: String,
     path: String,
@@ -605,7 +605,7 @@ struct McpClient {
     next_id: AtomicU64,
 }
 
-impl McpClient {
+impl SgpClient {
     async fn connect(
         client: &HttpsClient,
         repo_id: &str,
@@ -1034,8 +1034,8 @@ fn tool_envelope(body: &Value) -> Value {
 }
 
 /// `display name -> symbol_id` of the live symbols in `path` at `main`.
-async fn symbol_ids(mcp: &McpClient, path: &str) -> BTreeMap<String, String> {
-    let outline = mcp.ok("read_container", json!({ "path": path })).await;
+async fn symbol_ids(sgp: &SgpClient, path: &str) -> BTreeMap<String, String> {
+    let outline = sgp.ok("read_container", json!({ "path": path })).await;
     outline["outline"]
         .as_array()
         .unwrap()
@@ -1050,17 +1050,17 @@ async fn symbol_ids(mcp: &McpClient, path: &str) -> BTreeMap<String, String> {
 }
 
 /// Commit id currently at `main`.
-async fn head_commit(mcp: &McpClient) -> String {
-    mcp.ok("head", json!({})).await["commit_id"]
+async fn head_commit(sgp: &SgpClient) -> String {
+    sgp.ok("head", json!({})).await["commit_id"]
         .as_str()
         .unwrap()
         .to_string()
 }
 
 /// Every commit on `main`, newest first (via REST `GET /v1/repos/{repo}/commits`).
-async fn log_commits(mcp: &McpClient) -> Vec<Value> {
-    let url = format!("/v1/repos/{}/commits?limit=200", mcp.repo_id);
-    let resp = mcp.client.get(&url, Some(&mcp.token)).await;
+async fn log_commits(sgp: &SgpClient) -> Vec<Value> {
+    let url = format!("/v1/repos/{}/commits?limit=200", sgp.repo_id);
+    let resp = sgp.client.get(&url, Some(&sgp.token)).await;
     assert_eq!(resp.status, StatusCode::OK, "log_commits: {}", resp.text());
     let body = resp.json();
     body.pointer("/result/commits")
@@ -1072,31 +1072,31 @@ async fn log_commits(mcp: &McpClient) -> Vec<Value> {
 
 /// Begin → `edit` → `commit`, rebasing and retrying on a concurrent-commit conflict.
 /// Returns the successful commit result.
-async fn commit_symbol_edit(mcp: &McpClient, symbol_id: &str, body: &str, message: &str) -> Value {
+async fn commit_symbol_edit(sgp: &SgpClient, symbol_id: &str, body: &str, message: &str) -> Value {
     for _attempt in 0..8 {
-        let tx_id = mcp.ok("begin_tx", json!({})).await["tx_id"].clone();
-        mcp.ok(
+        let tx_id = sgp.ok("begin_tx", json!({})).await["tx_id"].clone();
+        sgp.ok(
             "write_symbol",
             json!({ "tx_id": tx_id, "symbol_id": symbol_id, "body": body }),
         )
         .await;
-        let commit = mcp
+        let commit = sgp
             .tool("commit", json!({ "tx_id": tx_id, "message": message }))
             .await;
         if commit["ok"] == json!(true) {
             return commit["result"].clone();
         }
         // A surviving tx can be rebased onto the new HEAD and committed again.
-        let rebased = mcp.tool("rebase_tx", json!({ "tx_id": tx_id })).await;
+        let rebased = sgp.tool("rebase_tx", json!({ "tx_id": tx_id })).await;
         if rebased["ok"] == json!(true) {
-            let retry = mcp
+            let retry = sgp
                 .tool("commit", json!({ "tx_id": tx_id, "message": message }))
                 .await;
             if retry["ok"] == json!(true) {
                 return retry["result"].clone();
             }
         }
-        let _ = mcp.tool("abort", json!({ "tx_id": tx_id })).await;
+        let _ = sgp.tool("abort", json!({ "tx_id": tx_id })).await;
     }
     panic!("commit of {symbol_id} never succeeded");
 }
@@ -1107,33 +1107,33 @@ fn sym_body(i: usize, value: usize) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn mcp_auth_rbac_over_https_and_verified_commit_attribution() {
-    let server = boot_server("mcp-auth", &["repo-a", "repo-b"]).await;
+async fn sgp_auth_rbac_over_https_and_verified_commit_attribution() {
+    let server = boot_server("sgp-auth", &["repo-a", "repo-b"]).await;
     let reader = server.token("vm-reader", auth::Role::Read, &["repo-a"]);
     let scoped_a = server.token("vm-scoped-a", auth::Role::Commit, &["repo-a"]);
     let alice = server.token("vm-alice", auth::Role::Commit, &["repo-a", "repo-b"]);
 
     // Unauthenticated -> 401 (before any session exists).
-    let anon = McpClient::connect(&server.client, "repo-a", "")
+    let anon = SgpClient::connect(&server.client, "repo-a", "")
         .await
         .err()
         .unwrap();
     assert_eq!(anon.status, StatusCode::UNAUTHORIZED, "{}", anon.text());
-    let forged = McpClient::connect(&server.client, "repo-a", "sace_tok_00")
+    let forged = SgpClient::connect(&server.client, "repo-a", "sace_tok_00")
         .await
         .err()
         .unwrap();
     assert_eq!(forged.status, StatusCode::UNAUTHORIZED, "{}", forged.text());
 
     // Token scoped to repo-a cannot touch repo-b -> 403.
-    let cross = McpClient::connect(&server.client, "repo-b", &scoped_a)
+    let cross = SgpClient::connect(&server.client, "repo-b", &scoped_a)
         .await
         .err()
         .unwrap();
     assert_eq!(cross.status, StatusCode::FORBIDDEN, "{}", cross.text());
 
     // Read-only token may read but not open a write tx -> 403.
-    let ro = server.mcp("repo-a", &reader).await;
+    let ro = server.sgp("repo-a", &reader).await;
     let head_before = head_commit(&ro).await;
     let (denied, rpc) = ro.call_raw("begin_tx", &json!({}), None).await;
     assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
@@ -1157,15 +1157,15 @@ async fn mcp_auth_rbac_over_https_and_verified_commit_attribution() {
 
     // Valid token: commit is attributed to the Bearer identity, never the spoofed client name
     // or a client-supplied begin_tx agent_id.
-    let mcp = server.mcp("repo-a", &alice).await;
-    let ids = symbol_ids(&mcp, "app.py").await;
-    let tx_id = mcp.ok("begin_tx", json!({ "agent_id": "mallory" })).await["tx_id"].clone();
-    mcp.ok(
+    let sgp = server.sgp("repo-a", &alice).await;
+    let ids = symbol_ids(&sgp, "app.py").await;
+    let tx_id = sgp.ok("begin_tx", json!({ "agent_id": "mallory" })).await["tx_id"].clone();
+    sgp.ok(
         "write_symbol",
         json!({ "tx_id": tx_id, "symbol_id": ids["sym_01"], "body": sym_body(1, 101) }),
     )
     .await;
-    let commit = mcp
+    let commit = sgp
         .ok(
             "commit",
             json!({ "tx_id": tx_id, "message": "alice edits sym_01" }),
@@ -1193,7 +1193,7 @@ async fn fifty_client_https_swarm_reads_and_same_file_commits_lose_nothing() {
     const WRITERS: usize = 15;
     let server = Arc::new(boot_server("swarm", &["repo-a"]).await);
     let admin = server.token("swarm-admin", auth::Role::Read, &["repo-a"]);
-    let observer = server.mcp("repo-a", &admin).await;
+    let observer = server.sgp("repo-a", &admin).await;
     let ids = Arc::new(symbol_ids(&observer, "app.py").await);
     let total_id = ids["total"].clone();
     let head_before = head_commit(&observer).await;
@@ -1209,18 +1209,18 @@ async fn fifty_client_https_swarm_reads_and_same_file_commits_lose_nothing() {
         writers.push(tokio::spawn(async move {
             let agent = format!("vm-writer-{w:02}");
             let token = server.token(&agent, auth::Role::Commit, &["repo-a"]);
-            let mcp = server.mcp("repo-a", &token).await;
+            let sgp = server.sgp("repo-a", &token).await;
             let sid = ids[&format!("sym_{w:02}")].clone();
             let body = sym_body(w, 1000 + w);
-            let tx_id = mcp.ok("begin_tx", json!({})).await["tx_id"].clone();
-            mcp.ok(
+            let tx_id = sgp.ok("begin_tx", json!({})).await["tx_id"].clone();
+            sgp.ok(
                 "write_symbol",
                 json!({ "tx_id": tx_id, "symbol_id": sid, "body": body }),
             )
             .await;
             staged.wait().await;
             let (result, landed) =
-                land_staged(&mcp, &tx_id, &sid, &body, &format!("{agent} edit")).await;
+                land_staged(&sgp, &tx_id, &sid, &body, &format!("{agent} edit")).await;
             assert_eq!(result["agent_id"], json!(agent), "{result}");
             (result["commit_id"].as_str().unwrap().to_string(), landed)
         }));
@@ -1331,21 +1331,21 @@ async fn fifty_client_https_swarm_reads_and_same_file_commits_lose_nothing() {
 async fn failed_commit_keeps_tx_alive_and_idempotent_retry_commits_exactly_once() {
     let server = boot_server("idem", &["repo-a"]).await;
     let token = server.token("vm-idem", auth::Role::Commit, &["repo-a"]);
-    let mcp = server.mcp("repo-a", &token).await;
-    let ids = symbol_ids(&mcp, "app.py").await;
+    let sgp = server.sgp("repo-a", &token).await;
+    let ids = symbol_ids(&sgp, "app.py").await;
     let sid = ids["sym_05"].clone();
-    let head_before = head_commit(&mcp).await;
-    let commits_before = log_commits(&mcp).await.len();
+    let head_before = head_commit(&sgp).await;
+    let commits_before = log_commits(&sgp).await.len();
 
-    let tx_id = mcp.ok("begin_tx", json!({})).await["tx_id"].clone();
+    let tx_id = sgp.ok("begin_tx", json!({})).await["tx_id"].clone();
     // A broken edit stages (advisory diagnostics) but the commit's Phase 1 must reject it.
     let broken = "def sym_05():\n    return undefined_helper_that_does_not_exist()\n";
-    mcp.ok(
+    sgp.ok(
         "write_symbol",
         json!({ "tx_id": tx_id, "symbol_id": sid, "body": broken }),
     )
     .await;
-    let rejected = mcp
+    let rejected = sgp
         .tool("commit", json!({ "tx_id": tx_id, "message": "broken" }))
         .await;
     assert_eq!(
@@ -1354,35 +1354,35 @@ async fn failed_commit_keeps_tx_alive_and_idempotent_retry_commits_exactly_once(
         "broken commit must be rejected: {rejected}"
     );
     assert_eq!(
-        head_commit(&mcp).await,
+        head_commit(&sgp).await,
         head_before,
         "rejected commit moved HEAD"
     );
 
     // The SAME tx survives: fix it in place and commit with an Idempotency-Key.
-    mcp.ok(
+    sgp.ok(
         "write_symbol",
         json!({ "tx_id": tx_id, "symbol_id": sid, "body": sym_body(5, 555) }),
     )
     .await;
     let args = json!({ "tx_id": tx_id, "message": "fixed sym_05" });
-    let (first, rpc1) = mcp.call_raw("commit", &args, Some("k1")).await;
+    let (first, rpc1) = sgp.call_raw("commit", &args, Some("k1")).await;
     assert_eq!(first.status, StatusCode::OK, "{}", first.text());
     let c1 = tool_envelope(&rpc1);
     assert_eq!(c1["ok"], json!(true), "{c1}");
     let commit_id = c1["result"]["commit_id"].clone();
 
     // Retry the exact same request + key: identical commit, HEAD advanced exactly once.
-    let (second, rpc2) = mcp.call_raw("commit", &args, Some("k1")).await;
+    let (second, rpc2) = sgp.call_raw("commit", &args, Some("k1")).await;
     assert_eq!(second.status, StatusCode::OK, "{}", second.text());
     let c2 = tool_envelope(&rpc2);
     assert_eq!(c2["result"]["commit_id"], commit_id, "{c2}");
-    assert_eq!(json!(head_commit(&mcp).await), commit_id);
-    let log = log_commits(&mcp).await;
+    assert_eq!(json!(head_commit(&sgp).await), commit_id);
+    let log = log_commits(&sgp).await;
     assert_eq!(log.len(), commits_before + 1, "retry must not commit twice");
     assert_eq!(log[0]["parents"][0], json!(head_before));
     // Reusing the key for a different request is refused, not silently replayed.
-    let (reuse, _) = mcp
+    let (reuse, _) = sgp
         .call_raw(
             "commit",
             &json!({ "tx_id": tx_id, "message": "other" }),
@@ -1480,14 +1480,14 @@ async fn vm_delta_bundle_sse_replay_and_prometheus_metrics() {
     let server = boot_server("delta", &["repo-a"]).await;
     let token = server.token("vm-delta", auth::Role::Commit, &["repo-a"]);
     let other = server.token("vm-other", auth::Role::Commit, &["repo-a"]);
-    let mcp = server.mcp("repo-a", &token).await;
-    let ids = symbol_ids(&mcp, "app.py").await;
+    let sgp = server.sgp("repo-a", &token).await;
+    let ids = symbol_ids(&sgp, "app.py").await;
 
     // Two landed commits, then an open tx editing ONLY app.py.
     let mut landed = Vec::new();
     for i in [3, 4] {
         let c = commit_symbol_edit(
-            &mcp,
+            &sgp,
             &ids[&format!("sym_{i:02}")],
             &sym_body(i, 300 + i),
             "pre",
@@ -1495,10 +1495,10 @@ async fn vm_delta_bundle_sse_replay_and_prometheus_metrics() {
         .await;
         landed.push(c["commit_id"].as_str().unwrap().to_string());
     }
-    let tx_id = mcp.ok("begin_tx", json!({})).await["tx_id"]
+    let tx_id = sgp.ok("begin_tx", json!({})).await["tx_id"]
         .as_u64()
         .unwrap();
-    mcp.ok(
+    sgp.ok(
         "write_symbol",
         json!({ "tx_id": tx_id, "symbol_id": ids["sym_02"], "body": sym_body(2, 222) }),
     )
@@ -1543,7 +1543,7 @@ async fn vm_delta_bundle_sse_replay_and_prometheus_metrics() {
     let foreign = server.client.get(&delta_url, Some(&other)).await;
     assert_eq!(foreign.status, StatusCode::FORBIDDEN, "{}", foreign.text());
 
-    let c = mcp
+    let c = sgp
         .ok("commit", json!({ "tx_id": tx_id, "message": "sym_02" }))
         .await;
     landed.push(c["commit_id"].as_str().unwrap().to_string());
@@ -1602,30 +1602,30 @@ enum Landed {
 /// Commit an already-staged tx, preferring the same tx (direct, then rebase) before falling back
 /// to a fresh tx. Returns the commit result and how it landed.
 async fn land_staged(
-    mcp: &McpClient,
+    sgp: &SgpClient,
     tx_id: &Value,
     symbol_id: &str,
     body: &str,
     message: &str,
 ) -> (Value, Landed) {
-    let commit = mcp
+    let commit = sgp
         .tool("commit", json!({ "tx_id": tx_id, "message": message }))
         .await;
     if commit["ok"] == json!(true) {
         return (commit["result"].clone(), Landed::Direct);
     }
-    let rebased = mcp.tool("rebase_tx", json!({ "tx_id": tx_id })).await;
+    let rebased = sgp.tool("rebase_tx", json!({ "tx_id": tx_id })).await;
     if rebased["ok"] == json!(true) {
-        let retry = mcp
+        let retry = sgp
             .tool("commit", json!({ "tx_id": tx_id, "message": message }))
             .await;
         if retry["ok"] == json!(true) {
             return (retry["result"].clone(), Landed::Rebased);
         }
     }
-    let _ = mcp.tool("abort", json!({ "tx_id": tx_id })).await;
+    let _ = sgp.tool("abort", json!({ "tx_id": tx_id })).await;
     (
-        commit_symbol_edit(mcp, symbol_id, body, message).await,
+        commit_symbol_edit(sgp, symbol_id, body, message).await,
         Landed::FreshTx,
     )
 }
@@ -1640,21 +1640,21 @@ fn sample(scrape: &str, name: &str) -> u64 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn mcp_tx_durable_lease_heartbeats_expires_with_410_then_reaper_cleans_both_sides() {
+async fn sgp_tx_durable_lease_heartbeats_expires_with_410_then_reaper_cleans_both_sides() {
     // Lease time runs on a `SimClock`, not the wall clock (issue #76): on a slow runner one cold
     // `write_symbol` (~600 ms) plus a 400 ms sleep outran a 1 s lease that, by design, is only
     // checked at call start and only renewed past half-life. Advancing the clock is exact.
     let clock = Arc::new(sace_engine::SimClock::new(1_700_000_000_000));
-    let server = boot_server_on_clock("mcp-lease", &["repo-a"], false, |_| {}, clock.clone()).await;
+    let server = boot_server_on_clock("sgp-lease", &["repo-a"], false, |_| {}, clock.clone()).await;
     let token = server.token("vm-lease", auth::Role::Commit, &["repo-a"]);
-    let mcp = server.mcp("repo-a", &token).await;
-    let ids = symbol_ids(&mcp, "app.py").await;
+    let sgp = server.sgp("repo-a", &token).await;
+    let ids = symbol_ids(&sgp, "app.py").await;
     let repo = server.repo("repo-a");
     let pins_before = repo.store().stats().active_pins;
 
     // Every tx-scoped call past half-life renews the lease: activity every 400 ms keeps a 1 s
     // lease alive for > 1 s.
-    let begun = mcp.ok("begin_tx", json!({ "lease_ms": 1000 })).await;
+    let begun = sgp.ok("begin_tx", json!({ "lease_ms": 1000 })).await;
     let first_deadline = begun["lease"]["lease_expires_at_ms"].as_u64().unwrap();
     let tx = begun["tx_id"].clone();
     assert!(
@@ -1665,7 +1665,7 @@ async fn mcp_tx_durable_lease_heartbeats_expires_with_410_then_reaper_cleans_bot
         "{begun}"
     );
     for v in 0..3 {
-        mcp.ok(
+        sgp.ok(
             "write_symbol",
             json!({ "tx_id": tx, "symbol_id": ids["sym_01"], "body": sym_body(1, 100 + v) }),
         )
@@ -1684,7 +1684,7 @@ async fn mcp_tx_durable_lease_heartbeats_expires_with_410_then_reaper_cleans_bot
         "the heartbeat moved the deadline past {now}: {}",
         renewed[0].lease_expires_at_ms
     );
-    let kept = mcp
+    let kept = sgp
         .ok("commit", json!({ "tx_id": tx, "message": "kept alive" }))
         .await;
     assert!(kept["commit_id"].is_string(), "{kept}");
@@ -1695,14 +1695,14 @@ async fn mcp_tx_durable_lease_heartbeats_expires_with_410_then_reaper_cleans_bot
     assert_eq!(repo.store().stats().active_pins, pins_before);
 
     // An abandoned tx: short lease, no activity.
-    let head_before = head_commit(&mcp).await;
-    let begun = mcp.ok("begin_tx", json!({ "lease_ms": 300 })).await;
+    let head_before = head_commit(&sgp).await;
+    let begun = sgp.ok("begin_tx", json!({ "lease_ms": 300 })).await;
     let tx_id = begun["tx_id"].as_u64().unwrap();
     let durable = begun["lease"]["durable_tx_id"]
         .as_str()
         .unwrap()
         .to_string();
-    mcp.ok(
+    sgp.ok(
         "write_symbol",
         json!({ "tx_id": tx_id, "symbol_id": ids["sym_02"], "body": sym_body(2, 222) }),
     )
@@ -1712,12 +1712,12 @@ async fn mcp_tx_durable_lease_heartbeats_expires_with_410_then_reaper_cleans_bot
         pins_before + 2,
         "engine pin + durable pin"
     );
-    assert_eq!(repo.mcp_lease(tx_id).unwrap().durable_tx_id, durable);
+    assert_eq!(repo.sgp_lease(tx_id).unwrap().durable_tx_id, durable);
     // Exactly one lease of silence: `lease_expires_at_ms <= now` is dead.
     clock.advance(300);
 
     // Expired but NOT yet reaped: the late commit is 410 with the lease-expired code.
-    let (late, rpc) = mcp
+    let (late, rpc) = sgp
         .call_raw(
             "commit",
             &json!({ "tx_id": tx_id, "message": "late" }),
@@ -1731,25 +1731,25 @@ async fn mcp_tx_durable_lease_heartbeats_expires_with_410_then_reaper_cleans_bot
         "{rpc}"
     );
     assert_eq!(
-        head_commit(&mcp).await,
+        head_commit(&sgp).await,
         head_before,
         "late commit moved HEAD"
     );
     let rows = repo.tx_store().list_active(None).unwrap();
     assert_eq!(rows.len(), 1, "not reaped yet");
     assert_eq!(rows[0].tx_id, durable);
-    assert_eq!(repo.mcp().open_tx_count(), 1, "engine tx not reaped yet");
+    assert_eq!(repo.sgp().open_tx_count(), 1, "engine tx not reaped yet");
 
     // The server's maintenance tick (the one `serve` runs) releases the durable row AND
     // aborts + unpins the engine tx.
     let tick = sace_server::maintenance_tick(&server.state).await;
     assert_eq!(
-        (tick.leases_reaped, tick.mcp_txs_aborted),
+        (tick.leases_reaped, tick.sgp_txs_aborted),
         (1, 1),
         "{tick:?}"
     );
     assert!(repo.tx_store().list_active(None).unwrap().is_empty());
-    assert_eq!(repo.mcp().open_tx_count(), 0);
+    assert_eq!(repo.sgp().open_tx_count(), 0);
     assert_eq!(
         repo.active_txs(),
         0,
@@ -1763,34 +1763,34 @@ async fn mcp_tx_durable_lease_heartbeats_expires_with_410_then_reaper_cleans_bot
     // The reaped tx stays durably bound to its session as `Expired` (issue #99, Model 20): its
     // owner keeps getting `410 Gone` (exactly as before the reap and after a restart), never a
     // re-open, and HEAD does not move.
-    let (after, rpc) = mcp
+    let (after, rpc) = sgp
         .call_raw("commit", &json!({ "tx_id": tx_id }), None)
         .await;
     assert_eq!(after.status, StatusCode::GONE, "{}", after.text());
     assert_eq!(rpc["error"]["code"], json!("lease_expired"), "{rpc}");
-    assert_eq!(head_commit(&mcp).await, head_before);
+    assert_eq!(head_commit(&sgp).await, head_before);
     let scrape = server.client.get("/metrics", None).await.text();
     assert_eq!(sample(&scrape, "sace_leases_reaped_total"), 1, "{scrape}");
     assert_eq!(sample(&scrape, "sace_active_txs"), 0, "{scrape}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn concurrent_mcp_commits_run_two_phase_on_the_compiler_pool_and_record_metrics() {
+async fn concurrent_sgp_commits_run_two_phase_on_the_compiler_pool_and_record_metrics() {
     const AGENTS: usize = 8;
     let server = boot_server("pool", &["repo-a"]).await;
     let repo = server.repo("repo-a");
     let seed_token = server.token("vm-seed", auth::Role::Read, &["repo-a"]);
-    let seed = server.mcp("repo-a", &seed_token).await;
+    let seed = server.sgp("repo-a", &seed_token).await;
     let ids = symbol_ids(&seed, "app.py").await;
     let commits_before = log_commits(&seed).await.len();
 
     let mut tasks = Vec::new();
     for i in 0..AGENTS {
         let token = server.token(&format!("vm-pool-{i}"), auth::Role::Commit, &["repo-a"]);
-        let mcp = server.mcp("repo-a", &token).await;
+        let sgp = server.sgp("repo-a", &token).await;
         let symbol = ids[&format!("sym_{i:02}")].clone();
         tasks.push(tokio::spawn(async move {
-            commit_symbol_edit(&mcp, &symbol, &sym_body(i, 700 + i), "pooled").await
+            commit_symbol_edit(&sgp, &symbol, &sym_body(i, 700 + i), "pooled").await
         }));
     }
     let mut landed = BTreeSet::new();
@@ -1828,7 +1828,7 @@ async fn concurrent_mcp_commits_run_two_phase_on_the_compiler_pool_and_record_me
         (pool.idle_workers(), pool.queued()),
         (pool.max_workers(), 0)
     );
-    assert_eq!(repo.mcp().open_tx_count(), 0);
+    assert_eq!(repo.sgp().open_tx_count(), 0);
     assert!(repo.tx_store().list_active(None).unwrap().is_empty());
 
     let scrape = server.client.get("/metrics", None).await.text();
@@ -1854,7 +1854,7 @@ async fn one_event_hub_delivers_an_sgp_commit_to_rest_sse_and_repo_handle() {
     let server = boot_server("hub", &["repo-a"]).await;
     let writer_token = server.token("vm-writer", auth::Role::Commit, &["repo-a"]);
     let reader_token = server.token("vm-reader", auth::Role::Read, &["repo-a"]);
-    let writer = server.mcp("repo-a", &writer_token).await;
+    let writer = server.sgp("repo-a", &writer_token).await;
     let repo = server.repo("repo-a");
     assert!(Arc::ptr_eq(
         &server.state.events,
@@ -1994,7 +1994,7 @@ async fn tokens_and_repos_live_reload_without_restart() {
     );
 
     // `sace-server repo register --import` into the running server's registry.json: the new
-    // repo is served on its very first request (REST and MCP).
+    // repo is served on its very first request (REST and SGP).
     let root = server.dir.join("src").join("repo-b");
     write_fixture_repo(&root);
     let cli_registry = registry::RepoRegistry::open_at(&data).unwrap();
@@ -2009,8 +2009,8 @@ async fn tokens_and_repos_live_reload_without_restart() {
         "{}",
         repo_b.text()
     );
-    let mcp = server.mcp("repo-b", &new.token).await;
-    assert_eq!(symbol_ids(&mcp, "app.py").await.len(), FIXTURE_SYMBOLS + 1);
+    let sgp = server.sgp("repo-b", &new.token).await;
+    assert_eq!(symbol_ids(&sgp, "app.py").await.len(), FIXTURE_SYMBOLS + 1);
     let listed = server.client.get("/v1/repos", Some(&admin.token)).await;
     assert_eq!(listed.json()["count"], json!(2), "{}", listed.text());
 
@@ -2045,12 +2045,12 @@ async fn overloaded_compiler_pool_answers_429_then_the_idempotent_retry_lands() 
     })
     .await;
     let token = server.token("vm-busy", auth::Role::Commit, &["repo-a"]);
-    let mcp = server.mcp("repo-a", &token).await;
-    let ids = symbol_ids(&mcp, "app.py").await;
+    let sgp = server.sgp("repo-a", &token).await;
+    let ids = symbol_ids(&sgp, "app.py").await;
     let repo = server.repo("repo-a");
-    let head_before = head_commit(&mcp).await;
-    let tx_id = mcp.ok("begin_tx", json!({})).await["tx_id"].clone();
-    mcp.ok(
+    let head_before = head_commit(&sgp).await;
+    let tx_id = sgp.ok("begin_tx", json!({})).await["tx_id"].clone();
+    sgp.ok(
         "write_symbol",
         json!({ "tx_id": tx_id, "symbol_id": ids["sym_03"], "body": sym_body(3, 333) }),
     )
@@ -2059,7 +2059,7 @@ async fn overloaded_compiler_pool_answers_429_then_the_idempotent_retry_lands() 
     // Hold the ONLY compiler worker: with no queue allowed, the commit fails fast.
     let held = repo.compiler_pool().acquire().await.unwrap();
     let args = json!({ "tx_id": tx_id, "message": "after backpressure" });
-    let (busy, rpc) = mcp.call_raw("commit", &args, Some("k-429")).await;
+    let (busy, rpc) = sgp.call_raw("commit", &args, Some("k-429")).await;
     assert_eq!(
         busy.status,
         StatusCode::TOO_MANY_REQUESTS,
@@ -2078,16 +2078,16 @@ async fn overloaded_compiler_pool_answers_429_then_the_idempotent_retry_lands() 
         "{rpc}"
     );
     assert_eq!(rpc["result"]["tx_alive"], json!(true), "{rpc}");
-    assert_eq!(head_commit(&mcp).await, head_before);
+    assert_eq!(head_commit(&sgp).await, head_before);
     assert_eq!(
-        repo.mcp().open_tx_count(),
+        repo.sgp().open_tx_count(),
         1,
         "the tx survives backpressure"
     );
 
     // Worker free again: the SAME Idempotency-Key really executes (a 429 is never replayed).
     drop(held);
-    let (landed, rpc) = mcp.call_raw("commit", &args, Some("k-429")).await;
+    let (landed, rpc) = sgp.call_raw("commit", &args, Some("k-429")).await;
     assert_eq!(landed.status, StatusCode::OK, "{}", landed.text());
     let envelope = tool_envelope(&rpc);
     assert_eq!(envelope["ok"], json!(true), "{envelope}");
@@ -2095,23 +2095,23 @@ async fn overloaded_compiler_pool_answers_429_then_the_idempotent_retry_lands() 
         envelope["result"]["two_phase"]["path"].is_string(),
         "{envelope}"
     );
-    assert_ne!(head_commit(&mcp).await, head_before);
+    assert_ne!(head_commit(&sgp).await, head_before);
     let scrape = server.client.get("/metrics", None).await.text();
     assert_eq!(sample(&scrape, "sace_commits_total"), 1, "{scrape}");
 }
 
 /// Issue #7: prototype branches over the real HTTPS server. REST `POST /branches` and
-/// `DELETE /branches/{*name}` run on the repo's shared MCP runtime, so an MCP tx open on the
-/// branch blocks the REST delete (409) until it is aborted; MCP RBAC refuses `create_branch`
+/// `DELETE /branches/{*name}` run on the repo's shared SGP runtime, so an SGP tx open on the
+/// branch blocks the REST delete (409) until it is aborted; SGP RBAC refuses `create_branch`
 /// for a Read token while `list_branches` stays readable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn branches_over_rest_and_mcp_share_one_runtime_and_enforce_roles() {
+async fn branches_over_rest_and_sgp_share_one_runtime_and_enforce_roles() {
     let server = boot_server("branches", &["repo-a"]).await;
     let client = &server.client;
     let reader = server.token("br-reader", auth::Role::Read, &["repo-a"]);
     let alice = server.token("br-alice", auth::Role::Commit, &["repo-a"]);
     let base = "/v1/repos/repo-a/branches";
-    let ro = server.mcp("repo-a", &reader).await;
+    let ro = server.sgp("repo-a", &reader).await;
     let main_head = head_commit(&ro).await;
 
     // REST create: Read -> 403, Commit -> 201, duplicate -> 409, bad name -> 400.
@@ -2152,7 +2152,7 @@ async fn branches_over_rest_and_mcp_share_one_runtime_and_enforce_roles() {
         .collect();
     assert_eq!(names, [json!("main"), json!("proto/experiment")]);
 
-    // MCP: a Read token may list but not create.
+    // SGP: a Read token may list but not create.
     let (resp, rpc) = ro
         .call_raw("create_branch", &json!({ "name": "proto/ro" }), None)
         .await;
@@ -2161,16 +2161,16 @@ async fn branches_over_rest_and_mcp_share_one_runtime_and_enforce_roles() {
         rpc.get("error").is_some() || rpc.pointer("/result/error").is_some(),
         "{rpc}"
     );
-    let mcp_listed = ro.ok("list_branches", json!({})).await;
+    let sgp_listed = ro.ok("list_branches", json!({})).await;
     assert_eq!(
-        mcp_listed["branches"].as_array().unwrap().len(),
+        sgp_listed["branches"].as_array().unwrap().len(),
         2,
-        "{mcp_listed}"
+        "{sgp_listed}"
     );
 
-    // An MCP tx open on the branch blocks the REST delete until it is aborted.
-    let mcp = server.mcp("repo-a", &alice).await;
-    let tx_id = mcp
+    // An SGP tx open on the branch blocks the REST delete until it is aborted.
+    let sgp = server.sgp("repo-a", &alice).await;
+    let tx_id = sgp
         .ok("begin_tx", json!({ "ref": "proto/experiment" }))
         .await["tx_id"]
         .clone();
@@ -2188,7 +2188,7 @@ async fn branches_over_rest_and_mcp_share_one_runtime_and_enforce_roles() {
         .request(Method::DELETE, &path, Some(&reader), &[], None)
         .await;
     assert_eq!(reader_delete.status, StatusCode::FORBIDDEN);
-    mcp.ok("abort", json!({ "tx_id": tx_id })).await;
+    sgp.ok("abort", json!({ "tx_id": tx_id })).await;
     let deleted = client
         .request(Method::DELETE, &path, Some(&alice), &[], None)
         .await;
@@ -2234,7 +2234,7 @@ async fn branches_over_rest_and_mcp_share_one_runtime_and_enforce_roles() {
     );
 }
 
-/// Issue #65: `run_tests` plans its workspace under the repo's MCP runtime locks, then runs the
+/// Issue #65: `run_tests` plans its workspace under the repo's SGP runtime locks, then runs the
 /// command with NEITHER the server lock nor the store mutex held. Another agent's reads on the
 /// SAME repo therefore answer while a ~2 s test command is still running, for both the
 /// committed-ref and the staged-tx form. `run_tests` needs the Commit role: a Read token is
@@ -2244,8 +2244,8 @@ async fn run_tests_runs_its_command_without_holding_the_repo_locks() {
     let server = boot_server("run-tests-lock-free", &["repo-a"]).await;
     let runner = server.token("rt-runner", auth::Role::Commit, &["repo-a"]);
     let reader = server.token("rt-reader", auth::Role::Read, &["repo-a"]);
-    let runner = Arc::new(server.mcp("repo-a", &runner).await);
-    let reader = server.mcp("repo-a", &reader).await;
+    let runner = Arc::new(server.sgp("repo-a", &runner).await);
+    let reader = server.sgp("repo-a", &reader).await;
     let probe = json!({
         "command": std::env::current_exe().unwrap(),
         "args": ["--exact", "run_tests_sleep_probe"],
@@ -2304,7 +2304,7 @@ async fn concurrent_run_tests_on_one_repo_queue_while_reads_stay_unblocked() {
     })
     .await;
     let reader = server.token("slot-reader", auth::Role::Read, &["repo-a"]);
-    let reader = server.mcp("repo-a", &reader).await;
+    let reader = server.sgp("repo-a", &reader).await;
     let cargo = server
         .dir
         .join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
@@ -2313,10 +2313,10 @@ async fn concurrent_run_tests_on_one_repo_queue_while_reads_stay_unblocked() {
     let mut runs = Vec::new();
     for agent in ["slot-runner-1", "slot-runner-2"] {
         let token = server.token(agent, auth::Role::Commit, &["repo-a"]);
-        let mcp = server.mcp("repo-a", &token).await;
+        let sgp = server.sgp("repo-a", &token).await;
         let cargo = cargo.clone();
         runs.push(tokio::spawn(async move {
-            mcp.tool(
+            sgp.tool(
                 "run_tests",
                 json!({
                     "command": cargo,
@@ -2348,7 +2348,7 @@ async fn concurrent_run_tests_on_one_repo_queue_while_reads_stay_unblocked() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn diff_tx_and_preview_tx_over_mcp_and_rest_are_owner_scoped_dry_runs() {
+async fn diff_tx_and_preview_tx_over_sgp_and_rest_are_owner_scoped_dry_runs() {
     use sace_server::sgp_http::required_role;
     for tool in ["diff_tx", "preview_tx"] {
         assert_eq!(required_role(tool), auth::Role::Commit, "{tool}");
@@ -2358,8 +2358,8 @@ async fn diff_tx_and_preview_tx_over_mcp_and_rest_are_owner_scoped_dry_runs() {
     let alice_token = server.token("dry-alice", auth::Role::Commit, &["repo-a"]);
     let bob_token = server.token("dry-bob", auth::Role::Commit, &["repo-a"]);
     let reader_token = server.token("dry-reader", auth::Role::Read, &["repo-a"]);
-    let alice = server.mcp("repo-a", &alice_token).await;
-    let bob = server.mcp("repo-a", &bob_token).await;
+    let alice = server.sgp("repo-a", &alice_token).await;
+    let bob = server.sgp("repo-a", &bob_token).await;
     let ids = symbol_ids(&alice, "app.py").await;
     let head_before = head_commit(&alice).await;
 
@@ -2376,7 +2376,7 @@ async fn diff_tx_and_preview_tx_over_mcp_and_rest_are_owner_scoped_dry_runs() {
         )
         .await;
 
-    // MCP: diff + clean preview, neither moves `main` nor closes the tx.
+    // SGP: diff + clean preview, neither moves `main` nor closes the tx.
     let diff = alice.ok("diff_tx", json!({ "tx_id": tx_id })).await;
     assert_eq!(diff["summary"]["symbols_modified"], json!(1), "{diff}");
     let unified = diff["unified_diff"].as_str().unwrap();
@@ -2396,7 +2396,7 @@ async fn diff_tx_and_preview_tx_over_mcp_and_rest_are_owner_scoped_dry_runs() {
         "dry runs never move main"
     );
 
-    // Another agent cannot dry-run alice's tx over MCP.
+    // Another agent cannot dry-run alice's tx over SGP.
     let (resp, rpc) = bob
         .call_raw("preview_tx", &json!({ "tx_id": tx_id }), None)
         .await;
@@ -2490,7 +2490,7 @@ async fn post_repo(server: &TestServer, token: &str, body: &Value) -> HttpRespon
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn post_repos_onboards_a_polyglot_repo_with_import_and_serves_mcp_without_restart() {
+async fn post_repos_onboards_a_polyglot_repo_with_import_and_serves_sgp_without_restart() {
     let server = boot_server("onboard", &["repo-a"]).await;
     let admin = server.token("ops", auth::Role::Admin, &["*"]);
     let admin_other_repo = server.token("ops-a", auth::Role::Admin, &["repo-a"]);
@@ -2682,10 +2682,10 @@ async fn post_repos_onboards_a_polyglot_repo_with_import_and_serves_mcp_without_
         );
     }
 
-    // ZERO restart: the same running server serves Streamable HTTP MCP on the new repo.
-    let mcp = server.mcp("poly", &committer).await;
-    assert_eq!(head_commit(&mcp).await, root_commit);
-    let containers = mcp.ok("list_containers", json!({})).await;
+    // ZERO restart: the same running server serves SGP over HTTP on the new repo.
+    let sgp = server.sgp("poly", &committer).await;
+    assert_eq!(head_commit(&sgp).await, root_commit);
+    let containers = sgp.ok("list_containers", json!({})).await;
     let paths: BTreeSet<String> = containers["containers"]
         .as_array()
         .unwrap_or_else(|| panic!("list_containers: {containers}"))
@@ -2701,7 +2701,7 @@ async fn post_repos_onboards_a_polyglot_repo_with_import_and_serves_mcp_without_
     ] {
         assert!(paths.contains(path), "{path} not imported: {paths:?}");
     }
-    let found = mcp
+    let found = sgp
         .ok(
             "search_symbols",
             json!({ "query": "sym_07", "mode": "exact" }),
@@ -2710,7 +2710,7 @@ async fn post_repos_onboards_a_polyglot_repo_with_import_and_serves_mcp_without_
     let hit = &found["matches"][0];
     assert_eq!(hit["path"], json!("app.py"), "{found}");
     let sym_07 = hit["symbol_id"].as_str().unwrap().to_string();
-    let sql = mcp
+    let sql = sgp
         .ok(
             "search_symbols",
             json!({ "query": "orders", "mode": "exact", "path_prefix": "schema.sql" }),
@@ -2722,26 +2722,26 @@ async fn post_repos_onboards_a_polyglot_repo_with_import_and_serves_mcp_without_
     );
 
     // begin_tx -> write_symbol -> commit lands on the freshly onboarded repo.
-    let tx_id = mcp.ok("begin_tx", json!({})).await["tx_id"].clone();
-    mcp.ok(
+    let tx_id = sgp.ok("begin_tx", json!({})).await["tx_id"].clone();
+    sgp.ok(
         "write_symbol",
         json!({ "tx_id": tx_id, "symbol_id": sym_07, "body": sym_body(7, 700) }),
     )
     .await;
-    let commit_result = mcp
+    let commit_result = sgp
         .ok(
             "commit",
             json!({ "tx_id": tx_id, "message": "first edit after HTTPS onboarding" }),
         )
         .await;
-    let new_head = head_commit(&mcp).await;
+    let new_head = head_commit(&sgp).await;
     assert_ne!(new_head, root_commit, "{commit_result}");
-    let read = mcp.ok("read_symbol", json!({ "symbol_id": sym_07 })).await;
+    let read = sgp.ok("read_symbol", json!({ "symbol_id": sym_07 })).await;
     assert!(
         read["symbol"]["body"].as_str().unwrap().contains("700"),
         "{read}"
     );
-    let log = log_commits(&mcp).await;
+    let log = log_commits(&sgp).await;
     assert_eq!(log.len(), 2, "{log:?}");
     assert_eq!(log[0]["agent_id"], json!("vm-onboard"), "{log:?}");
     assert_eq!(
@@ -2785,9 +2785,9 @@ async fn post_repo_default_text_edits_and_promotes_a_mixed_repo_byte_exact() {
     assert_eq!(response.status, StatusCode::CREATED, "{}", response.text());
     assert_eq!(response.json()["containers"], json!(files.len()));
 
-    let mcp = server.mcp("mixed", &admin).await;
-    let base = head_commit(&mcp).await;
-    let initial = mcp.ok("list_containers", json!({})).await;
+    let sgp = server.sgp("mixed", &admin).await;
+    let base = head_commit(&sgp).await;
+    let initial = sgp.ok("list_containers", json!({})).await;
     let containers = initial["containers"].as_array().unwrap();
     for (path, _) in files {
         assert!(
@@ -2798,24 +2798,24 @@ async fn post_repo_default_text_edits_and_promotes_a_mixed_repo_byte_exact() {
         );
     }
 
-    let tx = mcp.ok("begin_tx", json!({})).await["tx_id"].clone();
+    let tx = sgp.ok("begin_tx", json!({})).await["tx_id"].clone();
     let edits = [
         ("Spec.tla", "MODULE Spec", "MODULE Updated"),
         ("lib.rs", "1", "2"),
     ];
     for (path, old, new) in edits {
-        let outline = mcp.ok("read_container", json!({"path": path})).await;
+        let outline = sgp.ok("read_container", json!({"path": path})).await;
         let symbol_id = &outline["outline"][0]["symbol_id"];
         assert!(symbol_id.is_string(), "{outline}");
-        mcp.ok(
+        sgp.ok(
             "replace_in_symbol",
             json!({"tx_id": tx, "symbol_id": symbol_id, "old": old, "new": new}),
         )
         .await;
     }
-    assert_eq!(head_commit(&mcp).await, base);
+    assert_eq!(head_commit(&sgp).await, base);
     let exe = std::env::current_exe().unwrap();
-    let staged = mcp
+    let staged = sgp
         .ok(
             "run_tests",
             json!({
@@ -2828,11 +2828,11 @@ async fn post_repo_default_text_edits_and_promotes_a_mixed_repo_byte_exact() {
     assert_eq!(staged["passed"], true, "{staged}");
     let expected = "\u{feff}---- MODULE Updated ----\r\n====pub fn value() -> u8 { 2 }\n";
     assert_projected_bytes(&staged, expected.as_bytes());
-    mcp.ok("commit", json!({"tx_id": tx})).await;
-    assert_ne!(head_commit(&mcp).await, base);
+    sgp.ok("commit", json!({"tx_id": tx})).await;
+    assert_ne!(head_commit(&sgp).await, base);
 
     let exported = server.dir.join("exported");
-    mcp.ok("export_git", json!({"out_dir": exported})).await;
+    sgp.ok("export_git", json!({"out_dir": exported})).await;
     for (path, body) in files {
         let expected = edits
             .iter()
@@ -2856,7 +2856,7 @@ async fn post_repo_default_text_edits_and_promotes_a_mixed_repo_byte_exact() {
         )
         .await;
     assert_eq!(promoted.status, StatusCode::OK, "{}", promoted.text());
-    let after = mcp.ok("list_containers", json!({})).await;
+    let after = sgp.ok("list_containers", json!({})).await;
     let containers = after["containers"].as_array().unwrap();
     let schema: Vec<_> = containers
         .iter()
@@ -2864,7 +2864,7 @@ async fn post_repo_default_text_edits_and_promotes_a_mixed_repo_byte_exact() {
         .collect();
     assert_eq!(schema.len(), 1, "{after}");
     assert_eq!(schema[0]["language"], "sql");
-    let run = mcp
+    let run = sgp
         .ok(
             "run_tests",
             json!({
@@ -3526,9 +3526,9 @@ async fn git_status_and_pull_over_https_merge_a_real_remote_and_409_on_conflicts
     );
 
     // A local SACE agent commits sym_03 while a teammate pushes sym_02 to GitHub.
-    let mcp = server.mcp("gitrepo", &committer).await;
-    let ids = symbol_ids(&mcp, "app.py").await;
-    commit_symbol_edit(&mcp, &ids["sym_03"], &sym_body(3, 333), "local sym_03").await;
+    let sgp = server.sgp("gitrepo", &committer).await;
+    let ids = symbol_ids(&sgp, "app.py").await;
+    commit_symbol_edit(&sgp, &ids["sym_03"], &sym_body(3, 333), "local sym_03").await;
     let teammate_sha = teammate_push(&teammate, 2, 222);
     let ahead = status(reader.clone()).await.json();
     assert_eq!(ahead["target_ahead_commits"], json!(1), "{ahead}");
@@ -3560,11 +3560,11 @@ async fn git_status_and_pull_over_https_merge_a_real_remote_and_409_on_conflicts
         .as_str()
         .unwrap()
         .to_string();
-    assert_eq!(head_commit(&mcp).await, merge_commit);
+    assert_eq!(head_commit(&sgp).await, merge_commit);
     let read = |id: String| {
-        let mcp = &mcp;
+        let sgp = &sgp;
         async move {
-            let r = mcp.ok("read_symbol", json!({ "symbol_id": id })).await;
+            let r = sgp.ok("read_symbol", json!({ "symbol_id": id })).await;
             r["symbol"]["body"].as_str().unwrap().to_string()
         }
     };
@@ -3576,7 +3576,7 @@ async fn git_status_and_pull_over_https_merge_a_real_remote_and_409_on_conflicts
         read(ids["sym_03"].clone()).await.contains("return 333"),
         "local edit kept"
     );
-    let log = log_commits(&mcp).await;
+    let log = log_commits(&sgp).await;
     assert_eq!(log[0]["agent_id"], json!("vm-puller"), "{log:?}");
 
     // SSE subscribers saw the local commit, then the pull's new HEAD.
@@ -3605,9 +3605,9 @@ async fn git_status_and_pull_over_https_merge_a_real_remote_and_409_on_conflicts
     );
 
     // Same symbol edited on both sides: 409 with the full report, main untouched, mirror synced.
-    commit_symbol_edit(&mcp, &ids["sym_05"], &sym_body(5, 777), "local sym_05").await;
+    commit_symbol_edit(&sgp, &ids["sym_05"], &sym_body(5, 777), "local sym_05").await;
     let conflict_sha = teammate_push(&teammate, 5, 555);
-    let before = head_commit(&mcp).await;
+    let before = head_commit(&sgp).await;
     let resp = pull(
         admin.clone(),
         json!({ "remote": "origin", "branch": "main" }),
@@ -3624,7 +3624,7 @@ async fn git_status_and_pull_over_https_merge_a_real_remote_and_409_on_conflicts
     );
     assert_eq!(body["report"]["sync"]["git_to"], json!(conflict_sha));
     assert_eq!(
-        head_commit(&mcp).await,
+        head_commit(&sgp).await,
         before,
         "a conflicted pull never moves main"
     );
@@ -3656,7 +3656,7 @@ async fn git_status_and_pull_over_https_merge_a_real_remote_and_409_on_conflicts
 
 /// Issue #95 over real HTTPS: a pull must leave the registered `repo_root` checkout on the pulled
 /// commit, so `run_tests` sees the teammate's unadapted files (`.lean`), never the stale copy.
-/// Covers the REST pull (`git pull` CLI path) and the admin MCP `pull_from_git` tool pointed at
+/// Covers the REST pull (`git pull` CLI path) and the admin SGP `pull_from_git` tool pointed at
 /// the server's own `repo_root`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn git_pull_fast_forwards_repo_root_so_run_tests_sees_unadapted_files() {
@@ -3700,8 +3700,8 @@ async fn git_pull_fast_forwards_repo_root_so_run_tests_sees_unadapted_files() {
 
     // run_tests overlays main's snapshot onto repo_root: it sees commit B's unadapted file.
     let exe = std::env::current_exe().unwrap();
-    let mcp = server.mcp("gitroot", &committer).await;
-    let run = mcp
+    let sgp = server.sgp("gitroot", &committer).await;
+    let run = sgp
         .ok(
             "run_tests",
             json!({
@@ -3713,7 +3713,7 @@ async fn git_pull_fast_forwards_repo_root_so_run_tests_sees_unadapted_files() {
     assert_eq!(run["exit_code"], json!(0), "{run}");
     assert_projected_bytes(&run, lean_b.as_bytes());
 
-    // The admin MCP tool pointed at the server's own repo_root advances it the same way.
+    // The admin SGP tool pointed at the server's own repo_root advances it the same way.
     let sha_c = push_lean(lean_c, 4, 444);
     let pull_resp = server
         .client
@@ -3735,7 +3735,7 @@ async fn git_pull_fast_forwards_repo_root_so_run_tests_sees_unadapted_files() {
     assert_eq!(pulled["merged"], json!(true), "{pulled}");
     assert_eq!(pulled["worktree"]["status"], json!("advanced"), "{pulled}");
     assert_eq!(run_git(&root, &["rev-parse", "HEAD"]), sha_c);
-    let run = mcp
+    let run = sgp
         .ok(
             "run_tests",
             json!({
@@ -3797,9 +3797,9 @@ async fn git_cli_status_and_pull_against_the_real_rest_router_exit_0_then_2_on_c
     assert_eq!(status["target_ahead_commits"], json!(0), "{status}");
 
     // A local SACE commit on sym_03 while a teammate pushes sym_02: clean merge, exit 0.
-    let mcp = server.mcp("clirepo", &committer).await;
-    let ids = symbol_ids(&mcp, "app.py").await;
-    commit_symbol_edit(&mcp, &ids["sym_03"], &sym_body(3, 333), "local sym_03").await;
+    let sgp = server.sgp("clirepo", &committer).await;
+    let ids = symbol_ids(&sgp, "app.py").await;
+    commit_symbol_edit(&sgp, &ids["sym_03"], &sym_body(3, 333), "local sym_03").await;
     let teammate_sha = teammate_push(&teammate, 2, 222);
     let out = run_cli(argv(&["git", "pull", "--token", &committer]), None).await;
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
@@ -3811,13 +3811,13 @@ async fn git_cli_status_and_pull_against_the_real_rest_router_exit_0_then_2_on_c
     assert_eq!(report["conflicts"], json!([]), "{pulled}");
     assert_eq!(report["sync"]["git_to"], json!(teammate_sha), "{pulled}");
     assert_eq!(
-        head_commit(&mcp).await,
+        head_commit(&sgp).await,
         report["merge_commit"]["commit_id"].as_str().unwrap()
     );
     let read = |id: String| {
-        let mcp = &mcp;
+        let sgp = &sgp;
         async move {
-            let r = mcp.ok("read_symbol", json!({ "symbol_id": id })).await;
+            let r = sgp.ok("read_symbol", json!({ "symbol_id": id })).await;
             r["symbol"]["body"].as_str().unwrap().to_string()
         }
     };
@@ -3831,9 +3831,9 @@ async fn git_cli_status_and_pull_against_the_real_rest_router_exit_0_then_2_on_c
     );
 
     // Same symbol on both sides: real 409 -> exit 2 naming the conflicting symbol_id.
-    commit_symbol_edit(&mcp, &ids["sym_05"], &sym_body(5, 777), "local sym_05").await;
+    commit_symbol_edit(&sgp, &ids["sym_05"], &sym_body(5, 777), "local sym_05").await;
     let conflict_sha = teammate_push(&teammate, 5, 555);
-    let before = head_commit(&mcp).await;
+    let before = head_commit(&sgp).await;
     let out = run_cli(
         argv(&["git", "pull", "--remote", "origin", "--branch", "main"]),
         Some(&committer),
@@ -3857,7 +3857,7 @@ async fn git_cli_status_and_pull_against_the_real_rest_router_exit_0_then_2_on_c
         err.contains(&format!("conflict: {}", ids["sym_05"])),
         "the conflicting symbol_id is printed: {err}"
     );
-    assert_eq!(head_commit(&mcp).await, before, "main untouched");
+    assert_eq!(head_commit(&sgp).await, before, "main untouched");
     assert!(read(ids["sym_05"].clone()).await.contains("return 777"));
 
     // A Read token is refused by the real RBAC: generic failure, exit 1.
@@ -4048,19 +4048,19 @@ async fn live_adapter_promotion_over_https_rbac_rollback_zero_restart_and_persis
     let resp = post(Some(&root_admin), dup).await;
     assert_eq!(resp.status, StatusCode::CONFLICT, "{}", resp.text());
 
-    // Two MCP agents are mid-transaction when the promotion lands.
-    let mcp = server.mcp("shop", &committer).await;
-    let before_head = head_commit(&mcp).await;
+    // Two SGP agents are mid-transaction when the promotion lands.
+    let sgp = server.sgp("shop", &committer).await;
+    let before_head = head_commit(&sgp).await;
     let notes_doc = "sym_text_NOTES_txt__document";
     let schema_doc = "sym_text_db_schema_sql__document";
-    let tx_unrelated = mcp.ok("begin_tx", json!({})).await["tx_id"].clone();
-    mcp.ok(
+    let tx_unrelated = sgp.ok("begin_tx", json!({})).await["tx_id"].clone();
+    sgp.ok(
         "replace_in_symbol",
         json!({ "tx_id": tx_unrelated, "symbol_id": notes_doc, "old": "notes v1", "new": "notes v2" }),
     )
     .await;
-    let tx_promoted = mcp.ok("begin_tx", json!({})).await["tx_id"].clone();
-    mcp.ok(
+    let tx_promoted = sgp.ok("begin_tx", json!({})).await["tx_id"].clone();
+    sgp.ok(
         "replace_in_symbol",
         json!({ "tx_id": tx_promoted, "symbol_id": schema_doc, "old": "email TEXT NOT NULL", "new": "email TEXT" }),
     )
@@ -4086,7 +4086,7 @@ async fn live_adapter_promotion_over_https_rbac_rollback_zero_restart_and_persis
             .contains("byte-exact"),
         "{body}"
     );
-    assert_eq!(head_commit(&mcp).await, before_head, "main untouched");
+    assert_eq!(head_commit(&sgp).await, before_head, "main untouched");
     assert_eq!(
         std::fs::read(&registry_json).unwrap(),
         registry_before,
@@ -4111,7 +4111,7 @@ async fn live_adapter_promotion_over_https_rbac_rollback_zero_restart_and_persis
     assert_eq!(promoted[0]["bytes"], json!(SHOP_SCHEMA.len()));
     assert!(body["symbols_created"].as_u64().unwrap() >= 2, "{body}");
     let commit_id = body["commit_id"].as_str().unwrap().to_string();
-    assert_eq!(head_commit(&mcp).await, commit_id);
+    assert_eq!(head_commit(&sgp).await, commit_id);
     let registry_after = String::from_utf8(std::fs::read(&registry_json).unwrap()).unwrap();
     assert!(registry_after.contains("\"sql\""), "{registry_after}");
     #[cfg(unix)]
@@ -4124,8 +4124,8 @@ async fn live_adapter_promotion_over_https_rbac_rollback_zero_restart_and_persis
         assert_eq!(mode & 0o777, 0o600);
     }
 
-    // Zero restart: the SAME MCP session sees symbol-level SQL at once.
-    let outline = symbol_ids(&mcp, "db/schema.sql").await;
+    // Zero restart: the SAME SGP session sees symbol-level SQL at once.
+    let outline = symbol_ids(&sgp, "db/schema.sql").await;
     assert!(
         outline.contains_key("users") && outline.contains_key("orders"),
         "{outline:?}"
@@ -4140,18 +4140,18 @@ async fn live_adapter_promotion_over_https_rbac_rollback_zero_restart_and_persis
         orders.starts_with("sym_sql_") && orders.ends_with("__table_orders"),
         "unexpected SQL symbol id: {orders}"
     );
-    let found = mcp.ok("search_symbols", json!({ "query": "users" })).await;
+    let found = sgp.ok("search_symbols", json!({ "query": "users" })).await;
     assert!(found.to_string().contains(users), "{found}");
-    let callers = mcp.ok("callers", json!({ "symbol_id": users })).await;
+    let callers = sgp.ok("callers", json!({ "symbol_id": users })).await;
     assert!(
         callers.to_string().contains(orders),
         "callers(users) = {callers}"
     );
 
     // The unrelated tx commits; the tx on the promoted container hits a standard conflict.
-    let ok = mcp.tool("commit", json!({ "tx_id": tx_unrelated })).await;
+    let ok = sgp.tool("commit", json!({ "tx_id": tx_unrelated })).await;
     assert_eq!(ok["ok"], json!(true), "{ok}");
-    let refused = mcp.tool("commit", json!({ "tx_id": tx_promoted })).await;
+    let refused = sgp.tool("commit", json!({ "tx_id": tx_promoted })).await;
     assert_eq!(refused["ok"], json!(false), "{refused}");
     assert!(
         refused
@@ -4162,8 +4162,8 @@ async fn live_adapter_promotion_over_https_rbac_rollback_zero_restart_and_persis
     );
     // ... and a fresh symbol-level edit of the promoted AST commits through the SQL adapter.
     let edited = "-- shop schema\nCREATE TABLE users (\n  id INT PRIMARY KEY,\n  email TEXT NOT NULL,\n  name TEXT\n);\n";
-    commit_symbol_edit(&mcp, users, edited, "add users.name").await;
-    let read = mcp.ok("read_symbol", json!({ "symbol_id": users })).await;
+    commit_symbol_edit(&sgp, users, edited, "add users.name").await;
+    let read = sgp.ok("read_symbol", json!({ "symbol_id": users })).await;
     assert!(
         read["symbol"]["body"]
             .as_str()
@@ -4172,11 +4172,11 @@ async fn live_adapter_promotion_over_https_rbac_rollback_zero_restart_and_persis
         "{read}"
     );
 
-    // Restart: registry.json carries the new adapter; MCP symbol queries keep working.
+    // Restart: registry.json carries the new adapter; SGP symbol queries keep working.
     let rebooted = reboot_server(&server.dir).await;
     let ops = rebooted.token("ops", auth::Role::Admin, &["*"]);
-    let mcp2 = rebooted.mcp("shop", &ops).await;
-    let found = mcp2
+    let sgp2 = rebooted.sgp("shop", &ops).await;
+    let found = sgp2
         .ok("search_symbols", json!({ "query": "orders" }))
         .await;
     assert!(found.to_string().contains(orders), "{found}");
@@ -4458,8 +4458,8 @@ async fn slow_adapter_staging_never_blocks_other_agents_over_https() {
     );
     let alice_token = server.token("slow-alice", auth::Role::Commit, &["repo-a"]);
     let bob_token = server.token("slow-bob", auth::Role::Commit, &["repo-a"]);
-    let alice = Arc::new(server.mcp("repo-a", &alice_token).await);
-    let bob = server.mcp("repo-a", &bob_token).await;
+    let alice = Arc::new(server.sgp("repo-a", &alice_token).await);
+    let bob = server.sgp("repo-a", &bob_token).await;
     let ids = symbol_ids(&bob, "app.py").await;
     let sym = ids["sym_03"].clone();
     let tx_a = alice.ok("begin_tx", json!({})).await["tx_id"].clone();
@@ -4537,9 +4537,9 @@ async fn slow_adapter_staging_never_blocks_other_agents_over_https() {
     assert!(landed["commit_id"].is_string(), "{landed}");
     let main = bob.ok("read_symbol", json!({ "symbol_id": sym })).await;
     assert_eq!(body_of(&main), sym_body(3, 303).trim_end(), "{main}");
-    assert_eq!(repo.mcp().open_tx_count(), 0);
-    assert!(repo.mcp().idle_readers() <= sace_server::repo_backend::MCP_MAX_IDLE_READERS);
-    assert!(repo.mcp().readers_share_dep_cache());
+    assert_eq!(repo.sgp().open_tx_count(), 0);
+    assert!(repo.sgp().idle_readers() <= sace_server::repo_backend::SGP_MAX_IDLE_READERS);
+    assert!(repo.sgp().readers_share_dep_cache());
 }
 
 /// Issue #66 over the real HTTP transport: hand-written JSON-RPC bodies sent over a raw
@@ -5104,7 +5104,7 @@ export const real = "café";
 async fn batch_discovery_is_available_to_read_tokens_over_https() {
     let server = boot_server("batch-reads", &["repo-a"]).await;
     let token = server.token("batch-reader", auth::Role::Read, &["repo-a"]);
-    let ro = server.mcp("repo-a", &token).await;
+    let ro = server.sgp("repo-a", &token).await;
     let search = ro
         .ok(
             "search_symbols",
@@ -5140,7 +5140,7 @@ async fn batch_discovery_is_available_to_read_tokens_over_https() {
 async fn read_role_can_call_neighborhood_over_sgp_but_cannot_commit() {
     let server = boot_server("sgp-neighborhood", &["repo-a"]).await;
     let token = server.token("graph-reader", auth::Role::Read, &["repo-a"]);
-    let ro = server.mcp("repo-a", &token).await;
+    let ro = server.sgp("repo-a", &token).await;
 
     let ids = symbol_ids(&ro, "app.py").await;
     let hood = ro
@@ -5166,10 +5166,10 @@ async fn sgp_concurrent_same_file_requests_use_the_two_phase_pool() {
     let server = boot_server("sgp-pool", &["repo-a"]).await;
     let repo = server.repo("repo-a");
     let token = server.token("sgp-writer", auth::Role::Commit, &["repo-a"]);
-    let reader = server.mcp("repo-a", &token).await;
+    let reader = server.sgp("repo-a", &token).await;
     let ids = symbol_ids(&reader, "app.py").await;
     let clients: Vec<_> =
-        futures_util::future::join_all((0..8).map(|_| server.mcp("repo-a", &token))).await;
+        futures_util::future::join_all((0..8).map(|_| server.sgp("repo-a", &token))).await;
 
     let mut handles = Vec::new();
     for (i, client) in clients.into_iter().enumerate() {
@@ -5217,7 +5217,7 @@ async fn sgp_concurrent_same_file_requests_use_the_two_phase_pool() {
             "{view}"
         );
     }
-    assert_eq!(repo.mcp().open_tx_count(), 0);
+    assert_eq!(repo.sgp().open_tx_count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5332,8 +5332,8 @@ async fn sgp_http_rbac_and_inline_error_cleanup() {
     let repo = server.repo("repo-a");
     let read_token = server.token("sgp-read", auth::Role::Read, &["repo-a"]);
     let write_token = server.token("sgp-write", auth::Role::Commit, &["repo-a"]);
-    let reader = server.mcp("repo-a", &read_token).await;
-    let writer = server.mcp("repo-a", &write_token).await;
+    let reader = server.sgp("repo-a", &read_token).await;
+    let writer = server.sgp("repo-a", &write_token).await;
     let ids = symbol_ids(&reader, "app.py").await;
     let before = head_commit(&reader).await;
     let pins = repo.store().stats().active_pins;
@@ -5379,7 +5379,7 @@ async fn sgp_http_rbac_and_inline_error_cleanup() {
             assert_eq!(body_of(&view), sym_body(0, 123).trim_end());
             writer.ok("abort", json!({ "tx_id": tx_id })).await;
         }
-        assert_eq!(repo.mcp().open_tx_count(), 0);
+        assert_eq!(repo.sgp().open_tx_count(), 0);
         assert!(repo.tx_store().list_active(None).unwrap().is_empty());
         assert_eq!(repo.store().stats().active_pins, pins);
     }
@@ -5478,10 +5478,10 @@ async fn status_dashboard_enforces_read_scope_and_reports_live_leases() {
     assert_eq!(status["transactions"]["leases"], 2);
     assert_eq!(status["compiler"]["active_workers"], 0);
 
-    let first = McpClient::connect(&client, "allowed", &allowed_writer)
+    let first = SgpClient::connect(&client, "allowed", &allowed_writer)
         .await
         .unwrap();
-    let second = McpClient::connect(&client, "allowed", &allowed_writer)
+    let second = SgpClient::connect(&client, "allowed", &allowed_writer)
         .await
         .unwrap();
     let first_tx = first.ok("begin_tx", json!({ "agent_id": "sol-01" })).await;
@@ -5521,7 +5521,7 @@ async fn sgp_validation_failure_keeps_staging_only_on_request() {
     let server = boot_server("sgp-validation", &["repo-a"]).await;
     let repo = server.repo("repo-a");
     let token = server.token("sgp-writer", auth::Role::Commit, &["repo-a"]);
-    let client = server.mcp("repo-a", &token).await;
+    let client = server.sgp("repo-a", &token).await;
     let ids = symbol_ids(&client, "app.py").await;
     let head = head_commit(&client).await;
     let pins = repo.store().stats().active_pins;
@@ -5558,20 +5558,20 @@ async fn sgp_validation_failure_keeps_staging_only_on_request() {
             let fixed = client.ok("commit", json!({ "tx_id": tx })).await;
             assert_eq!(fixed["parents"][0], head);
         }
-        assert_eq!(repo.mcp().open_tx_count(), 0);
+        assert_eq!(repo.sgp().open_tx_count(), 0);
         assert!(repo.tx_store().list_active(None).unwrap().is_empty());
         assert_eq!(repo.store().stats().active_pins, pins);
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn committed_diff_over_https_matches_read_role_mcp() {
+async fn committed_diff_over_https_matches_read_role_sgp() {
     let server = boot_server("committed-diff", &["repo-a", "repo-b"]).await;
     let writer_token = server.token("diff-writer", auth::Role::Commit, &["repo-a"]);
     let reader_token = server.token("diff-reader", auth::Role::Read, &["repo-a"]);
     let outside_token = server.token("diff-outside", auth::Role::Read, &["repo-b"]);
-    let writer = server.mcp("repo-a", &writer_token).await;
-    let reader = server.mcp("repo-a", &reader_token).await;
+    let writer = server.sgp("repo-a", &writer_token).await;
+    let reader = server.sgp("repo-a", &reader_token).await;
     let base = head_commit(&writer).await;
     let ids = symbol_ids(&writer, "app.py").await;
     let tx = writer.ok("begin_tx", json!({})).await["tx_id"].clone();
@@ -5605,8 +5605,8 @@ async fn committed_diff_over_https_matches_read_role_mcp() {
     assert!(diff.contains("+    return 33 + extra\n"), "{diff}");
     assert_eq!(head_commit(&reader).await, target);
 
-    let mcp = reader.ok("diff_refs", json!({ "commit_id": target })).await;
-    assert_eq!(mcp, result);
+    let sgp = reader.ok("diff_refs", json!({ "commit_id": target })).await;
+    assert_eq!(sgp, result);
     let range = format!("/v1/repos/repo-a/diff?from={base}&to={target}&path_prefix=util.py");
     let filtered = client.get(&range, Some(&reader_token)).await;
     assert_eq!(filtered.status, StatusCode::OK, "{}", filtered.text());
@@ -5863,7 +5863,7 @@ async fn status_reports_recent_clients_with_machine_and_peer_ip() {
     assert_eq!(plain["ip"], json!("localhost"));
 
     // Live commit events carry the committing agent's machine.
-    let writer = server.mcp("observed", &laptop).await;
+    let writer = server.sgp("observed", &laptop).await;
     let ids = symbol_ids(&writer, "app.py").await;
     let committed = writer
         .ok(
@@ -5913,7 +5913,7 @@ async fn status_reports_recent_clients_with_machine_and_peer_ip() {
 #[cfg(test)]
 mod scoped_policy_tests {
     use super::{
-        GatedPython, McpClient, TestServer, boot_server_with, python_adapters, run_cli, symbol_ids,
+        GatedPython, SgpClient, TestServer, boot_server_with, python_adapters, run_cli, symbol_ids,
     };
     use http::{Method, StatusCode};
     use sace_server::{auth, registry};
@@ -5975,8 +5975,8 @@ mod scoped_policy_tests {
         );
     }
 
-    async fn assert_sgp_policy_denied(mcp: &McpClient, tool: &str, args: Value, path: &str) {
-        let (response, body) = mcp.call_raw(tool, &args, None).await;
+    async fn assert_sgp_policy_denied(sgp: &SgpClient, tool: &str, args: Value, path: &str) {
+        let (response, body) = sgp.call_raw(tool, &args, None).await;
         assert_eq!(response.status, StatusCode::FORBIDDEN, "{tool}: {body}");
         let err = body.pointer("/result/error").unwrap_or(&body["error"]);
         assert!(
@@ -6040,7 +6040,7 @@ mod scoped_policy_tests {
         );
         assert_eq!(grant["allow_protected"], false);
 
-        let client = server.mcp("policy", grant["token"].as_str().unwrap()).await;
+        let client = server.sgp("policy", grant["token"].as_str().unwrap()).await;
         let foo = symbol_ids(&client, "crates/foo/foo.py").await["foo"].clone();
         let bar = symbol_ids(&client, "crates/bar/bar.py").await["bar"].clone();
         let tx = client.ok("begin_tx", json!({})).await["tx_id"].clone();
@@ -6125,7 +6125,7 @@ mod scoped_policy_tests {
             &[".github/**"],
             false,
         );
-        let ordinary = server.mcp("policy", &guarded_token).await;
+        let ordinary = server.sgp("policy", &guarded_token).await;
         let guarded = symbol_ids(&ordinary, "guarded/guard.py").await["guard"].clone();
         let edit_step = json!({
             "op": "edit", "target": guarded, "body": "def guard():\n    return 2"
@@ -6149,7 +6149,7 @@ mod scoped_policy_tests {
         .await;
 
         let explicitly_allowed = mint("writer", auth::Role::Commit, &[], &[], true);
-        let mut writer = server.mcp("policy", &explicitly_allowed).await;
+        let mut writer = server.sgp("policy", &explicitly_allowed).await;
         let tx = writer.ok("begin_tx", json!({})).await["tx_id"].clone();
         writer
             .ok(
@@ -6163,7 +6163,7 @@ mod scoped_policy_tests {
         writer.ok("commit", json!({"tx_id": tx})).await;
 
         let admin_token = mint("admin", auth::Role::Admin, &[], &[], false);
-        let admin = server.mcp("policy", &admin_token).await;
+        let admin = server.sgp("policy", &admin_token).await;
         admin
             .ok(
                 "sgp",
@@ -6227,32 +6227,31 @@ mod scoped_policy_tests {
 }
 
 /// Direct `POST /v1/repos/{repo}/sgp` serves exploration, editing, `move`, `preview`,
-/// `impacted`, and Admin-only `export_git` over HTTPS, while the removed `/mcp` route returns 404.
+/// `impacted`, and Admin-only `export_git` over HTTPS. An unsupported repo route returns 404.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn direct_sgp_endpoint_over_https_and_mcp_route_removed() {
+async fn direct_sgp_endpoint_over_https_and_unknown_route_returns_404() {
     let server = boot_server("sgp-only", &["repo-a"]).await;
     let commit = server.token("sgp-committer", auth::Role::Commit, &["repo-a"]);
     let admin = server.token("sgp-admin", auth::Role::Admin, &["repo-a"]);
-    let agent = server.mcp("repo-a", &commit).await;
-    let operator = server.mcp("repo-a", &admin).await;
+    let agent = server.sgp("repo-a", &commit).await;
+    let operator = server.sgp("repo-a", &admin).await;
 
-    // The legacy Streamable HTTP MCP route is gone (404), while top-level `POST /v1/sgp`
-    // accepts direct SGP pipelines over HTTPS without any MCP handshake.
-    let mcp_gone = server
+    // Unknown per-repo routes return 404. The top-level endpoint also accepts SGP pipelines.
+    let unknown_route = server
         .client
         .request(
             Method::POST,
-            "/v1/repos/repo-a/mcp",
+            "/v1/repos/repo-a/legacy-rpc",
             Some(&commit),
             &[],
-            Some(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" })),
+            Some(&json!({ "steps": [{ "op": "head" }] })),
         )
         .await;
     assert_eq!(
-        mcp_gone.status,
+        unknown_route.status,
         StatusCode::NOT_FOUND,
-        "legacy /mcp route must be removed: {}",
-        mcp_gone.text()
+        "unknown per-repo route must return 404: {}",
+        unknown_route.text()
     );
     let top_level = server
         .client
@@ -6314,7 +6313,7 @@ async fn direct_sgp_endpoint_over_https_and_mcp_route_removed() {
     );
 
     // `move(dry_run)` reaches the adapter's planner (the Python sidecar has none) and stages
-    // nothing; a full move is covered in-process by `mcp_move_containers`.
+    // nothing; a full move is covered in-process by `sgp_move_containers`.
     let planned = agent
         .tool(
             "sgp",
@@ -6357,13 +6356,13 @@ async fn direct_sgp_endpoint_over_https_and_mcp_route_removed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn live_transaction_presence_across_mcp_and_sgp() {
+async fn live_transaction_presence_across_direct_tools_and_pipelines() {
     let server = boot_server("live-tx-presence", &["repo-a"]).await;
     let alice_token = server.token("presence-alice", auth::Role::Commit, &["repo-a"]);
     let bob_token = server.token("presence-bob", auth::Role::Commit, &["repo-a"]);
-    let alice = server.mcp("repo-a", &alice_token).await;
-    let bob = server.mcp("repo-a", &bob_token).await;
-    let mut sgp = server.mcp("repo-a", &bob_token).await;
+    let alice = server.sgp("repo-a", &alice_token).await;
+    let bob = server.sgp("repo-a", &bob_token).await;
+    let mut sgp = server.sgp("repo-a", &bob_token).await;
     sgp.path.push_str("?profile=sgp");
     let ids = symbol_ids(&alice, "app.py").await;
     let id = &ids["sym_00"];

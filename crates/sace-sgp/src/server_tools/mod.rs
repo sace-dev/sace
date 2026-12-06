@@ -1,4 +1,4 @@
-//! Cohesive MCP server tool handlers, schema definitions, and read/refactor helpers.
+//! Cohesive SGP server tool handlers, schema definitions, and read/refactor helpers.
 
 pub(crate) mod git_handlers;
 pub(crate) mod read_handlers;

@@ -110,7 +110,7 @@ fn print_help() {
          check-clippy-config   fail if a per-crate clippy.toml drops a root rule\n    \
            (then runs check-architecture)\n  \
          check-architecture    fail on language heuristics in the core, blocking sleeps in\n    \
-           async MCP handlers, unlisted process-global statics, or 1-step Quint sims\n  \
+           async SGP handlers, unlisted process-global statics, or 1-step Quint sims\n  \
          check-ui              fail if ui/dist/app.js is stale or ui CSS/HTML has a raw `#`"
     );
 }

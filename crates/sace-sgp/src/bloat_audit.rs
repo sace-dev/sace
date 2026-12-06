@@ -1,4 +1,4 @@
-//! Opt-in symbol-graph bloat audit MCP tool (`audit_bloat`) and advisory attachments for
+//! Opt-in symbol-graph bloat audit tool (`audit_bloat`) and advisory attachments for
 //! `commit`, `diff_refs`, `export_pr`, and `slice_pr` (issue #311).
 
 use crate::{SgpServer, str_param, to_json, usize_param};
@@ -46,7 +46,7 @@ pub(crate) fn extend_bloat_audit_schemas(tools: &mut Value) {
     }));
 }
 
-/// `audit_bloat` MCP / SGP tool handler.
+/// `audit_bloat` SGP tool handler.
 pub(crate) fn audit_bloat_tool(
     server: &SgpServer,
     store: &dyn ObjectStore,

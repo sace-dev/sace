@@ -575,6 +575,7 @@ async fn router_returns_200_401_403() {
         StatusCode::UNAUTHORIZED
     );
 }
+
 #[test]
 fn live_reload_swaps_minted_and_revoked_tokens_and_survives_corrupt_files() {
     let dir = scratch_dir("reload");

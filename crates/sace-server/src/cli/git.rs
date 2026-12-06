@@ -334,7 +334,7 @@ impl sace_git::pr::PrExportHost for RepoGitHost<'_> {
         &mut self,
         operation: impl FnOnce(&mut dyn sace_engine::ObjectStore) -> R,
     ) -> R {
-        self.0.mcp().with_writer_store(|store| operation(store))
+        self.0.sgp().with_writer_store(|store| operation(store))
     }
 
     fn configure_git(

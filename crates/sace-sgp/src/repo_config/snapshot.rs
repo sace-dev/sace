@@ -5,7 +5,7 @@
 
 use super::{CONFIG_PATH, ConfigIssue, RepoConfig};
 use sace_engine::{CommitEngine, LanguageAdapter, MemberIndex, ObjectStore, TxHandle};
-use sace_model::{ContainerId, Snapshot};
+use sace_model::{CleanupGate, ContainerId, PolicyViolation, Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Why a snapshot's `sace.toml` could not be used.
@@ -122,6 +122,44 @@ pub fn load_from(snap: &Snapshot) -> Result<Option<RepoConfig>, LoadError> {
         .map_err(LoadError::Invalid)
 }
 
+/// Protect the target's active cleanups when a merge changes the repository configuration.
+pub(crate) fn check_merge_cleanups(
+    before: &Snapshot,
+    after: &Snapshot,
+) -> Result<(), Box<PolicyViolation>> {
+    let invalid_config = |error: LoadError| {
+        Box::new(PolicyViolation {
+            rule_id: "cleanup".into(),
+            code: "invalid_repo_config".into(),
+            path: CONFIG_PATH.into(),
+            symbol_id: None,
+            reason: error.to_string(),
+            fix_hint: format!("Fix {CONFIG_PATH} before merging."),
+        })
+    };
+    let Some(base) = load_from(before).map_err(invalid_config)? else {
+        return Ok(());
+    };
+    if base.policy.cleanups.is_empty() {
+        return Ok(());
+    }
+    let next = load_from(after)
+        .map_err(invalid_config)?
+        .map_or_else(Vec::new, |config| config.policy.cleanups);
+
+    // A merge has no explicit cancellation. Only the audited cleanup tool can grant it.
+    sace_engine::cleanup::check_cleanup_tampering(
+        &base.policy.cleanups,
+        &next,
+        after,
+        false,
+        &BTreeSet::new(),
+    )
+    .into_iter()
+    .next()
+    .map_or(Ok(()), |violation| Err(Box::new(violation)))
+}
+
 fn head_snapshot(store: &dyn ObjectStore, ref_name: &str) -> Result<String, String> {
     let head = store.get_ref(ref_name).map_err(|e| e.to_string())?;
     Ok(store
@@ -181,6 +219,17 @@ pub fn check_commit(
     store: &dyn ObjectStore,
     tx: &TxHandle,
 ) -> Result<CommitCheck, Vec<ConfigIssue>> {
+    check_commit_with_cancel(store, tx, None)
+}
+
+/// The optional cancel ID is supplied only by the Admin-only `cleanup_cancel` tool.
+pub(crate) fn check_commit_with_cancel(
+    store: &dyn ObjectStore,
+    tx: &TxHandle,
+    cancel_id: Option<&str>,
+) -> Result<CommitCheck, Vec<ConfigIssue>> {
+    // @sace-calls check_cleanup_config_change
+    // @sace-calls check_commit_with_cancel
     let read = |e: String| {
         vec![ConfigIssue::new(
             "",
@@ -199,6 +248,7 @@ pub fn check_commit(
             });
         }
         TxConfig::Removed => {
+            check_cleanup_config_change(store, tx, &head, &[], cancel_id)?;
             return Ok(CommitCheck {
                 config_changed: true,
             });
@@ -229,6 +279,9 @@ pub fn check_commit(
         }
         Err(issues) => return Err(issues),
     };
+    if edited {
+        check_cleanup_config_change(store, tx, &head, &config.policy.cleanups, cancel_id)?;
+    }
     let head_paths = store
         .container_paths_in_snapshot(&head)
         .map_err(|e| read(e.to_string()))?;
@@ -253,6 +306,57 @@ pub fn check_commit(
         })
     } else {
         Err(charged)
+    }
+}
+
+fn check_cleanup_config_change(
+    store: &dyn ObjectStore,
+    tx: &TxHandle,
+    head: &str,
+    next_cleanups: &[CleanupGate],
+    cancel_id: Option<&str>,
+) -> Result<(), Vec<ConfigIssue>> {
+    let invalid = |error: String| vec![ConfigIssue::new("cleanup", error)];
+    let base = match load(store, head) {
+        Ok(Some(config)) => config.policy.cleanups,
+        Ok(None) | Err(LoadError::Invalid(_)) => return Ok(()),
+        Err(error) => return Err(invalid(error.to_string())),
+    };
+    if base.is_empty() || base == next_cleanups {
+        return Ok(());
+    }
+    let base_snapshot = store
+        .get_snapshot(head)
+        .map_err(|e| invalid(e.to_string()))?;
+    let next_snapshot = sace_engine::commit::apply_overlay_full(
+        &base_snapshot,
+        &tx.writes,
+        &BTreeMap::new(),
+        tx.container_ops(),
+        &tx.order_touched,
+        0,
+        None,
+    );
+    let cancel_ids = cancel_id.into_iter().map(str::to_owned).collect();
+    let violations = sace_engine::cleanup::check_cleanup_tampering(
+        &base,
+        next_cleanups,
+        &next_snapshot,
+        cancel_id.is_some(),
+        &cancel_ids,
+    );
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations
+            .into_iter()
+            .map(|violation| {
+                ConfigIssue::new(
+                    format!("cleanup.{}", violation.rule_id),
+                    violation.to_string(),
+                )
+            })
+            .collect())
     }
 }
 

@@ -117,7 +117,7 @@ async fn post_json(
 }
 
 #[tokio::test]
-async fn direct_post_v1_sgp_and_repo_route_work_without_mcp_handshake() {
+async fn direct_post_v1_sgp_and_repo_route_work_without_handshake() {
     let backend = Arc::new(FakeBackend {
         calls: AtomicUsize::new(0),
         overloaded: false,

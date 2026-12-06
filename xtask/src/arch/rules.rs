@@ -738,10 +738,6 @@ const CORE_CRATE_NAMES: [&str; 7] = [
     "sace-sim",
 ];
 
-/// Retired MCP crate/type names that must not return in production code.
-const LEGACY_MCP_IDENTIFIERS: [&str; 2] = ["sace_mcp", "McpServer"];
-const LEGACY_MCP_STRINGS: [&str; 2] = ["sace-mcp", "sace_mcp"];
-
 fn is_valid_crate_slug(slug: &str) -> bool {
     !slug.is_empty()
         && !slug.starts_with('-')
@@ -815,49 +811,4 @@ pub(super) fn workspace_crate_taxonomy(root: &Path) -> Result<Vec<String>> {
         }
     }
     Ok(errors)
-}
-
-/// Rule M: retired MCP crate and server names (`sace-mcp`, `sace_mcp`, `McpServer`) must not
-/// reappear in production Rust code or strings.
-pub(super) fn legacy_mcp_identifiers(src: &RustSource) -> Vec<Finding> {
-    if src.path == "xtask/src/arch/rules.rs" {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for (idx, line) in src.views.code.lines().enumerate() {
-        let line_no = idx + 1;
-        if src.is_test_line(line_no) {
-            continue;
-        }
-        for ident in LEGACY_MCP_IDENTIFIERS {
-            if !word_positions(line, ident).is_empty() {
-                out.push(Finding::new(
-                    line_no,
-                    ident,
-                    format!(
-                        "retired identifier `{ident}` in production code; use `sace_sgp` / `SgpServer`"
-                    ),
-                ));
-            }
-        }
-    }
-    for (idx, line) in src.views.strings.lines().enumerate() {
-        let line_no = idx + 1;
-        if src.is_test_line(line_no) {
-            continue;
-        }
-        for needle in LEGACY_MCP_STRINGS {
-            if line.contains(needle) {
-                out.push(Finding::new(
-                    line_no,
-                    needle,
-                    format!(
-                        "retired crate name \"{needle}\" in production string; use \"sace-sgp\""
-                    ),
-                ));
-            }
-        }
-    }
-    out.sort_by_key(|f| f.line);
-    out
 }

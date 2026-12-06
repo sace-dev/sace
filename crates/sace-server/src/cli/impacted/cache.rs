@@ -15,11 +15,14 @@ use std::path::{Path, PathBuf};
 
 /// Cache layout version: bump when the cached graph or state changes shape.
 const CACHE_VERSION: u32 = 1;
+
 /// Scratch directory (inside the checkout) holding the cached graph.
 pub(super) const CACHE_DIR: &str = ".sace";
+
 const BASE_REF: &str = "base";
 const WORKTREE_REF: &str = "wt";
 const AGENT: &str = "sace-impacted-tests";
+
 /// `SQLite` page-cache cap for the cache store.
 const STORE_CACHE_CAP: usize = 4096;
 

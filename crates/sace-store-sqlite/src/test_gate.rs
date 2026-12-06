@@ -1,11 +1,11 @@
-//! Transactional `run_tests` gates of open MCP txs (`tx_test_gates`, Model `test_gate.qnt`).
+//! Transactional `run_tests` gates of open SGP txs (`tx_test_gates`, Model `test_gate.qnt`).
 //!
 //! A queued (`queue_on_busy`) test registers a gate for its tx BEFORE it is acknowledged. While
 //! the gate exists the tx may only commit onto exactly the snapshot its passing test ran against
 //! (`tested_snapshot`); a server restart loses the in-memory test result but never the gate, so a
-//! recovered tx fails closed until it is tested again. Closing the tx's `mcp_txs` row (commit,
+//! recovered tx fails closed until it is tested again. Closing the tx's `sgp_txs` row (commit,
 //! abort, expiry) deletes the gate in the same `SQLite` transaction
-//! ([`SqliteStore::close_mcp_tx`]), and [`SqliteStore::prune_orphan_tx_test_gates`] drops gates
+//! ([`SqliteStore::close_sgp_tx`]), and [`SqliteStore::prune_orphan_tx_test_gates`] drops gates
 //! whose tx can no longer commit.
 
 use crate::durable_tx::{from_sql_int, to_sql_int};
@@ -112,14 +112,14 @@ impl SqliteStore {
         ids.into_iter().map(from_sql_int).collect()
     }
 
-    /// Delete gates whose tx can never commit again: no `mcp_txs` row in `open` / `committing`.
+    /// Delete gates whose tx can never commit again: no `sgp_txs` row in `open` / `committing`.
     /// Run it when no in-memory test state exists yet (repo open, crash recovery). Returns the
     /// number removed.
     pub fn prune_orphan_tx_test_gates(&self) -> Result<usize, StoreError> {
         self.conn()
             .execute(
                 "DELETE FROM tx_test_gates WHERE tx_id NOT IN \
-                 (SELECT engine_tx_id FROM mcp_txs WHERE state IN ('open', 'committing'))",
+                 (SELECT engine_tx_id FROM sgp_txs WHERE state IN ('open', 'committing'))",
                 [],
             )
             .map_err(backend)
@@ -130,7 +130,7 @@ impl SqliteStore {
 mod tests {
     use super::TestGateCheck;
     use crate::SqliteStore;
-    use crate::durable_tx::{McpTxRow, McpTxState};
+    use crate::durable_tx::{SgpTxRow, SgpTxState};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -159,8 +159,8 @@ mod tests {
         }
     }
 
-    fn row(id: u64) -> McpTxRow {
-        McpTxRow {
+    fn row(id: u64) -> SgpTxRow {
+        SgpTxRow {
             engine_tx_id: id,
             agent_id: "agent".into(),
             session_id: "session".into(),
@@ -168,7 +168,7 @@ mod tests {
             base_snapshot_id: "snap-0".into(),
             durable_tx_id: format!("tx_{id}"),
             lease_ms: 1_000,
-            state: McpTxState::Open,
+            state: SgpTxState::Open,
             staged_tx: b"{}".to_vec(),
             staged_version: 0,
             created_at_ms: 1,
@@ -205,16 +205,16 @@ mod tests {
         let db = TempDb::new();
         {
             let store = SqliteStore::open(&db.0, 4)?;
-            store.insert_mcp_tx(&row(3))?;
-            store.insert_mcp_tx(&row(4))?;
+            store.insert_sgp_tx(&row(3))?;
+            store.insert_sgp_tx(&row(4))?;
             store.set_tx_test_gate(3, "base")?;
             store.set_tx_test_gate(4, "base")?;
         }
         let store = SqliteStore::open(&db.0, 4)?;
         assert_eq!(store.get_tx_test_gate(3)?.as_deref(), Some("base"));
-        assert!(store.close_mcp_tx(3, McpTxState::Committed, 2)?);
+        assert!(store.close_sgp_tx(3, SgpTxState::Committed, 2)?);
         assert_eq!(store.get_tx_test_gate(3)?, None);
-        assert!(store.close_mcp_tx(4, McpTxState::Aborted, 2)?);
+        assert!(store.close_sgp_tx(4, SgpTxState::Aborted, 2)?);
         assert_eq!(store.get_tx_test_gate(4)?, None);
         Ok(())
     }
@@ -222,9 +222,9 @@ mod tests {
     #[test]
     fn pruning_keeps_only_gates_of_txs_that_can_still_commit() -> TestResult {
         let store = SqliteStore::open_in_memory(4)?;
-        store.insert_mcp_tx(&row(1))?;
-        store.insert_mcp_tx(&row(2))?;
-        assert!(store.mark_mcp_tx_committing(2, 2)?);
+        store.insert_sgp_tx(&row(1))?;
+        store.insert_sgp_tx(&row(2))?;
+        assert!(store.mark_sgp_tx_committing(2, 2)?);
         store.set_tx_test_gate(1, "s")?;
         store.set_tx_test_gate(2, "s")?;
         // No binding row at all: the tx died with its process.

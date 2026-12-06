@@ -317,7 +317,7 @@ mod tests {
             PAGES_CSS.contains(
                 ".tools-summary {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));"
             ),
-            "MCP tool-call stats stay a 2x2 grid so labels never ellipsize"
+            "SGP tool-call stats stay a 2x2 grid so labels never ellipsize"
         );
         let (_, label_rule) = PAGES_CSS
             .split_once(".tools-stat-label {")
@@ -508,7 +508,7 @@ mod tests {
 
     #[test]
     fn token_kpi_card_has_single_metric_rhythm() {
-        assert!(SHELL_HTML.contains("MCP TOKENS"));
+        assert!(SHELL_HTML.contains("SGP TOKENS"));
         assert!(!SHELL_HTML.contains("TOKENS &amp; SERVER"));
         assert!(!SHELL_HTML.contains("kpi-compute-badge"));
         for window in ["15m", "1h", "24h", "7d", "all"] {

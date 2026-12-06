@@ -9,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const APP: &str = "nested/app/src/lib.rs";
+
 const ORIGINAL: &str = concat!(
     "// Preserve this header.\n\n",
     "pub fn estimate() -> u32 {\n    shared::base() + 1\n}\n\n",
@@ -95,7 +96,7 @@ fn fixture(repo: &Path) {
 }
 
 fn tool(server: &mut SgpServer, repo: &RepoHandle, name: &str, params: Value) -> ToolResponse {
-    repo.mcp().with_writer_store(|store| {
+    repo.sgp().with_writer_store(|store| {
         server.handle(
             store,
             repo.adapter().as_ref(),

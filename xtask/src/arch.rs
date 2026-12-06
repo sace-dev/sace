@@ -23,6 +23,8 @@
 //!   in production code outside `crates/sace-server/src/http_client.rs`.
 //! - **L, indexed adapter overlays (#327):** adapter loops can look up container members
 //!   through the shared index without rescanning every live symbol for each iteration.
+//! - **M, workspace crate taxonomy:** crate directories follow registered naming families and
+//!   match the package names in their manifests.
 //!
 //! Test code is exempt: `#[cfg(test)]` / `#[cfg(all(test, ...))]` items and the files of
 //! out-of-line `#[cfg(test)] mod x;` modules. An allowlist entry that no longer matches anything
@@ -43,10 +45,9 @@ use crate::{Result, collect_files};
 use lexer::{RustViews, rust_views, test_scope};
 use rules::{
     blocking_sleeps, global_statics, hardcoded_python, language_boundary, lean_soundness_errors,
-    legacy_mcp_identifiers, nested_live_symbol_scans, production_file_line_cap,
-    production_file_size, quint_tautologies, raw_rest_canonicalize, sgp_deferred_staging,
-    single_http_client, single_scratch_dir, unix_scope, unix_test_commands,
-    workspace_crate_taxonomy,
+    nested_live_symbol_scans, production_file_line_cap, production_file_size, quint_tautologies,
+    raw_rest_canonicalize, sgp_deferred_staging, single_http_client, single_scratch_dir,
+    unix_scope, unix_test_commands, workspace_crate_taxonomy,
 };
 
 /// A documented exception: `(repo-relative path, matched key, why it is allowed)`.
@@ -213,7 +214,6 @@ pub(crate) fn check_architecture(root: &Path) -> Result<usize> {
         report.add('H', src, single_http_client(src), &[]);
         report.add('I', src, hardcoded_python(src), &[]);
         report.add('J', src, raw_rest_canonicalize(src), &[]);
-        report.add('M', src, legacy_mcp_identifiers(src), &[]);
     }
     for src in rust_sources(root, &["xtask/src"])? {
         production_count += 1;
@@ -224,7 +224,6 @@ pub(crate) fn check_architecture(root: &Path) -> Result<usize> {
             LARGE_FILE_ALLOWLIST,
         );
         report.add('I', &src, hardcoded_python(&src), &[]);
-        report.add('M', &src, legacy_mcp_identifiers(&src), &[]);
     }
     report.errors.extend(workspace_crate_taxonomy(root)?);
 

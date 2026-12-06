@@ -1,11 +1,8 @@
-//! The ONE consolidated integration-test binary for the SACE workspace.
+//! The consolidated integration-test binary for the sace-sim crate.
 //!
 //! Every integration suite is a module of this crate, so Cargo compiles and links a single test
 //! executable instead of one per file (the dominant cost of `cargo test` on this workspace).
 //! Add new suites as `mod <name>;` here, never as new files directly under `tests/`.
-//!
-//! The only other integration-test binary in the workspace is `sace-sgp/tests/mcp_stdio_e2e.rs`,
-//! which must live in `sace-sgp` because it drives the real binary via `CARGO_BIN_EXE_sace-sgp`.
 
 #![allow(
     clippy::unwrap_used,
@@ -34,7 +31,6 @@ mod incremental_sync_e2e;
 mod merge_dag_hardening_dst;
 mod merge_resolutions_e2e;
 mod offlock_tx_e2e;
-
 mod pinned_overlays_dst;
 mod policy_adapter_rule_dst;
 mod policy_gate_dst;
@@ -42,7 +38,6 @@ mod polyglot_and_fts_e2e;
 mod pull_mirror_sync_e2e;
 mod py_adapter_e2e;
 mod quint_adapter_e2e;
-
 mod quint_conformance;
 mod remote_worker_pool_dst;
 mod rs_adapter_e2e;

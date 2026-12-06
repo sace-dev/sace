@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Opt-in context-pack flags shared by `read_symbol` and `read_symbols`.
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "mirrors the four independent boolean MCP parameters"
+    reason = "mirrors the four independent boolean tool parameters"
 )]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ReadSymbolOpts {

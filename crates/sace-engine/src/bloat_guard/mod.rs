@@ -106,7 +106,7 @@ pub struct BloatCounts {
     pub total: usize,
 }
 
-/// Summary report returned by [`analyze_snapshots`] and surfaced in SGP / MCP tools.
+/// Summary report returned by [`analyze_snapshots`] and surfaced in SGP tools.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BloatReport {
     pub enforcement: PolicyEnforcement,

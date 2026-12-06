@@ -9,13 +9,14 @@ The wire protocol is the same as the TypeScript adapter's ([`adapters/ts`](../ts
 Each dialect is its own SACE language: `vue`, `svelte` and `astro`. There is no combined `sfc` language. Register one sidecar per dialect so the polyglot router can route by symbol language:
 
 ```bash
-sace-mcp --db ./repo.sace.db --import ./repo \
-  --adapter 'vue=["node","adapters/sfc/dist/index.js","--dialect","vue"]' \
-  --adapter 'svelte=["node","adapters/sfc/dist/index.js","--dialect","svelte"]' \
-  --adapter 'astro=["node","adapters/sfc/dist/index.js","--dialect","astro"]'
+sace-server repo register --data-dir ~/.sace/data --id my-sfc \
+  --root /path/to/repo --import \
+  --adapter 'vue=["node","/abs/path/to/adapters/sfc/dist/index.js","--dialect","vue"]' \
+  --adapter 'svelte=["node","/abs/path/to/adapters/sfc/dist/index.js","--dialect","svelte"]' \
+  --adapter 'astro=["node","/abs/path/to/adapters/sfc/dist/index.js","--dialect","astro"]'
 ```
 
-Without `--dialect` (or with `SACE_SFC_DIALECTS=vue,svelte`), one process serves several dialects. The routes are `DynamicPartial`: template bindings are not fully typed. `sace-mcp`'s `default_mode()` gives `vue`, `svelte` and `astro` that mode, and the e2e suite passes it explicitly.
+Without `--dialect` (or with `SACE_SFC_DIALECTS=vue,svelte`), one process serves several dialects. The routes are `DynamicPartial`: template bindings are not fully typed. The server's adapter catalog gives `vue`, `svelte` and `astro` that mode, and the e2e suite passes it explicitly.
 
 ## Symbol Model
 
@@ -84,7 +85,7 @@ The import walker does not skip `fixtures/`. Import from a single fixture direct
 ## Environment Variables
 
 - `SACE_SFC_DIALECTS`: comma-separated dialects to serve when `--dialect` is absent (default: all three).
-- `SACE_REPO_ROOT`: source repo root used when a request has no `repo_root` (set by `sace-mcp` / `sace-server`).
+- `SACE_REPO_ROOT`: source repo root used when a request has no `repo_root` (set by `sace-server`).
 
 ## Maintenance
 

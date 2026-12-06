@@ -16,8 +16,10 @@ use syn::visit::Visit;
 
 /// One move request (`from_path` may be a directory prefix).
 type MoveRequest = ContainerMoveRequest;
+
 /// The plan handed back to the engine.
 type Plan = MovePlan;
+
 type Rename = ContainerRename;
 type Rewrite = FileRewrite;
 type ExternalEdit = ExternalFileEdit;

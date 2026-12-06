@@ -1,10 +1,9 @@
-//! JSON-RPC 2.0 envelope handling and MCP `tools/list` schema assembly.
+//! SGP tool schemas.
 
 use crate::{
-    REF_PARAM_DESC, SgpServer, ToolRequest, bloat_audit, dep_index, deps, read_neighborhood,
-    read_symbols, split_suggest, write_file,
+    REF_PARAM_DESC, SgpServer, bloat_audit, dep_index, deps, read_neighborhood, read_symbols,
+    split_suggest, write_file,
 };
-use sace_engine::{LanguageAdapter, ObjectStore};
 use serde_json::{Value, json};
 
 const COMMITS_PARAM_DESC: &str =
@@ -13,88 +12,57 @@ const COMMITS_PARAM_DESC: &str =
 /// Shared `resolutions` parameter description of `merge_branches` / `preview_merge`.
 const RESOLUTIONS_PARAM_DESC: &str = "symbol_id -> body string or {\"delete\":true}; container_id -> {\"external_imports\",\"dep_order\"}; validated and policy-checked, fails closed on unused or invalid keys";
 
-impl SgpServer {
-    /// Standard MCP JSON-RPC 2.0 protocol envelope handler (`initialize`, `tools/list`, `tools/call`).
-    pub fn handle_jsonrpc(
-        &mut self,
-        store: &mut dyn ObjectStore,
-        adapter: &dyn LanguageAdapter,
-        session_id: &str,
-        msg: &Value,
-    ) -> Option<Value> {
-        let id = msg.get("id").cloned();
-        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-        let params = msg.get("params").cloned().unwrap_or(json!({}));
-
-        // JSON-RPC notifications (no `id`) get no reply.
-        let id = id?;
-
-        let result = match method {
-            "initialize" => {
-                // The client's name becomes this session's default commit author.
-                if let Some(name) = params
-                    .get("clientInfo")
-                    .and_then(|c| c.get("name"))
-                    .and_then(Value::as_str)
-                    .filter(|n| !n.trim().is_empty())
-                {
-                    if !self.client_agents.contains_key(session_id)
-                        && self.client_agents.len() >= self.max_sessions
-                        && let Some(oldest) = self.client_agents.keys().next().cloned()
-                    {
-                        self.client_agents.remove(&oldest);
-                    }
-                    self.client_agents
-                        .insert(session_id.to_string(), name.to_string());
+fn cleanup_tool_schemas() -> [Value; 3] {
+    // @sace-calls cleanup_tool_schemas
+    [
+        json!({
+            "name": "cleanup_status",
+            "description": "Report exact remaining counts and bounded cleanup occurrences",
+            "inputSchema": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                    "id": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 0 },
+                    "ref": { "type": "string", "description": REF_PARAM_DESC },
+                    "tx_id": { "type": "integer", "description": "Read an open transaction instead of a ref" }
                 }
-                json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "sace-sgp", "version": "0.1.0" }
-                })
             }
-            "ping" => json!({}),
-            "tools/list" => json!({ "tools": Self::tool_schemas() }),
-            "tools/call" => {
-                let tool = params
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                let resp = self.handle(
-                    store,
-                    adapter,
-                    &ToolRequest {
-                        session_id: session_id.to_string(),
-                        tool,
-                        params: args,
-                    },
-                );
-                let text = serde_json::to_string(&resp).unwrap_or_default();
-                json!({
-                    "isError": !resp.ok,
-                    "content": [{ "type": "text", "text": text }]
-                })
+        }),
+        json!({
+            "name": "cleanup_retire",
+            "description": "Commit removal of a completed cleanup, or all completed cleanups",
+            "inputSchema": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                    "id": { "type": "string" },
+                    "ref": { "type": "string" },
+                    "message": { "type": "string" }
+                }
             }
-            other => {
-                return Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32601, "message": format!("method not found: {other}") }
-                }));
+        }),
+        json!({
+            "name": "cleanup_cancel",
+            "description": "Admin only: cancel one cleanup in an audited commit",
+            "inputSchema": {
+                "type": "object", "additionalProperties": false,
+                "required": ["id", "reason"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "reason": { "type": "string", "minLength": 1 },
+                    "ref": { "type": "string" }
+                }
             }
-        };
+        }),
+    ]
+}
 
-        Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
-    }
-
-    /// MCP tool schema list for `tools/list`.
+impl SgpServer {
     /// `pull_from_git` (#55): one-step fetch + tracking-ref sync + symbol merge.
     fn pull_from_git_tool_schema() -> Value {
         json!({ "name": "pull_from_git", "description": "git fetch <remote>, sync <remote>/<remote_branch> onto tracking_ref, then symbol-merge it into target_ref (CAS-retried). Same-symbol conflict: merged:false + conflicts (tracking_ref updated, target_ref untouched)", "inputSchema": { "type": "object", "required": ["repo"], "properties": { "repo": { "type": "string" }, "remote": { "type": "string", "description": "Default origin" }, "remote_branch": { "type": "string", "description": "Default main" }, "tracking_ref": { "type": "string", "description": "Default origin-main" }, "target_ref": { "type": "string", "description": "Default main" }, "from": { "type": "string", "description": "Git baseline (default: tracking_ref's cursor)" }, "fetch": { "type": "boolean", "description": "Default true" }, "max_cas_retries": { "type": "integer", "description": "CAS retries on target_ref (default 8)" } } } })
     }
 
+    /// Schemas for the canonical SGP tools.
     pub fn tool_schemas() -> Value {
         let mut tools = json!([
             { "name": "head", "description": "commit_id + snapshot_id of a ref or commit id", "inputSchema": { "type": "object", "properties": { "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
@@ -104,7 +72,7 @@ impl SgpServer {
             { "name": "read_symbol", "description": "Read one symbol: body, contract, path, source_line. Opt-in: include_outline (siblings), include_deps (1-hop dependency_contracts), include_imports, include_metadata (hashes, refs). read_symbols batches", "inputSchema": { "type": "object", "required": ["symbol_id"], "properties": { "tx_id": { "type": "integer", "description": "Read YOUR open tx (base + staged); exclusive with ref. Adds staged / container_staged" }, "symbol_id": { "type": "string" }, "include_outline": { "type": "boolean" }, "include_deps": { "type": "boolean" }, "include_imports": { "type": "boolean" }, "include_metadata": { "type": "boolean" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
             { "name": "read_container", "description": "Container outlines or projected source (bodies=true). Batch paths / container_ids return containers in target order", "inputSchema": { "type": "object", "properties": { "tx_id": { "type": "integer", "description": "Read YOUR open tx; exclusive with ref" }, "container_id": { "type": "string" }, "path": { "type": "string" }, "container_ids": { "type": "array", "minItems": 1, "items": { "type": "string" } }, "paths": { "type": "array", "minItems": 1, "items": { "type": "string" } }, "bodies": { "type": "boolean" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
             { "name": "callers", "description": "Live dependents over resolved edges: path, source_line, edge_kinds, hop, via, call_path, call_site. coverage.status: static_complete | partial_dynamic | incomplete (unresolved edge to target) | unknown", "inputSchema": { "type": "object", "required": ["symbol_id"], "properties": { "resolve_name": { "type": "boolean" }, "tx_id": { "type": "integer", "description": "Callers at YOUR open tx (base + staged); exclusive with ref" }, "symbol_id": { "type": "string" }, "depth": { "type": "integer", "description": "Transitive hops (default 1, max 5)" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
-            { "name": "begin_tx", "description": "Start an MVCC tx on the shared SACE ref; coordinate by role and skip Git worktrees. Author: agent_id > server --agent-id / SACE_AGENT_ID > MCP clientInfo.name > session", "inputSchema": { "type": "object", "properties": { "ref": { "type": "string" }, "base_commit": { "type": "string", "description": "Optional ancestor commit to stage against" }, "agent_id": { "type": "string", "description": "Commit author for this tx" }, "intent": { "type": "string" } } } },
+            { "name": "begin_tx", "description": "Start an MVCC tx on the shared SACE ref; coordinate by role and skip Git worktrees. Author: agent_id > server --agent-id / SACE_AGENT_ID > session", "inputSchema": { "type": "object", "properties": { "ref": { "type": "string" }, "base_commit": { "type": "string", "description": "Optional ancestor commit to stage against" }, "agent_id": { "type": "string", "description": "Commit author for this tx" }, "intent": { "type": "string" } } } },
             { "name": "write_symbol", "description": "Stage a new body for one symbol; refs + contract re-extracted (contract_surface overrides). Returns advisory diagnostics", "inputSchema": { "type": "object", "required": ["tx_id", "symbol_id", "body"], "properties": { "include_refs": { "type": "boolean", "description": "Include raw refs (default false)" }, "tx_id": { "type": "integer" }, "symbol_id": { "type": "string" }, "body": { "type": "string" }, "contract_surface": { "type": "string" } } } },
             { "name": "replace_in_symbol", "description": "Exact, unique string replacement in one symbol's body; refs + contract re-extracted", "inputSchema": { "type": "object", "required": ["tx_id", "symbol_id", "old", "new"], "properties": { "include_refs": { "type": "boolean", "description": "Include raw refs (default false)" }, "tx_id": { "type": "integer" }, "symbol_id": { "type": "string" }, "old": { "type": "string" }, "new": { "type": "string" } } } },
             { "name": "rename_symbol", "description": "All-or-nothing rename in tx_id. update_references (default true) also rewrites it in its body, live caller bodies and their imports (not comments / strings); false = metadata only", "inputSchema": { "type": "object", "required": ["tx_id", "symbol_id", "new_name"], "properties": { "tx_id": { "type": "integer" }, "symbol_id": { "type": "string" }, "new_name": { "type": "string" }, "update_references": { "type": "boolean" } } } },
@@ -152,6 +120,7 @@ impl SgpServer {
             all.push(read_symbols::read_symbols_tool_schema());
             all.push(read_neighborhood::read_neighborhood_tool_schema());
             all.push(split_suggest::suggest_split_tool_schema());
+            all.extend(cleanup_tool_schemas());
             all.push(Self::stage_batch_tool_schema());
             all.push(write_file::write_file_tool_schema());
             all.push(json!({

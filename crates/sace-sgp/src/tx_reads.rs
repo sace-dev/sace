@@ -572,7 +572,7 @@ impl SgpServer {
     }
 }
 
-/// Session key of a detached read's scratch cursor: never a real MCP session id (the HTTP
+/// Session key of a detached read's scratch cursor: never a real session id (the HTTP
 /// transport mints UUIDs; the leading NUL cannot appear in one).
 const DETACHED_READ_SESSION: &str = "\u{0}sace-detached-read";
 
@@ -597,7 +597,7 @@ impl SgpServer {
         (response, reads)
     }
 
-    /// Detached read plus the returned snapshot observations for the hosted MCP session.
+    /// Detached read plus the returned snapshot observations for the hosted SGP session.
     pub fn handle_detached_read_with_observations(
         &mut self,
         store: &mut dyn ObjectStore,

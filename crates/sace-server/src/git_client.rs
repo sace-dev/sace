@@ -1,8 +1,8 @@
 //! Client side of the Git sync REST surface behind `sace-server git status|pull` (issue #58).
 //!
 //! `GET /v1/repos/<repo>/git/status` and `POST /v1/repos/<repo>/git/pull` travel over the same
-//! Bearer-authenticated hyper + rustls client as `proxy` and `apply-delta`
-//! ([`HttpMcpClient::request_json`]); no extra HTTP stack. A pull that does not merge (HTTP `409`
+//! Bearer-authenticated hyper + rustls client as hosted SGP and `apply-delta`
+//! ([`HttpClient::request_json`]); no extra HTTP stack. A pull that does not merge (HTTP `409`
 //! or `merged: false`) is reported as [`GitPullOutcome::merged`] `== false` with the exact
 //! conflicting `symbol_id`s, so callers (the CLI, hooks, scripts) can fail loudly.
 

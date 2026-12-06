@@ -14,6 +14,7 @@ const MAX_MULTIPART_PARTS: u64 = 10_000;
 
 /// Uniquifier for download temp files within this process.
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 pub(super) fn io_error(action: &str, path: &Path, err: &std::io::Error) -> BlobError {
     BlobError::Io(format!("{action} {}: {err}", path.display()))
 }

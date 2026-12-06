@@ -11,7 +11,42 @@ use sace_model::{Contract, DepOrderEntry, Diagnostic, SymbolId};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+fn committed_reply(
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    root: Option<&std::path::Path>,
+    commit: &sace_model::Commit,
+    warnings: &[sace_model::AdapterAdvisory],
+) -> Result<Value, String> {
+    // @sace-calls committed_reply
+    // @sace-calls commit_bloat_advisory
+    let mut out = to_json(commit)?;
+    if let Some(bloat) = bloat_audit::commit_bloat_advisory(store, adapter, root, commit) {
+        out["bloat_signals"] = bloat;
+    }
+    if let Some(result) = out.as_object_mut() {
+        SgpServer::add_commit_advisories(store, commit, warnings, result);
+    }
+    Ok(out)
+}
+
 impl SgpServer {
+    /// Attach adapter warnings and newly completed cleanup IDs to a successful commit response.
+    pub fn add_commit_advisories(
+        store: &dyn ObjectStore,
+        commit: &sace_model::Commit,
+        warnings: &[sace_model::AdapterAdvisory],
+        result: &mut serde_json::Map<String, Value>,
+    ) {
+        if !warnings.is_empty() {
+            result.insert("adapter_advisory_warnings".into(), json!(warnings));
+        }
+        let ready = Self::cleanups_ready_to_retire(store, commit);
+        if !ready.is_empty() {
+            result.insert("cleanups_ready_to_retire".into(), json!(ready));
+        }
+    }
+
     /// Receipt for a staged symbol. Raw dependency edges are opt-in.
     pub(crate) fn staged_result(
         engine: &CommitEngine,
@@ -321,23 +356,13 @@ impl SgpServer {
                         .commit_engine
                         .commit_with_meta_and_warnings(store, adapter, tx_id, &meta)
                     {
-                        Ok((c, warnings)) => {
-                            let advisory = bloat_audit::commit_bloat_advisory(
-                                store,
-                                adapter,
-                                self.repo_root.as_deref(),
-                                &c,
-                            );
-                            to_json(c).map(|mut out| {
-                                if let (Some(bloat), Value::Object(obj)) = (advisory, &mut out) {
-                                    obj.insert("bloat_signals".into(), bloat);
-                                }
-                                if !warnings.is_empty() {
-                                    out["adapter_advisory_warnings"] = json!(warnings);
-                                }
-                                out
-                            })
-                        }
+                        Ok((c, warnings)) => committed_reply(
+                            store,
+                            adapter,
+                            self.repo_root.as_deref(),
+                            &c,
+                            &warnings,
+                        ),
                         Err(e) => {
                             // A rejected commit keeps the tx open with everything staged: the agent
                             // fixes the failing symbol (or `rebase_tx`es) and retries `commit`.
@@ -407,8 +432,7 @@ impl SgpServer {
                     // Malformed `resolutions` and unresolvable commits both fail before any merge.
                     resolutions_param(&req.params).and_then(|resolutions| {
                         let ids = Self::resolve_commit_ids(store, &commits)?;
-                        // Issue #212: the merge is checked against the TARGET ref's policy and
-                        // the authenticated caller's scope, like a commit to that ref.
+                        // @sace-calls check_merge_cleanups
                         let policy = Self::load_repo_policy_with_root(
                             store,
                             target_ref,
@@ -417,7 +441,8 @@ impl SgpServer {
                         let caller = self.commit_engine.caller_policy_scope().clone();
                         let context = sace_engine::PolicyContext::caller(&policy, &caller)
                             .with_test_classifier(self.commit_engine.test_classifier())
-                            .with_adapter(adapter);
+                            .with_adapter(adapter)
+                            .with_snapshot_check(repo_config::snapshot::check_merge_cleanups);
                         match MergeEngine::merge_into_ref_with_warnings(
                             store,
                             adapter,

@@ -107,7 +107,7 @@ impl RestError {
         }
     }
 
-    /// Map a SACE MCP tool error string onto the closest HTTP status.
+    /// Map a SACE SGP tool error string onto the closest HTTP status.
     pub fn from_tool_error(message: &str) -> Self {
         let lower = message.to_ascii_lowercase();
         if lower.contains("storage error") {
@@ -300,7 +300,7 @@ pub trait RestBackend: Clone + Send + Sync + 'static {
         ))
     }
 
-    /// Run one read-only SACE MCP tool (`head`, `search_symbols`, ...) against `repo_id`.
+    /// Run one read-only SACE SGP tool (`head`, `search_symbols`, ...) against `repo_id`.
     fn call_tool(
         &self,
         repo_id: &str,
@@ -309,7 +309,7 @@ pub trait RestBackend: Clone + Send + Sync + 'static {
         params: &Value,
     ) -> Result<Value, RestError>;
 
-    /// Run a tx-scoped MCP dry run (`diff_tx` / `preview_tx`) on the MCP engine tx linked to
+    /// Run a tx-scoped SGP dry run (`diff_tx` / `preview_tx`) on the SGP engine tx linked to
     /// durable transaction `tx_id` (ownership already checked). Default: unsupported.
     fn call_tx_tool(
         &self,

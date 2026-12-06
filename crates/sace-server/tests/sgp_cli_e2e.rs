@@ -1,9 +1,9 @@
 //! End-to-end: the native `sgp` binary against an in-process SACE server (#293).
 //!
-//! Drives real subcommands through the full HTTP router (Bearer auth, MCP sessions, the `sgp`
-//! tool): `list` → `read` → `edit` (heredoc body) → `diff` → `commit`, checking the sticky
+//! Runs `list` → `read` → `edit` (heredoc body) → `diff` → `commit` through the HTTP router
+//! with Bearer authentication and SGP sessions, checking the sticky
 //! session file keeps `@sN` handles and the `tx_id` across separate processes, clears the
-//! `tx_id` after `commit` / `tx abort`, and recovers from a stale `Mcp-Session-Id` (`-32002`).
+//! `tx_id` after `commit` / `tx abort`, and recovers from a stale `X-Sace-Session`.
 
 use sace_server::auth::{Role, TokenStore};
 use sace_server::metrics::ServerMetrics;
@@ -168,7 +168,7 @@ fn sgp_cli_list_read_edit_diff_commit_keeps_a_sticky_session() -> TestResult {
     assert!(session["tx_id"].is_null(), "{session}");
     assert_private(&server.session_file()?);
 
-    // The handle comes from one process and is used by the next ones: same MCP session.
+    // The handle comes from one process and is used by the next ones: same SGP session.
     let outline = server.ok(None, &["read", TODO])?;
     let handle = first_handle(&outline)?;
     let staged = server.ok(Some("rewritten line\n"), &["edit", &handle])?;

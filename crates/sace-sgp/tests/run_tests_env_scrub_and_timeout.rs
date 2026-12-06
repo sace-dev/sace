@@ -1,7 +1,7 @@
 //! Security & DX regressions for `run_tests` (issue #97).
 //!
 //! - The server's secrets (`SACE_TOKEN`, every other `SACE_*`, `GITHUB_TOKEN`,
-//!   `ANTHROPIC_API_KEY`) never reach the child command, through the MCP `run_tests` tool and
+//!   `ANTHROPIC_API_KEY`) never reach the child command, through the SGP `run_tests` tool and
 //!   through the public [`sace_sgp::test_runner::run_tests`] API.
 //! - Non-secret environment (inherited and explicit `TestRunSpec::env`) still passes through.
 //! - The default-timeout knob honours `SACE_RUN_TESTS_DEFAULT_TIMEOUT_MS` and is clamped to the
@@ -191,7 +191,7 @@ fn assert_public_passes(label: &str, stdout: &str, explicit: bool) {
 }
 
 /// Runs only as the re-exec'd child of [`run_tests_child_never_sees_server_secrets`], whose
-/// environment holds [`SECRETS`] and [`PUBLIC_INHERITED`]: launches an environment probe through the MCP
+/// environment holds [`SECRETS`] and [`PUBLIC_INHERITED`]: launches an environment probe through the SGP
 /// `run_tests` tool and through the public `test_runner::run_tests` API and checks its output.
 #[test]
 #[ignore = "re-exec'd probe child of run_tests_child_never_sees_server_secrets"]
@@ -210,7 +210,7 @@ fn scrub_probe_child() {
     let exe = std::env::current_exe().expect("current test binary");
     let args = ["--exact", "print_environment_probe", "--nocapture"];
 
-    // 1. Through the MCP tool, exactly as an agent calls it.
+    // 1. Through the SGP tool, exactly as an agent calls it.
     let mut store = empty_store();
     let mut server = SgpServer::new(2, 10);
     let req = ToolRequest {
@@ -222,8 +222,8 @@ fn scrub_probe_child() {
     assert!(resp.ok, "run_tests tool failed: {}", resp.result);
     assert_eq!(resp.result["passed"], json!(true), "{}", resp.result);
     let stdout = resp.result["stdout"].as_str().expect("stdout").to_string();
-    assert_scrubbed("mcp run_tests", &stdout, &[]);
-    assert_public_passes("mcp run_tests", &stdout, false);
+    assert_scrubbed("sgp run_tests", &stdout, &[]);
+    assert_public_passes("sgp run_tests", &stdout, false);
 
     // 2. Through the public API with an explicit non-secret var on the spec.
     let head = store.get_ref("main").unwrap();
@@ -393,7 +393,7 @@ fn default_timeout_knob_is_honoured_and_clamped_to_the_ceiling() {
 
 /// Runs only as the re-exec'd child of [`run_timeout_probe`], whose environment holds the
 /// timeout knobs under test: a 30-second probe with `timeout_ms` omitted must be killed at
-/// [`EXPECT_TIMEOUT_ENV`] ms, through the MCP `run_tests` tool and the public API.
+/// [`EXPECT_TIMEOUT_ENV`] ms, through the SGP `run_tests` tool and the public API.
 #[test]
 #[ignore = "re-exec'd probe child of the run_tests_*_default_timeout_* tests"]
 fn timeout_probe_child() {
@@ -417,7 +417,7 @@ fn timeout_probe_child() {
         spec.config
     );
 
-    // 1. Through the MCP tool, exactly as an agent calls it: no `timeout_ms`.
+    // 1. Through the SGP tool, exactly as an agent calls it: no `timeout_ms`.
     let mut store = empty_store();
     let mut server = SgpServer::new(2, 10);
     let req = ToolRequest {
@@ -432,7 +432,7 @@ fn timeout_probe_child() {
     let duration_ms = resp.result["duration_ms"].as_u64().expect("duration_ms");
     assert!(
         duration_ms < 20_000,
-        "mcp run_tests took {duration_ms} ms: the env default timeout was not applied"
+        "sgp run_tests took {duration_ms} ms: the env default timeout was not applied"
     );
 
     // 2. Through the public API with the env-derived spec.

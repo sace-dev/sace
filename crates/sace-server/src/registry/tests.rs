@@ -824,6 +824,7 @@ fn bounded_lru_evicts_only_idle_handles() {
     drop((held, r2, reg));
     fs::remove_dir_all(&dir).unwrap();
 }
+
 #[test]
 fn live_reload_picks_up_out_of_process_registrations_without_wiping_state() {
     let dir = test_dir("reload");

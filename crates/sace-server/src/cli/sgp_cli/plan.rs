@@ -64,6 +64,46 @@ pub(super) enum Plan {
 /// Where a command's body or file content comes from: `(command, inline, file) -> content`.
 type InputSource<'a> = dyn Fn(&str, Option<&str>, Option<&str>) -> Result<String> + 'a;
 
+fn plan_cleanup(parsed: &Parsed) -> Result<Plan> {
+    let (op, id) = match parsed.positional.as_slice() {
+        [] => ("cleanup", parsed.value("id")),
+        [action] if action == "retire" => ("cleanup_retire", None),
+        [action, id] if action == "retire" => ("cleanup_retire", Some(id.as_str())),
+        [action, id] if action == "cancel" => ("cleanup_cancel", Some(id.as_str())),
+        [action] if action == "cancel" => {
+            return Err(usage("`sgp cleanup cancel` needs a cleanup ID"));
+        }
+        [action, ..] => {
+            return Err(usage(format!(
+                "unknown cleanup action `{action}` (expected retire or cancel)"
+            )));
+        }
+    };
+    if op != "cleanup" && (parsed.value("id").is_some() || parsed.value("limit").is_some()) {
+        return Err(usage("--id and --limit are only for cleanup status"));
+    }
+    if id.is_some_and(|id| id.trim().is_empty()) {
+        return Err(usage("cleanup ID must not be empty"));
+    }
+
+    let mut step = Map::new();
+    step.insert("op".into(), json!(op));
+    if let Some(id) = id {
+        step.insert("id".into(), json!(id));
+    }
+    let reason = parsed.value("reason");
+    if op == "cleanup_cancel" {
+        let reason = reason
+            .filter(|reason| !reason.trim().is_empty())
+            .ok_or_else(|| usage("`sgp cleanup cancel` needs a non-empty --reason"))?;
+        step.insert("reason".into(), json!(reason));
+    } else if reason.is_some() {
+        return Err(usage("--reason is only for cleanup cancel"));
+    }
+    // @sace-calls plan_step
+    plan_step(parsed, step)
+}
+
 /// Translate a parsed command into SGP steps. `input` supplies piped/heredoc content.
 pub(super) fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Result<Plan> {
     let pos = |index: usize| parsed.positional.get(index).map_or("", String::as_str);
@@ -103,6 +143,8 @@ pub(super) fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Re
             put("op", json!("callers"));
             put("target", json!(pos(0)));
         }
+        // @sace-calls plan_cleanup
+        "cleanup" => return plan_cleanup(parsed),
         "split" => {
             put("op", json!("split"));
             put("target", json!(pos(0)));
@@ -314,13 +356,25 @@ pub(super) fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Re
         },
         other => return Err(usage(format!("unknown command `{other}`"))),
     }
+    plan_step(parsed, step)
+}
+
+fn plan_step(parsed: &Parsed, mut step: Map<String, Value>) -> Result<Plan> {
     if let Some(limit) = parsed.value("limit") {
+        let allow_zero = parsed.command == "cleanup";
         let limit: u64 = limit
             .parse()
             .ok()
-            .filter(|limit| *limit > 0)
-            .ok_or_else(|| usage(format!("--limit must be a positive integer, got `{limit}`")))?;
-        put("limit", json!(limit));
+            .filter(|limit| allow_zero || *limit > 0)
+            .ok_or_else(|| {
+                let kind = if allow_zero {
+                    "non-negative"
+                } else {
+                    "positive"
+                };
+                usage(format!("--limit must be a {kind} integer, got `{limit}`"))
+            })?;
+        step.insert("limit".into(), json!(limit));
     }
     Ok(Plan::Steps(vec![Value::Object(step)]))
 }

@@ -154,7 +154,7 @@ fn server_commit_refuses_removing_the_directory_sace_toml_names_and_keeps_the_tx
     );
 }
 
-/// `call` from a blocking thread inside a Tokio runtime, as `sace-server` runs MCP calls, so
+/// `call` from a blocking thread inside a Tokio runtime, as `sace-server` runs SGP calls, so
 /// `commit` takes the two-phase `RepoCommitter` path.
 async fn call_pooled(
     handle: &Arc<crate::registry::RepoHandle>,

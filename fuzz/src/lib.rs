@@ -1,15 +1,10 @@
-//! Copies of SACE's two untrusted-input decoders, so `cargo fuzz` can drive them without linking
-//! the root workspace (both production functions are private).
+//! Standalone fuzz helpers for newline-delimited JSON and SQLite blob decoding.
 //!
-//! Keep these in sync with production:
-//! - [`framing`] mirrors the newline-delimited JSON-RPC loop in `crates/sace-mcp/src/main.rs`
-//!   (`stdin.lock().lines()` -> `trim` -> `serde_json::from_str::<Value>`), the request-shape
-//!   extraction at the top of `McpServer::handle_jsonrpc` (`crates/sace-mcp/src/lib.rs`), and the
-//!   adapter-side `RpcResponse` parse in `StdioAdapter::call`
-//!   (`crates/sace-adapter-stdio/src/lib.rs`).
-//! - [`blob`] mirrors `decode_blob` in `crates/sace-store-sqlite/src/lib.rs`.
+//! The framing target exercises a small JSON-RPC fixture and mirrors the adapter reply parse in
+//! `StdioAdapter::call` (`crates/sace-adapter-stdio/src/lib.rs`).
+//! The blob target mirrors `decode_blob` in `crates/sace-store-sqlite/src/lib.rs`.
 
-/// Newline-delimited JSON-RPC framing (MCP server stdin and adapter stdout).
+/// Newline-delimited JSON-RPC fixtures and adapter reply parsing.
 pub mod framing {
     use serde::Deserialize;
     use serde_json::{Value, json};
@@ -24,7 +19,7 @@ pub mod framing {
         pub error: Option<String>,
     }
 
-    /// Request fields `handle_jsonrpc` reads before dispatching.
+    /// Request fields used by the framing fixture.
     #[derive(Debug, PartialEq)]
     pub struct RequestShape {
         pub id: Option<Value>,
@@ -32,7 +27,7 @@ pub mod framing {
         pub params: Value,
     }
 
-    /// Same extraction as the top of `McpServer::handle_jsonrpc`.
+    /// Extracts the fixture's request ID, method and parameters.
     pub fn request_shape(msg: &Value) -> RequestShape {
         RequestShape {
             id: msg.get("id").cloned(),
@@ -45,8 +40,7 @@ pub mod framing {
         }
     }
 
-    /// Runs the `sace-mcp` stdin loop over `input` and returns every message it would dispatch.
-    /// Like production, the loop stops at the first non-UTF-8 line.
+    /// Parses JSON messages from the fixture stream, stopping at the first non-UTF-8 line.
     pub fn server_messages(input: &[u8]) -> Vec<Value> {
         let mut out = Vec::new();
         for line in Cursor::new(input).lines() {
@@ -63,7 +57,7 @@ pub mod framing {
         out
     }
 
-    /// One reply frame exactly as `sace-mcp` writes it: `writeln!(stdout, "{}", to_string(&reply))`.
+    /// Encodes a fixture reply as a single newline-terminated JSON value.
     pub fn reply_frame(id: Value, result: Value) -> String {
         let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
         format!(

@@ -232,7 +232,7 @@ impl DurableTxStore {
     }
 
     /// [`Self::reap_expired`] returning the reaped `tx_id`s, so callers can tear down state
-    /// linked to them (e.g. the in-memory MCP `CommitEngine` tx of a leased MCP session).
+    /// linked to them (e.g. the in-memory SGP `CommitEngine` tx of a leased SGP session).
     pub fn reap_expired_ids(&self) -> Result<Vec<String>, TxStoreError> {
         Ok(self
             .store
@@ -253,10 +253,10 @@ impl DurableTxStore {
         let reaped = self.reap_expired_ids()?;
         if let Some(ttl_ms) = self.idempotency_ttl_ms {
             self.prune_idempotency(ttl_ms)?;
-            // MCP tx tombstones (committed / aborted / expired) past the same retention; the
+            // SGP tx tombstones (committed / aborted / expired) past the same retention; the
             // id counter is untouched, so a pruned id is still never reissued.
             let cutoff = self.clock.now_ms().saturating_sub(ttl_ms);
-            self.store.prune_closed_mcp_txs(cutoff)?;
+            self.store.prune_closed_sgp_txs(cutoff)?;
         }
         Ok(reaped)
     }
@@ -398,7 +398,7 @@ impl DurableTxStore {
 /// a snapshot pinned.
 pub const MAX_LEASE_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// Retention of idempotency records and MCP tx tombstones in a repo DB (pruned by every reaper
+/// Retention of idempotency records and SGP tx tombstones in a repo DB (pruned by every reaper
 /// pass): long enough for any client to retry across a restart, and it also frees an
 /// `Idempotency-Key` reservation stranded by a crash mid-request.
 pub const DURABLE_RECORD_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -465,7 +465,7 @@ pub enum TxStoreError {
 }
 
 impl TxStoreError {
-    /// HTTP status a REST / MCP-over-HTTP handler should answer with.
+    /// HTTP status a REST / SGP over HTTP handler should answer with.
     pub fn http_status(&self) -> u16 {
         match self {
             Self::NotFound(_) | Self::SnapshotNotFound(_) => 404,

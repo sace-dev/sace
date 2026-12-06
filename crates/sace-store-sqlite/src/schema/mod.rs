@@ -296,9 +296,9 @@ impl SqliteStore {
                 PRIMARY KEY (symbol_id, version_hash)
             ) WITHOUT ROWID;
 
-            -- Fail-closed `run_tests` gates of open MCP txs (`queue_on_busy`): a row means the
+            -- Fail-closed `run_tests` gates of open SGP txs (`queue_on_busy`): a row means the
             -- tx may only commit after a passing test of exactly `tested_snapshot` (its base).
-            -- Cleared in the same SQLite transaction that closes the tx's `mcp_txs` row.
+            -- Cleared in the same SQLite transaction that closes the tx's `sgp_txs` row.
             CREATE TABLE IF NOT EXISTS tx_test_gates (
                 tx_id           INTEGER PRIMARY KEY,
                 tested_snapshot TEXT NOT NULL

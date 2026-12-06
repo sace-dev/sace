@@ -1,35 +1,40 @@
-//! `sgp hook-guard`: a zero-idle-RAM Claude Code `PreToolUse` guardrail for SACE repositories.
+//! `sgp hook-guard`: a `PreToolUse` guardrail for SACE repositories.
 //!
 //! The hook is a short-lived process. It reads one tool-call payload from stdin, decides from
 //! files on disk only (no network, no daemon, no child processes), prints a decision and exits.
 //! Outside a SACE-managed repository it allows every call. Inside one it steers raw file writes,
 //! raw source reads and searches, `git worktree`, and Git history commands that would bypass an
-//! open SACE transaction towards the matching `sgp` verb.
+//! open SACE transaction towards the matching `sgp` verb. Strict Git mode guards local Git
+//! mutations even without an open transaction.
 //!
 //! Malformed or unexpected input fails open (allow plus a stderr warning), so a hook payload
 //! change never wedges an agent session. `SACE_BYPASS_GUARD=1` disables the guard entirely.
 
+use sace_adapter_config::toml;
 use serde_json::{Value, json};
 use std::cell::OnceCell;
-use std::io::{Read as _, Write as _};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-sgp hook-guard [--exit-code] [--mutations-only]\n\n\
-  Harness-agnostic PreToolUse guardrail (Claude Code, Cursor, Codex, and generic JSON hooks).\n\
-  Reads one tool-call JSON payload on stdin. Inside SACE-managed repositories it denies raw file\n\
-  writes, raw reads/searches of tracked source, `git worktree`, and `git commit`/`rebase`/`push`\n\
-  while an `sgp` session holds an open SACE transaction. Everywhere else it allows immediately.\n\n\
-  --exit-code       Deny with exit status 2 and the reason on stderr instead of Claude hook JSON\n\
-  --mutations-only  Allow reads, searches, and shell readers (same as SACE_GUARD_READS=0)\n\n\
+sgp hook-guard [--antigravity] [--exit-code] [--mutations-only] [--strict-git]\n\n\
+  PreToolUse guardrail for Antigravity, Claude Code, Cursor, Codex, and generic JSON hooks.\n\
+  Reads one tool-call JSON payload on stdin and guards raw file writes, source reads/searches,\n\
+  and Git worktree commands inside SACE repositories. Git history commands are also guarded\n\
+  while an sgp session holds an open SACE transaction.\n\n\
+  --antigravity     Emit native Antigravity decision JSON (also inferred from toolCall)\n\
+  --exit-code       Deny with status 2 and a stderr reason in hooks without native JSON\n\
+  --mutations-only  Allow reads, searches, and shell readers (same as SACE_GUARD_READS=0)\n\
+  --strict-git      Guard local Git mutations even without an open transaction\n\
+                    (same as SACE_GUARD_STRICT_GIT=1)\n\n\
   SACE_BYPASS_GUARD=1 allows every call.";
 
 /// Largest hook payload the guard reads; the rest of a bigger payload is ignored.
 const MAX_PAYLOAD_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Directory names whose contents are never SACE-tracked source.
-const EXEMPT_DIRS: &[&str] = &[".git", ".sace", "target", "node_modules"];
+const EXEMPT_DIRS: &[&str] = &[".git", ".sace", ".agents", "target", "node_modules"];
 
 /// File extensions that stay readable even inside a SACE repository.
 const READABLE_EXTENSIONS: &[&str] = &["log"];
@@ -39,14 +44,24 @@ const SHELL_WRITE_HINT: &str = "Use `sgp edit` / `sgp write-file` instead of she
 const READ_HINT: &str = "Use `sgp read` / `sgp grep` / `sgp list` instead of raw reads and searches of SACE-tracked source in this SACE repo (set SACE_GUARD_READS=0 or pass --mutations-only to allow reads, SACE_BYPASS_GUARD=1 to bypass).";
 const WORKTREE_HINT: &str = "Use a SACE branch (the SGP `branch` op, e.g. `{\"op\":\"branch\",\"action\":\"create\",\"name\":\"<name>\",\"from_ref\":\"origin-main\"}`) instead of `git worktree` in this SACE repo; parallel agents can share one SACE branch (set SACE_BYPASS_GUARD=1 to bypass).";
 const OPEN_TX_HINT: &str = "An `sgp` session holds an open SACE transaction for this repo: run `sgp commit -m \"...\"` and then `sgp export-git` / `sgp pr` before `git commit` / `git rebase` / `git push`, so staged SACE work is not bypassed or lost (set SACE_BYPASS_GUARD=1 to bypass).";
+const STRICT_GIT_HINT: &str = "Use SACE for repository changes while strict Git mode is enabled: stage with sgp edit, commit with sgp commit, and publish with sgp pr (set SACE_BYPASS_GUARD=1 to bypass).";
 
 /// Flags parsed from the hook command line.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct GuardOptions {
-    /// Deny with exit status 2 and a stderr reason instead of `PreToolUse` deny JSON.
-    pub(crate) exit_code: bool,
+    output: HookOutput,
     /// Only guard mutations; raw reads and searches are allowed.
     pub(crate) mutations_only: bool,
+    /// Guard local Git mutations without checking for an open transaction.
+    pub(crate) strict_git: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum HookOutput {
+    #[default]
+    Claude,
+    ExitCode,
+    Antigravity,
 }
 
 /// Everything the guard takes from the process environment, injected so tests stay hermetic.
@@ -56,7 +71,9 @@ pub(crate) struct GuardEnv {
     pub(crate) bypass: bool,
     /// Raw reads and searches of tracked source are denied (`SACE_GUARD_READS`, default on).
     pub(crate) guard_reads: bool,
-    /// SACE home directories holding `data/registry.json` and `sgp-sessions/`, in priority order.
+    /// Local Git mutations are denied without an open transaction (`SACE_GUARD_STRICT_GIT`).
+    pub(crate) strict_git: bool,
+    /// SACE home directories, in priority order.
     pub(crate) homes: Vec<PathBuf>,
     /// Working directory used when the payload carries no `cwd`.
     pub(crate) cwd: Option<PathBuf>,
@@ -80,6 +97,7 @@ impl GuardEnv {
         Self {
             bypass: env_flag("SACE_BYPASS_GUARD").unwrap_or(false),
             guard_reads: env_flag("SACE_GUARD_READS").unwrap_or(true),
+            strict_git: env_flag("SACE_GUARD_STRICT_GIT").unwrap_or(false),
             homes,
             cwd: std::env::current_dir().ok(),
         }
@@ -114,41 +132,84 @@ impl Decision {
 
 /// Runs `sgp hook-guard`. `args` are the arguments after `hook-guard`.
 pub(crate) fn entry(args: &[String]) -> ExitCode {
+    run_hook(
+        args,
+        &GuardEnv::from_process(),
+        std::io::stdin().lock(),
+        std::io::stdout().lock(),
+        std::io::stderr().lock(),
+    )
+}
+
+fn run_hook(
+    args: &[String],
+    env: &GuardEnv,
+    input: impl Read,
+    mut stdout: impl Write,
+    mut stderr: impl Write,
+) -> ExitCode {
     let mut options = GuardOptions::default();
     for arg in args {
         match arg.as_str() {
-            "--exit-code" => options.exit_code = true,
+            "--antigravity" => options.output = HookOutput::Antigravity,
+            "--exit-code" if options.output == HookOutput::Claude => {
+                options.output = HookOutput::ExitCode;
+            }
+            "--exit-code" => {}
             "--mutations-only" => options.mutations_only = true,
+            "--strict-git" => options.strict_git = true,
             "-h" | "--help" => {
-                println!("{USAGE}");
+                let _ = writeln!(stdout, "{USAGE}");
                 return ExitCode::SUCCESS;
             }
-            other => eprintln!("sgp hook-guard: ignoring unknown argument `{other}`"),
+            other => {
+                let _ = writeln!(
+                    stderr,
+                    "sgp hook-guard: ignoring unknown argument `{other}`"
+                );
+            }
         }
     }
-    let env = GuardEnv::from_process();
-    if env.bypass {
-        return ExitCode::SUCCESS;
-    }
-    let mut input = String::new();
-    if let Err(error) = std::io::stdin()
-        .take(MAX_PAYLOAD_BYTES)
-        .read_to_string(&mut input)
-    {
-        eprintln!("sgp hook-guard: cannot read the hook payload ({error}); allowing");
-        return ExitCode::SUCCESS;
-    }
-    let payload = match parse_payload(&input) {
-        Ok(payload) => payload,
+    let mut body = String::new();
+    let payload = match input.take(MAX_PAYLOAD_BYTES).read_to_string(&mut body) {
+        Ok(_) => parse_payload(&body),
+        Err(error) => Err(format!("cannot read the hook payload ({error})")),
+    };
+    let (decision, output) = match payload {
+        Ok(payload) => {
+            let output = if payload.get("toolCall").is_some() {
+                HookOutput::Antigravity
+            } else {
+                options.output
+            };
+            (evaluate_hook(&payload, options, env), output)
+        }
         Err(reason) => {
-            eprintln!("sgp hook-guard: {reason}; allowing");
-            return ExitCode::SUCCESS;
+            let _ = writeln!(stderr, "sgp hook-guard: {reason}; allowing");
+            (Decision::Allow, options.output)
         }
     };
-    match evaluate_hook(&payload, options, &env) {
-        Decision::Allow => ExitCode::SUCCESS,
-        Decision::Deny(reason) => emit_denial(&reason, options),
+
+    let response = match (&decision, output) {
+        (Decision::Allow, HookOutput::Antigravity) => Some(json!({"decision": "allow"})),
+        (Decision::Deny(reason), HookOutput::Antigravity) => {
+            Some(json!({"decision": "deny", "reason": reason}))
+        }
+        (Decision::Deny(reason), HookOutput::Claude) => Some(denial_json(reason)),
+        (Decision::Allow, _) | (Decision::Deny(_), HookOutput::ExitCode) => None,
+    };
+    if let Some(response) = response
+        && writeln!(stdout, "{response}").is_ok()
+        && stdout.flush().is_ok()
+    {
+        return ExitCode::SUCCESS;
     }
+    if let Decision::Deny(reason) = decision {
+        // Status 2 blocks the call and feeds stderr to the agent.
+        let _ = writeln!(stderr, "{reason}");
+        return ExitCode::from(2);
+    }
+    ExitCode::SUCCESS
 }
 
 /// Parses a hook payload. Empty, non-JSON and non-object input is an error the caller allows.
@@ -176,23 +237,11 @@ pub(crate) fn denial_json(reason: &str) -> Value {
     })
 }
 
-fn emit_denial(reason: &str, options: GuardOptions) -> ExitCode {
-    if !options.exit_code {
-        let mut stdout = std::io::stdout().lock();
-        if writeln!(stdout, "{}", denial_json(reason)).is_ok() && stdout.flush().is_ok() {
-            return ExitCode::SUCCESS;
-        }
-    }
-    // Exit status 2 blocks the call and feeds stderr to the agent.
-    eprintln!("{reason}");
-    ExitCode::from(2)
-}
-
 /// Decides one tool-call hook payload by generic JSON shape using files on disk only.
 ///
 /// Works across Claude Code (`tool_name` + `tool_input`), Cursor (`beforeShellExecution`,
-/// `beforeReadFile`, `workspace_roots`), Codex (`tool`/`name` + `arguments`), and generic
-/// harnesses (`read_file`/`edit_file`/`grep_search`/`run_command` with `Path`/`SearchPath`/`CommandLine`).
+/// `beforeReadFile`, `workspace_roots`), Codex (`tool`/`name` + `arguments`), and
+/// Antigravity (`toolCall.name` + `toolCall.args`).
 pub(crate) fn evaluate_hook(payload: &Value, options: GuardOptions, env: &GuardEnv) -> Decision {
     if env.bypass {
         return Decision::Allow;
@@ -213,6 +262,7 @@ pub(crate) fn evaluate_hook(payload: &Value, options: GuardOptions, env: &GuardE
         env,
         cwd,
         reads: !options.mutations_only && env.guard_reads,
+        strict_git: options.strict_git || env.strict_git,
         registry: OnceCell::new(),
     };
 
@@ -276,7 +326,7 @@ fn input_str<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {
 #[derive(Debug, Clone)]
 struct SaceRepo {
     root: PathBuf,
-    /// Registry id; `None` for a repository recognized only by its MCP config.
+    /// Registry id, when the checkout is registered locally.
     repo_id: Option<String>,
 }
 
@@ -285,11 +335,12 @@ struct Guard<'a> {
     env: &'a GuardEnv,
     cwd: Option<PathBuf>,
     reads: bool,
+    strict_git: bool,
     registry: OnceCell<Vec<SaceRepo>>,
 }
 
 impl Guard<'_> {
-    /// Repositories from every `data/registry.json`, loaded once per hook run.
+    /// Local registry and remote checkout roots, loaded once per hook run.
     fn registry(&self) -> &[SaceRepo] {
         self.registry.get_or_init(|| {
             let mut repos = Vec::new();
@@ -316,27 +367,42 @@ impl Guard<'_> {
                     });
                 }
             }
+            for home in &self.env.homes {
+                let Ok(text) = std::fs::read_to_string(home.join("remotes.toml")) else {
+                    continue;
+                };
+                let Ok(remotes) = toml::parse_table(&text) else {
+                    continue;
+                };
+                for (key, value) in remotes {
+                    let root = Path::new(&key);
+                    // Legacy invite hashes have no checkout path and cannot scope the guard.
+                    if root.is_absolute() && matches!(value, toml::Value::String(_)) {
+                        repos.push(SaceRepo {
+                            root: canonical_best_effort(&lexical(root)),
+                            repo_id: None,
+                        });
+                    }
+                }
+            }
             repos
         })
     }
 
-    /// The SACE repository containing `path`: the deepest registered root, else the nearest
-    /// ancestor whose `.mcp.json` / `.cursor/mcp.json` configures a SACE server.
+    /// The nearest SACE checkout containing `path`.
     fn repo_for(&self, path: &Path) -> Option<SaceRepo> {
-        let registered = self
-            .registry()
-            .iter()
-            .filter(|repo| path.starts_with(&repo.root))
-            .max_by_key(|repo| repo.root.components().count());
-        if let Some(repo) = registered {
-            return Some(repo.clone());
-        }
-        path.ancestors()
-            .find(|dir| mcp_config_mentions_sace(dir))
-            .map(|root| SaceRepo {
-                root: root.to_path_buf(),
-                repo_id: None,
-            })
+        path.ancestors().find_map(|root| {
+            self.registry()
+                .iter()
+                .find(|repo| repo.root == root)
+                .cloned()
+                .or_else(|| {
+                    root.join("sace.toml").is_file().then(|| SaceRepo {
+                        root: root.to_path_buf(),
+                        repo_id: None,
+                    })
+                })
+        })
     }
 
     /// Whether `path` is SACE-tracked: inside a SACE repository, outside the exempt
@@ -474,14 +540,47 @@ impl Guard<'_> {
                 subcommand => break subcommand,
             }
         };
-        let rest: Vec<&str> = args.map(String::as_str).collect();
         let Some(repo) = dir.as_deref().and_then(|d| self.repo_for(d)) else {
             return Decision::Allow;
         };
+        if subcommand == "worktree" {
+            return Decision::deny(WORKTREE_HINT);
+        }
+        let rest = args.as_slice();
+        if self.strict_git {
+            let mutation = match subcommand {
+                "add" | "commit" | "rebase" | "push" | "cherry-pick" | "merge" => true,
+                "checkout" | "switch" => {
+                    let branch_flags = if subcommand == "checkout" {
+                        ['b', 'B']
+                    } else {
+                        ['c', 'C']
+                    };
+                    rest.iter()
+                        .take_while(|arg| arg.as_str() != "--")
+                        .any(|arg| {
+                            if arg.starts_with("--") {
+                                let flag =
+                                    arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+                                return subcommand == "switch"
+                                    && matches!(flag, "--create" | "--force-create");
+                            }
+                            arg.strip_prefix('-')
+                                .and_then(|flags| {
+                                    flags.trim_start_matches(['q', 'f', 'm']).chars().next()
+                                })
+                                .is_some_and(|flag| branch_flags.contains(&flag))
+                        })
+                }
+                _ => false,
+            };
+            if mutation {
+                return Decision::deny(STRICT_GIT_HINT);
+            }
+        }
         let rewrites_history = match subcommand {
-            "worktree" => return Decision::deny(WORKTREE_HINT),
             "commit" | "rebase" | "push" => true,
-            "merge" => rest.contains(&"--squash"),
+            "merge" => rest.iter().any(|arg| arg == "--squash"),
             _ => false,
         };
         if rewrites_history && self.has_open_tx(&repo) {
@@ -507,6 +606,7 @@ impl Guard<'_> {
         let operands = parsed.operands(parsed.pattern_from_flag);
         let mut paths: Vec<PathBuf> = operands
             .iter()
+            .filter(|path| path.as_str() != "-")
             .filter_map(|path| resolve_opt(cwd, path))
             .collect();
         if operands.is_empty() {
@@ -634,28 +734,6 @@ fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
     }
 }
 
-/// Whether `dir/.mcp.json` or `dir/.cursor/mcp.json` configures a SACE MCP server.
-fn mcp_config_mentions_sace(dir: &Path) -> bool {
-    [dir.join(".mcp.json"), dir.join(".cursor").join("mcp.json")]
-        .iter()
-        .any(|file| {
-            let Ok(text) = std::fs::read_to_string(file) else {
-                return false;
-            };
-            let Ok(config) = serde_json::from_str::<Value>(&text) else {
-                return false;
-            };
-            let servers = config.get("mcpServers").and_then(Value::as_object);
-            servers.into_iter().flatten().any(|(name, server)| {
-                let command = server.get("command").and_then(Value::as_str).unwrap_or("");
-                let url = server.get("url").and_then(Value::as_str).unwrap_or("");
-                name.to_ascii_lowercase().contains("sace")
-                    || program_name(command).starts_with("sace")
-                    || url.contains("/v1/repos/")
-            })
-        })
-}
-
 /// Whether the sticky `sgp` session file at `path` holds an open transaction for `repo`.
 fn session_has_open_tx(path: &Path, repo: &SaceRepo) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
@@ -685,8 +763,7 @@ fn session_has_open_tx(path: &Path, repo: &SaceRepo) -> bool {
         Some(id) => {
             ids.iter().any(|session_id| session_id == id) || (ids.is_empty() && roots.is_empty())
         }
-        // A repository found only through its MCP config has no id to compare: assume the
-        // open transaction may belong to it rather than risk losing staged work.
+        // Marker and remote-only checkouts may lack a local ID to compare.
         None => roots.is_empty(),
     }
 }
@@ -800,6 +877,7 @@ fn read_tracked_files(
 
 mod payload;
 mod shell;
+
 #[cfg(test)]
 mod tests;
 

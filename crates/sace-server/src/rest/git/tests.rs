@@ -1,5 +1,6 @@
 //! Route, RBAC and status/conflict mapping against a fake backend whose `git_status` reads a
 //! real in-memory commit DAG.
+
 use super::*;
 use crate::rest::mock::MockRestBackend;
 use crate::rest::router;

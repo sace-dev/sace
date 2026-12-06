@@ -5,7 +5,7 @@
 //! | check      | what it proves                                                                 |
 //! |------------|--------------------------------------------------------------------------------|
 //! | `server`   | `GET /healthz` + `/readyz` answer                                              |
-//! | `mcp`      | a FRESH `sace-server proxy` child completes `initialize` + `list_branches`     |
+//! | `sgp`      | a direct SGP `branch list` request succeeds                      |
 //! | `token`    | the token authenticates for the repo and holds at least `--min-role`           |
 //! | `git`      | `origin-main` exists, `main` contains it, and it matches the Git remote's head |
 //! | `repo_root`| the host checkout is clean and at the last pulled commit (what `run_tests` sees)|
@@ -19,8 +19,8 @@
 //! | `run_tests`| a trivial command runs in the `run_tests` sandbox                              |
 //!
 //! `repo_root`, `adapters`, `repo_config`, `path_headroom` and `test_suites` read the server's `--data-dir` (the
-//! doctor runs on the server host); without it they are skipped. The token role is read from `tools/list` with the `full`
-//! profile, which lists exactly the tools the caller's role may call.
+//! doctor runs on the server host); without it they are skipped. The token role comes from the
+//! `X-Sace-Role` response header.
 
 use crate::auth::Role;
 use crate::http_client::{HttpClient, HttpClientConfig, HttpClientError};
@@ -875,6 +875,7 @@ pub fn evaluate_path_headroom(
 }
 
 mod probes;
+
 #[cfg(test)]
 mod tests;
 

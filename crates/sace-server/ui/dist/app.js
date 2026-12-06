@@ -22,7 +22,7 @@ const AGENT_COLORS = {
     antigravity: "var(--lane-0)",
     claude: "var(--lane-2)",
     codex: "var(--lane-3)",
-    "local-mcp": "var(--sace-fg-secondary)"
+    "local-sgp": "var(--sace-fg-secondary)"
 };
 const FALLBACK_COLORS = [
     "var(--lane-0)",
@@ -4380,8 +4380,8 @@ function renderSummary(telemetry) {
     const whole = (value) => finite(value) ? number.format(value) : "—";
     const identities = telemetry.identity_count;
     const agentHint = finite(identities)
-        ? "Unique MCP agent sessions seen in this window across " + count(identities, "token identity", "token identities")
-        : "Unique MCP agent sessions seen in this window";
+        ? "Unique SGP agent sessions seen in this window across " + count(identities, "token identity", "token identities")
+        : "Unique SGP agent sessions seen in this window";
     byId("tools-summary")?.replaceChildren(stat("Sessions", whole(sessions), "Distinct agent runs (segmented by 15m idle gaps)"), stat("Unique agents", whole(telemetry.agent_count), agentHint), stat("Avg calls / session", finite(avgCalls) ? avgCalls.toFixed(1) : "—"), stat("Avg tokens / session", compactNumber(avgTokens)));
     const ratio = byId("tools-ratio");
     if (ratio) {
@@ -4482,7 +4482,7 @@ function renderTools(telemetry, now) {
         track.append(fill);
         row.append(element("span", "tool-name mono", tool.tool), track, element("span", "tool-calls mono", count(tool.calls, "call")), element("span", "tool-latency mono", tool.p50_ms == null ? "—" : decimal.format(tool.p50_ms) + " ms"), element("span", "tool-tokens mono", number.format(tool.estimated_tokens ?? 0) + " tokens"));
         return row;
-    }), "No MCP tool calls in this window.");
+    }), "No SGP tool calls in this window.");
 }
 function renderServer(status, cpu) {
     const history = metricHistory;

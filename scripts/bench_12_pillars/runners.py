@@ -8,14 +8,15 @@ import hashlib
 import json
 import os
 import shutil
+import shlex
 import signal
 import socket
 import subprocess
 import tempfile
 import threading
 import time
-import urllib.parse
 import urllib.request
+import uuid
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ import platform
 import re
 from dataclasses import dataclass, field, replace
 from .models import ClientKind, PillarId, PillarMetrics, RepoKind, RunMetadata, TrackKind
+from .sgp_client import SgpClient
 
 @dataclass
 class ProcessResult:
@@ -77,79 +79,13 @@ class SaceEndpoint:
     server_bin: str | None = None
     _local: threading.local = field(default_factory=threading.local, init=False, compare=False, repr=False)
 
-    @property
-    def harness_url(self) -> str:
-        """The MCP URL of the harness's own calls: ``url`` pinned to ``?profile=full``.
-
-        Agents get ``url`` (SGP-only on a default server, which refuses every other
-        ``tools/call``); harness bookkeeping (``log_commits``, ``diff_refs``, ``gc_sweep``,
-        ``delete_branch``, ...) needs the canonical tools, so it opts into ``full``.
-        """
-        parts = urllib.parse.urlsplit(self.url)
-        query = [(key, value) for key, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
-                 if key != "profile"]
-        query.append(("profile", "full"))
-        return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
-
-    def _post(self, method: str, params: dict[str, Any], *, notification: bool = False
-              ) -> tuple[dict[str, Any], str | None]:
-        request = {"jsonrpc": "2.0", "method": method, "params": params}
-        if not notification:
-            request["id"] = 1
-        headers = {
-            "Authorization": f"Bearer {self.token}", "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-        }
-        session = getattr(self._local, "session", None)
-        if session:
-            headers["Mcp-Session-Id"] = session
-            headers["MCP-Protocol-Version"] = self._local.protocol
-        req = urllib.request.Request(self.harness_url, data=json.dumps(request).encode(), headers=headers)
-        with urllib.request.urlopen(req, timeout=310) as response:
-            session = response.headers.get("Mcp-Session-Id", session)
-            if notification:
-                return {}, session
-            if response.headers.get_content_type() == "text/event-stream":
-                for raw in response:
-                    if raw.startswith(b"data:"):
-                        reply = json.loads(raw[5:])
-                        if reply.get("id") == 1:
-                            break
-                else:
-                    raise RuntimeError(f"no MCP response for {method}")
-            else:
-                reply = json.load(response)
-        if "error" in reply:
-            raise RuntimeError(f"MCP {method}: {reply['error']}")
-        return reply["result"], session
-
-    def _initialize(self) -> None:
-        if getattr(self._local, "initialized", False):
-            return
-        result, session = self._post("initialize", {
-            "protocolVersion": "2025-03-26", "capabilities": {},
-            "clientInfo": {"name": "bench-12-pillars", "version": "1"},
-        })
-        self._local.session = session
-        self._local.protocol = result["protocolVersion"]
-        self._post("notifications/initialized", {}, notification=True)
-        self._local.initialized = True
-
-    def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Return the tool's application envelope, including tool-level errors."""
-        self._initialize()
-        result, _ = self._post("tools/call", {"name": name, "arguments": arguments})
-        if isinstance(result.get("structuredContent"), dict):
-            return result["structuredContent"]
-        for item in result.get("content", []):
-            if item.get("type") == "text":
-                try:
-                    payload = json.loads(item["text"])
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(payload, dict):
-                    return payload
-        return result
+    def call(self, operation: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        # @sace-calls SgpClient.call
+        client = getattr(self._local, "client", None)
+        if client is None:
+            client = SgpClient(self.url, self.token, ref=self.ref)
+            self._local.client = client
+        return client.call(operation, arguments)
 
 @dataclass
 class AgentResult:
@@ -239,7 +175,7 @@ def _codex_result(proc: ProcessResult, rates: tuple[float, float, float] | None 
         if kind in {"item.completed", "item.updated"} and item_type == "agent_message":
             text = item.get("text", text)
         if kind == "item.completed" and item.get("id") not in seen:
-            if item_type in {"mcp_tool_call", "command_execution", "file_change", "web_search", "tool_search"}:
+            if item_type in {"command_execution", "file_change", "web_search", "tool_search"}:
                 seen.add(item["id"])
                 name = item.get("tool") or item_type
                 counts[name] += 1
@@ -281,7 +217,7 @@ class ClientRunner:
     zero_instructions: bool = False
 
     def run(self, prompt: str, cwd: Path, *, env: dict[str, str] | None = None,
-            mcp: SaceEndpoint | None = None, timeout_s: float = 900) -> AgentResult:
+            sgp: SaceEndpoint | None = None, timeout_s: float = 900) -> AgentResult:
         if self.kind is ClientKind.MOCK:
             seed = hashlib.sha256(prompt.encode()).digest()
             metrics = PillarMetrics(
@@ -294,60 +230,83 @@ class ClientRunner:
         if self.kind not in (ClientKind.CLAUDE, ClientKind.CODEX):
             raise ValueError(f"{self.kind.value} must be driven by the scenario")
         invoke = self._claude if self.kind is ClientKind.CLAUDE else self._codex
-        if mcp is None:
-            return invoke(prompt, cwd, proc_env, None, timeout_s)
-        proc_env["BENCH_MCP_TOKEN"] = mcp.token
-        with tempfile.TemporaryDirectory(prefix="bench-mcp-client-") as temporary:
-            sandbox = Path(temporary)
-            if self.zero_instructions and self.kind is ClientKind.CODEX:
-                # Keep login credentials available while omitting user settings and rules.
-                codex_home = Path(proc_env.get("CODEX_HOME") or Path.home() / ".codex")
-                isolated_home = sandbox / "codex-home"
-                isolated_home.mkdir(mode=0o700)
-                if (auth := codex_home / "auth.json").is_file():
-                    shutil.copy2(auth, isolated_home / auth.name)
-                proc_env["CODEX_HOME"] = str(isolated_home)
-                sandbox /= "client"
+        # @sace-calls _isolate_client_config
+        # @sace-calls _configure_sgp
+        with tempfile.TemporaryDirectory(prefix="bench-client-") as temporary:
+            root = Path(temporary)
+            _isolate_client_config(self.kind, proc_env, root)
+            if sgp is not None:
+                sandbox = root / "client"
                 sandbox.mkdir()
-            return invoke(prompt, sandbox, proc_env, mcp, timeout_s)
+                _configure_sgp(sgp, sandbox, proc_env)
+                cwd = sandbox
+            return invoke(prompt, cwd, proc_env, sgp is not None, timeout_s)
 
-    def _claude(self, prompt: str, cwd: Path, env: dict[str, str], mcp: SaceEndpoint | None,
+    def _claude(self, prompt: str, cwd: Path, env: dict[str, str], use_sgp: bool,
                 timeout_s: float) -> AgentResult:
-        servers = {} if mcp is None else {"sace": {
-            "type": "http", "url": mcp.url, "headers": {"Authorization": "Bearer ${BENCH_MCP_TOKEN}"},
-        }}
         cmd = [self.executable or "claude", "-p", "--model", self.model or "claude-opus-5-5",
-               "--output-format", "stream-json", "--verbose", "--strict-mcp-config",
-               "--mcp-config", json.dumps({"mcpServers": servers}), "--no-session-persistence"]
-        if mcp is not None:
+               "--output-format", "stream-json", "--verbose", "--no-session-persistence"]
+        if use_sgp:
             if self.zero_instructions:
                 cmd.append("--bare")
-            cmd += ["--allowedTools", "mcp__sace,ToolSearch", "--disallowedTools",
-                    "Bash,Read,Edit,MultiEdit,Write,Grep,Glob,LS,NotebookEdit,WebFetch,WebSearch,Task,Agent"]
+            cmd += ["--permission-mode", "dontAsk", "--allowedTools", "Bash(sgp *)", "--disallowedTools",
+                    "Read,Edit,MultiEdit,Write,Grep,Glob,LS,NotebookEdit,WebFetch,WebSearch,Task,Agent"]
         else:
             cmd += ["--allowedTools", "Bash,Read,Edit,MultiEdit,Write,Grep,Glob"]
         return _claude_result(run_process([*cmd, "--", prompt], cwd, timeout_s, env))
 
-    def _codex(self, prompt: str, cwd: Path, env: dict[str, str], mcp: SaceEndpoint | None,
+    def _codex(self, prompt: str, cwd: Path, env: dict[str, str], use_sgp: bool,
                timeout_s: float) -> AgentResult:
-        config = "mcp_servers={}"
-        if mcp is not None:
-            config = ("mcp_servers={sace={url=" + json.dumps(mcp.url)
-                      + ',bearer_token_env_var="BENCH_MCP_TOKEN"}}')
-        cmd = [self.executable or "codex", "-c", config, "-a", "never"]
-        if mcp is not None:
-            cmd += ["-c", "features.shell_tool=false"]
+        cmd = [self.executable or "codex", "-a", "never"]
+        if use_sgp:
+            cmd += ["-c", "sandbox_workspace_write.network_access=true",
+                    "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                    "-c", "sandbox_workspace_write.exclude_slash_tmp=true"]
             if self.zero_instructions:
                 cmd += ["-c", "project_doc_max_bytes=0"]
         cmd += ["exec", "--model", self.model or "gpt-6.2-sol", "--json",
-                "--sandbox", "read-only" if mcp else "workspace-write",
-                "--skip-git-repo-check", "--ephemeral"]
-        if mcp is None:
+                "--sandbox", "workspace-write", "--skip-git-repo-check", "--ephemeral"]
+        if not use_sgp:
             for key in ("CARGO_HOME", "CARGO_TARGET_DIR"):
                 if location := env.get(key):
                     cmd += ["--add-dir", location]
         cmd += ["--", prompt]
         return _codex_result(run_process(cmd, cwd, timeout_s, env), self.codex_rates)
+
+def _isolate_client_config(kind: ClientKind, env: dict[str, str], root: Path) -> None:
+    if kind is ClientKind.CODEX:
+        setting, directory, credential = "CODEX_HOME", ".codex", "auth.json"
+    else:
+        setting, directory, credential = "CLAUDE_CONFIG_DIR", ".claude", ".credentials.json"
+    current = Path(env.get(setting) or Path.home() / directory)
+    isolated = root / directory
+    isolated.mkdir(mode=0o700)
+    if (auth := current / credential).is_file():
+        shutil.copy2(auth, isolated / credential)
+    env[setting] = str(isolated)
+
+def _configure_sgp(endpoint: SaceEndpoint, sandbox: Path, env: dict[str, str]) -> None:
+    candidates = (Path(endpoint.server_bin).with_name("sgp"),) if endpoint.server_bin else ()
+    binary = _binary("sgp", env.get("SACE_BENCH_SGP_BIN"), candidates)
+    bin_dir = sandbox / "bin"
+    bin_dir.mkdir()
+    shim = bin_dir / "sgp"
+    shim.write_text(
+        '#!/bin/sh\n'
+        f'exec {shlex.quote(binary)} --server "$BENCH_SGP_URL" --ref "$BENCH_SGP_REF" "$@"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o700)
+    session = f"bench-{uuid.uuid4().hex}"
+    agent = mint_agent_endpoint(endpoint, agent=session) if endpoint.server_bin else endpoint
+    env.update(
+        PATH=os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath))),
+        SACE_HOME=str(sandbox / "sace"),
+        SACE_TOKEN=agent.token,
+        SACE_SGP_SESSION=session,
+        BENCH_SGP_URL=endpoint.url,
+        BENCH_SGP_REF=endpoint.ref,
+    )
 
 @dataclass
 class RunContext:
@@ -359,7 +318,7 @@ class RunContext:
     runner: ClientRunner
     workspace: Path | None = None
     env: dict[str, str] = field(default_factory=dict)
-    mcp: SaceEndpoint | None = None
+    sgp: SaceEndpoint | None = None
     scope: str = "standard"
     agent_cwd: Path | None = None
     repeat: int = 1
@@ -1047,22 +1006,20 @@ def _binary(name: str, explicit: str | None, candidates: Sequence[Path]) -> str:
 def boot_sace(
     workspace: Path, track: TrackKind, env: dict[str, str], *,
     server_bin: str | None = None, rust_adapter_bin: str | None = None,
-    adapter_idle_secs: int = 600, profile: str | None = None, sace_config: str = "",
+    adapter_idle_secs: int = 600, sace_config: str = "",
 ) -> Iterator[SaceEndpoint]:
-    """Import one fresh checkout and serve the exact requested tool profile.
+    """Import one fresh checkout and serve it over direct SGP.
 
-    profile overrides the track's profile (core or sgp), e.g. full for sace-hammer.
     sace_config, when set, becomes the checkout's sace.toml before the import, so
     SACE reads it exactly as a committed one (e.g. hono's [adapters.typescript]).
     """
-    if track not in (TrackKind.SACE_MCP, TrackKind.SACE_SGP):
+    if track is not TrackKind.SACE_SGP:
         raise ValueError("SACE server requires a SACE track")
     if sace_config:
         config_path = workspace / "sace.toml"
         if config_path.exists():
             raise RuntimeError(f"{config_path} already exists; refusing to overwrite it")
         config_path.write_text(sace_config, encoding="utf-8")
-    profile = profile or ("core" if track is TrackKind.SACE_MCP else "sgp")
     root = Path(__file__).resolve().parents[2]
     server = _binary("sace-server", server_bin or os.environ.get("SACE_BENCH_SERVER_BIN"), (
         root / "target/release/sace-server", root / "target/debug/sace-server",
@@ -1103,7 +1060,7 @@ def boot_sace(
         with (data / "server.log").open("w+b") as log:
             with subprocess.Popen(
                 [server, "serve", "--bind", f"127.0.0.1:{port}", "--data-dir", str(data),
-                 "--insecure-http", "--tool-profile", profile,
+                 "--insecure-http",
                  "--adapter-idle-secs", str(adapter_idle_secs)], cwd=data, env=proc_env,
                 stdout=log, stderr=subprocess.STDOUT, start_new_session=os.name == "posix",
             ) as proc:
@@ -1119,9 +1076,9 @@ def boot_sace(
                     else:
                         log.seek(0)
                         message = log.read().decode(errors="replace")[-4000:]
-                        raise RuntimeError(f"SACE server did not start with the {profile} profile: {message}")
+                        raise RuntimeError(f"SACE server did not start: {message}")
                     yield SaceEndpoint(
-                        f"{base_url}/v1/repos/benchmark/mcp", token, data_dir=data,
+                        f"{base_url}/v1/repos/benchmark/sgp", token, data_dir=data,
                         import_s=created.wall_s, import_peak_rss_mb=import_sample.summary()["peak_rss_mb"],
                         pid=proc.pid, adapter_idle_secs=adapter_idle_secs, metrics_path=metrics_path,
                         server_bin=server,

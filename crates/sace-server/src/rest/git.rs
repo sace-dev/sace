@@ -376,7 +376,7 @@ pub(super) fn pull_on_runtime(
                 Some(DEFAULT_TARGET_REF),
             )
         } else {
-            handle.mcp().with_writer_store(|store| {
+            handle.sgp().with_writer_store(|store| {
                 pull_into_repo_root(store, adapter.as_ref(), &repo_root, &opts)
             })
         };

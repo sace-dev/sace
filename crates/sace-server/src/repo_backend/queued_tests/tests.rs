@@ -186,7 +186,7 @@ fn hosted_staged_test_waits_for_budget_without_blocking_staging()
     let tx_id = call("owner", "begin_tx", json!({"ref":"main"}))?["result"]["tx_id"]
         .as_u64()
         .ok_or("begin_tx returned no tx for the slot probe")?;
-    let slot = handle.mcp().cargo_slots.acquire();
+    let slot = handle.sgp().cargo_slots.acquire();
     let queued = call(
         "owner",
         "run_tests",

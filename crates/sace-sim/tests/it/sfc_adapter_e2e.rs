@@ -128,6 +128,7 @@ fn valid_repo(d: Dialect, tag: &str) -> PathBuf {
     copy_fixture_files(&fixture_dir(d, "valid"), &dir);
     dir
 }
+
 /// The sidecar entry point, building `adapters/sfc` once per test process when
 /// `dist/index.js` is missing (a fresh checkout, e.g. CI's `rust` job, which only pre-builds
 /// `adapters/ts`): `npm ci --no-audit --no-fund && npm run build`. Errors are reported cleanly

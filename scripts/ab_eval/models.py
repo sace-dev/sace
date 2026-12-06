@@ -181,7 +181,6 @@ class TrackWorkspace:
     sace_url: str | None = None
     sace_token_file: Path | None = None
     sace_metrics_url: str | None = None
-    mcp_config_path: Path | None = None
     env: dict[str, str] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -238,7 +237,7 @@ class AgentTelemetry:
     cache_read_input_tokens: int = 0
     cache_creation_input_tokens: int = 0
     cache_creation_1h_input_tokens: int = 0
-    # Tool name -> call count (e.g. {"Edit": 3, "mcp__sace__write_symbol": 2}).
+    # Tool name -> call count (e.g. {"Edit": 3, "sgp edit": 2}).
     tool_calls: dict[str, int] = field(default_factory=dict)
     tool_errors: int = 0
     reported_cost_usd: float | None = None

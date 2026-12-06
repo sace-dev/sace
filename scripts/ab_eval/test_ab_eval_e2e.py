@@ -98,15 +98,16 @@ class ListTasksCliTest(unittest.TestCase):
         }, clear=True):
             self.assertEqual(SaceRunner().adapters, ["python=new", *defaults[1:], "go=go-adapter"])
 
-    def test_sace_profiles(self) -> None:
-        from ab_eval.models import SACE_TOOL_PROFILES
-        from ab_eval.runners import SaceRunner
+    def test_sace_agent_only_gets_the_sgp_shell_tool(self) -> None:
+        from ab_eval import runners
 
-        self.assertIn("sgp", SACE_TOOL_PROFILES)
-        self.assertEqual(SaceRunner(tool_profile="sgp").allowed_tools(), "mcp__sace__sgp")
-        core = SaceRunner().allowed_tools().split(",")
-        for tool in ("apply_edits", "read_symbols", "read_neighborhood", "diff_refs", "export_pr"):
-            self.assertIn(f"mcp__sace__{tool}", core)
+        self.assertEqual(runners.SACE_AGENT_ARGS, (
+            "--safe-mode", "--tools", "Bash", "--allowedTools", "Bash(sgp *)",
+        ))
+        self.assertEqual(runners.WORKTREE_AGENT_ARGS, (
+            "--safe-mode", "--tools", ",".join(runners.WORKTREE_TOOLS),
+            "--allowedTools", ",".join(runners.WORKTREE_TOOLS),
+        ))
 
     def test_worktree_resolver_flag_and_finalize_wiring(self) -> None:
         from unittest.mock import patch
@@ -174,16 +175,15 @@ class ListTasksCliTest(unittest.TestCase):
                 shared.write_text("main change\n", encoding="utf-8")
                 runners._sh(git + ["commit", "-qam", "main change"], cwd=repo)
 
-                mcp_config = repo.parent / "no-mcp.json"
                 workspace = models.TrackWorkspace("worktree", task.task_id, repo,
-                                                  agent_dirs=[repo], mcp_config_path=mcp_config)
+                                                  agent_dirs=[repo])
                 config = models.EvalConfig(runner="claude", worktree_resolver=enabled)
                 telemetry = models.AgentTelemetry("resolver-0", "worktree", task.task_id,
                                                   success=True, num_turns=3)
 
                 def resolve(*args):
                     self.assertEqual(args[5], repo)
-                    self.assertIn(str(mcp_config), args[6])
+                    self.assertEqual(args[6], list(runners.WORKTREE_AGENT_ARGS))
                     self.assertIn("<<<<<<<", shared.read_text(encoding="utf-8"))
                     if resolves:
                         shared.write_text("main change\nagent change\n", encoding="utf-8")
@@ -293,7 +293,7 @@ class CoordinationScorecardTest(unittest.TestCase):
             ]), encoding="utf-8")
             cfg = models.EvalConfig(runner="claude", sace_url="http://example.test",
                                     sace_metrics_file=log)
-            client = Mock(spec=runners.SaceClient)
+            client = Mock(spec=runners.SgpClient)
             client.tool.return_value = {"seam_signals": [{"kind": "example"}],
                                         "needs_consolidation": True}
             track = models.TrackResult("sace", cfg.model)
@@ -349,40 +349,40 @@ class ColdStartTest(unittest.TestCase):
                 cfg = config_from_args(parser.parse_args(flags), parser)
                 self.assertIs(cfg.zero_instructions, expected)
 
-    def test_sace_prompt_omits_workflow_for_core_and_sgp(self) -> None:
+    def test_sace_prompt_omits_workflow_during_cold_start(self) -> None:
         from unittest.mock import patch
 
         from ab_eval import models, runners
 
         task = models.TaskSpec("example", "Example", "Implement feature {agent_index}.",
                                check_command=["python3", "check.py", "{agents}"])
-        for profile, tutorial in (("core", "begin_tx"), ("sgp", "the `sgp` MCP tool")):
-            for cold_start in (False, True):
-                with self.subTest(profile=profile, cold_start=cold_start):
-                    config = models.EvalConfig(runner="claude", agents=4, sace_tool_profile=profile,
-                                               zero_instructions=cold_start)
-                    workspace = models.TrackWorkspace("sace", task.task_id, Path("repo"), extra={
-                        "mcp_configs": [Path("mcp.json")], "agent_cwds": [Path("cwd")],
+        for cold_start in (False, True):
+            with self.subTest(cold_start=cold_start):
+                config = models.EvalConfig(runner="claude", agents=4, zero_instructions=cold_start)
+                workspace = models.TrackWorkspace(
+                    "sace", task.task_id, Path("repo"), agent_dirs=[Path("cwd")], extra={
+                        "sgp_envs": [{"SACE_SGP_SESSION": "session-0"}],
                         "ref": "trial", "agent_prompts": ["Overridden prompt."],
                     })
-                    with patch.object(runners, "run_process") as run:
-                        runners.run_agent(config, workspace, task, 0)
-                    argv, cwd, _ = run.call_args.args
-                    prompt = argv[argv.index("-p") + 1]
-                    self.assertEqual(cwd, Path("cwd"))
-                    self.assertIn("--mcp-config", argv)
-                    if cold_start:
-                        self.assertEqual(prompt, "Agent index: 0 (of 4).\nTarget ref: trial.\n"
-                                                 "Check command: python3 check.py 4\n\n"
-                                                 "Overridden prompt.")
-                        self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
-                        settings = json.loads(argv[argv.index("--settings") + 1])
-                        self.assertFalse(settings["autoMemoryEnabled"])
-                        self.assertIn("**/CLAUDE.md", settings["claudeMdExcludes"])
-                    else:
-                        self.assertIn(tutorial, prompt)
-                        self.assertTrue(prompt.endswith("Overridden prompt."))
-                        self.assertNotIn("--setting-sources", argv)
+                with patch.object(runners, "run_process") as run:
+                    runners.run_agent(config, workspace, task, 0)
+                argv, cwd, _ = run.call_args.args
+                prompt = argv[argv.index("-p") + 1]
+                self.assertEqual(cwd, Path("cwd"))
+                self.assertIn("Bash(sgp *)", argv)
+                if cold_start:
+                    self.assertEqual(prompt, "Agent index: 0 (of 4).\nTarget ref: trial.\n"
+                                             "Check command: python3 check.py 4\n\n"
+                                             "Overridden prompt.")
+                    self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
+                    settings = json.loads(argv[argv.index("--settings") + 1])
+                    self.assertFalse(settings["autoMemoryEnabled"])
+                    self.assertIn("**/CLAUDE.md", settings["claudeMdExcludes"])
+                else:
+                    self.assertIn("sgp test -- python3 check.py 4", prompt)
+                    self.assertIn("sgp tx rebase", prompt)
+                    self.assertTrue(prompt.endswith("Overridden prompt."))
+                    self.assertNotIn("--setting-sources", argv)
 
     def test_repository_and_worktrees_exclude_nested_instruction_files(self) -> None:
         from ab_eval import fixtures, models
@@ -402,27 +402,26 @@ class ColdStartTest(unittest.TestCase):
                 self.assertFalse((cwd / ".claude").exists())
                 self.assertEqual((cwd / "docs/readme.md").read_text(), "ordinary content")
 
-    def test_sgp_cold_start_selects_server_discovery_profile(self) -> None:
+    def test_sgp_cold_start_uses_repo_endpoint_and_omits_instruction_file(self) -> None:
         from unittest.mock import patch
-        from urllib.parse import parse_qs, urlsplit
 
         from ab_eval import fixtures, models
 
         task, = fixtures.load_tasks(["task5"])
-        endpoint = "https://example.test/mcp?profile=core&tag=test"
-        config = models.EvalConfig(runner="claude", agents=1, sace_tool_profile="sgp",
-                                   sace_url=endpoint, zero_instructions=True, sace_mode="mcp")
+        endpoint = "https://example.test/v1/repos/candidate/sgp?repo=ignored"
+        config = models.EvalConfig(runner="claude", agents=1, sace_url=endpoint, zero_instructions=True)
         with (tempfile.TemporaryDirectory() as tmp,
               patch.object(fixtures.runners, "_read_token", return_value="test-token"),
-              patch.object(fixtures, "sace_client")):
+              patch.object(fixtures.shutil, "which", return_value="/bin/sgp"),
+              patch.object(fixtures, "sace_client") as client):
             workspace = fixtures.prepare_track("sace", task, config, Path(tmp) / "task")
             self.assertEqual(workspace.sace_url, endpoint)
-            data = json.loads(workspace.extra["mcp_configs"][0].read_text(encoding="utf-8"))
-            agent_url = urlsplit(data["mcpServers"]["sace"]["url"])
-            self.assertEqual(agent_url.path, "/mcp")
-            self.assertEqual(parse_qs(agent_url.query), {"profile": ["sgp"], "tag": ["test"]})
-
-
+            env, = workspace.extra["sgp_envs"]
+            self.assertEqual(env["SACE_URL"], "https://example.test")
+            self.assertEqual(env["SACE_REPO"], "candidate")
+            self.assertEqual(env["SACE_AB_REF"], workspace.extra["ref"])
+            self.assertFalse((workspace.agent_dir(0) / "AGENTS.md").exists())
+            client.return_value.tool.assert_any_call("head", {"ref": env["SACE_AB_REF"]})
 
 
 class OracleBenchmarkTest(unittest.TestCase):
@@ -508,7 +507,7 @@ class OracleBenchmarkTest(unittest.TestCase):
         from unittest.mock import patch
         from ab_eval import fixtures, models, runners
 
-        endpoint = "http://127.0.0.1:9842/v1/repos/custom/mcp?profile=core"
+        endpoint = "http://127.0.0.1:9842/v1/repos/custom/sgp"
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             token_file = root / "token"
@@ -523,7 +522,7 @@ class OracleBenchmarkTest(unittest.TestCase):
                 workspace = fixtures.prepare_track("sace", self.task, config, root / "track")
                 self.assertEqual(cli.call_count, 2)
                 argv = cli.call_args.args[0]
-                self.assertEqual(argv[0], "/bin/sgp")
+                self.assertEqual(argv[0], str(Path("/bin/sgp").resolve()))
                 self.assertIn("--no-tx", argv)
                 self.assertIn("custom", argv)
                 self.assertEqual(workspace.extra["base_commit"], "baseline")
@@ -533,8 +532,9 @@ class OracleBenchmarkTest(unittest.TestCase):
             first, second = process.call_args_list
             argv, cwd, _ = first.args
             self.assertIn("Bash(sgp *)", argv)
-            self.assertFalse(any("mcp__sace__" in arg for arg in argv))
-            self.assertEqual(json.loads(workspace.mcp_config_path.read_text()), {"mcpServers": {}})
+            self.assertIn("--safe-mode", argv)
+            self.assertEqual(argv[argv.index("--tools") + 1], "Bash")
+            self.assertEqual(argv[argv.index("--allowedTools") + 1], "Bash(sgp *)")
             self.assertIn("sgp hook-guard", (cwd / "AGENTS.md").read_text())
             env = first.kwargs["env"]
             self.assertEqual(env["SACE_URL"], "http://127.0.0.1:9842")

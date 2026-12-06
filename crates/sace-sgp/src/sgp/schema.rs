@@ -327,7 +327,7 @@ pub(super) fn preflight_step_layout(steps: &[Value]) -> Result<(), (usize, &str,
                 Failure::input("commit and abort must be the last step"),
             ));
         }
-        if let Some(id) = step.get("id").filter(|id| !id.is_null())
+        if let Some(id) = step.get(parsed.binding_key()).filter(|id| !id.is_null())
             && !id.as_str().is_some_and(|id| valid_id(id) && ids.insert(id))
         {
             return Err((

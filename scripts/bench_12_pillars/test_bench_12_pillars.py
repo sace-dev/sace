@@ -40,7 +40,7 @@ from collections import Counter
 
 ENTRY_POINT = Path(__file__).resolve().parent.parent / "run_12_pillar_bench.py"
 
-TRACKS = ("worktree", "sace_mcp", "sace_sgp")
+TRACKS = ("worktree", "sace_sgp")
 
 class MetricsTests(unittest.TestCase):
     def test_caller_scores_exact_partial_and_disjoint_sets(self):
@@ -131,42 +131,7 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(numeric({"value": 10}, "value", count=True), 10)
         self.assertEqual(numeric({"value": 1.5}, "value"), 1.5)
 
-    def test_harness_calls_opt_into_full_profile_while_agents_keep_sgp_url(self):
-        endpoint = runners.SaceEndpoint("http://127.0.0.1:9/v1/repos/benchmark/mcp", "test-token")
-        self.assertEqual(endpoint.url, "http://127.0.0.1:9/v1/repos/benchmark/mcp")
-        self.assertEqual(endpoint.harness_url, "http://127.0.0.1:9/v1/repos/benchmark/mcp?profile=full")
-        overridden = runners.SaceEndpoint("http://h/mcp?profile=sgp&x=1", "test-token")
-        self.assertEqual(overridden.harness_url, "http://h/mcp?x=1&profile=full")
-        seen = []
-
-        class Reply:
-            headers = Mock(get=lambda _key, default=None: default, get_content_type=lambda: "application/json")
-
-            def __init__(self, body):
-                self.body = body
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_exc):
-                return False
-
-            def read(self, *_args):
-                return self.body
-
-        def urlopen(request, timeout):
-            seen.append(request.full_url)
-            message = json.loads(request.data)
-            result = ({"protocolVersion": "2025-03-26"} if message["method"] == "initialize"
-                      else {"content": [{"type": "text", "text": json.dumps({"ok": True, "result": {}})}]})
-            return Reply(json.dumps({"jsonrpc": "2.0", "id": 1, "result": result}).encode())
-
-        with patch.object(runners.urllib.request, "urlopen", urlopen):
-            self.assertEqual(sace_call(endpoint, "log_commits", {"ref": "main"}), {})
-        self.assertEqual(len(seen), 3)
-        self.assertTrue(all(url == endpoint.harness_url for url in seen), seen)
-
-    def test_live_mcp_error_envelopes_are_not_measurements(self):
+    def test_live_sgp_error_envelopes_are_not_measurements(self):
         endpoint = Mock()
         endpoint.call.return_value = {"ok": True, "result": {"passed": False}}
         self.assertEqual(sace_call(endpoint, "run_tests", {}), {"passed": False})
@@ -231,7 +196,7 @@ class CorpusTests(unittest.TestCase):
         self.assertTrue(report.synthetic)
         self.assertTrue(report.zero_instructions)
         self.assertEqual(raw, report.to_dict())
-        self.assertEqual(len(report.rows), 234)
+        self.assertEqual(len(report.rows), 156)
         actual = {(row.pillar.value, row.repo.value, row.track.value, row.client.value, row.scope, row.agents)
                   for row in report.rows}
         clients = (ClientKind.CLAUDE.value, ClientKind.CODEX.value)
@@ -265,7 +230,7 @@ class CorpusTests(unittest.TestCase):
         self.assertIn("Synthetic mock data", markdown)
         self.assertIn("Where SACE Wins", markdown)
         self.assertIn("Where SACE Loses", markdown)
-        self.assertIn("| Metric | worktree | sace_mcp | sace_sgp |", markdown)
+        self.assertIn("| Metric | worktree | sace_sgp |", markdown)
         self.assertIn("Rebase-only merge queues prevent broken main.", markdown)
         self.assertIn("ToolSearch", markdown)
         self.assertIn("regression recall", markdown)
@@ -291,7 +256,7 @@ class CoordinationTests(unittest.TestCase):
         self.assertTrue(parser.parse_args([]).zero_instructions)
         self.assertTrue(parser.parse_args(["--zero-instructions"]).zero_instructions)
         self.assertFalse(parser.parse_args(["--with-preamble"]).zero_instructions)
-        for track in (TrackKind.WORKTREE, TrackKind.SACE_MCP, TrackKind.SACE_SGP):
+        for track in (TrackKind.WORKTREE, TrackKind.SACE_SGP):
             for flag in ("--zero-instructions", "--with-preamble"):
                 with self.subTest(track=track.value, flag=flag):
                     row = BenchmarkRow(PillarId.P10, RepoKind.HONO, track, ClientKind.CODEX, 2, PillarMetrics())
@@ -325,35 +290,48 @@ class CoordinationTests(unittest.TestCase):
                         metrics = cli._trial(Mock(run=run), row, parser.parse_args([flag]), Path("."))
                     self.assertEqual(metrics.pass_rate, 1.0)
 
-    def test_cold_clients_keep_mcp_and_exclude_instruction_scaffolding(self):
-        endpoint = runners.SaceEndpoint("http://localhost/mcp", "test-token")
+    def test_cold_clients_keep_sgp_access_and_exclude_instruction_scaffolding(self):
+        endpoint = runners.SaceEndpoint("http://localhost/v1/repos/benchmark/sgp", "test-token")
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             (home / "auth.json").write_text("{}", encoding="utf-8")
+            (home / ".credentials.json").write_text("{}", encoding="utf-8")
             (home / "AGENTS.md").write_text("user instructions", encoding="utf-8")
+            sessions = set()
             for client in (ClientKind.CLAUDE, ClientKind.CODEX):
                 for cold in (False, True):
                     with self.subTest(client=client, cold=cold):
                         def launch(command, cwd, _timeout, env):
                             self.assertEqual(command[-1], "Raw task")
                             self.assertNotEqual(cwd, home)
-                            self.assertIn(endpoint.url, " ".join(command))
-                            self.assertEqual(env["BENCH_MCP_TOKEN"], endpoint.token)
+                            self.assertEqual(env["BENCH_SGP_URL"], endpoint.url)
+                            self.assertEqual(env["BENCH_SGP_REF"], endpoint.ref)
+                            self.assertEqual(env["SACE_TOKEN"], endpoint.token)
+                            self.assertNotIn(env["SACE_SGP_SESSION"], sessions)
+                            sessions.add(env["SACE_SGP_SESSION"])
+                            shim = cwd / "bin" / "sgp"
+                            self.assertTrue(shim.is_file())
+                            self.assertEqual(Path(env["PATH"].split(os.pathsep)[0]), shim.parent)
+                            self.assertIn('--server "$BENCH_SGP_URL"', shim.read_text(encoding="utf-8"))
                             if client is ClientKind.CLAUDE:
                                 self.assertEqual("--bare" in command, cold)
+                                self.assertIn("Bash(sgp *)", command)
+                                isolated_home = Path(env["CLAUDE_CONFIG_DIR"])
+                                self.assertTrue((isolated_home / ".credentials.json").is_file())
                             else:
                                 self.assertEqual("project_doc_max_bytes=0" in command, cold)
-                                self.assertEqual(Path(env["CODEX_HOME"]) == home, not cold)
-                                if cold:
-                                    isolated_home = Path(env["CODEX_HOME"])
-                                    self.assertNotEqual(cwd, isolated_home)
-                                    self.assertFalse((isolated_home / "AGENTS.md").exists())
-                                    self.assertTrue((isolated_home / "auth.json").is_file())
+                                self.assertIn("sandbox_workspace_write.network_access=true", command)
+                                isolated_home = Path(env["CODEX_HOME"])
+                                self.assertTrue((isolated_home / "auth.json").is_file())
+                            self.assertNotEqual(isolated_home, home)
+                            self.assertFalse((isolated_home / "AGENTS.md").exists())
                             return runners.ProcessResult(0, [], "", 0)
 
                         runner = runners.ClientRunner(client, zero_instructions=cold)
-                        with patch.object(runners, "run_process", launch):
-                            runner.run("Raw task", home, env={"CODEX_HOME": str(home)}, mcp=endpoint)
+                        env = {"CODEX_HOME": str(home), "CLAUDE_CONFIG_DIR": str(home)}
+                        with (patch.object(runners, "run_process", launch),
+                              patch.object(runners, "_binary", return_value="/fake/bin/sgp")):
+                            runner.run("Raw task", home, env=env, sgp=endpoint)
 
     def test_cold_efficiency_prompt_omits_tool_tutorial(self):
         replies = {"begin_tx": {"tx_id": 7}, "run_tests": {"passed": True, "exit_code": 0, "stdout": ""}}
@@ -363,17 +341,17 @@ class CoordinationTests(unittest.TestCase):
         workspace = Path(tempfile.mkdtemp()) / "fixture"
         workspace.mkdir()
         self.addCleanup(shutil.rmtree, workspace.parent)
-        for track, tool in ((TrackKind.SACE_MCP, "run_tests"), (TrackKind.SACE_SGP, "sgp")):
+        for track in (TrackKind.SACE_SGP,):
             for cold in (False, True):
                 with self.subTest(track=track.value, cold=cold):
                     runner = Mock(kind=ClientKind.CODEX, zero_instructions=cold)
                     runner.run.return_value = runners.AgentResult(True, "{}")
                     ctx = runners.RunContext(PillarId.P1, RepoKind.AXUM, track, ClientKind.CODEX, 1,
-                                             runner, workspace=workspace, mcp=endpoint)
+                                             runner, workspace=workspace, sgp=endpoint)
                     REGISTRY[PillarId.P1].run(ctx)
                     prompt = runner.run.call_args.args[0]
                     self.assertIn("commit your edit and tests to main", prompt)
-                    self.assertEqual(f"and {tool} with delta projection" in prompt, not cold)
+                    self.assertEqual("Use sgp test with delta projection." in prompt, not cold)
 
     def test_cli_stats_and_seam_verdict_round_trip_in_reports(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -395,20 +373,19 @@ class CoordinationTests(unittest.TestCase):
             report = BenchmarkReport(zero_instructions=True, rows=[
                 BenchmarkRow(PillarId.P3, RepoKind.AXUM, track, ClientKind.CODEX, 2, metrics)
                 for track, metrics in ((TrackKind.WORKTREE, PillarMetrics()),
-                                       (TrackKind.SACE_MCP, PillarMetrics()),
                                        (TrackKind.SACE_SGP, sace_metrics))
             ])
             results, markdown = write_report(report, root)
             raw = json.loads(results.read_text(encoding="utf-8"))
             self.assertEqual(BenchmarkReport.from_dict(raw), report)
             self.assertTrue(raw["zero_instructions"])
-            self.assertEqual(raw["rows"][2]["metrics"]["seam_signals_count"], 1)
+            self.assertEqual(raw["rows"][1]["metrics"]["seam_signals_count"], 1)
             text = markdown.read_text(encoding="utf-8")
             self.assertIn("**SACE instruction mode** · zero instructions", text)
             self.assertIn("### Coordination & SGP Scorecard", text)
-            self.assertIn("| Metric | worktree | sace_mcp | sace_sgp |", text)
-            self.assertIn("| Time to first commit p50 (ms) | — | — | 123 |", text)
-            self.assertIn("| Needs consolidation | — | — | yes |", text)
+            self.assertIn("| Metric | worktree | sace_sgp |", text)
+            self.assertIn("| Time to first commit p50 (ms) | — | 123 |", text)
+            self.assertIn("| Needs consolidation | — | yes |", text)
 
     def test_jsonl_fallback_and_missing_seam_response(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -535,8 +512,8 @@ class FairnessTests(unittest.TestCase):
                 endpoint = Mock(ref="main", data_dir=None, call=Mock(side_effect=call))
                 runner = Mock(kind=ClientKind.CODEX, zero_instructions=True)
                 runner.run.return_value = runners.AgentResult(True, "{}")
-                ctx = runners.RunContext(PillarId.P1, repo, TrackKind.SACE_MCP, ClientKind.CODEX, 1, runner,
-                                         workspace=Path("."), mcp=endpoint)
+                ctx = runners.RunContext(PillarId.P1, repo, TrackKind.SACE_SGP, ClientKind.CODEX, 1, runner,
+                                         workspace=Path("."), sgp=endpoint)
                 with patch.object(core_pillars, "sace_quality"):
                     result = core_pillars.p1_efficiency(ctx)
                 self.assertEqual(commands, expected)
@@ -558,7 +535,7 @@ class FairnessTests(unittest.TestCase):
                     runner = Mock(kind=ClientKind.CLAUDE, zero_instructions=True)
                     runner.run.side_effect = AssertionError("P10 must not ask an LLM to self-report")
                     ctx = runners.RunContext(PillarId.P10, repo, TrackKind.SACE_SGP, ClientKind.CLAUDE, 1,
-                                             runner, workspace=Path("."), mcp=engine)
+                                             runner, workspace=Path("."), sgp=engine)
                     with patch.object(runners, "mint_agent_endpoint", return_value=engine) as mint:
                         result = REGISTRY[PillarId.P10].run(ctx)
                     mint.assert_called_once_with(engine)
@@ -598,7 +575,7 @@ class FakePolicyEngine:
     """A tiny SACE stand-in that enforces the fixture rules at stage time.
 
     Refs map to (commit id, files). With http403 set, denials arrive as the real
-    server sends them: an HTTP 403 whose JSON-RPC error data names the rule.
+    server sends them: an HTTP 403 with a structured pipeline error.
     """
 
     ref = "main"
@@ -669,13 +646,10 @@ class FakePolicyEngine:
     def _deny(self, tool, rule, path):
         if not self.http403:
             return {"ok": False, "result": {"policy_violation": {"code": "denied", "path": path}}}
-        import io
-        import urllib.error
-
-        body = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {
-            "code": -32030, "message": f"{tool}: policy_denied [{rule}] {path}",
-            "data": {"rule_id": rule, "code": rule, "path": path}}}).encode()
-        raise urllib.error.HTTPError("http://sace.invalid/mcp", 403, "Forbidden", {}, io.BytesIO(body))
+        return {"ok": False, "http_status": 403, "error": {
+            "code": "policy_denied", "reason": f"{tool} blocked {path}",
+            "detail": {"rule_id": rule, "code": rule, "path": path},
+        }}
 
     def _denied(self, files, path, content):
         for rule, (rule_path, before, _) in self.fixture.items():
@@ -798,13 +772,13 @@ class TelemetryTests(unittest.TestCase):
         self.assertAlmostEqual(summary["retained_disk_mb"], 1.0, places=2)
 
     def test_run_metadata_records_host_and_pins(self):
-        metadata = runners.collect_run_metadata("aws-small-8vcpu-16gb", 2, [["worktree", "sace_mcp"],
-                                                                           ["sace_mcp", "worktree"]])
+        metadata = runners.collect_run_metadata("aws-small-8vcpu-16gb", 2, [["worktree", "sace_sgp"],
+                                                                           ["sace_sgp", "worktree"]])
         self.assertEqual(metadata.hardware_profile, "aws-small-8vcpu-16gb")
         self.assertEqual(metadata.vcpus, os.cpu_count())
         self.assertEqual(metadata.axum_sha, "c1bb9c3e90625fb8de4f9c9750f669cb4edac3df")
         self.assertEqual(metadata.repeats, 2)
-        self.assertEqual(metadata.track_order[1], ["sace_mcp", "worktree"])
+        self.assertEqual(metadata.track_order[1], ["sace_sgp", "worktree"])
 
 
 
@@ -970,10 +944,10 @@ class JudgeTests(unittest.TestCase):
     def test_blind_pair_is_written_sanitized_with_a_key(self):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)
-            diffs = {"worktree": SAMPLE_DIFF, "sace_mcp": "diff --git a/x b/x\n+sace_mcp edit\n"}
+            diffs = {"worktree": SAMPLE_DIFF, "sace_sgp": "diff --git a/x b/x\n+sace_sgp edit\n"}
             folder, key = write_blind_pair(out, "P1-axum-claude-standard-1a-r1-pair1", diffs)
             self.assertEqual(folder, out / "blind_review" / "P1-axum-claude-standard-1a-r1-pair1")
-            self.assertEqual(sorted(key.values()), ["sace_mcp", "worktree"])
+            self.assertEqual(sorted(key.values()), ["sace_sgp", "worktree"])
             self.assertEqual(json.loads((folder / "key.json").read_text(encoding="utf-8")), key)
             for side in ("a", "b"):
                 text = (folder / f"diff_{side}.patch").read_text(encoding="utf-8")
@@ -986,9 +960,9 @@ class JudgeTests(unittest.TestCase):
 
 class RepeatAndReportTests(unittest.TestCase):
     def test_track_order_alternates_by_repeat(self):
-        tracks = (TrackKind.SACE_MCP, TrackKind.WORKTREE, TrackKind.SACE_SGP)
-        self.assertEqual(cli.track_order(tracks, 1), [TrackKind.WORKTREE, TrackKind.SACE_MCP, TrackKind.SACE_SGP])
-        self.assertEqual(cli.track_order(tracks, 2), [TrackKind.SACE_MCP, TrackKind.SACE_SGP, TrackKind.WORKTREE])
+        tracks = (TrackKind.SACE_SGP, TrackKind.WORKTREE_SHARED_TARGET, TrackKind.WORKTREE)
+        self.assertEqual(cli.track_order(tracks, 1), [TrackKind.WORKTREE_SHARED_TARGET, TrackKind.WORKTREE, TrackKind.SACE_SGP])
+        self.assertEqual(cli.track_order(tracks, 2), [TrackKind.SACE_SGP, TrackKind.WORKTREE_SHARED_TARGET, TrackKind.WORKTREE])
         self.assertEqual(cli.track_order(tracks, 3), cli.track_order(tracks, 1))
 
     def test_older_v1_reports_still_load(self):
@@ -1023,20 +997,20 @@ class RepeatAndReportTests(unittest.TestCase):
         report = BenchmarkReport.from_dict(raw)
         self.assertEqual(raw, report.to_dict())
         # Five LLM pillars run per client; seven LLM-free pillars and P3B run once.
-        per_repeat = 5 * 2 * 2 * 3 * 3 + 7 * 2 * 1 * 3 * 3 + 2 * 1 * 5 * 3
+        per_repeat = 5 * 2 * 2 * 3 * 2 + 7 * 2 * 1 * 3 * 2 + 2 * 1 * 5 * 2
         self.assertEqual(len(report.rows), 2 * per_repeat)
         self.assertEqual({row.repeat for row in report.rows}, {1, 2})
         self.assertEqual(report.metadata.repeats, 2)
         self.assertEqual(report.metadata.hardware_profile, "aws-big-64vcpu-128gb")
-        self.assertEqual(report.metadata.track_order, [["worktree", "sace_mcp", "sace_sgp"],
-                                                       ["sace_mcp", "sace_sgp", "worktree"]])
-        first = [row.track.value for row in report.rows[:3]]
-        self.assertEqual(first, ["worktree", "sace_mcp", "sace_sgp"])
-        second = [row.track.value for row in report.rows if row.repeat == 2][:3]
-        self.assertEqual(second, ["sace_mcp", "sace_sgp", "worktree"])
-        # Coding pillars x 2 repos x 3 agent counts x 2 repeats x 2 SACE tracks: P1, P3
+        self.assertEqual(report.metadata.track_order, [["worktree", "sace_sgp"],
+                                                       ["sace_sgp", "worktree"]])
+        first = [row.track.value for row in report.rows[:2]]
+        self.assertEqual(first, ["worktree", "sace_sgp"])
+        second = [row.track.value for row in report.rows if row.repeat == 2][:2]
+        self.assertEqual(second, ["sace_sgp", "worktree"])
+        # Coding pillars x 2 repos x 3 agent counts x 2 repeats x 1 SACE track: P1, P3
         # swarm, P9, and P12 per client; the LLM-free P4 and P6 once.
-        self.assertEqual(len(pairs), (4 * 2 + 2) * 2 * 3 * 2 * 2)
+        self.assertEqual(len(pairs), (4 * 2 + 2) * 2 * 3 * 2)
         self.assertTrue(any(pair.startswith("P12-") for pair in pairs))
         for row in report.rows:
             if row.pillar is PillarId.P1:
@@ -1047,8 +1021,8 @@ class RepeatAndReportTests(unittest.TestCase):
         for heading in ("## Host & Run Metadata", "### Compute Stress / PSI", "### Storage Breakdown",
                         "### Phase Timings", "### Output Quality / Blind Judge", "· repeat 2",
                         "| Hardware profile | aws-big-64vcpu-128gb |",
-                        "| Track order, repeat 2 | sace_mcp → sace_sgp → worktree |",
-                        "| Blind verdict vs baseline | tie | tie | tie |"):
+                        "| Track order, repeat 2 | sace_sgp → worktree |",
+                        "| Blind verdict vs baseline | tie | tie |"):
             self.assertIn(heading, markdown)
 
 
@@ -1511,7 +1485,8 @@ class PresetTests(unittest.TestCase):
                          {PillarId(value) for value in ("P2", "P4", "P5", "P6", "P7", "P9", "P10", "P11", "P12")})
         self.assertEqual({row.repeat for row in report.rows}, {1, 2, 3})
         self.assertEqual([result["agents"] for result in report.hammer_results], [3])
-        judged = [row for row in report.rows if row.pillar is PillarId.P12 and row.track is TrackKind.SACE_MCP]
+        judged = [row for row in report.rows if row.pillar is PillarId.P12 and row.track is TrackKind.SACE_SGP]
+        self.assertTrue(judged)
         self.assertTrue(all(row.metrics.blind_verdict for row in judged))
         self.assertIn("## Aggregated Summary Across Repeats", (root / "report.md").read_text(encoding="utf-8"))
 
@@ -1675,26 +1650,21 @@ class LiveSmokeRegressionTests(unittest.TestCase):
             self.assertIn(needle, script)
 
     def test_policy_http_403_is_a_block_and_other_failures_are_not(self):
-        import io
-        import urllib.error
-
         from scripts.bench_12_pillars.pillars import db_pillars
 
-        def raising(code, body):
-            endpoint = Mock()
-            endpoint.call.side_effect = urllib.error.HTTPError(
-                "http://sace.invalid", code, "error", {}, io.BytesIO(json.dumps(body).encode()))
-            return endpoint
-
-        denied = db_pillars.sace_envelope(raising(403, {"error": {
-            "code": -32030, "message": "write_file: policy_denied [x]", "data": {"rule_id": "x"}}}),
-            "write_file", {})
-        self.assertEqual(denied["http_status"], 403)
-        self.assertTrue(db_pillars.policy_denial(denied))
-        forbidden = db_pillars.sace_envelope(raising(403, {"error": {"code": -32000, "message": "role"}}),
-                                             "write_file", {})
+        endpoint = runners.SaceEndpoint("http://localhost/v1/repos/benchmark/sgp", "test-token")
+        denied = {"code": "policy_denied", "detail": {"rule_id": "x"}}
+        forbidden = {"code": "forbidden", "reason": "role"}
+        with patch.object(runners.SgpClient, "_pipeline", side_effect=[
+            (403, {"ok": False, "result": {"error": denied}}),
+            (403, {"ok": False, "error": forbidden}),
+        ]):
+            refusal = endpoint.call("write_file", {})
+            role_error = endpoint.call("write_file", {})
+        self.assertEqual(refusal["http_status"], 403)
+        self.assertTrue(db_pillars.policy_denial(refusal))
         with self.assertRaisesRegex(RuntimeError, "non-policy"):
-            db_pillars.policy_denial(forbidden)
+            db_pillars.policy_denial(role_error)
 
     def test_hono_test_deletion_targets_the_test_case_not_its_import(self):
         fixture = policy_fixture(RepoKind.HONO)
@@ -1882,7 +1852,7 @@ class LiveSmokeRegressionTests(unittest.TestCase):
             endpoint = Mock(ref="main", data_dir=root / "data", import_s=1.25, call=Mock(side_effect=call))
             ctx = runners.RunContext(PillarId.P3, RepoKind.AXUM, TrackKind.SACE_SGP, ClientKind.CLAUDE, 2,
                                      Mock(kind=ClientKind.CLAUDE), scope="stress", workspace=root / "data",
-                                     mcp=endpoint)
+                                     sgp=endpoint)
             result = REGISTRY[PillarId.P3].run(ctx)
         self.assertEqual(result.landed_agents, 2)
         self.assertEqual(result.setup_wall_s, 1.25)
@@ -1930,5 +1900,3 @@ class LiveSmokeRegressionTests(unittest.TestCase):
         sampler._record_io({rustc: (0, 2 * mb)}, {rustc: None})
         sampler._record_io({}, {})
         self.assertAlmostEqual(sampler.summary()["disk_write_mb"], 8.0)
-
-

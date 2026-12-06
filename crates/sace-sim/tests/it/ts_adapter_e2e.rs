@@ -431,7 +431,7 @@ fn tsgo_three_way_merge_succeeds_cleanly() {
 /// Angular templates <-> TypeScript `@Component` classes (#64), polyglot, on one `SqliteStore`
 /// and one `SgpServer`: `callers` on a component class finds the template blocks binding to it
 /// (`(click)="onSave()"`) and rendering it (`<app-asset-card>`), and a template block created
-/// and committed through MCP links to the component its new child tag names.
+/// and committed through SGP links to the component its new child tag names.
 mod angular_bridge {
     use sace_engine::{
         CompatClass, LanguageAdapter, ObjectStore, ParsedSymbol, RouterAdapter, SoundnessMode,
@@ -546,13 +546,13 @@ mod angular_bridge {
         }
     }
 
-    struct Mcp<'a> {
+    struct Sgp<'a> {
         server: SgpServer,
         store: SqliteStore,
         adapter: &'a RouterAdapter,
     }
 
-    impl Mcp<'_> {
+    impl Sgp<'_> {
         fn ok(&mut self, agent: &str, tool: &str, params: Value) -> Value {
             let resp = self.server.handle(
                 &mut self.store,
@@ -782,8 +782,8 @@ mod angular_bridge {
             .with("typescript", Box::new(TsPlain))
     }
 
-    fn callers(mcp: &mut Mcp<'_>, target: &str) -> BTreeMap<String, Vec<String>> {
-        let res = mcp.ok("agent-ng", "callers", json!({ "symbol_id": target }));
+    fn callers(sgp: &mut Sgp<'_>, target: &str) -> BTreeMap<String, Vec<String>> {
+        let res = sgp.ok("agent-ng", "callers", json!({ "symbol_id": target }));
         res["callers"]
             .as_array()
             .unwrap()
@@ -802,55 +802,55 @@ mod angular_bridge {
             .collect()
     }
 
-    /// Creates `<app-badge>` in the template through MCP and returns `callers(BadgeComponent)`.
+    /// Creates `<app-badge>` in the template through SGP and returns `callers(BadgeComponent)`.
     fn run(seeds: bool) -> BTreeMap<String, Vec<String>> {
         let tmp = unique_tmp(if seeds { "ng_seeds" } else { "ng_noseeds" });
         let router = router(seeds);
         let mut store = SqliteStore::open(tmp.join("ng.sace.db"), 16).unwrap();
         store.ensure_root(fixture(), "main").unwrap();
-        let mut mcp = Mcp {
+        let mut sgp = Sgp {
             server: SgpServer::new(2, 10).with_repo_root(&tmp),
             store,
             adapter: &router,
         };
 
         // ── `callers` on the component classes finds the template block ──
-        let list = callers(&mut mcp, "ts_asset_list");
+        let list = callers(&mut sgp, "ts_asset_list");
         assert_eq!(
             list.get("html_section").map(Vec::as_slice),
             Some(&["CrossLangContract".to_string()][..]),
             "callers(AssetListComponent) = {list:?}"
         );
-        let card = callers(&mut mcp, "ts_asset_card");
+        let card = callers(&mut sgp, "ts_asset_card");
         assert!(
             card.contains_key("html_section"),
             "callers(AssetCardComponent) = {card:?}"
         );
-        assert!(callers(&mut mcp, "ts_badge").is_empty());
+        assert!(callers(&mut sgp, "ts_badge").is_empty());
 
-        // ── A new template block rendering `<app-badge>`, staged + committed through MCP ──
-        let tx = mcp.ok("agent-ng", "begin_tx", json!({}))["tx_id"]
+        // ── A new template block rendering `<app-badge>`, staged + committed through SGP ──
+        let tx = sgp.ok("agent-ng", "begin_tx", json!({}))["tx_id"]
             .as_u64()
             .unwrap();
-        mcp.ok(
+        sgp.ok(
             "agent-ng",
             "create_symbol",
             json!({ "tx_id": tx, "path": TPL, "body": "<app-badge [count]=\"total\" (cleared)=\"onSave()\" />\n", "symbol_id": "html_badge" }),
         );
-        mcp.ok("agent-ng", "commit", json!({ "tx_id": tx }));
-        let badge_tag = mcp.head().symbols["html_badge"].clone();
+        sgp.ok("agent-ng", "commit", json!({ "tx_id": tx }));
+        let badge_tag = sgp.head().symbols["html_badge"].clone();
         assert!(
             contract_edge_targets(&badge_tag).contains("ts_asset_list"),
             "the block binds `onSave` of its own component: {:?}",
             badge_tag.refs
         );
-        let out = callers(&mut mcp, "ts_badge");
+        let out = callers(&mut sgp, "ts_badge");
         let _ = fs::remove_dir_all(&tmp);
         out
     }
 
     #[test]
-    fn angular_template_callers_on_sqlite_and_mcp() {
+    fn angular_template_callers_on_sqlite_and_sgp() {
         let badge = run(true);
         assert_eq!(
             badge.get("html_badge").map(Vec::as_slice),

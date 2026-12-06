@@ -209,13 +209,13 @@ fn new_store(sqlite: bool, root: Snapshot) -> Box<dyn ObjectStore> {
 }
 
 fn tool(
-    mcp: &mut SgpServer,
+    sgp: &mut SgpServer,
     store: &mut dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
     name: &str,
     params: Value,
 ) -> (bool, Value) {
-    let resp = mcp.handle(
+    let resp = sgp.handle(
         store,
         adapter,
         &ToolRequest {
@@ -228,22 +228,22 @@ fn tool(
 }
 
 /// Stage `body` on symbol `a` and commit; returns the commit result.
-fn edit_and_commit(mcp: &mut SgpServer, store: &mut dyn ObjectStore, body: &str) -> (bool, Value) {
+fn edit_and_commit(sgp: &mut SgpServer, store: &mut dyn ObjectStore, body: &str) -> (bool, Value) {
     let adapter = WordAdapter;
-    let (ok, tx) = tool(mcp, store, &adapter, "begin_tx", json!({ "ref": "main" }));
+    let (ok, tx) = tool(sgp, store, &adapter, "begin_tx", json!({ "ref": "main" }));
     assert!(ok, "{tx}");
     let tx_id = tx["tx_id"].as_u64().unwrap();
     let (ok, w) = tool(
-        mcp,
+        sgp,
         store,
         &adapter,
         "write_symbol",
         json!({ "tx_id": tx_id, "symbol_id": "a", "body": body }),
     );
     assert!(ok, "{w}");
-    let (ok, res) = tool(mcp, store, &adapter, "commit", json!({ "tx_id": tx_id }));
+    let (ok, res) = tool(sgp, store, &adapter, "commit", json!({ "tx_id": tx_id }));
     if !ok {
-        let (aborted, _) = tool(mcp, store, &adapter, "abort", json!({ "tx_id": tx_id }));
+        let (aborted, _) = tool(sgp, store, &adapter, "abort", json!({ "tx_id": tx_id }));
         assert!(aborted, "a refused commit keeps the tx open until abort");
     }
     (ok, res)
@@ -259,10 +259,10 @@ fn downward_ratchet_rejects_new_unresolved_edges_on_both_commit_paths() {
         )]);
         let mut store = new_store(sqlite, root);
         let store = store.as_mut();
-        let mut mcp = SgpServer::new(3, 64).with_unresolved_ratchet(UnresolvedRatchet::Downward);
+        let mut sgp = SgpServer::new(3, 64).with_unresolved_ratchet(UnresolvedRatchet::Downward);
 
         // Growth: a brand-new unresolved edge is refused with a clear diagnostic.
-        let (ok, res) = edit_and_commit(&mut mcp, store, "call(b) call(ghost_one) call(ghost_two)");
+        let (ok, res) = edit_and_commit(&mut sgp, store, "call(b) call(ghost_one) call(ghost_two)");
         assert!(!ok, "sqlite={sqlite}: growth must be rejected: {res}");
         let text = res.to_string();
         assert!(
@@ -271,7 +271,7 @@ fn downward_ratchet_rejects_new_unresolved_edges_on_both_commit_paths() {
         );
 
         // Preserve: same unresolved set, different body.
-        let (ok, res) = edit_and_commit(&mut mcp, store, "call(ghost_one) call(b)");
+        let (ok, res) = edit_and_commit(&mut sgp, store, "call(ghost_one) call(b)");
         assert!(ok, "sqlite={sqlite}: preserving must commit: {res}");
 
         // A declared dynamic boundary never counts.
@@ -279,11 +279,11 @@ fn downward_ratchet_rejects_new_unresolved_edges_on_both_commit_paths() {
             "call(b) call(ghost_one) call(late_bound) # @sace-dynamic {}",
             "late_bound"
         );
-        let (ok, res) = edit_and_commit(&mut mcp, store, &declared);
+        let (ok, res) = edit_and_commit(&mut sgp, store, &declared);
         assert!(ok, "sqlite={sqlite}: declared boundary must commit: {res}");
 
         // Fix: fewer unresolved edges.
-        let (ok, res) = edit_and_commit(&mut mcp, store, "call(b)");
+        let (ok, res) = edit_and_commit(&mut sgp, store, "call(b)");
         assert!(ok, "sqlite={sqlite}: fixing must commit: {res}");
 
         // Off (the default) never rejects.
@@ -328,7 +328,7 @@ proptest! {
         let root = word_snapshot(&[("m1", "src/m1.word", &[("a", "call(ghost_0)"), ("b", "noop")])]);
         let mut store = new_store(sqlite, root);
         let store = store.as_mut();
-        let mut mcp = SgpServer::new(3, 64).with_unresolved_ratchet(UnresolvedRatchet::Downward);
+        let mut sgp = SgpServer::new(3, 64).with_unresolved_ratchet(UnresolvedRatchet::Downward);
         for (i, tokens) in edits.iter().enumerate() {
             let body = format!("{} # edit {i}", tokens.join(" "));
             let before = head_unresolved(store);
@@ -338,7 +338,7 @@ proptest! {
             let snap = store.get_snapshot(&store.get_commit(&cid).unwrap().snapshot_id).unwrap();
             probe.refs = WordAdapter::refs(&snap, &body);
             let grows = counted_unresolved(&probe).len() > counted_unresolved(&snap.symbols["a"]).len();
-            let (ok, res) = edit_and_commit(&mut mcp, store, &body);
+            let (ok, res) = edit_and_commit(&mut sgp, store, &body);
             prop_assert_eq!(ok, !grows, "sqlite={} body={:?}: {}", sqlite, body, res);
             if ok {
                 prop_assert!(head_unresolved(store) <= before);
@@ -385,23 +385,23 @@ fn observed_and_declared_callers_reach_callers_impact_and_audit_tools() {
         let mut store = new_store(sqlite, audit_root());
         let store = store.as_mut();
         let adapter = WordAdapter;
-        let mut mcp = SgpServer::new(3, 64);
-        let call = |mcp: &mut SgpServer, store: &mut dyn ObjectStore, name: &str, p: Value| {
-            let (ok, res) = tool(mcp, store, &adapter, name, p);
+        let mut sgp = SgpServer::new(3, 64);
+        let call = |sgp: &mut SgpServer, store: &mut dyn ObjectStore, name: &str, p: Value| {
+            let (ok, res) = tool(sgp, store, &adapter, name, p);
             assert!(ok, "sqlite={sqlite} {name}: {res}");
             res
         };
 
         // Static view: the getattr test is invisible.
         let res = call(
-            &mut mcp,
+            &mut sgp,
             store,
             "callers",
             json!({ "symbol_id": "target_fn" }),
         );
         assert!(caller_entry(&res, "test_dynamic").is_none(), "{res}");
         let plan = call(
-            &mut mcp,
+            &mut sgp,
             store,
             "find_impacted_tests",
             json!({ "symbol_ids": ["target_fn"] }),
@@ -411,7 +411,7 @@ fn observed_and_declared_callers_reach_callers_impact_and_audit_tools() {
             "sqlite={sqlite}: {plan}"
         );
 
-        let head = call(&mut mcp, store, "head", json!({}))["commit_id"]
+        let head = call(&mut sgp, store, "head", json!({}))["commit_id"]
             .as_str()
             .unwrap()
             .to_string();
@@ -425,7 +425,7 @@ fn observed_and_declared_callers_reach_callers_impact_and_audit_tools() {
             .unwrap();
 
         let res = call(
-            &mut mcp,
+            &mut sgp,
             store,
             "callers",
             json!({ "symbol_id": "target_fn" }),
@@ -437,7 +437,7 @@ fn observed_and_declared_callers_reach_callers_impact_and_audit_tools() {
         assert_eq!(stat["provenance"], json!(["static"]), "{res}");
 
         let plan = call(
-            &mut mcp,
+            &mut sgp,
             store,
             "find_impacted_tests",
             json!({ "symbol_ids": ["target_fn"] }),
@@ -451,13 +451,13 @@ fn observed_and_declared_callers_reach_callers_impact_and_audit_tools() {
         assert!(names.contains(&"test_dynamic"), "sqlite={sqlite}: {plan}");
 
         // `@sace-calls helper` keeps `helper` reachable from `router`.
-        let res = call(&mut mcp, store, "callers", json!({ "symbol_id": "helper" }));
+        let res = call(&mut sgp, store, "callers", json!({ "symbol_id": "helper" }));
         let entry = caller_entry(&res, "router").expect("declared caller");
         assert_eq!(entry["edge_kinds"], json!(["Calls"]), "{res}");
         assert_eq!(entry["provenance"], json!(["directive"]), "{res}");
 
         // graph_health: 4 non-marker unresolved edges, all on caller_a.
-        let h = call(&mut mcp, store, "graph_health", json!({}));
+        let h = call(&mut sgp, store, "graph_health", json!({}));
         assert_eq!(h["overall"]["unresolved"], 4, "sqlite={sqlite}: {h}");
         assert_eq!(h["observed_runtime_edges"], 1, "{h}");
         assert_eq!(h["hotspots"][0]["path"], "app/handlers.py", "{h}");
@@ -469,7 +469,7 @@ fn observed_and_declared_callers_reach_callers_impact_and_audit_tools() {
 
         // list_unresolved: every edge classified, candidates for the repo name.
         let l = call(
-            &mut mcp,
+            &mut sgp,
             store,
             "list_unresolved",
             json!({ "path_prefix": "app/" }),
@@ -497,14 +497,14 @@ fn observed_and_declared_callers_reach_callers_impact_and_audit_tools() {
         assert_eq!(by_name["on_event"]["category"], "dynamic_dispatch", "{l}");
         assert_eq!(by_name["on_event"]["declared"], true, "{l}");
         let only = call(
-            &mut mcp,
+            &mut sgp,
             store,
             "list_unresolved",
             json!({ "category": "likely_broken", "limit": 10 }),
         );
         assert_eq!(only["returned"], 1, "{only}");
         let none = call(
-            &mut mcp,
+            &mut sgp,
             store,
             "list_unresolved",
             json!({ "path_prefix": "tests/" }),
@@ -550,10 +550,10 @@ fn python_run_tests_records_a_getattr_runtime_edge() {
     };
     let (target, test_fn) = (id_of("target_fn"), id_of("test_dynamic_dispatch"));
     let mut store = MemoryStore::init_with_root(snap, "main").0;
-    let mut mcp = SgpServer::new(3, 64).with_repo_root(&dir);
+    let mut sgp = SgpServer::new(3, 64).with_repo_root(&dir);
 
     let (ok, res) = tool(
-        &mut mcp,
+        &mut sgp,
         &mut store,
         &adapter,
         "callers",
@@ -562,7 +562,7 @@ fn python_run_tests_records_a_getattr_runtime_edge() {
     assert!(ok && caller_entry(&res, &test_fn).is_none(), "{res}");
 
     let (ok, run) = tool(
-        &mut mcp,
+        &mut sgp,
         &mut store,
         &adapter,
         "run_tests",
@@ -586,7 +586,7 @@ fn python_run_tests_records_a_getattr_runtime_edge() {
     );
 
     let (ok, res) = tool(
-        &mut mcp,
+        &mut sgp,
         &mut store,
         &adapter,
         "callers",
@@ -597,7 +597,7 @@ fn python_run_tests_records_a_getattr_runtime_edge() {
     assert_eq!(entry["edge_kinds"], json!(["ObservedRuntime"]), "{res}");
 
     let (ok, plan) = tool(
-        &mut mcp,
+        &mut sgp,
         &mut store,
         &adapter,
         "find_impacted_tests",
@@ -614,11 +614,11 @@ fn python_run_tests_records_a_getattr_runtime_edge() {
     );
 
     // A tx run cannot record (edges attach to committed symbols only).
-    let (ok, tx) = tool(&mut mcp, &mut store, &adapter, "begin_tx", json!({}));
+    let (ok, tx) = tool(&mut sgp, &mut store, &adapter, "begin_tx", json!({}));
     assert!(ok);
     let tx_id = tx["tx_id"].as_u64().unwrap();
     let (ok, err) = tool(
-        &mut mcp,
+        &mut sgp,
         &mut store,
         &adapter,
         "run_tests",
@@ -626,13 +626,13 @@ fn python_run_tests_records_a_getattr_runtime_edge() {
     );
     assert!(!ok && err.to_string().contains("committed"), "{err}");
     let (ok, _) = tool(
-        &mut mcp,
+        &mut sgp,
         &mut store,
         &adapter,
         "abort",
         json!({ "tx_id": tx_id }),
     );
     assert!(ok);
-    drop(mcp);
+    drop(sgp);
     let _ = fs::remove_dir_all(&dir);
 }

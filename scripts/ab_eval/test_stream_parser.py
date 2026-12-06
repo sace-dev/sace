@@ -9,13 +9,9 @@ import io
 import json
 import unittest
 from unittest import mock
-from .models import RunnerOutput
-from .pricing import estimate_cost_usd
-from .stream_parser import StreamParser, count_git_rebases, main, parse_lines
-from .stream_parser import result_reports_conflict, to_agent_telemetry, tool_result_text
-from .models import RunnerOutput
-from .pricing import estimate_cost_usd
-from .stream_parser import (
+from scripts.ab_eval.models import RunnerOutput
+from scripts.ab_eval.pricing import estimate_cost_usd
+from scripts.ab_eval.stream_parser import (
     StreamParser,
     count_git_rebases,
     main,
@@ -90,7 +86,7 @@ def _full_run() -> list[str]:
               tools=["Bash", "Read"]),
         # One API message split over two lines; the second carries the final output count.
         _assistant("msg_A", [{"type": "text", "text": "looking"}], USAGE_A),
-        _assistant("msg_A", [_tool_use("tu1", "mcp__sace__read_symbol", symbol_id="x")],
+        _assistant("msg_A", [_tool_use("tu1", "Bash", command="sgp --json read x")],
                    dict(USAGE_A, output_tokens=7)),
         # A successful read whose body mentions conflicts is not a conflict.
         _tool_result("tu1", [{"type": "text",
@@ -101,11 +97,11 @@ def _full_run() -> list[str]:
         _tool_result("tu2", "CONFLICT (content): Merge conflict in src/lib.rs"),
         _tool_result("tu3", "Successfully rebased and updated refs/heads/a1."),
         _tool_result("tu3", "duplicate delivery of the same result"),
-        _assistant("msg_C", [_tool_use("tu4", "mcp__sace__commit", tx_id=1),
-                             _tool_use("tu6", "mcp__sace__rebase_tx", tx_id=1)],
+        _assistant("msg_C", [_tool_use("tu4", "Bash", command="sgp commit -m 'add test'"),
+                             _tool_use("tu6", "Bash", command="sgp --ref trial tx rebase")],
                    {"input_tokens": 3, "output_tokens": 4}),
         # The same tool_use delivered twice is one call.
-        _assistant("msg_C", [_tool_use("tu4", "mcp__sace__commit", tx_id=1)],
+        _assistant("msg_C", [_tool_use("tu4", "Bash", command="sgp commit -m 'add test'")],
                    {"input_tokens": 3, "output_tokens": 4}),
         _tool_result("tu4", '{"ok":false,"result":{"conflict":true,"tx_alive":true}}',
                      is_error=True),
@@ -161,13 +157,13 @@ class StreamParserTest(unittest.TestCase):
         m = parse_lines(_full_run())
         self.assertEqual(m.tool_calls, 6)
         self.assertEqual(m.tool_calls_by_name, {
-            "mcp__sace__read_symbol": 1, "Bash": 2, "mcp__sace__commit": 1,
-            "mcp__sace__rebase_tx": 1, "Read": 1})
+            "sgp read": 1, "Bash": 2, "sgp commit": 1,
+            "sgp rebase": 1, "Read": 1})
         self.assertEqual(m.tool_results, 6)
         self.assertEqual(m.tool_errors, 2)
-        self.assertEqual(m.tool_errors_by_name, {"mcp__sace__commit": 1, "Read": 1})
+        self.assertEqual(m.tool_errors_by_name, {"sgp commit": 1, "Read": 1})
         self.assertEqual(m.conflicts, 2)
-        self.assertEqual(m.conflicts_by_name, {"Bash": 1, "mcp__sace__commit": 1})
+        self.assertEqual(m.conflicts_by_name, {"Bash": 1, "sgp commit": 1})
         self.assertEqual(m.rebases, 2)
         self.assertEqual(m.events, 17)
         self.assertEqual(m.ignored_events, 1)
@@ -235,12 +231,12 @@ class StreamParserTest(unittest.TestCase):
         cases = [
             ("Bash", False, "CONFLICT (content): Merge conflict in a.rs", True),
             ("Bash", False, "test commit::tests::WriteConflict ... ok", False),
-            ("mcp__sace__commit", False, '{"ok":false,"result":{"conflict": true}}', True),
-            ("mcp__sace__commit", False, '{"ok":false,"result":{"conflict":false}}', False),
-            ("mcp__sace__commit", False, "CONFLICT (content)", False),
-            ("mcp__sace__merge_branches", False, "SymbolConflict { symbol_id }", True),
-            ("mcp__sace__write_symbol", True, "ScopeCollision on foo", True),
-            ("mcp__sace__read_symbol", False, "WriteConflict", False),
+            ("sgp commit", False, '{"ok":false,"result":{"conflict": true}}', True),
+            ("sgp commit", False, '{"ok":false,"result":{"conflict":false}}', False),
+            ("sgp commit", False, "CONFLICT (content)", False),
+            ("sgp merge", False, "SymbolConflict { symbol_id }", True),
+            ("sgp edit", True, "ScopeCollision on foo", True),
+            ("sgp read", False, "WriteConflict", False),
             ("Read", False, "CONFLICT (content)", False),
             ("Edit", True, "Automatic merge failed", True),
         ]

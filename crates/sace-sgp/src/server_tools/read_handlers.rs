@@ -775,6 +775,7 @@ fn grep_hits(
 
 /// Hard ceiling on decoded symbols for `count_results` scans (bounds memory/decompression).
 const MAX_COUNT_SCAN: usize = 500;
+
 /// Hard ceiling on a single `search_symbols` / `grep_graph` response limit.
 const MAX_RESULT_LIMIT: usize = 2_000;
 

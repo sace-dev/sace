@@ -24,13 +24,13 @@ Windows (PowerShell)
 irm https://sace.sh/install.ps1 | iex
 ```
 
-[Build from source](./docs/MCP_SETUP.md#use-the-sace-cli).
+[Build from source](./docs/SGP_SETUP.md#use-the-sace-cli).
 
 ## Quick Start
 
 Run these commands from your project's Git checkout.
 
-**Start SACE** and connect your project to your MCP client.
+**Start SACE** and connect your project to the `sgp` CLI.
 
 ```sh
 sace up
@@ -76,5 +76,5 @@ Git forces parallel agents into isolated worktrees and long-lived feature branch
 - [Quint models and Lean 4 proofs](./docs/VERIFICATION.md)
 - [Core and experimental adapters](./docs/MAINTENANCE_SURFACE.md#ring-1-maintenance-inventory-language-adapters) and [writing an adapter](./docs/WRITING_AN_ADAPTER.md)
 - [Cross-language contracts (`@sace-contract`)](./docs/MAINTENANCE_SURFACE.md#cross-language-contracts) and [repository rules (`.sace/bridges.toml`)](./docs/MAINTENANCE_SURFACE.md#repository-boundary-rules)
-- [MCP clients, tool profiles, and mTLS](./docs/MCP_SETUP.md) and [GitHub workflow](./docs/GITHUB_WORKFLOW.md)
+- [Server setup, direct SGP, and mTLS](./docs/SGP_SETUP.md) and [GitHub workflow](./docs/GITHUB_WORKFLOW.md)
 - [Contributing](./CONTRIBUTING.md)

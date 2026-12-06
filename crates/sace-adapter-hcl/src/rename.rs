@@ -21,7 +21,7 @@
 //! (`aws_s3_bucket.logs.region`) are never touched. Any other address (`provider.aws`,
 //! `locals`, `terraform`) or an invalid new name leaves the body unchanged (0 occurrences).
 //!
-//! A BARE `old_name` (no `.`: the MCP `rename_symbol` tool stores the bare new name as the
+//! A BARE `old_name` (no `.`: the SGP `rename_symbol` tool stores the bare new name as the
 //! display name, since `new_name` must be a plain identifier there) is resolved from the body
 //! itself for the definition (the header label / `locals` key / attribute key it declares),
 //! and for a referrer rewrites the name segment of every `var.` / `local.` / `module.` /

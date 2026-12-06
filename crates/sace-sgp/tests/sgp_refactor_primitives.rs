@@ -771,21 +771,12 @@ fn typescript_rename_split_and_tx_overlay_end_to_end() {
     assert_eq!(meta_res["update_references"], false);
 
     // 3. `suggest_split` schema forbids additional properties and rejects unknown parameters fail-closed.
-    let list_resp = server
-        .handle_jsonrpc(
-            &mut store,
-            &adapter,
-            "ts-test",
-            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
-        )
-        .expect("tools/list must return a response");
-    let tools = list_resp["result"]["tools"]
-        .as_array()
-        .expect("tools/list must return tools array");
+    let schemas = SgpServer::tool_schemas();
+    let tools = schemas.as_array().expect("tool schemas must be an array");
     let split_schema = tools
         .iter()
         .find(|t| t["name"] == "suggest_split")
-        .expect("suggest_split must be registered in tools/list");
+        .expect("suggest_split schema must be registered");
     assert_eq!(
         split_schema["inputSchema"]["additionalProperties"],
         json!(false)

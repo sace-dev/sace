@@ -5,8 +5,10 @@ use std::collections::BTreeSet;
 /// `ng-member:<template path>:<name>` (resolved to the `@Component` class by the engine's
 /// cross-language Angular bridge).
 pub const MEMBER_PREFIX: &str = "ng-member:";
+
 /// `EdgeKind::Unresolved` prefix of a child component tag: `ng-selector:<tag>`.
 pub const SELECTOR_PREFIX: &str = "ng-selector:";
+
 /// Names kept per symbol and kind (keeps huge templates from bloating refs).
 pub const CAP: usize = 128;
 

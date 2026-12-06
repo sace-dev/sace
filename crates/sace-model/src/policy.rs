@@ -1,6 +1,7 @@
 //! Repository write policy and authenticated caller scope.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// Repository-wide rules for staged writes and opt-in symbol-graph bloat prevention.
@@ -14,6 +15,10 @@ pub struct RepoPolicy {
     pub forbid_imports: Vec<ForbidImportRule>,
     #[serde(alias = "forbid_pattern")]
     pub forbid_patterns: Vec<ForbidPatternRule>,
+    #[serde(default, alias = "forbid_term", skip_serializing_if = "Vec::is_empty")]
+    pub forbid_terms: Vec<ForbidTermRule>,
+    #[serde(default, alias = "cleanup", skip_serializing_if = "Vec::is_empty")]
+    pub cleanups: Vec<CleanupGate>,
     #[serde(default, alias = "adapter_rule", skip_serializing_if = "Vec::is_empty")]
     pub adapter_rules: Vec<AdapterRulePolicy>,
     /// Enforcement mode for bloat guardrails (`"warn"` | `"error"`).
@@ -57,6 +62,120 @@ pub struct ForbidPatternRule {
     #[serde(default)]
     pub exclude: Vec<String>,
     pub patterns: Vec<String>,
+}
+
+/// Repository text inspected by literal term rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TermScope {
+    Paths,
+    Symbols,
+    Contents,
+}
+
+impl TermScope {
+    /// The default scopes for a term rule.
+    #[must_use]
+    pub fn all() -> Vec<Self> {
+        vec![Self::Paths, Self::Symbols, Self::Contents]
+    }
+}
+
+/// Permanently prohibits literal terms in matching repository paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForbidTermRule {
+    pub id: String,
+    #[serde(alias = "term", deserialize_with = "string_or_vec")]
+    pub terms: Vec<String>,
+    #[serde(default = "default_true")]
+    pub case_insensitive: bool,
+    #[serde(default = "TermScope::all")]
+    pub scopes: Vec<TermScope>,
+    #[serde(default = "default_all_paths")]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+/// Ratchets literal term occurrences while a repository cleanup is active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanupGate {
+    pub id: String,
+    #[serde(deserialize_with = "string_or_vec", alias = "terms", alias = "term")]
+    pub forbid: Vec<String>,
+    #[serde(default = "default_true")]
+    pub case_insensitive: bool,
+    #[serde(default = "TermScope::all")]
+    pub scopes: Vec<TermScope>,
+    #[serde(default = "default_all_paths")]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(default = "default_true")]
+    pub auto_retire: bool,
+}
+
+/// Called by Serde's generated policy deserializer.
+const fn default_true() -> bool {
+    // @sace-calls default_true
+    true
+}
+
+/// Called by Serde's generated policy deserializer.
+fn default_all_paths() -> Vec<String> {
+    // @sace-calls default_all_paths
+    vec!["**".to_owned()]
+}
+
+/// Called by Serde's generated policy deserializer.
+fn string_or_vec<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    // @sace-calls string_or_vec
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+
+    Ok(match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::One(term) => vec![term],
+        OneOrMany::Many(terms) => terms,
+    })
+}
+
+/// One occurrence of a forbidden term.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupViolation {
+    pub scope: TermScope,
+    pub path: String,
+    pub symbol_id: Option<String>,
+    pub symbol_name: Option<String>,
+    pub matched_term: String,
+    pub line: Option<usize>,
+}
+
+/// Exact counts and a bounded list of occurrences for one cleanup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupItemReport {
+    pub id: String,
+    pub forbid: Vec<String>,
+    pub remaining: usize,
+    pub container_count: usize,
+    pub by_directory: BTreeMap<String, usize>,
+    pub violations: Vec<CleanupViolation>,
+    pub truncated: bool,
+    pub complete: bool,
+    pub auto_retire: bool,
+}
+
+/// Cleanup progress for the selected gates in a snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupReport {
+    pub cleanups: Vec<CleanupItemReport>,
+    pub total_remaining: usize,
+    pub ready_to_retire: Vec<String>,
 }
 
 /// Selects adapter advisory codes in matching repository-relative paths.

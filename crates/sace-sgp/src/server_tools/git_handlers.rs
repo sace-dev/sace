@@ -50,6 +50,17 @@ pub(crate) fn export_pr_reply(
     Ok(reply)
 }
 
+/// Check the active cleanup gates on the exact commit chosen for export.
+pub(crate) fn check_export_cleanups(
+    store: &dyn ObjectStore,
+    commit_id: &str,
+) -> Result<(), String> {
+    // @sace-calls check_export_cleanups
+    let commit = store.get_commit(commit_id).map_err(|e| e.to_string())?;
+    let report = crate::cleanup::report_snapshot(store, &commit.snapshot_id, None, 0)?;
+    crate::cleanup::check_export_report(&report)
+}
+
 impl SgpServer {
     pub(crate) fn handle_git_tool(
         &mut self,

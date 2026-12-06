@@ -217,7 +217,7 @@ fn surgical_export_git_touches_only_the_modified_file() {
     let base_snap = adapter.import_repo(repo.to_str().unwrap()).unwrap();
     let base_cid = store.ensure_root(base_snap.clone(), "main").unwrap();
 
-    // Agent edit through MCP: one-token change inside `calculateTax`.
+    // Agent edit through SGP: one-token change inside `calculateTax`.
     let mut server = SgpServer::new(2, 10);
     let tax_id = find(&base_snap, "calculateTax").symbol_id.clone();
     let tx = call(&mut server, &mut store, &adapter, "begin_tx", json!({}))["tx_id"]
@@ -1449,7 +1449,7 @@ fn sync_from_git_clobber_guard_refuses_diverged_target_ref() {
         "main untouched"
     );
 
-    // The MCP tool applies the same guard by default...
+    // The SGP tool applies the same guard by default...
     let mut server = SgpServer::new(2, 10);
     let resp = server.handle(
         &mut store,

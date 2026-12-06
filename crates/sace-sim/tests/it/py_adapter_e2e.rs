@@ -726,7 +726,7 @@ impl InProcessPyServer {
 #[test]
 fn python_three_way_merge_and_live_sace_sgp_server() {
     let adapter = spawn_py_adapter();
-    let tmp = unique_tmp("merge_mcp");
+    let tmp = unique_tmp("merge_sgp");
     let repo_dir = tmp.join("repo");
     write_fixture_repo(&repo_dir);
 
@@ -842,13 +842,13 @@ fn python_three_way_merge_and_live_sace_sgp_server() {
         let search = client.tool_ok("search_symbols", &json!({ "query": "calculate_tax" }));
         let hit = &search["matches"][0];
         assert_eq!(hit["name"], "calculate_tax");
-        let mcp_tax_id = hit["symbol_id"].as_str().unwrap().to_string();
+        let sgp_tax_id = hit["symbol_id"].as_str().unwrap().to_string();
         assert_eq!(
-            mcp_tax_id, tax_id,
+            sgp_tax_id, tax_id,
             "same deterministic symbol_id through sace-sgp"
         );
 
-        let read = client.tool_ok("read_symbol", &json!({ "symbol_id": mcp_tax_id }));
+        let read = client.tool_ok("read_symbol", &json!({ "symbol_id": sgp_tax_id }));
         assert!(
             read["symbol"]["body"]
                 .as_str()
@@ -856,13 +856,13 @@ fn python_three_way_merge_and_live_sace_sgp_server() {
                 .contains("def calculate_tax(amount: float, rate: float)")
         );
 
-        // Valid edit through MCP: validated by the Python adapter, zero advisory diagnostics.
+        // Valid edit through SGP: validated by the Python adapter, zero advisory diagnostics.
         let tx = client.tool_ok("begin_tx", &json!({}))["tx_id"]
             .as_u64()
             .unwrap();
         let edit = client.tool_ok(
             "replace_in_symbol",
-            &json!({ "tx_id": tx, "symbol_id": mcp_tax_id, "old": "math.ceil", "new": "math.floor" }),
+            &json!({ "tx_id": tx, "symbol_id": sgp_tax_id, "old": "math.ceil", "new": "math.floor" }),
         );
         assert_eq!(
             edit["advisory_diagnostics"].as_array().unwrap().len(),
@@ -873,7 +873,7 @@ fn python_three_way_merge_and_live_sace_sgp_server() {
         let new_commit = commit["commit_id"].as_str().unwrap().to_string();
         assert_ne!(new_commit, initial_commit);
 
-        // Broken edit through MCP: undefined name flagged at stage time, commit rejected.
+        // Broken edit through SGP: undefined name flagged at stage time, commit rejected.
         let tx2 = client.tool_ok("begin_tx", &json!({}))["tx_id"]
             .as_u64()
             .unwrap();

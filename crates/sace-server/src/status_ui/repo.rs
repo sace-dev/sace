@@ -133,7 +133,7 @@ pub(super) fn repo_status(
     })
 }
 
-/// How recently an MCP client must have called a repo to count as an active agent.
+/// How recently an SGP client must have called a repo to count as an active agent.
 pub(super) const LIVE_AGENT_WINDOW_MS: u64 = 5 * 60 * 1000;
 
 /// `git-sync:<sha>` commits are Git imports, never an agent at work.
@@ -141,14 +141,14 @@ pub(super) fn is_git_sync_agent(agent: &str) -> bool {
     agent.starts_with("git-sync:")
 }
 
-/// Agents working right now: open-lease holders plus MCP clients seen within
+/// Agents working right now: open-lease holders plus SGP clients seen within
 /// [`LIVE_AGENT_WINDOW_MS`]. Historical committers and `git-sync:*` imports never count.
 pub(super) fn merge_active_agents(lease_agents: &[String], live_clients: &[String]) -> Vec<String> {
     let countable = |agent: &str| !agent.is_empty() && !is_git_sync_agent(agent);
     let mut seen = BTreeSet::new();
     let mut active = Vec::new();
     for agent in lease_agents {
-        // An unnamed lease `X` is held by one of `X`'s live MCP sessions (`X/...`), and a named
+        // An unnamed lease `X` is held by one of `X`'s live SGP sessions (`X/...`), and a named
         // lease `X/n` shared by several sessions by `X/n · <tag>`: each session is listed
         // below as its own agent, so counting the lease too would double-count it.
         let session_prefix = format!("{agent}/");
@@ -172,7 +172,7 @@ pub(super) fn merge_active_agents(lease_agents: &[String], live_clients: &[Strin
     active
 }
 
-/// One caller machine with the agents (MCP sessions, or plain identities) live on it.
+/// One caller machine with the agents (SGP sessions, or plain identities) live on it.
 #[derive(Debug, Default, Serialize)]
 pub(super) struct MachineStatus {
     /// Declared `X-Sace-Host`, else the peer address, else `unknown`.
