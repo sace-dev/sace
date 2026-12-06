@@ -39,6 +39,18 @@ impl RepoHandle {
             Ok(pending) => pending,
             Err(TxBusy) => return tx_busy_error(call.id.clone(), call.tx_id.unwrap_or_default()),
         };
+        if pending.is_cache_hit() {
+            if let Some(tx_id) = call.tx_id
+                && let Err(refusal) = self.lease_check(&call.id, tx_id)
+            {
+                return refusal;
+            }
+            let response = pending.finish(self.adapter().as_ref());
+            let warnings =
+                serde_json::to_value(&response.warnings).unwrap_or_else(|_| no_warnings());
+            return tool_reply(call.id.clone(), response.ok, warnings, response.result);
+        }
+        let cache_key = pending.cache_key().map(str::to_owned);
         let is_cargo = planned_run_is_cargo(&pending);
         let slot = self.sgp().test_slot(self.repo_id(), is_cargo);
         if let Some(tx_id) = call.tx_id
@@ -48,6 +60,16 @@ impl RepoHandle {
         }
 
         let response = finish_warm_test(self, pending, &slot);
+        if response.ok
+            && let Some(key) = cache_key
+        {
+            sace_sgp::test_runner::TestCacheCodec::store_json_result(
+                &mut *self.sgp().store_lock(),
+                &key,
+                &response.result,
+                sace_engine::Clock::now_ms(&sace_sgp::SystemClock),
+            );
+        }
         let warnings = serde_json::to_value(&response.warnings).unwrap_or_else(|_| no_warnings());
         tool_reply(call.id.clone(), response.ok, warnings, response.result)
     }

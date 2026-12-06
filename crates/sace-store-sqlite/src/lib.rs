@@ -32,6 +32,7 @@ mod read_pool;
 mod schema;
 mod snapshot_cache;
 mod status;
+pub mod test_cache;
 mod test_gate;
 
 #[cfg(test)]
@@ -47,6 +48,7 @@ pub use migrations::{
     validate_migrations_table,
 };
 pub(crate) use read_pool::{ReadConn, ReadPool};
+pub use test_cache::{CachedTestResult, MAX_TEST_CACHE_ENTRIES};
 pub use test_gate::TestGateCheck;
 
 /// Default RAM byte budget for [`BoundedSnapshotCache`] (32 MiB, issue #301).
@@ -489,6 +491,14 @@ impl ObjectStore for SqliteStore {
         self.os_changed_containers_between(base_snapshot_id, target_snapshot_id)
     }
 
+    fn load_diff_snapshots(
+        &self,
+        base_snapshot_id: &str,
+        target_snapshot_id: &str,
+    ) -> Result<Option<(Snapshot, Snapshot)>, StoreError> {
+        self.os_load_diff_snapshots(base_snapshot_id, target_snapshot_id)
+    }
+
     fn list_containers_in_snapshot(
         &self,
         snapshot_id: &str,
@@ -619,6 +629,21 @@ impl ObjectStore for SqliteStore {
 
     fn supports_delta_commit(&self) -> bool {
         self.os_supports_delta_commit()
+    }
+
+    fn get_cached_test_result(
+        &self,
+        cache_key: &str,
+    ) -> Result<Option<CachedTestResult>, StoreError> {
+        self.os_get_cached_test_result(cache_key)
+    }
+
+    fn put_cached_test_result(
+        &mut self,
+        cache_key: &str,
+        entry: &CachedTestResult,
+    ) -> Result<(), StoreError> {
+        self.os_put_cached_test_result(cache_key, entry)
     }
 
     fn record_export_provenance(

@@ -69,6 +69,8 @@ struct ValidationOverlay {
     deleted: BTreeSet<String>,
     /// Checkout-backed source paths used by the untracked-source guard.
     unchanged_sources: BTreeSet<String>,
+    /// Caller already proved no untracked checkout sources collide with this snapshot.
+    untracked_verified: bool,
 }
 
 pub(crate) fn validate(
@@ -105,13 +107,12 @@ pub(crate) fn validate(
         .changed_containers
         .as_ref()
         .filter(|_| hints.base_matches_checkout && !check_all && !lint);
-    if let Some(changed) = delta
+    if delta.is_some()
         && workspace.checker != Checker::Tsc
         && workspace.repo_root.is_some()
         && std::env::var_os("SACE_TS_LSP").is_none_or(|value| value != "0")
-        && let Some(result) = validate_delta(
-            adapter, workspace, snapshot, &checked, changed, to_check, fallback,
-        )
+        && let Some(result) =
+            validate_delta(adapter, lsp, workspace, snapshot, &checked, to_check, hints)
     {
         return result;
     }
@@ -169,7 +170,7 @@ pub(crate) fn validate(
         check_all,
     };
     let in_place = !hints.base_matches_checkout
-        && check_in_place(lsp, workspace, &context, &targets, &mut diagnostics);
+        && check_in_place(lsp, workspace, &context, &targets, None, &mut diagnostics);
     if in_place && !lint {
         return finish(diagnostics);
     }
@@ -256,15 +257,18 @@ fn finish(mut diagnostics: Vec<Diagnostic>) -> Result<(), Vec<Diagnostic>> {
 
 fn validate_delta(
     adapter: &dyn LanguageAdapter,
+    lsp: &LspPool,
     workspace: &ValidationWorkspace<'_>,
     snapshot: &Snapshot,
     checked: &BTreeMap<&str, &SymbolId>,
-    changed: &BTreeSet<ContainerId>,
     to_check: &BTreeSet<SymbolId>,
-    fallback: &SymbolId,
+    hints: &ValidationHints,
 ) -> Option<Result<(), Vec<Diagnostic>>> {
+    let changed = hints.changed_containers.as_ref()?;
+    let fallback = *checked.values().next()?;
     let auxiliary = auxiliary_files(workspace.project);
     let mut overlay = collect_delta_overlay(adapter, snapshot, checked, changed, &auxiliary)?;
+    overlay.untracked_verified = hints.untracked_verified;
     load_checkout_configs(
         workspace,
         &overlay.sources,
@@ -308,9 +312,11 @@ fn validate_delta(
             if overlay.sources.contains_key(&container.path_meta) {
                 return None;
             }
-            overlay
-                .unchanged_sources
-                .insert(container.path_meta.clone());
+            if !hints.untracked_verified {
+                overlay
+                    .unchanged_sources
+                    .insert(container.path_meta.clone());
+            }
         }
     }
     let context = CheckContext {
@@ -319,14 +325,27 @@ fn validate_delta(
         fallback,
         check_all: false,
     };
-    // The checkout proof applies to this invocation. A warm server from
-    // another checkout baseline can still cache files absent from this
-    // snapshot, so use a fresh server for the partial overlay.
+    // When the caller proves the checkout baseline via `base_git_sha`, reuse the
+    // adapter's warm LSP pool keyed on `(repo_root, project, executable, base_git_sha)`.
+    // Without a baseline identifier, fall back to a fresh ephemeral server.
+    let baseline = hints
+        .base_git_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|sha| !sha.is_empty());
+    let ephemeral;
+    let pool = if baseline.is_some() {
+        lsp
+    } else {
+        ephemeral = LspPool::default();
+        &ephemeral
+    };
     check_in_place(
-        &LspPool::default(),
+        pool,
         workspace,
         &context,
         &targets,
+        baseline,
         &mut diagnostics,
     )
     .then(|| finish(diagnostics))
@@ -499,14 +518,16 @@ fn check_in_place(
     workspace: &ValidationWorkspace<'_>,
     context: &CheckContext<'_>,
     targets: &[&str],
+    baseline: Option<&str>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> bool {
     if std::env::var_os("SACE_TS_LSP").is_some_and(|value| value == "0") {
         return false;
     }
-    let Some(request) = in_place_request(workspace, context.overlay, targets) else {
+    let Some(mut request) = in_place_request(workspace, context.overlay, targets) else {
         return false;
     };
+    request.baseline = baseline.map(str::to_owned);
     let Ok(reports) = lsp.diagnose(&request) else {
         return false;
     };
@@ -624,9 +645,12 @@ fn in_place_request<'a>(
             .filter(|path| safe_relative_path(Path::new(path)))
             .map(|path| root.join(path)),
     );
-    if has_untracked_on_disk_sources(&root, overlay) {
+    if !overlay.untracked_verified && has_untracked_on_disk_sources(&root, overlay) {
         return None;
     }
+    let project = workspace
+        .project
+        .map(|path| PathBuf::from(path.to_string_lossy().replace('\\', "/")));
     let modules: BTreeSet<PathBuf> = targets
         .iter()
         .flat_map(|path| Path::new(path).ancestors().skip(1))
@@ -636,6 +660,8 @@ fn in_place_request<'a>(
         executable: executable?,
         targets: targets.iter().map(|path| root.join(path)).collect(),
         root,
+        project,
+        baseline: None,
         open,
         watched,
         modules: modules.into_iter().collect(),

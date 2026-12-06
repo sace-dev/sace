@@ -374,5 +374,11 @@ pub(super) fn plan_step(parsed: &Parsed, mut step: Map<String, Value>) -> Result
             })?;
         step.insert("limit".into(), json!(limit));
     }
+    if parsed.command == "split" && parsed.flag("include-fragments") {
+        step.insert("include_fragments".into(), json!(true));
+    }
+    if parsed.command == "test" && parsed.flag("no-cache") {
+        step.insert("no_cache".into(), json!(true));
+    }
     Ok(Plan::Steps(vec![Value::Object(step)]))
 }

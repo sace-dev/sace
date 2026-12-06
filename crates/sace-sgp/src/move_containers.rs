@@ -35,6 +35,37 @@ pub(crate) fn parse_moves(params: &Value) -> Result<Vec<ContainerMoveRequest>, S
         .collect()
 }
 
+/// Enrich an adapter's unsupported `plan_move_containers` error with the owning language name and
+/// actionable workflow guidance before any tx changes are staged.
+fn format_plan_move_error(
+    language: &str,
+    err: String,
+    failure_detail: &mut Option<Value>,
+) -> String {
+    let lower = err.to_ascii_lowercase();
+    let unsupported = lower.contains("does not support plan_move_containers")
+        || (lower.contains("plan_move_containers")
+            && (lower.contains("unsupported")
+                || lower.contains("not supported")
+                || lower.contains("unknown method")
+                || lower.contains("not implemented")));
+    if !unsupported {
+        return err;
+    }
+    let fix_hint = format!(
+        "Use `move_symbol` to move declarations between existing containers, or move `{language}` files manually in one transaction: stage the destination with `write_file` (or `create_container` + `move_symbol`), update referencing files, and remove the old container with `delete_container`."
+    );
+    *failure_detail = Some(json!({
+        "code": "unsupported_move_adapter",
+        "language": language,
+        "capability": "plan_move_containers",
+        "fix_hint": fix_hint,
+    }));
+    format!(
+        "bulk file move (`move_containers` / `plan_move_containers`) is not supported by the `{language}` language adapter ({err}). `move_containers` moves whole files and rewrites cross-file references, whereas `move_symbol` moves individual declarations between existing files. Fallback for `{language}` files: stage the new path with `write_file` (or `create_container` + `move_symbol`), update any referencing files, and remove the old file with `delete_container` in the same transaction."
+    )
+}
+
 impl SgpServer {
     /// `tools/list` entries of the bulk-move tools.
     pub(crate) fn move_tool_schemas() -> Value {
@@ -96,7 +127,9 @@ impl SgpServer {
             .collect();
         let overlay =
             CommitEngine::tx_overlay_containers(store, tx, &ids).map_err(|e| e.to_string())?;
-        let plan = adapter.plan_move_containers(&overlay, &moves)?;
+        let plan = adapter
+            .plan_move_containers(&overlay, &moves)
+            .map_err(|err| format_plan_move_error(&language, err, failure_detail))?;
         let paths: BTreeSet<&str> = containers.values().map(|c| c.path_meta.as_str()).collect();
         for rename in &plan.container_renames {
             if paths.contains(rename.to_path.as_str()) {
@@ -416,5 +449,154 @@ impl SgpServer {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_plan_move_error;
+    use crate::{SgpServer, ToolRequest};
+    use sace_adapter_md::{MarkdownAdapter, MarkdownOverlay};
+    use sace_engine::{LanguageAdapter, MemoryStore, RouterAdapter};
+    use sace_model::Snapshot;
+    use serde_json::{Value, json};
+
+    fn markdown_snapshot(files: &[(&str, &str)]) -> Snapshot {
+        let mut merged = Snapshot::default();
+        for (path, content) in files {
+            let part = MarkdownAdapter::new()
+                .parse_in_memory(path, content)
+                .expect("parse markdown");
+            merged.containers.extend(part.containers);
+            merged.symbols.extend(part.symbols);
+        }
+        MarkdownAdapter::new().relink(&mut merged, None, None);
+        merged
+    }
+
+    fn run_markdown_move_flow(adapter: &dyn LanguageAdapter) {
+        let base = markdown_snapshot(&[
+            (
+                "README.md",
+                "# Home\n\nSee [guide](docs/guide.md#install).\n",
+            ),
+            (
+                "docs/guide.md",
+                "# Guide\n\n## Install\n\nBack to [home](../README.md).\n",
+            ),
+        ]);
+        let (mut store, _) = MemoryStore::init_with_root(base, "main");
+        let mut server = SgpServer::new(3, 64);
+
+        let call = |srv: &mut SgpServer, st: &mut MemoryStore, tool: &str, params: Value| {
+            let reply = srv.handle(
+                st,
+                adapter,
+                &ToolRequest {
+                    session_id: "agent".into(),
+                    tool: tool.into(),
+                    params,
+                },
+            );
+            assert!(reply.ok, "{tool} failed: {}", reply.result);
+            reply.result
+        };
+
+        let tx = call(&mut server, &mut store, "begin_tx", json!({}))["tx_id"]
+            .as_u64()
+            .expect("tx_id");
+        let moves = json!([{ "from_path": "docs/guide.md", "to_path": "docs/guides/guide.md" }]);
+        let dry = call(
+            &mut server,
+            &mut store,
+            "move_containers",
+            json!({ "tx_id": tx, "moves": moves, "dry_run": true }),
+        );
+        assert_eq!(dry["dry_run"], json!(true));
+        assert_eq!(dry["staged"], json!(false));
+        assert_eq!(
+            dry["plan"]["container_renames"][0]["to_path"],
+            json!("docs/guides/guide.md")
+        );
+
+        let staged = call(
+            &mut server,
+            &mut store,
+            "move_containers",
+            json!({ "tx_id": tx, "moves": moves, "dry_run": false, "validate": true }),
+        );
+        assert_eq!(staged["staged"], json!(true));
+        assert_eq!(staged["validated"], json!(true));
+        let _ = call(&mut server, &mut store, "commit", json!({ "tx_id": tx }));
+
+        let (_, head) = store.head_snapshot("main").expect("head snapshot");
+        let guide = head
+            .containers
+            .values()
+            .find(|c| c.path_meta == "docs/guides/guide.md")
+            .expect("moved guide container");
+        let readme = head
+            .containers
+            .values()
+            .find(|c| c.path_meta == "README.md")
+            .expect("README container");
+        let guide_text = adapter
+            .project_container(&head, &guide.container_id)
+            .expect("project guide")
+            .files["docs/guides/guide.md"]
+            .clone();
+        let readme_text = adapter
+            .project_container(&head, &readme.container_id)
+            .expect("project readme")
+            .files["README.md"]
+            .clone();
+        assert!(
+            guide_text.contains("[home](../../README.md)"),
+            "{guide_text}"
+        );
+        assert!(
+            readme_text.contains("[guide](docs/guides/guide.md#install)"),
+            "{readme_text}"
+        );
+    }
+
+    #[test]
+    fn unsupported_adapter_error_guides_agent_before_staging() {
+        let mut detail = None;
+        let msg = format_plan_move_error(
+            "sql",
+            "adapter `sql` does not support plan_move_containers".into(),
+            &mut detail,
+        );
+        for needle in [
+            "`sql`",
+            "does not support plan_move_containers",
+            "move_symbol",
+            "write_file",
+            "delete_container",
+        ] {
+            assert!(msg.contains(needle), "missing `{needle}` in: {msg}");
+        }
+        assert_eq!(detail.as_ref().unwrap()["language"], json!("sql"));
+        assert_eq!(
+            detail.as_ref().unwrap()["code"],
+            json!("unsupported_move_adapter")
+        );
+
+        let mut other_detail = None;
+        let passthrough = format_plan_move_error(
+            "markdown",
+            "duplicate move destination `docs/a.md`".into(),
+            &mut other_detail,
+        );
+        assert_eq!(passthrough, "duplicate move destination `docs/a.md`");
+        assert!(other_detail.is_none());
+    }
+
+    #[test]
+    fn markdown_move_dry_run_and_commit_work_standalone_and_via_overlay() {
+        run_markdown_move_flow(&MarkdownAdapter::new());
+        let overlay = MarkdownOverlay::new(Box::new(RouterAdapter::new()), MarkdownAdapter::new());
+        run_markdown_move_flow(&overlay);
     }
 }

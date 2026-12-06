@@ -40,12 +40,27 @@ fn sgp_rename_and_split_parse_plan_and_usage() -> TestResult {
         }])
     );
 
-    // Parsing + planning: split <file>.
+    // Parsing + planning: split <file> [--include-fragments].
     assert_eq!(
         plan_of(&["split", "crates/sace-engine/src/commit.rs"], false)?,
         json!([{
             "op": "split",
             "target": "crates/sace-engine/src/commit.rs"
+        }])
+    );
+    assert_eq!(
+        plan_of(
+            &[
+                "split",
+                "crates/sace-engine/src/commit.rs",
+                "--include-fragments"
+            ],
+            false
+        )?,
+        json!([{
+            "op": "split",
+            "target": "crates/sace-engine/src/commit.rs",
+            "include_fragments": true
         }])
     );
 
@@ -189,6 +204,55 @@ fn sgp_rename_and_split_render_human_readable_output() {
             "  render (50 lines, 1 symbols, 0 internal edges, 0 external callers): render\n",
             "cross-cluster visibility boundaries (1):\n",
             "  parse (from parse -> referenced by tests)\n",
+        )
+    );
+}
+
+#[test]
+fn sgp_split_renders_associated_shared_imports_and_omitted_fragments() {
+    let split_with_fragments = reply(
+        &[json!({
+            "container_id": "ctr_orders",
+            "path": "src/orders.ts",
+            "total_lines": 240,
+            "test_cluster": null,
+            "clusters": [
+                {
+                    "suggested_name": "open_order",
+                    "line_count": 80,
+                    "symbol_ids": ["sym_open"],
+                    "symbols": ["openOrder"],
+                    "internal_edges": 1,
+                    "external_callers": [],
+                    "associated_imports": ["sym_imp_open"]
+                },
+                {
+                    "suggested_name": "cancel_order",
+                    "line_count": 70,
+                    "symbol_ids": ["sym_cancel"],
+                    "symbols": ["cancelOrder"],
+                    "internal_edges": 0,
+                    "external_callers": [],
+                    "associated_imports": []
+                }
+            ],
+            "cross_cluster_exports": [],
+            "shared_imports": ["sym_imp_shared_1", "sym_imp_shared_2"],
+            "omitted_fragments": 5
+        })],
+        false,
+    );
+    let rendered = render("split", &split_with_fragments, true, false);
+    assert!(rendered.ok);
+    assert_eq!(
+        rendered.stdout,
+        concat!(
+            "src/orders.ts (240 lines)\n",
+            "clusters (2):\n",
+            "  open_order (80 lines, 1 symbols, 1 internal edges, 0 external callers, 1 associated imports): openOrder\n",
+            "  cancel_order (70 lines, 1 symbols, 0 internal edges, 0 external callers): cancelOrder\n",
+            "Shared imports: 2\n",
+            "Suppressed fragments: 5 (pass --include-fragments for raw view)\n",
         )
     );
 }

@@ -366,6 +366,7 @@ fn subtract_preexisting_base_diagnostics(
         changed_containers: None,
         baseline_paths: Some(candidate_paths),
         include_test_targets,
+        ..ValidationHints::default()
     };
 
     let Err(base_diags) =

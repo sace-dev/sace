@@ -417,8 +417,10 @@ impl LanguageAdapter for RouterAdapter {
             .parse_symbol_in_language(language, body)
     }
 
-    /// Every specific route imports first; the fallback route (if any) last, keeping only the
-    /// files no specific route imported or owns (see [`Self::register_fallback`]).
+    /// Every specific route imports first; the fallback route (if any) keeps only the files no
+    /// specific route imported or owns (see [`Self::register_fallback`]). When `candidates` is
+    /// discovered upfront, the fallback runs in the same parallel scope on its disjoint partition
+    /// and is still filtered against `claimed` after join.
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
         let fallback = self.fallback.as_deref();
         let discovery = self
@@ -430,15 +432,21 @@ impl LanguageAdapter for RouterAdapter {
             .map(|discover| discover(repo_root))
             .transpose()?
             .flatten();
-        let routes: Vec<_> = self
+        let fallback_route = fallback.and_then(|f| self.routes.get_key_value(f));
+        let parallel_fallback = candidates.is_some() && fallback_route.is_some();
+        let mut routes: Vec<_> = self
             .routes
             .iter()
             .filter(|(lang, _)| Some(lang.as_str()) != fallback)
             .collect();
+        if parallel_fallback && let Some(route) = fallback_route {
+            routes.push(route);
+        }
         let import = |(lang, r): (&String, &Routed)| {
+            let is_fallback = Some(lang.as_str()) == fallback;
             let imported = if let Some(paths) = candidates
                 .as_deref()
-                .filter(|_| r.discover_import_paths.is_some())
+                .filter(|_| is_fallback || r.discover_import_paths.is_some())
             {
                 let selected: Vec<_> = paths
                     .iter()
@@ -450,7 +458,11 @@ impl LanguageAdapter for RouterAdapter {
                 r.adapter.import_repo(repo_root)
             };
             let part = imported.map_err(|e| format!("`{lang}` import_repo failed: {e}"))?;
-            Ok((lang.clone(), self.scoped_part(lang, part)))
+            if is_fallback {
+                Ok((lang.clone(), part))
+            } else {
+                Ok((lang.clone(), self.scoped_part(lang, part)))
+            }
         };
         let mut parts = if routes.len() <= 1 {
             routes
@@ -485,21 +497,28 @@ impl LanguageAdapter for RouterAdapter {
                     .collect::<Result<Vec<_>, String>>()
             })?
         };
-        if let Some((lang, r)) = fallback.and_then(|f| self.routes.get_key_value(f)) {
+        if parallel_fallback {
+            if let Some((lang, part)) = parts.pop() {
+                let claimed: BTreeSet<String> = parts
+                    .iter()
+                    .flat_map(|(_, p)| p.containers.values().map(|c| c.path_meta.clone()))
+                    .collect();
+                let filtered = self.scoped_part(&lang, self.fallback_part(part, &claimed));
+                parts.push((lang, filtered));
+            }
+        } else if let Some((lang, r)) = fallback_route {
             let claimed: BTreeSet<String> = parts
                 .iter()
                 .flat_map(|(_, p)| p.containers.values().map(|c| c.path_meta.clone()))
                 .collect();
             let fallback_paths;
-            let candidates = if let Some(paths) = candidates.as_deref() {
-                Some(paths)
-            } else if let Some(discover) = r.discover_import_paths {
+            let fallback_candidates = if let Some(discover) = r.discover_import_paths {
                 fallback_paths = discover(repo_root)?;
                 fallback_paths.as_deref()
             } else {
                 None
             };
-            let imported = if let Some(paths) = candidates {
+            let imported = if let Some(paths) = fallback_candidates {
                 let selected: Vec<_> = paths
                     .iter()
                     .filter(|path| {

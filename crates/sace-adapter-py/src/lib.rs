@@ -120,6 +120,141 @@ impl LanguageAdapter for PyAdapter {
         validate::validate_scoped(self, self.repo_root(), snapshot, to_check)
     }
 
+    fn validate_scoped_with_hints(
+        &self,
+        snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+        hints: sace_engine::ValidationHints,
+    ) -> Result<(), Vec<Diagnostic>> {
+        let Some(changed) = hints.changed_containers else {
+            return self.validate_scoped(snapshot, to_check);
+        };
+        let auxiliary: Vec<String> = validate::AUXILIARY_FILES
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let is_aux =
+            |path: &str| sace_engine::adapter::matches_validation_auxiliary_file(path, &auxiliary);
+        let config_touched = to_check.iter().any(|id| {
+            snapshot
+                .symbols
+                .get(id)
+                .filter(|sv| sv.alive)
+                .and_then(|sv| snapshot.containers.get(&sv.container_id))
+                .is_some_and(|c| is_aux(&c.path_meta))
+        }) || changed.iter().any(|cid| {
+            snapshot
+                .containers
+                .get(cid)
+                .is_some_and(|c| is_aux(&c.path_meta))
+        });
+        if config_touched {
+            return self.validate_scoped(snapshot, to_check);
+        }
+        let mut wanted: BTreeSet<ContainerId> = BTreeSet::new();
+        for id in to_check {
+            if let Some(sv) = snapshot.symbols.get(id).filter(|sv| sv.alive)
+                && snapshot.containers.contains_key(&sv.container_id)
+            {
+                wanted.insert(sv.container_id.clone());
+            }
+        }
+        for cid in &changed {
+            if snapshot.containers.contains_key(cid) {
+                wanted.insert(cid.clone());
+            }
+        }
+        let mut by_path: BTreeMap<&str, &ContainerId> = BTreeMap::new();
+        for (cid, ctr) in &snapshot.containers {
+            if ctr.language == LANGUAGE {
+                by_path.insert(ctr.path_meta.as_str(), cid);
+            } else {
+                wanted.insert(cid.clone());
+            }
+        }
+        let mut by_container: BTreeMap<&str, Vec<&SymbolVersion>> = BTreeMap::new();
+        for sv in snapshot.symbols.values() {
+            if sv.alive {
+                by_container
+                    .entry(sv.container_id.as_str())
+                    .or_default()
+                    .push(sv);
+            }
+        }
+        let mut frontier: Vec<ContainerId> = wanted.iter().cloned().collect();
+        while let Some(cid) = frontier.pop() {
+            let Some(ctr) = snapshot.containers.get(&cid) else {
+                continue;
+            };
+            for dep in &ctr.dep_order {
+                if snapshot.containers.contains_key(&dep.container_id)
+                    && wanted.insert(dep.container_id.clone())
+                {
+                    frontier.push(dep.container_id.clone());
+                }
+            }
+            for sv in by_container.get(cid.as_str()).into_iter().flatten() {
+                for edge in &sv.refs {
+                    if let Some(target) = snapshot.symbols.get(&edge.to)
+                        && snapshot.containers.contains_key(&target.container_id)
+                        && wanted.insert(target.container_id.clone())
+                    {
+                        frontier.push(target.container_id.clone());
+                    }
+                }
+            }
+            if let Some(stem) = ctr.path_meta.strip_suffix(".py") {
+                let stub = format!("{stem}.pyi");
+                if let Some(&stub_id) = by_path.get(stub.as_str())
+                    && wanted.insert(stub_id.clone())
+                {
+                    frontier.push(stub_id.clone());
+                }
+            }
+            let mut dir = Path::new(&ctr.path_meta).parent();
+            while let Some(parent) = dir {
+                let prefix = parent.to_string_lossy().replace('\\', "/");
+                for init_name in ["__init__.py", "__init__.pyi"] {
+                    let init_path = if prefix.is_empty() {
+                        init_name.to_owned()
+                    } else {
+                        format!("{prefix}/{init_name}")
+                    };
+                    if let Some(&init_id) = by_path.get(init_path.as_str())
+                        && wanted.insert(init_id.clone())
+                    {
+                        frontier.push(init_id.clone());
+                    }
+                }
+                dir = parent.parent();
+            }
+        }
+        if wanted.len() >= snapshot.containers.len() {
+            return self.validate_scoped(snapshot, to_check);
+        }
+        let containers = wanted
+            .iter()
+            .filter_map(|cid| {
+                snapshot
+                    .containers
+                    .get(cid)
+                    .map(|c| (cid.clone(), c.clone()))
+            })
+            .collect();
+        let symbols = snapshot
+            .symbols
+            .iter()
+            .filter(|(_, sv)| wanted.contains(&sv.container_id))
+            .map(|(sid, sv)| (sid.clone(), sv.clone()))
+            .collect();
+        let scoped = Snapshot {
+            snapshot_id: snapshot.snapshot_id.clone(),
+            symbols,
+            containers,
+        };
+        validate::validate_scoped(self, self.repo_root(), &scoped, to_check)
+    }
+
     fn project_container(
         &self,
         snapshot: &Snapshot,

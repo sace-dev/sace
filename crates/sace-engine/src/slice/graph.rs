@@ -34,6 +34,7 @@ pub fn edit_graph(base: &Snapshot, target: &Snapshot) -> EditGraph {
     let mut deps: BTreeMap<SymbolId, BTreeSet<SymbolId>> =
         edits.iter().map(|e| (e.clone(), BTreeSet::new())).collect();
     let mut container_of = BTreeMap::new();
+    let mut base_rev: BTreeMap<SymbolId, Vec<SymbolId>> = BTreeMap::new();
     for e in &edits {
         let cid = target
             .symbols
@@ -49,6 +50,13 @@ pub fn edit_graph(base: &Snapshot, target: &Snapshot) -> EditGraph {
                 }
             }
         }
+        if let Some(bx) = base.symbols.get(e).filter(|s| s.alive) {
+            for y in sym_refs(bx) {
+                if edits.contains(&y) && &y != e {
+                    base_rev.entry(y).or_default().push(e.clone());
+                }
+            }
+        }
     }
     for y in &edits {
         let b = base.symbols.get(y).filter(|s| s.alive);
@@ -61,15 +69,10 @@ pub fn edit_graph(base: &Snapshot, target: &Snapshot) -> EditGraph {
         if !face_broken {
             continue;
         }
-        for x in &edits {
-            if x == y {
-                continue;
-            }
-            if let Some(bx) = base.symbols.get(x).filter(|s| s.alive)
-                && sym_refs(bx).contains(y)
-            {
-                deps.entry(y.clone()).or_default().insert(x.clone());
-            }
+        if let Some(callers) = base_rev.get(y) {
+            deps.entry(y.clone())
+                .or_default()
+                .extend(callers.iter().cloned());
         }
     }
     EditGraph {

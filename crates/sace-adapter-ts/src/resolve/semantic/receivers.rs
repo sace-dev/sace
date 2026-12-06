@@ -1,6 +1,6 @@
 //! Receiver hints tied to Oxc's lexical bindings and class nodes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use oxc_ast::{
     AstKind,
@@ -10,12 +10,14 @@ use oxc_ast::{
     },
 };
 use oxc_semantic::{AstNode, NodeId, Semantic};
-use oxc_span::GetSpan;
-use sace_model::SymbolMapEntry;
+use oxc_span::{GetSpan, Span};
+use sace_model::{EdgeKind, SymbolMapEntry};
 
 use super::{BindingId, MemberAccess, Target, Usage, reference_target, reference_use, symbol_at};
 
 type Bindings = BTreeMap<BindingId, Target>;
+
+const MAX_LOCAL_INHERITANCE_DEPTH: usize = 64;
 
 #[derive(Default)]
 pub(super) struct Receivers {
@@ -24,6 +26,7 @@ pub(super) struct Receivers {
 }
 
 impl Receivers {
+    /// Resolves receiver-qualified usages, `extends` heritage clauses, and `this`/`super` access.
     pub(super) fn usage(
         &mut self,
         semantic: &Semantic<'_>,
@@ -49,13 +52,18 @@ impl Receivers {
                     }
                 }
                 let target = reference_target(semantic, id, bindings)?;
-                Some(reference_use(
-                    semantic,
-                    node.id(),
-                    id.span,
-                    target.clone(),
-                    reference.flags().is_type(),
-                ))
+                let is_type = reference.flags().is_type();
+                if !is_type
+                    && let Some(usage) = new_expression_usage(semantic, node.id(), id.span, target)
+                {
+                    return Some(usage);
+                }
+                let mut usage =
+                    reference_use(semantic, node.id(), id.span, target.clone(), is_type);
+                if !is_type && is_class_heritage(semantic, node.id(), id.span, maps) {
+                    usage.kind = EdgeKind::Extends;
+                }
+                Some(usage)
             }
             AstKind::ThisExpression(_) | AstKind::Super(_) => {
                 let (class_node, class, is_static) = enclosing_class(semantic, node.id())?;
@@ -70,13 +78,17 @@ impl Receivers {
                 let first = usage.members.first()?;
                 if !is_super
                     && usage.members.len() > 1
-                    && let Some(target) = self
-                        .fields
-                        .entry(class_node)
-                        .or_insert_with(|| fields(semantic, class, bindings))
-                        .get(&(is_static, first.clone()))
+                    && let Some(target) = lookup_field(
+                        semantic,
+                        &mut self.fields,
+                        class_node,
+                        class,
+                        is_static,
+                        first,
+                        bindings,
+                    )
                 {
-                    usage.target = target.clone();
+                    usage.target = target;
                     usage.members.remove(0);
                     usage.access = MemberAccess::Typed;
                 } else {
@@ -91,6 +103,153 @@ impl Receivers {
             _ => None,
         }
     }
+}
+
+/// Returns `true` when `node` is the root identifier of the enclosing class symbol's
+/// `extends <expr>` heritage clause (for example `Base`, `(Base)`, or `ns.Base`).
+fn is_class_heritage(
+    semantic: &Semantic<'_>,
+    node: NodeId,
+    mut span: Span,
+    maps: &[SymbolMapEntry],
+) -> bool {
+    let Some(owner) = symbol_at(maps, span.start) else {
+        return false;
+    };
+    for ancestor in semantic.nodes().ancestors(node) {
+        match ancestor.kind() {
+            AstKind::ParenthesizedExpression(expr) if expr.expression.span() == span => {
+                span = expr.span;
+            }
+            AstKind::StaticMemberExpression(member) if member.object.span() == span => {
+                span = member.span;
+            }
+            AstKind::Class(class) => {
+                let matches_heritage = class
+                    .heritage
+                    .as_ref()
+                    .is_some_and(|heritage| heritage.expression.span() == span);
+                if !matches_heritage || symbol_at(maps, class.span.start) != Some(owner) {
+                    return false;
+                }
+                // Ignore inner class expressions embedded inside another class symbol
+                // (e.g. `class Outer extends Base { field = class extends Other {}; }`).
+                return !semantic.nodes().ancestors(ancestor.id()).any(|outer| {
+                    matches!(
+                        outer.kind(),
+                        AstKind::Class(outer_class)
+                            if symbol_at(maps, outer_class.span.start) == Some(owner)
+                    )
+                });
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Resolves direct member calls/accesses on a constructed receiver such as
+/// `new Sub().sign()` or `new ns.Sub().sign()`.
+fn new_expression_usage(
+    semantic: &Semantic<'_>,
+    node: NodeId,
+    mut span: Span,
+    target: &Target,
+) -> Option<Usage> {
+    let mut prefix_members = Vec::new();
+    for ancestor in semantic.nodes().ancestors(node) {
+        match ancestor.kind() {
+            AstKind::ParenthesizedExpression(expr) if expr.expression.span() == span => {
+                span = expr.span;
+            }
+            AstKind::StaticMemberExpression(member) if member.object.span() == span => {
+                prefix_members.push(member.property.name.to_string());
+                span = member.span;
+            }
+            AstKind::NewExpression(new_expr) if new_expr.callee.span() == span => {
+                let mut callee_target = target.clone();
+                if !prefix_members.is_empty() {
+                    let Target::Import(import) = &mut callee_target else {
+                        return None;
+                    };
+                    import.names.extend(prefix_members);
+                }
+                let mut usage =
+                    reference_use(semantic, ancestor.id(), new_expr.span, callee_target, false);
+                if usage.members.is_empty() {
+                    return None;
+                }
+                usage.access = MemberAccess::Typed;
+                return Some(usage);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn local_superclass<'a>(
+    semantic: &Semantic<'a>,
+    class: &'a Class<'a>,
+) -> Option<(NodeId, &'a Class<'a>)> {
+    let mut expr = &class.heritage.as_ref()?.expression;
+    while let Expression::ParenthesizedExpression(parenthesized) = expr {
+        expr = &parenthesized.expression;
+    }
+    let Expression::Identifier(id) = expr else {
+        return None;
+    };
+    let binding = semantic
+        .scoping()
+        .get_reference(id.reference_id.get()?)
+        .symbol_id()?;
+    let decl_node = semantic.scoping().symbol_declaration(binding);
+    let AstKind::Class(super_class) = semantic.nodes().kind(decl_node) else {
+        return None;
+    };
+    Some((decl_node, super_class))
+}
+
+/// Looks up a typed field on `class` or any same-file superclass in its `extends` chain.
+fn lookup_field<'a>(
+    semantic: &Semantic<'a>,
+    cache: &mut BTreeMap<NodeId, BTreeMap<(bool, String), Target>>,
+    class_node: NodeId,
+    class: &'a Class<'a>,
+    is_static: bool,
+    name: &str,
+    bindings: &Bindings,
+) -> Option<Target> {
+    let key = (is_static, name.to_owned());
+    if let Some(target) = cache
+        .entry(class_node)
+        .or_insert_with(|| fields(semantic, class, bindings))
+        .get(&key)
+    {
+        return Some(target.clone());
+    }
+    if name.starts_with('#') {
+        return None;
+    }
+
+    let mut visited = BTreeSet::new();
+    visited.insert(class_node);
+    let mut current = class;
+    for _ in 0..MAX_LOCAL_INHERITANCE_DEPTH {
+        let (super_node, super_class) = local_superclass(semantic, current)?;
+        if !visited.insert(super_node) {
+            return None;
+        }
+        if let Some(target) = cache
+            .entry(super_node)
+            .or_insert_with(|| fields(semantic, super_class, bindings))
+            .get(&key)
+        {
+            return Some(target.clone());
+        }
+        current = super_class;
+    }
+    None
 }
 
 fn local_target(semantic: &Semantic<'_>, id: BindingId, bindings: &Bindings) -> Option<Target> {
@@ -132,12 +291,19 @@ fn fields(
                     }
                     _ => None,
                 };
-                if let Some(name) = name
-                    && let Some(annotation) = &property.type_annotation
-                    && let Some(target) =
+                if let Some(name) = name {
+                    let target = if let Some(annotation) = &property.type_annotation {
                         type_target(semantic, &annotation.type_annotation, bindings)
-                {
-                    fields.insert((property.r#static, name), target);
+                    } else if property.readonly
+                        && let Some(Expression::NewExpression(init)) = &property.value
+                    {
+                        expression_target(semantic, &init.callee, bindings)
+                    } else {
+                        None
+                    };
+                    if let Some(target) = target {
+                        fields.insert((property.r#static, name), target);
+                    }
                 }
             }
             ClassElement::MethodDefinition(method)

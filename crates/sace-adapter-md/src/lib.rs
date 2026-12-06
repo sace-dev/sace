@@ -23,6 +23,7 @@ mod discover;
 mod frontmatter;
 mod links;
 mod model;
+mod move_containers;
 mod overlay;
 mod parse;
 mod rename;
@@ -948,6 +949,14 @@ impl LanguageAdapter for MarkdownAdapter {
             new_name,
             is_definition,
         ))
+    }
+
+    fn plan_move_containers(
+        &self,
+        snapshot: &Snapshot,
+        moves: &[sace_engine::ContainerMoveRequest],
+    ) -> Result<sace_engine::MovePlan, String> {
+        move_containers::plan(snapshot, moves)
     }
 }
 

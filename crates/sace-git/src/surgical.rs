@@ -6,11 +6,13 @@ use crate::{
     identity_args, pr, rev_parse_str,
 };
 use sace_engine::slice::{
-    MemberIndex, projected_segments, splice_projection, strip_banner, text_changed_indexed,
+    MemberIndex, PROJECTION_SLICE_MIN_CONTAINERS, projected_segments, projection_slice,
+    splice_projection, strip_banner, text_changed_indexed,
 };
 use sace_engine::{ExportProvenance, LanguageAdapter, SplicePolicy};
-use sace_model::{ContainerId, Snapshot, SymbolId, VersionHash};
+use sace_model::{ContainerId, Snapshot, SymbolId, SymbolVersion, VersionHash};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
@@ -36,6 +38,47 @@ pub struct SurgicalExportReport {
     /// content, or removed when SACE had created them (#94).
     #[serde(default)]
     pub files_restored: Vec<String>,
+}
+
+/// Build a sub-snapshot covering `candidates` and their projection closures so [`MemberIndex`]
+/// and [`export_receipts`] index only touched containers rather than every unchanged container.
+pub(crate) fn scoped_snapshot_for<'a>(
+    snap: &'a Snapshot,
+    candidates: Option<&BTreeSet<ContainerId>>,
+) -> Cow<'a, Snapshot> {
+    let Some(candidates) = candidates else {
+        return Cow::Borrowed(snap);
+    };
+    if snap.containers.len() <= PROJECTION_SLICE_MIN_CONTAINERS
+        || candidates.len().saturating_mul(2) >= snap.containers.len()
+    {
+        return Cow::Borrowed(snap);
+    }
+    if candidates.is_empty() {
+        return Cow::Owned(Snapshot {
+            snapshot_id: snap.snapshot_id.clone(),
+            symbols: BTreeMap::new(),
+            containers: BTreeMap::new(),
+        });
+    }
+    let mut members: BTreeMap<&ContainerId, Vec<&SymbolVersion>> = BTreeMap::new();
+    for sv in snap.symbols.values() {
+        if candidates.contains(&sv.container_id) {
+            members.entry(&sv.container_id).or_default().push(sv);
+        }
+    }
+    let mut symbols = BTreeMap::new();
+    let mut containers = BTreeMap::new();
+    for cid in candidates {
+        let part = projection_slice(snap, &members, cid);
+        symbols.extend(part.symbols);
+        containers.extend(part.containers);
+    }
+    Cow::Owned(Snapshot {
+        snapshot_id: snap.snapshot_id.clone(),
+        symbols,
+        containers,
+    })
 }
 
 fn full_projection_files(
@@ -359,14 +402,16 @@ pub(crate) fn export_changed_containers(
         Ok(())
     }
 
+    // @sace-calls scoped_snapshot_for
+    if candidates.is_some_and(BTreeSet::is_empty) {
+        return Ok(Vec::new());
+    }
+    let scoped_base = scoped_snapshot_for(base, candidates);
+    let scoped_target = scoped_snapshot_for(target, candidates);
     let mut ops = Vec::new();
-    let base_idx = MemberIndex::new(base);
-    let target_idx = MemberIndex::new(target);
-    let target_paths: BTreeSet<&str> = target
-        .containers
-        .values()
-        .map(|c| c.path_meta.as_str())
-        .collect();
+    let base_idx = MemberIndex::new(&scoped_base);
+    let target_idx = MemberIndex::new(&scoped_target);
+    let mut target_paths: Option<BTreeSet<&str>> = None;
 
     for cid in text_changed_indexed(&base_idx, &target_idx, candidates) {
         let base_ctr = base.containers.get(&cid);
@@ -374,7 +419,15 @@ pub(crate) fn export_changed_containers(
             // Container removed (or renamed away): delete its file unless another container owns
             // the path, after verifying disk bytes have not drifted from `base` (#307).
             if let Some(bc) = base_ctr
-                && !target_paths.contains(bc.path_meta.as_str())
+                && !target_paths
+                    .get_or_insert_with(|| {
+                        target
+                            .containers
+                            .values()
+                            .map(|c| c.path_meta.as_str())
+                            .collect()
+                    })
+                    .contains(bc.path_meta.as_str())
             {
                 verify_safe_remove(adapter, &base_idx, &cid, &bc.path_meta, source)?;
                 ops.push(PlannedExportOp::Remove(bc.path_meta.clone()));
@@ -384,7 +437,15 @@ pub(crate) fn export_changed_containers(
         let path = target_ctr.path_meta.clone();
         if let Some(bc) = base_ctr
             && bc.path_meta != path
-            && !target_paths.contains(bc.path_meta.as_str())
+            && !target_paths
+                .get_or_insert_with(|| {
+                    target
+                        .containers
+                        .values()
+                        .map(|c| c.path_meta.as_str())
+                        .collect()
+                })
+                .contains(bc.path_meta.as_str())
         {
             verify_safe_remove(adapter, &base_idx, &cid, &bc.path_meta, source)?;
             ops.push(PlannedExportOp::Remove(bc.path_meta.clone()));
@@ -405,8 +466,7 @@ pub(crate) fn export_changed_containers(
             let target_proj = target_idx
                 .project(adapter, &cid)
                 .map_err(GitBridgeError::Adapter)?;
-            // An adapter that owns the separators between its segments (Markdown sections)
-            // gets its whole projection whenever that projection covers the exact base (#230).
+            // Whole-projection adapters (e.g. Markdown sections) replace the full file (#230).
             if adapter.splice_policy(&target_ctr.language) == SplicePolicy::WholeProjection
                 && let Some(base_projected) = base_proj.files.get(&path)
                 && match_checkout_line_endings(base_projected.clone(), &base_text) == base_text
@@ -425,8 +485,7 @@ pub(crate) fn export_changed_containers(
                 }
                 continue;
             }
-            // Structural splice: the projections' own segments (imports, declarations,
-            // children inside their parents) are the units, never text lines.
+            // Structural splice over projected segments.
             let spliced = projected_segments(&base_proj, &path)
                 .zip(projected_segments(&target_proj, &path))
                 .and_then(|(before, after)| splice_projection(&base_text, &before, &after));
@@ -443,10 +502,7 @@ pub(crate) fn export_changed_containers(
                     }
                 }
                 None => {
-                    // Only allow full projection over an existing file when Git clean-filtering
-                    // `base_proj` matches the clean `HEAD:<path>` blob exactly (i.e. zero drift;
-                    // disk bytes differed solely due to a `.gitattributes` smudge filter like
-                    // `ident`). Otherwise fail closed with zero files written (#307).
+                    // Allow full projection only when Git clean-filtering matches HEAD (#307).
                     if let Some(base_projected) = base_proj.files.get(&path)
                         && target_proj.files.len() == 1
                         && let Some(target_text) = target_proj.files.get(&path)
@@ -665,6 +721,9 @@ pub fn export_receipts(
     snap: &Snapshot,
     files_written: &[String],
 ) -> Vec<(SymbolId, VersionHash, ExportProvenance)> {
+    if files_written.is_empty() {
+        return Vec::new();
+    }
     let written: BTreeSet<&str> = files_written.iter().map(String::as_str).collect();
     let ctrs: BTreeSet<&ContainerId> = snap
         .containers

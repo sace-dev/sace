@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 pub mod conventions;
 mod extract;
 mod lsp;
+mod move_containers;
 mod project;
 mod rename;
 mod resolve;
@@ -438,6 +439,19 @@ impl LanguageAdapter for TsAdapter {
 
     fn language_for_path(&self, path: &str) -> Option<String> {
         project::source_type(path).map(|_| LANGUAGE.into())
+    }
+
+    fn plan_move_containers(
+        &self,
+        snapshot: &Snapshot,
+        moves: &[sace_engine::ContainerMoveRequest],
+    ) -> Result<sace_engine::MovePlan, String> {
+        move_containers::plan_move_containers(
+            snapshot,
+            moves,
+            self.repo_root(),
+            self.layout_project(),
+        )
     }
 }
 

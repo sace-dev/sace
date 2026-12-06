@@ -41,8 +41,8 @@ pub use graph::{
     is_dependency_closed, pr_commit_edits, pr_commits, select_pr_snapshot,
 };
 pub use plan::{
-    PrSlice, SlicePlan, plan_single_pr, plan_single_pr_with_hints, plan_slices,
-    plan_slices_with_hints, slice_pr, slice_pr_with_hints,
+    PrSlice, SliceOptions, SlicePlan, plan_single_pr, plan_single_pr_with_hints, plan_slices,
+    plan_slices_with_hints, plan_slices_with_options, slice_pr, slice_pr_with_hints,
 };
 pub use splice::{ProjectedSegment, projected_segments, splice_projection, strip_banner};
 
@@ -74,17 +74,40 @@ pub fn same_record(a: &SymbolVersion, b: &SymbolVersion) -> bool {
 }
 
 /// Symbols whose record differs between `base` and `target` (added, modified, renamed, moved,
-/// deleted, or re-pointed refs).
+/// deleted, or re-pointed refs). Single sorted two-pointer merge: `O(|base| + |target|)` with
+/// zero `BTreeMap` lookups.
 pub fn changed_symbols(base: &Snapshot, target: &Snapshot) -> BTreeSet<SymbolId> {
     let mut out = BTreeSet::new();
-    for id in base.symbols.keys().chain(target.symbols.keys()) {
-        let same = match (base.symbols.get(id), target.symbols.get(id)) {
-            (Some(b), Some(t)) => same_record(b, t),
-            (None, None) => true,
-            _ => false,
-        };
-        if !same {
-            out.insert(id.clone());
+    let mut b_iter = base.symbols.iter().peekable();
+    let mut t_iter = target.symbols.iter().peekable();
+    loop {
+        match (b_iter.peek(), t_iter.peek()) {
+            (Some(&(bk, bv)), Some(&(tk, tv))) => match bk.cmp(tk) {
+                std::cmp::Ordering::Less => {
+                    out.insert(bk.clone());
+                    b_iter.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    out.insert(tk.clone());
+                    t_iter.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    if !same_record(bv, tv) {
+                        out.insert(bk.clone());
+                    }
+                    b_iter.next();
+                    t_iter.next();
+                }
+            },
+            (Some(&(bk, _)), None) => {
+                out.insert(bk.clone());
+                b_iter.next();
+            }
+            (None, Some(&(tk, _))) => {
+                out.insert(tk.clone());
+                t_iter.next();
+            }
+            (None, None) => break,
         }
     }
     out
@@ -317,17 +340,40 @@ pub fn text_changed_containers(base: &Snapshot, target: &Snapshot) -> BTreeSet<C
 }
 
 /// [`text_changed_containers`] restricted to `candidates` (e.g. the `k` containers a delta chain
-/// touched, checked on `O(k)` closure snapshots).
+/// touched, checked on `O(k)` closure snapshots). Collects live members ONLY for `candidates`
+/// instead of sorting every container in both snapshots.
 pub fn text_changed_containers_among(
     base: &Snapshot,
     target: &Snapshot,
     candidates: &BTreeSet<ContainerId>,
 ) -> BTreeSet<ContainerId> {
-    text_changed_indexed(
-        &MemberIndex::new(base),
-        &MemberIndex::new(target),
-        Some(candidates),
-    )
+    fn collect<'a>(
+        snap: &'a Snapshot,
+        candidates: &BTreeSet<ContainerId>,
+    ) -> BTreeMap<&'a ContainerId, Vec<&'a SymbolVersion>> {
+        let mut out: BTreeMap<&'a ContainerId, Vec<&'a SymbolVersion>> = BTreeMap::new();
+        for sv in snap.symbols.values() {
+            if sv.alive && candidates.contains(&sv.container_id) {
+                out.entry(&sv.container_id).or_default().push(sv);
+            }
+        }
+        for members in out.values_mut() {
+            members.sort_by_key(|symbol| (symbol.order_rank, &symbol.symbol_id));
+        }
+        out
+    }
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
+    let base_live = collect(base, candidates);
+    let target_live = collect(target, candidates);
+    candidates
+        .iter()
+        .filter(|cid| {
+            projection_key(base, &base_live, cid) != projection_key(target, &target_live, cid)
+        })
+        .cloned()
+        .collect()
 }
 
 /// [`text_changed_containers`] over pre-built indexes; `candidates = None` checks every

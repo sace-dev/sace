@@ -1,5 +1,6 @@
 //! Materialized HEAD index rebuilds, body/BM25 FTS5 maintenance, and search-index leasing.
 
+use crate::bulk_import::{SqlArg, exec_batched};
 use crate::codec::{CTR_TOMBSTONE, decode_blob};
 use crate::head_index::HeadIdx;
 use crate::{ReadConn, SqliteStore, backend};
@@ -191,13 +192,49 @@ impl SqliteStore {
     }
 
     /// Full O(n) rebuild of the body index of `ref_name` from its (already current) `head_symbols`
-    /// rows: used by `ensure_root`, full-snapshot `cas_ref` and the one-time legacy-DB backfill.
+    /// rows: used by `ensure_root`, full-snapshot `cas_ref`, [`Self::warm_body_fts`], and the
+    /// one-time legacy-DB backfill. Streams rows in bounded batches (O(1) RAM).
     pub(crate) fn rebuild_body_fts_in_tx(
         tx: &rusqlite::Transaction<'_>,
         ref_name: &str,
         snapshot_id: &str,
     ) -> Result<(), StoreError> {
+        const BODY_REBUILD_BATCH: usize = 128;
+
         Self::delete_body_fts_rows(tx, ref_name)?;
+        let mut next_id: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(id), 0) + 1 FROM head_bodies_fts_ids",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(backend)?;
+        let flush_batch = |batch: &[(i64, String, String)]| -> Result<(), StoreError> {
+            exec_batched(
+                tx,
+                "INSERT INTO head_bodies_fts_ids(id, ref_name, symbol_id)",
+                3,
+                BODY_REBUILD_BATCH,
+                batch,
+                |(id, symbol_id, _), out| {
+                    out.push(SqlArg::Int(*id));
+                    out.push(SqlArg::Text(ref_name));
+                    out.push(SqlArg::Text(symbol_id));
+                },
+            )?;
+            exec_batched(
+                tx,
+                "INSERT INTO head_bodies_fts(rowid, body)",
+                2,
+                BODY_REBUILD_BATCH,
+                batch,
+                |(id, _, body), out| {
+                    out.push(SqlArg::Int(*id));
+                    out.push(SqlArg::Text(body));
+                },
+            )
+        };
+        let mut batch: Vec<(i64, String, String)> = Vec::with_capacity(BODY_REBUILD_BATCH);
         {
             let mut sel = tx
                 .prepare(
@@ -211,8 +248,19 @@ impl SqliteStore {
                 let symbol_id: String = row.get(0).map_err(backend)?;
                 let bytes: Vec<u8> = row.get(1).map_err(backend)?;
                 let sv = decode_blob::<SymbolVersion>(&bytes)?;
-                Self::put_body_row(tx, ref_name, &symbol_id, &sv.body)?;
+                let id = next_id;
+                next_id = next_id
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::Backend("body fts id overflow".into()))?;
+                batch.push((id, symbol_id, sv.body));
+                if batch.len() == BODY_REBUILD_BATCH {
+                    flush_batch(&batch)?;
+                    batch.clear();
+                }
             }
+        }
+        if !batch.is_empty() {
+            flush_batch(&batch)?;
         }
         Self::mark_body_fts_synced(tx, ref_name, snapshot_id)
     }
@@ -546,5 +594,25 @@ impl SqliteStore {
             Self::rebuild_search_fts_in_tx(&tx, &ref_name, snapshot_id)?;
         }
         tx.commit().map_err(backend)
+    }
+
+    /// Populate `head_bodies_fts` for `ref_name` if its materialized HEAD index is synced to a
+    /// snapshot whose body trigram index was deferred (for example after a large
+    /// [`Self::bulk_initial_import`]). Returns `Ok(true)` when the index was built and `Ok(false)`
+    /// when it was already current or `ref_name` has no materialized HEAD index.
+    pub fn warm_body_fts(&self, ref_name: &str) -> Result<bool, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        let Some(snapshot_id) = Self::index_snapshot(&tx, ref_name)? else {
+            return Ok(false);
+        };
+        if Self::body_fts_synced_snapshot(&tx, ref_name)?.as_deref() == Some(snapshot_id.as_str()) {
+            return Ok(false);
+        }
+        Self::rebuild_body_fts_in_tx(&tx, ref_name, &snapshot_id)?;
+        tx.commit().map_err(backend)?;
+        Ok(true)
     }
 }

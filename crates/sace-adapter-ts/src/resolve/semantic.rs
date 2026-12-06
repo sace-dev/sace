@@ -1,5 +1,6 @@
 mod commonjs;
 mod dynamic;
+pub(super) mod interfaces;
 mod receivers;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,6 +54,7 @@ pub(super) struct Module {
     pub(super) exports: BTreeMap<String, Target>,
     pub(super) stars: Vec<String>,
     pub(super) uses: BTreeMap<SymbolId, BTreeSet<Usage>>,
+    pub(super) relations: interfaces::ModuleRelations,
 }
 
 fn symbol_at(maps: &[SymbolMapEntry], byte: u32) -> Option<&SymbolId> {
@@ -321,6 +323,7 @@ pub(super) fn analyze_module(
         &bindings,
         &mut module,
     );
+    interfaces::collect_relations(semantic, &maps, &bindings, &mut module);
     let mut receivers = receivers::Receivers::default();
     for node in semantic.nodes().iter() {
         if let AstKind::ImportExpression(import) = node.kind() {

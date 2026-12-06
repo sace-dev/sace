@@ -18,6 +18,7 @@ use sace_model::{
 };
 
 use self::files::{GraphFiles, module_resolver};
+use self::semantic::interfaces::{self, DispatchQuery, MemberLookup, TypeHierarchy};
 use self::semantic::{MemberAccess, Module, Request, Target, Usage, analyze_module};
 
 type Projection<'a> =
@@ -83,6 +84,7 @@ struct Index<'a> {
     snapshot: &'a Snapshot,
     paths: BTreeMap<PathBuf, &'a ContainerId>,
     lookup: Lookup<'a>,
+    hierarchy: TypeHierarchy,
     value_resolver: ResolverGeneric<GraphFiles>,
     type_resolver: ResolverGeneric<GraphFiles>,
     root: PathBuf,
@@ -160,6 +162,7 @@ impl<'a> Index<'a> {
                 members: Mutex::default(),
                 modules: Mutex::default(),
             },
+            hierarchy: TypeHierarchy::default(),
             value_resolver,
             type_resolver,
             root,
@@ -167,6 +170,69 @@ impl<'a> Index<'a> {
     }
 
     fn analyze(&self, id: &ContainerId, project: &Projection<'_>) -> Result<Module, String> {
+        fn record_import_uses(
+            snapshot: &Snapshot,
+            id: &ContainerId,
+            path_meta: &str,
+            module: &mut Module,
+        ) {
+            let Ok(source_type) = oxc_span::SourceType::from_path(path_meta) else {
+                return;
+            };
+            for symbol in snapshot.live_symbols_in_container(id) {
+                if symbol.kind != "import" {
+                    continue;
+                }
+                let allocator = oxc_allocator::Allocator::default();
+                let parsed = oxc_parser::Parser::new(&allocator, &symbol.body, source_type).parse();
+                if parsed.fatal_error {
+                    continue;
+                }
+                for statement in &parsed.program.body {
+                    let oxc_ast::ast::Statement::ImportDeclaration(import) = statement else {
+                        continue;
+                    };
+                    let Some(specifiers) = &import.specifiers else {
+                        continue;
+                    };
+                    let specifier_source = import.source.value.to_string();
+                    let decl_is_type = import.import_kind.is_type();
+                    for specifier in specifiers {
+                        let (names, is_type) = match specifier {
+                            oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(spec) => (
+                                vec![spec.imported.name().to_string()],
+                                decl_is_type || spec.import_kind.is_type(),
+                            ),
+                            oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => {
+                                (vec!["default".to_owned()], decl_is_type)
+                            }
+                            oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(
+                                _,
+                            ) => continue,
+                        };
+                        let kind = if is_type {
+                            EdgeKind::TypeRef
+                        } else {
+                            EdgeKind::References
+                        };
+                        module
+                            .uses
+                            .entry(symbol.symbol_id.clone())
+                            .or_default()
+                            .insert(Usage {
+                                target: Target::Import(Request {
+                                    specifier: specifier_source.clone(),
+                                    names,
+                                }),
+                                kind,
+                                members: Vec::new(),
+                                access: MemberAccess::Static,
+                            });
+                    }
+                }
+            }
+        }
+
         let path_meta = &self.snapshot.containers[id].path_meta;
         let mut projected = project(self.snapshot, id)?;
         let source = projected
@@ -174,26 +240,15 @@ impl<'a> Index<'a> {
             .remove(path_meta)
             .ok_or_else(|| format!("TypeScript projection is missing {path_meta}"))?;
         let maps = projected.maps.remove(path_meta).unwrap_or_default();
-        analyze_module(path_meta, &source, maps)
+        let mut module = analyze_module(path_meta, &source, maps)?;
+        if !module.fatal_parse_error {
+            record_import_uses(self.snapshot, id, path_meta, &mut module);
+        }
+        Ok(module)
     }
 
-    fn prepare(&mut self, project: &Projection<'_>) -> Result<(), String> {
-        let paths: Vec<_> = self.paths.iter().collect();
-        let analyzed = parallel_try_map(&paths, |&(path, id)| {
-            let module = Arc::new(self.analyze(id, project)?);
-            let members = class_members(self.snapshot, id);
-            Ok::<_, String>((path.clone(), module, id.as_str(), members))
-        })?;
-        let mut members = BTreeMap::new();
-        let mut modules = BTreeMap::new();
-        for (path, module, id, class_members) in analyzed {
-            modules.insert(path, module);
-            if !class_members.is_empty() {
-                members.insert(id, class_members);
-            }
-        }
-        self.lookup = Lookup::Prepared { members, modules };
-        Ok(())
+    fn prepare(&mut self, prepared: Vec<(String, prepared::PreparedModule)>) -> Result<(), String> {
+        prepared::install_prepared(self, prepared)
     }
 
     fn module(&self, path: &Path) -> Result<Option<Arc<Module>>, String> {
@@ -244,6 +299,7 @@ impl<'a> Index<'a> {
 
     fn targets(
         &self,
+        owner: Option<&SymbolId>,
         path: PathBuf,
         names: Vec<String>,
         usage: &Usage,
@@ -262,7 +318,8 @@ impl<'a> Index<'a> {
             let mut follow = |specifier: &str, names| match self.module_path(
                 &path,
                 specifier,
-                usage.kind == EdgeKind::TypeRef || usage.access == MemberAccess::Typed,
+                matches!(usage.kind, EdgeKind::TypeRef | EdgeKind::Implements)
+                    || usage.access == MemberAccess::Typed,
             ) {
                 ResolvedModule::Graph(next) => pending.push((next, names)),
                 ResolvedModule::External => has_external = true,
@@ -282,7 +339,7 @@ impl<'a> Index<'a> {
             };
             match module.exports.get(name) {
                 Some(Target::Symbol(symbol)) => {
-                    self.symbol_targets(symbol, rest, usage.access, &mut targets);
+                    self.symbol_targets(owner, symbol, rest, usage.access, &mut targets)?;
                 }
                 Some(Target::Import(import)) => {
                     let names = import.names.iter().chain(rest).cloned().collect();
@@ -299,37 +356,237 @@ impl<'a> Index<'a> {
         Ok((targets, has_external))
     }
 
+    /// Resolves a member target on `symbol`, walking its `extends` chain and interface dispatch.
     fn symbol_targets(
         &self,
+        owner: Option<&SymbolId>,
         symbol: &SymbolId,
         names: &[String],
         access: MemberAccess,
         targets: &mut BTreeSet<(SymbolId, bool)>,
-    ) {
+    ) -> Result<(), String> {
+        const MAX_INHERITANCE_DEPTH: usize = 64;
+
         let Some((name, rest)) = names.split_first() else {
             targets.insert((symbol.clone(), true));
-            return;
+            return Ok(());
         };
         if access == MemberAccess::Static {
             targets.insert((symbol.clone(), false));
         }
-        let Some(parent) = self.snapshot.symbols.get(symbol) else {
-            return;
-        };
-        match &self.lookup {
-            Lookup::Prepared { members, .. } => {
-                if let Some(members) = members.get(parent.container_id.as_str()) {
-                    Self::member_targets(members, symbol, name, rest.is_empty(), access, targets);
+        let found_direct =
+            self.direct_member_targets(symbol, name, rest.is_empty(), access, targets);
+        // ECMAScript private `#member` names are brand-scoped to the declaring class and never inherited.
+        if name.starts_with('#') {
+            return Ok(());
+        }
+        if !found_direct {
+            let mut visited = BTreeSet::from([symbol.clone()]);
+            let mut queue = std::collections::VecDeque::from([(symbol.clone(), 0usize)]);
+            'walk: while let Some((current, depth)) = queue.pop_front() {
+                if depth >= MAX_INHERITANCE_DEPTH {
+                    continue;
+                }
+                for base in self.direct_superclasses(&current)? {
+                    if !visited.insert(base.clone()) {
+                        continue;
+                    }
+                    if self.direct_member_targets(&base, name, rest.is_empty(), access, targets) {
+                        break 'walk;
+                    }
+                    queue.push_back((base, depth + 1));
                 }
             }
+        }
+        if let Some(owner) = owner {
+            let lookup = MemberLookup {
+                lookup_member: &|sym, member_name, is_static| {
+                    let acc = if is_static {
+                        MemberAccess::StaticReceiver
+                    } else {
+                        MemberAccess::Instance
+                    };
+                    let mut found = BTreeSet::new();
+                    self.direct_member_targets(sym, member_name, true, acc, &mut found);
+                    found.into_iter().map(|(id, _)| id).collect()
+                },
+                load_interface_members: &|iface_id| {
+                    let Some(sym) = self.snapshot.symbols.get(iface_id) else {
+                        return Ok(BTreeSet::new());
+                    };
+                    let Some(c) = self.snapshot.containers.get(&sym.container_id) else {
+                        return Ok(BTreeSet::new());
+                    };
+                    Ok(self
+                        .module(&self.root.join(&c.path_meta))?
+                        .and_then(|m| m.relations.interfaces.get(iface_id).cloned())
+                        .map_or_else(BTreeSet::new, |info| info.members))
+                },
+            };
+            interfaces::dispatch_member_targets(
+                &self.hierarchy,
+                self.snapshot,
+                &lookup,
+                DispatchQuery {
+                    owner,
+                    target: symbol,
+                    name,
+                    direct: rest.is_empty(),
+                    access,
+                },
+                targets,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn direct_member_targets(
+        &self,
+        symbol: &SymbolId,
+        name: &str,
+        direct: bool,
+        access: MemberAccess,
+        targets: &mut BTreeSet<(SymbolId, bool)>,
+    ) -> bool {
+        let Some(parent) = self.snapshot.symbols.get(symbol) else {
+            return false;
+        };
+        match &self.lookup {
+            Lookup::Prepared { members, .. } => members
+                .get(parent.container_id.as_str())
+                .is_some_and(|members| {
+                    Self::member_targets(members, symbol, name, direct, access, targets)
+                }),
             Lookup::Lazy { members, .. } => {
                 let mut members = members.lock().unwrap_or_else(PoisonError::into_inner);
                 let members = members
                     .entry(&parent.container_id)
                     .or_insert_with(|| class_members(self.snapshot, &parent.container_id));
-                Self::member_targets(members, symbol, name, rest.is_empty(), access, targets);
+                Self::member_targets(members, symbol, name, direct, access, targets)
             }
         }
+    }
+
+    fn resolve_export_symbols(
+        &self,
+        path: PathBuf,
+        names: Vec<String>,
+        out: &mut Vec<SymbolId>,
+    ) -> Result<(), String> {
+        let mut pending = vec![(path, names)];
+        let mut seen = BTreeSet::new();
+        while let Some((path, names)) = pending.pop() {
+            if !seen.insert((path.clone(), names.clone())) {
+                continue;
+            }
+            let Some(module) = self.module(&path)? else {
+                continue;
+            };
+            let Some((name, rest)) = names.split_first() else {
+                continue;
+            };
+            match module.exports.get(name) {
+                Some(Target::Symbol(symbol)) => {
+                    if rest.is_empty() {
+                        out.push(symbol.clone());
+                    } else if let Some((member, tail)) = rest.split_first() {
+                        let mut resolved = BTreeSet::new();
+                        self.direct_member_targets(
+                            symbol,
+                            member,
+                            tail.is_empty(),
+                            MemberAccess::Static,
+                            &mut resolved,
+                        );
+                        for (id, direct) in resolved {
+                            if direct {
+                                out.push(id);
+                            }
+                        }
+                    }
+                }
+                Some(Target::Import(import)) => {
+                    let next_names = import.names.iter().chain(rest).cloned().collect();
+                    let resolved = match self.module_path(&path, &import.specifier, false) {
+                        ResolvedModule::Missing => self.module_path(&path, &import.specifier, true),
+                        other => other,
+                    };
+                    if let ResolvedModule::Graph(next) = resolved {
+                        pending.push((next, next_names));
+                    }
+                }
+                None if name != "default" => {
+                    for specifier in &module.stars {
+                        let resolved = match self.module_path(&path, specifier, false) {
+                            ResolvedModule::Missing => self.module_path(&path, specifier, true),
+                            other => other,
+                        };
+                        if let ResolvedModule::Graph(next) = resolved {
+                            pending.push((next, names.clone()));
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn direct_superclasses(&self, symbol: &SymbolId) -> Result<Vec<SymbolId>, String> {
+        let Some(sym) = self.snapshot.symbols.get(symbol) else {
+            return Ok(Vec::new());
+        };
+        if !sym.alive || !matches!(sym.kind.as_str(), "class" | "const" | "let" | "var") {
+            return Ok(Vec::new());
+        }
+        let Some(container) = self.snapshot.containers.get(&sym.container_id) else {
+            return Ok(Vec::new());
+        };
+        let path = self.root.join(&container.path_meta);
+        let Some(module) = self.module(&path)? else {
+            return Ok(Vec::new());
+        };
+        let Some(uses) = module.uses.get(symbol) else {
+            return Ok(Vec::new());
+        };
+        let mut bases = Vec::new();
+        for usage in uses {
+            if usage.kind != EdgeKind::Extends {
+                continue;
+            }
+            match &usage.target {
+                Target::Symbol(base) => {
+                    if usage.members.is_empty() {
+                        bases.push(base.clone());
+                    } else if let Some((first, rest)) = usage.members.split_first() {
+                        let mut resolved = BTreeSet::new();
+                        self.direct_member_targets(
+                            base,
+                            first,
+                            rest.is_empty(),
+                            MemberAccess::Static,
+                            &mut resolved,
+                        );
+                        for (id, direct) in resolved {
+                            if direct {
+                                bases.push(id);
+                            }
+                        }
+                    }
+                }
+                Target::Import(Request { specifier, names }) => {
+                    let full_names: Vec<_> = names.iter().chain(&usage.members).cloned().collect();
+                    let resolved = match self.module_path(&path, specifier, false) {
+                        ResolvedModule::Missing => self.module_path(&path, specifier, true),
+                        other => other,
+                    };
+                    if let ResolvedModule::Graph(next) = resolved {
+                        self.resolve_export_symbols(next, full_names, &mut bases)?;
+                    }
+                }
+            }
+        }
+        Ok(bases)
     }
 
     fn member_targets(
@@ -339,22 +596,25 @@ impl<'a> Index<'a> {
         direct: bool,
         access: MemberAccess,
         targets: &mut BTreeSet<(SymbolId, bool)>,
-    ) {
+    ) -> bool {
         let Some(children) = members
             .get(symbol.as_str())
             .and_then(|members| members.get(name))
         else {
-            return;
+            return false;
         };
         let is_static = matches!(access, MemberAccess::Static | MemberAccess::StaticReceiver);
+        let mut matched = false;
         for child in children {
             // Extracted method contracts preserve the static modifier, including for accessors.
             if child.kind != "method"
                 || child.contract.surface.starts_with("method static ") == is_static
             {
                 targets.insert((child.symbol_id.clone(), direct));
+                matched = true;
             }
         }
+        matched
     }
 
     fn use_edges(
@@ -367,14 +627,22 @@ impl<'a> Index<'a> {
         let mut targets = BTreeSet::new();
         match &usage.target {
             Target::Symbol(symbol) => {
-                self.symbol_targets(symbol, &usage.members, usage.access, &mut targets);
+                self.symbol_targets(
+                    Some(owner),
+                    symbol,
+                    &usage.members,
+                    usage.access,
+                    &mut targets,
+                )?;
             }
             Target::Import(Request { specifier, names }) => {
                 let names: Vec<_> = names.iter().chain(&usage.members).cloned().collect();
-                let is_type =
-                    usage.kind == EdgeKind::TypeRef || usage.access == MemberAccess::Typed;
+                let is_type = matches!(usage.kind, EdgeKind::TypeRef | EdgeKind::Implements)
+                    || usage.access == MemberAccess::Typed;
                 let (resolved, has_external) = match self.module_path(path, specifier, is_type) {
-                    ResolvedModule::Graph(next) => self.targets(next, names.clone(), usage)?,
+                    ResolvedModule::Graph(next) => {
+                        self.targets(Some(owner), next, names.clone(), usage)?
+                    }
                     ResolvedModule::External => return Ok(()),
                     ResolvedModule::Missing => (BTreeSet::new(), false),
                 };
@@ -394,7 +662,7 @@ impl<'a> Index<'a> {
         }
         for (to, direct) in targets {
             if &to != owner {
-                let kind = if !direct && usage.kind == EdgeKind::Calls {
+                let kind = if !direct && matches!(usage.kind, EdgeKind::Calls | EdgeKind::Extends) {
                     EdgeKind::References
                 } else {
                     usage.kind.clone()
@@ -414,6 +682,31 @@ impl<'a> Index<'a> {
                 self.use_edges(owner, path, usage, &mut edges)?;
             }
         }
+        let lookup = MemberLookup {
+            lookup_member: &|sym, member_name, is_static| {
+                let acc = if is_static {
+                    MemberAccess::StaticReceiver
+                } else {
+                    MemberAccess::Instance
+                };
+                let mut found = BTreeSet::new();
+                self.direct_member_targets(sym, member_name, true, acc, &mut found);
+                found.into_iter().map(|(id, _)| id).collect()
+            },
+            load_interface_members: &|iface_id| {
+                let Some(sym) = self.snapshot.symbols.get(iface_id) else {
+                    return Ok(BTreeSet::new());
+                };
+                let Some(c) = self.snapshot.containers.get(&sym.container_id) else {
+                    return Ok(BTreeSet::new());
+                };
+                Ok(self
+                    .module(&self.root.join(&c.path_meta))?
+                    .and_then(|m| m.relations.interfaces.get(iface_id).cloned())
+                    .map_or_else(BTreeSet::new, |info| info.members))
+            },
+        };
+        interfaces::extra_symbol_edges(&self.hierarchy, self.snapshot, &lookup, owner, &mut edges)?;
         Ok(edges)
     }
 }
@@ -425,24 +718,108 @@ pub(crate) fn link_snapshot(
     configured_project: Option<&Path>,
     project: &Projection<'_>,
 ) -> Result<(), String> {
-    let index = Index::new(snapshot, repo_root, configured_project, project)?;
+    let mut index = Index::new(snapshot, repo_root, configured_project, project)?;
+    let paths: Vec<PathBuf> = index.paths.keys().cloned().collect();
+    let mut loaded = Vec::with_capacity(paths.len());
+    for path in paths {
+        if let Some(module) = index.module(&path)? {
+            loaded.push((path, module));
+        }
+    }
+    index.hierarchy = {
+        let refs: Vec<(&Path, &Module)> = loaded
+            .iter()
+            .map(|(p, m)| (p.as_path(), m.as_ref()))
+            .collect();
+        let resolve_target = |from: &Path, target: &Target, is_type: bool| {
+            let mut out = BTreeSet::new();
+            match target {
+                Target::Symbol(symbol) => {
+                    out.insert(symbol.clone());
+                }
+                Target::Import(Request { specifier, names }) => {
+                    if let ResolvedModule::Graph(next) = index.module_path(from, specifier, is_type)
+                    {
+                        let usage = Usage {
+                            members: Vec::new(),
+                            access: if is_type {
+                                MemberAccess::Typed
+                            } else {
+                                MemberAccess::Static
+                            },
+                            target: target.clone(),
+                            kind: if is_type {
+                                EdgeKind::TypeRef
+                            } else {
+                                EdgeKind::References
+                            },
+                        };
+                        let (resolved, _) = index.targets(None, next, names.clone(), &usage)?;
+                        out.extend(resolved.into_iter().map(|(id, _)| id));
+                    }
+                }
+            }
+            Ok(out)
+        };
+        interfaces::build_hierarchy(index.snapshot, None, &refs, &resolve_target)?
+    };
     let edges = import_edges(&index, snapshot)?;
     apply_import_edges(snapshot, edges);
     Ok(())
 }
 
-/// Prepare canonical projections and their semantic indexes once, then link across the graph.
+/// Link semantic edges for a freshly imported snapshot using pre-analyzed modules.
 #[expect(clippy::disallowed_methods, reason = "opt-in import benchmark timings")]
 pub(crate) fn link_import(
     snapshot: &mut Snapshot,
     root: &Path,
     configured_project: Option<&Path>,
+    prepared: Vec<(String, prepared::PreparedModule)>,
     timings: bool,
 ) -> Result<(Duration, Duration), String> {
     let analyze_start = timings.then(Instant::now);
     let project = &crate::project::project;
     let mut index = Index::new(snapshot, Some(root), configured_project, project)?;
-    index.prepare(project)?;
+    index.prepare(prepared)?;
+    index.hierarchy = if let Lookup::Prepared { modules, .. } = &index.lookup {
+        let refs: Vec<(&Path, &Module)> = modules
+            .iter()
+            .map(|(p, m)| (p.as_path(), m.as_ref()))
+            .collect();
+        let resolve_target = |from: &Path, target: &Target, is_type: bool| {
+            let mut out = BTreeSet::new();
+            match target {
+                Target::Symbol(symbol) => {
+                    out.insert(symbol.clone());
+                }
+                Target::Import(Request { specifier, names }) => {
+                    if let ResolvedModule::Graph(next) = index.module_path(from, specifier, is_type)
+                    {
+                        let usage = Usage {
+                            members: Vec::new(),
+                            access: if is_type {
+                                MemberAccess::Typed
+                            } else {
+                                MemberAccess::Static
+                            },
+                            target: target.clone(),
+                            kind: if is_type {
+                                EdgeKind::TypeRef
+                            } else {
+                                EdgeKind::References
+                            },
+                        };
+                        let (resolved, _) = index.targets(None, next, names.clone(), &usage)?;
+                        out.extend(resolved.into_iter().map(|(id, _)| id));
+                    }
+                }
+            }
+            Ok(out)
+        };
+        interfaces::build_hierarchy(index.snapshot, None, &refs, &resolve_target)?
+    } else {
+        return Err("TypeScript import index was not prepared".into());
+    };
     let analyze = analyze_start.map_or(Duration::ZERO, |start| start.elapsed());
 
     let link_start = timings.then(Instant::now);
@@ -450,30 +827,30 @@ pub(crate) fn link_import(
         return Err("TypeScript import index was not prepared".into());
     };
     let modules: Vec<_> = modules.iter().collect();
-    let batches = parallel_try_map(&modules, |&(path, module)| {
+    let batches = parallel_try_map(&modules, |&(path, _)| {
+        let Some(&expected_container) = index.paths.get(path) else {
+            return Ok(Vec::new());
+        };
         let mut linked = Vec::new();
-        // Freshly extracted symbols start with empty refs. Only analyzed owners can gain edges.
-        for (owner, uses) in &module.uses {
-            let Some(symbol) = snapshot.symbols.get(owner) else {
-                continue;
-            };
-            if !symbol.alive
-                || symbol.language != crate::LANGUAGE
-                || index.paths.get(path) != Some(&&symbol.container_id)
-            {
+        for symbol in snapshot.live_symbols_in_container(expected_container) {
+            if symbol.language != crate::LANGUAGE {
                 continue;
             }
-            let mut edges = BTreeSet::new();
-            for usage in uses {
-                index.use_edges(owner, path, usage, &mut edges)?;
-            }
+            let edges = index.edges(path, &symbol.symbol_id)?;
             if !edges.is_empty() {
-                linked.push((owner.clone(), edges));
+                linked.push((symbol.symbol_id.clone(), edges));
             }
         }
         Ok::<_, String>(linked)
     })?;
-    apply_import_edges(snapshot, batches.into_iter().flatten().collect());
+    drop(index);
+    for batch in batches {
+        for (id, refs) in batch {
+            if let Some(symbol) = snapshot.symbols.get_mut(&id) {
+                symbol.refs = refs;
+            }
+        }
+    }
     Ok((
         analyze,
         link_start.map_or(Duration::ZERO, |start| start.elapsed()),
@@ -502,7 +879,63 @@ pub(crate) fn link_partial(
     view.containers.extend(partial.containers.clone());
     view.symbols.extend(partial.symbols.clone());
 
-    let index = Index::new(&view, repo_root, configured_project, project)?;
+    let mut index = Index::new(&view, repo_root, configured_project, project)?;
+    let partial_containers: BTreeSet<&str> =
+        partial.containers.keys().map(String::as_str).collect();
+    let paths: Vec<PathBuf> = index
+        .paths
+        .iter()
+        .filter(|(_, cid)| partial_containers.contains(cid.as_str()))
+        .map(|(p, _)| p.clone())
+        .collect();
+    let mut loaded = Vec::with_capacity(paths.len());
+    for path in paths {
+        if let Some(module) = index.module(&path)? {
+            loaded.push((path, module));
+        }
+    }
+    index.hierarchy = {
+        let refs: Vec<(&Path, &Module)> = loaded
+            .iter()
+            .map(|(p, m)| (p.as_path(), m.as_ref()))
+            .collect();
+        let resolve_target = |from: &Path, target: &Target, is_type: bool| {
+            let mut out = BTreeSet::new();
+            match target {
+                Target::Symbol(symbol) => {
+                    out.insert(symbol.clone());
+                }
+                Target::Import(Request { specifier, names }) => {
+                    if let ResolvedModule::Graph(next) = index.module_path(from, specifier, is_type)
+                    {
+                        let usage = Usage {
+                            members: Vec::new(),
+                            access: if is_type {
+                                MemberAccess::Typed
+                            } else {
+                                MemberAccess::Static
+                            },
+                            target: target.clone(),
+                            kind: if is_type {
+                                EdgeKind::TypeRef
+                            } else {
+                                EdgeKind::References
+                            },
+                        };
+                        let (resolved, _) = index.targets(None, next, names.clone(), &usage)?;
+                        out.extend(resolved.into_iter().map(|(id, _)| id));
+                    }
+                }
+            }
+            Ok(out)
+        };
+        interfaces::build_hierarchy(
+            index.snapshot,
+            Some(&partial_containers),
+            &refs,
+            &resolve_target,
+        )?
+    };
     let edges = import_edges(&index, partial)?;
     apply_import_edges(partial, edges);
     Ok(())
@@ -548,17 +981,56 @@ pub(crate) fn symbol_edges(
         .containers
         .get(&symbol.container_id)
         .ok_or_else(|| format!("TypeScript container {} is missing", symbol.container_id))?;
-    let index = Index::new(snapshot, repo_root, configured_project, project)?;
+    let mut index = Index::new(snapshot, repo_root, configured_project, project)?;
     let path = index.root.join(&container.path_meta);
-    if index
-        .module(&path)?
-        .is_some_and(|module| module.fatal_parse_error)
-    {
+    let Some(module) = index.module(&path)? else {
+        return Ok(BTreeSet::new());
+    };
+    if module.fatal_parse_error {
         return Err(format!(
             "Cannot analyze TypeScript module {}",
             container.path_meta
         ));
     }
+    let containers = BTreeSet::from([symbol.container_id.as_str()]);
+    index.hierarchy = {
+        let resolve_target = |from: &Path, target: &Target, is_type: bool| {
+            let mut out = BTreeSet::new();
+            match target {
+                Target::Symbol(symbol) => {
+                    out.insert(symbol.clone());
+                }
+                Target::Import(Request { specifier, names }) => {
+                    if let ResolvedModule::Graph(next) = index.module_path(from, specifier, is_type)
+                    {
+                        let usage = Usage {
+                            members: Vec::new(),
+                            access: if is_type {
+                                MemberAccess::Typed
+                            } else {
+                                MemberAccess::Static
+                            },
+                            target: target.clone(),
+                            kind: if is_type {
+                                EdgeKind::TypeRef
+                            } else {
+                                EdgeKind::References
+                            },
+                        };
+                        let (resolved, _) = index.targets(None, next, names.clone(), &usage)?;
+                        out.extend(resolved.into_iter().map(|(id, _)| id));
+                    }
+                }
+            }
+            Ok(out)
+        };
+        interfaces::build_hierarchy(
+            index.snapshot,
+            Some(&containers),
+            &[(path.as_path(), module.as_ref())],
+            &resolve_target,
+        )?
+    };
     index.edges(&path, &symbol.symbol_id)
 }
 
@@ -591,3 +1063,5 @@ enum ResolvedModule {
     External,
     Missing,
 }
+
+pub(crate) mod prepared;

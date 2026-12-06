@@ -183,12 +183,16 @@ impl CssAdapter {
     pub fn relink(&self, snapshot: &mut Snapshot, containers: Option<&BTreeSet<ContainerId>>) {
         let updates: Vec<(SymbolId, SymbolAnalysis)> = {
             let index = Index::new(snapshot);
-            snapshot
+            let targets: Vec<(&SymbolId, &SymbolVersion)> = snapshot
                 .live_symbols()
                 .filter(|(_, sv)| sv.language == LANGUAGE)
                 .filter(|(_, sv)| containers.is_none_or(|c| c.contains(&sv.container_id)))
-                .map(|(sid, sv)| (sid.clone(), Self::analyze_with(&index, snapshot, sv)))
-                .collect()
+                .collect();
+            let analyze = |&(sid, sv): &(&SymbolId, &SymbolVersion)| {
+                (sid.clone(), Self::analyze_with(&index, snapshot, sv))
+            };
+            sace_host::parallel_map(&targets, analyze)
+                .unwrap_or_else(|_| targets.iter().map(analyze).collect())
         };
         for (sid, a) in updates {
             if let Some(sv) = snapshot.symbols.get_mut(&sid) {

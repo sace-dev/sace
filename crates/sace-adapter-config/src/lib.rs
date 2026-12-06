@@ -662,13 +662,24 @@ impl ConfigAdapter {
 
     /// Set the `refs` of every workflow job of `snap` (once every file is imported).
     fn link_workflows(snap: &mut Snapshot) {
-        let mut found = BTreeMap::new();
-        for (cid, ctr) in &snap.containers {
-            if Format::for_path(&ctr.path_meta) == Some(Format::Yaml) {
+        let batches = {
+            let yaml_containers: Vec<&ContainerId> = snap
+                .containers
+                .iter()
+                .filter(|(_, ctr)| Format::for_path(&ctr.path_meta) == Some(Format::Yaml))
+                .map(|(cid, _)| cid)
+                .collect();
+            let scan = |cid: &&ContainerId| {
                 let mems = Self::members(snap, cid, None);
                 let text: String = mems.iter().map(|sv| sv.body.as_str()).collect();
-                found.extend(Self::workflow_refs(snap, &mems, &text));
-            }
+                Self::workflow_refs(snap, &mems, &text)
+            };
+            sace_host::parallel_map(&yaml_containers, scan)
+                .unwrap_or_else(|_| yaml_containers.iter().map(scan).collect())
+        };
+        let mut found = BTreeMap::new();
+        for batch in batches {
+            found.extend(batch);
         }
         for (sid, refs) in found {
             if let Some(sv) = snap.symbols.get_mut(&sid) {

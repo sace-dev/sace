@@ -190,6 +190,7 @@ fn a_cargo_suite_is_reached_through_its_workspaces_path_dependencies() {
             .to_vec(),
         cwd: Some("adapters/rs".into()),
         env: Vec::new(),
+        cacheable: true,
     };
     let spec = TestRunSpec::new("cargo", suite.command[1..].to_vec(), None, None);
     let upstream = |changed: &[&str]| {
@@ -242,6 +243,7 @@ fn program_dirs_are_suite_dirs_two_segments_deep() {
         command: vec!["x".into()],
         cwd: cwd.map(str::to_owned),
         env: Vec::new(),
+        cacheable: true,
     };
     assert_eq!(
         program_dirs(&suite(

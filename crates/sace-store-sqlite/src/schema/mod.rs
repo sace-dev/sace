@@ -119,6 +119,18 @@ CREATE TABLE IF NOT EXISTS tx_test_gates (
     tested_snapshot TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS test_result_cache (
+    cache_key    TEXT PRIMARY KEY,
+    exit_code    INTEGER NOT NULL CHECK (exit_code = 0),
+    stdout_tail  TEXT NOT NULL,
+    stderr_tail  TEXT NOT NULL,
+    duration_ms  INTEGER NOT NULL,
+    created_at   INTEGER NOT NULL,
+    last_used_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_test_result_cache_lru
+    ON test_result_cache(last_used_at, created_at, cache_key);
+
 CREATE TABLE IF NOT EXISTS gc_pins (
     pin_id      TEXT NOT NULL,
     snapshot_id TEXT NOT NULL,

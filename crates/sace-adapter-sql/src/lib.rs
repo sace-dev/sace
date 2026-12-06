@@ -176,24 +176,38 @@ impl SqlAdapter {
     /// containers when `None`) with IMPORT semantics: every unknown `REFERENCES` / `ON` target
     /// joins the statement's baseline. Recomputes `snapshot_id`.
     pub fn relink(snapshot: &mut Snapshot, containers: Option<&BTreeSet<ContainerId>>) {
-        let index = NameIndex::build(snapshot);
-        let columns = ColumnIndex::build(snapshot);
-        let mut updates: Vec<(SymbolId, BTreeSet<DependencyEdge>, Contract, String)> = Vec::new();
-        for (cid, ctr) in &snapshot.containers {
-            if ctr.language != LANGUAGE || containers.is_some_and(|c| !c.contains(cid)) {
-                continue;
-            }
-            let mems = members(snapshot, cid);
-            for (sv, ctx) in mems.iter().zip(member_ctxs(&mems)) {
-                let d = describe(&sv.body, &ctx);
-                updates.push((
-                    sv.symbol_id.clone(),
-                    resolve_refs(&index, &columns, &sv.symbol_id, &d.stmt, None),
-                    contract_of(&d),
-                    d.doc,
-                ));
-            }
-        }
+        let updates: Vec<(SymbolId, BTreeSet<DependencyEdge>, Contract, String)> = {
+            let index = NameIndex::build(snapshot);
+            let columns = ColumnIndex::build(snapshot);
+            let target_containers: Vec<&ContainerId> = snapshot
+                .containers
+                .iter()
+                .filter(|(cid, ctr)| {
+                    ctr.language == LANGUAGE && containers.is_none_or(|c| c.contains(*cid))
+                })
+                .map(|(cid, _)| cid)
+                .collect();
+            let analyze = |cid: &&ContainerId| {
+                let mems = members(snapshot, cid);
+                mems.iter()
+                    .zip(member_ctxs(&mems))
+                    .map(|(sv, ctx)| {
+                        let d = describe(&sv.body, &ctx);
+                        (
+                            sv.symbol_id.clone(),
+                            resolve_refs(&index, &columns, &sv.symbol_id, &d.stmt, None),
+                            contract_of(&d),
+                            d.doc,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            sace_host::parallel_map(&target_containers, analyze)
+                .unwrap_or_else(|_| target_containers.iter().map(analyze).collect())
+                .into_iter()
+                .flatten()
+                .collect()
+        };
         for (sid, refs, contract, doc) in updates {
             if let Some(sv) = snapshot.symbols.get_mut(&sid)
                 && (sv.refs != refs || sv.contract != contract || sv.doc != doc)

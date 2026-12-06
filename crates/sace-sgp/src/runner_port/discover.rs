@@ -43,6 +43,7 @@ pub(super) fn suite(name: &str, command: &[&str]) -> ResolvedSuite {
         command: command.iter().map(|word| (*word).to_owned()).collect(),
         cwd: None,
         env: Vec::new(),
+        cacheable: true,
     }
 }
 

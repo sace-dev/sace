@@ -3,6 +3,7 @@
 mod commit_ops;
 mod graph_queries;
 mod search_grep;
+mod slice_delta;
 
 use crate::codec::{CTR_TOMBSTONE, EMPTY_MANIFEST, codec_err, decode_blob, encode_blob};
 use crate::{Dedupe, SqliteStore, backend};

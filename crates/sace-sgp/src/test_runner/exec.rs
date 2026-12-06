@@ -204,6 +204,8 @@ pub(super) fn execute(
         impacted_tests: None,
         impact_note: None,
         impact_selection: None,
+        cached: false,
+        original_duration_ms: None,
     };
     drop(scratch);
     Ok(report)

@@ -794,3 +794,204 @@ fn typescript_rename_split_and_tx_overlay_end_to_end() {
     let err = err_resp.result["error"].as_str().unwrap_or("");
     assert!(err.contains("unknown parameter `txid`"), "{err_resp:#?}");
 }
+
+#[test]
+fn ts_symbol_backed_imports_and_reexports_rename_end_to_end() {
+    let adapter = MultiLangAdapter {
+        language: "typescript",
+    };
+    let mut containers = BTreeMap::new();
+    for (id, p, m) in [
+        ("c_lbl", "src/labels.ts", &["s_fimp", "s_def"][..]),
+        ("c_oth", "src/other.ts", &["s_oth"][..]),
+        ("c_use", "src/consumer.ts", &["s_imp", "s_fn"][..]),
+        ("c_als", "src/aliased.ts", &["s_aimp", "s_afn"][..]),
+        ("c_idx", "src/index.ts", &["s_re", "s_ore"][..]),
+    ] {
+        containers.insert(id.into(), make_container(id, "typescript", p, &[], m));
+    }
+    let call_def = [("s_def", EdgeKind::Calls)];
+    let ref_def = [("s_def", EdgeKind::References)];
+    let ref_oth = [("s_oth", EdgeKind::References)];
+    let mut symbols = BTreeMap::new();
+    let mut add = |id: &str, c, k, n, b, refs| {
+        let rank = if k == "import" { 0 } else { 10 };
+        symbols.insert(
+            id.into(),
+            make_symbol(id, c, "typescript", k, n, rank, b, refs),
+        );
+    };
+    let ext_use = "import { makeLabel as foreign } from './other';";
+    let lbl_def = "export function makeLabel(x: string) { return x; }";
+    let sib_def = "export function makeLabel() { return 'other'; }";
+    let dir_use = "import { makeLabel } from './labels';";
+    let call_fn = "export function renderBadge(s: string) { return makeLabel(s); }";
+    let als_use = "import { makeLabel as lbl } from './labels';";
+    let tag_fn = "export function renderTag(s: string) { return lbl(s); }";
+    let bar_exp = "export { makeLabel } from './labels';";
+    let dup_exp = "export { makeLabel as otherLabel } from './other';";
+    add("s_fimp", "c_lbl", "import", "__import_0", ext_use, &[]);
+    add("s_def", "c_lbl", "function", "makeLabel", lbl_def, &[]);
+    add("s_oth", "c_oth", "function", "makeLabel", sib_def, &[]);
+    add("s_imp", "c_use", "import", "__import_0", dir_use, &[]);
+    add(
+        "s_fn",
+        "c_use",
+        "function",
+        "renderBadge",
+        call_fn,
+        &call_def,
+    );
+    add("s_aimp", "c_als", "import", "__import_0", als_use, &[]);
+    add("s_afn", "c_als", "function", "renderTag", tag_fn, &call_def);
+    add("s_re", "c_idx", "reexport", "__init_0", bar_exp, &ref_def);
+    add("s_ore", "c_idx", "reexport", "__init_1", dup_exp, &ref_oth);
+    let mut store = seed_snapshot(Snapshot::from_maps(symbols, containers));
+    let mut server = SgpServer::new(3, 20);
+    let resp = run_sgp(
+        &mut server,
+        &mut store,
+        &adapter,
+        &json!({ "steps": [
+            { "op": "rename", "target": "src/labels.ts::makeLabel", "new_name": "formatLabel" },
+            { "op": "commit", "message": "rename makeLabel -> formatLabel" }
+        ]}),
+    );
+    assert!(resp.ok, "ts symbol-backed import rename failed: {resp:#?}");
+    let res = &resp.result["steps"][0]["result"];
+    let paths: BTreeSet<&str> = res["updated_imports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|imp| imp["path"].as_str())
+        .collect();
+    let expected = BTreeSet::from(["src/consumer.ts", "src/aliased.ts", "src/index.ts"]);
+    assert_eq!(paths, expected, "{res:#}");
+    let unchanged = res["unchanged_callers"].as_array().unwrap();
+    assert!(
+        unchanged.iter().any(|c| c["name"] == "renderTag"),
+        "{res:#}"
+    );
+    let read = run_sgp(
+        &mut server,
+        &mut store,
+        &adapter,
+        &json!({ "steps": [
+            { "op": "read", "scope": "file", "target": "src/consumer.ts", "bodies": true },
+            { "op": "read", "scope": "file", "target": "src/aliased.ts", "bodies": true },
+            { "op": "read", "scope": "file", "target": "src/index.ts", "bodies": true },
+            { "op": "read", "scope": "file", "target": "src/labels.ts", "bodies": true }
+        ]}),
+    );
+    assert!(read.ok, "read after rename failed: {read:#?}");
+    let src = |i: usize, p: &str| {
+        read.result["steps"][i]["result"]["files"][p]
+            .as_str()
+            .unwrap()
+    };
+    let (use_s, als_s) = (src(0, "src/consumer.ts"), src(1, "src/aliased.ts"));
+    let (idx_s, lbl_s) = (src(2, "src/index.ts"), src(3, "src/labels.ts"));
+    assert!(
+        use_s.contains("import { formatLabel } from './labels';"),
+        "{use_s}"
+    );
+    assert!(use_s.contains("return formatLabel(s);"), "{use_s}");
+    assert!(
+        als_s.contains("import { formatLabel as lbl } from './labels';"),
+        "{als_s}"
+    );
+    assert!(als_s.contains("return lbl(s);"), "{als_s}");
+    assert!(
+        idx_s.contains("export { formatLabel } from './labels';"),
+        "{idx_s}"
+    );
+    assert!(
+        idx_s.contains("export { makeLabel as otherLabel } from './other';"),
+        "{idx_s}"
+    );
+    assert!(lbl_s.contains("export function formatLabel("), "{lbl_s}");
+    assert!(
+        lbl_s.contains("import { makeLabel as foreign } from './other';"),
+        "{lbl_s}"
+    );
+}
+
+#[test]
+fn rename_symbol_budget_accounts_for_symbol_backed_imports() {
+    let adapter = MultiLangAdapter {
+        language: "typescript",
+    };
+    let call_def = [("s_def", EdgeKind::Calls)];
+    let mut syms = BTreeMap::new();
+    let mut add = |id: &str, c, k, n, b, refs| {
+        let rank = if k == "import" { 0 } else { 10 };
+        syms.insert(
+            id.into(),
+            make_symbol(id, c, "typescript", k, n, rank, b, refs),
+        );
+    };
+    add(
+        "s_def",
+        "c_l",
+        "function",
+        "makeLabel",
+        "export function makeLabel() { return 1; }",
+        &[],
+    );
+    add(
+        "s_imp",
+        "c_u",
+        "import",
+        "__import_0",
+        "import { makeLabel } from './labels';",
+        &[],
+    );
+    add(
+        "s_fn",
+        "c_u",
+        "function",
+        "useLabel",
+        "export function useLabel() { return makeLabel(); }",
+        &call_def,
+    );
+    let ctrs = BTreeMap::from([
+        (
+            "c_l".into(),
+            make_container("c_l", "typescript", "src/labels.ts", &[], &["s_def"]),
+        ),
+        (
+            "c_u".into(),
+            make_container(
+                "c_u",
+                "typescript",
+                "src/consumer.ts",
+                &[],
+                &["s_imp", "s_fn"],
+            ),
+        ),
+    ]);
+    let mut store = seed_snapshot(Snapshot::from_maps(syms, ctrs));
+    let mut tight = SgpServer::with_limits(3, 20, 8, 2);
+    let step =
+        json!({ "op": "rename", "target": "src/labels.ts::makeLabel", "new_name": "formatLabel" });
+    let err_resp = run_sgp(
+        &mut tight,
+        &mut store,
+        &adapter,
+        &json!({ "steps": [step] }),
+    );
+    assert!(!err_resp.ok, "stage limit overflow must fail");
+    let err = err_resp.result["error"]["reason"].as_str().unwrap_or("");
+    assert!(
+        err.contains("exceed the per-tx limit of 2"),
+        "{err_resp:#?}"
+    );
+    let mut exact = SgpServer::with_limits(3, 20, 8, 3);
+    let ok_resp = run_sgp(
+        &mut exact,
+        &mut store,
+        &adapter,
+        &json!({ "steps": [step, { "op": "commit", "message": "rename within budget" }] }),
+    );
+    assert!(ok_resp.ok, "exact stage budget must succeed: {ok_resp:#?}");
+}

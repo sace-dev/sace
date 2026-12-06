@@ -148,7 +148,15 @@ impl LanguageAdapter for StdioAdapter {
         to_check: &BTreeSet<SymbolId>,
         hints: sace_engine::ValidationHints,
     ) -> Result<(), Vec<Diagnostic>> {
-        let seeds = self.validation_seeds(overlay_snapshot, to_check);
+        let mut seeds = self.validation_seeds(overlay_snapshot, to_check);
+        if let Some(changed) = &hints.changed_containers {
+            seeds.extend(
+                changed
+                    .iter()
+                    .filter(|cid| overlay_snapshot.containers.contains_key(*cid))
+                    .cloned(),
+            );
+        }
         let sliced = Self::slice_closure(overlay_snapshot, &seeds);
         let to_check_vec: Vec<&String> = to_check.iter().collect();
         let mut rest = json!({ "to_check": to_check_vec });
@@ -158,6 +166,27 @@ impl LanguageAdapter for StdioAdapter {
             }
             if hints.advisory {
                 fields.insert("advisory".into(), Value::Bool(true));
+            }
+            if hints.base_matches_checkout {
+                fields.insert("base_matches_checkout".into(), Value::Bool(true));
+            }
+            if let Some(changed) = hints.changed_containers {
+                let changed_vec: Vec<ContainerId> = changed.into_iter().collect();
+                fields.insert("changed_containers".into(), json!(changed_vec));
+            }
+            if let Some(base_git_sha) = hints
+                .base_git_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|sha| !sha.is_empty())
+            {
+                fields.insert(
+                    "base_git_sha".into(),
+                    Value::String(base_git_sha.to_owned()),
+                );
+            }
+            if hints.untracked_verified {
+                fields.insert("untracked_verified".into(), Value::Bool(true));
             }
         }
         match self.call(
