@@ -844,6 +844,11 @@ fn hook_guard_strict_git_blocks_mutations_in_a_remote_only_checkout() {
 
     for command in [
         "git add src/lib.rs",
+        "git add -- -n",
+        "git add -n --no-dry-run src/lib.rs",
+        "git add --pathspec-from-file -n",
+        "git add -n --edit src/lib.rs",
+        "git add -n -p src/lib.rs",
         "git commit -m change",
         "git checkout -b topic",
         "git checkout -Btopic",
@@ -879,6 +884,8 @@ fn hook_guard_strict_git_blocks_mutations_in_a_remote_only_checkout() {
     let outside = path(&fixture.outside);
     for command in [
         "git status".to_string(),
+        "git add --dry-run src/lib.rs".to_string(),
+        "git add -n src/lib.rs".to_string(),
         "git diff && git log".to_string(),
         "git fetch origin".to_string(),
         "git pull --ff-only".to_string(),

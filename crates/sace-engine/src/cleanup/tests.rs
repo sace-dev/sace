@@ -224,6 +224,54 @@ fn ratchet_counts_overlapping_occurrences_and_case_equivalent_rules_once() {
 }
 
 #[test]
+fn multiline_cleanup_counts_boundary_and_in_symbol_matches_once_each() {
+    let path = "rules.toml";
+    let term = "old = 1\n[next]";
+    let mut left = fixture_symbol(path, "z", "first", "old = 1");
+    left.order_rank = 1;
+    left.rehash();
+    let mut right = fixture_symbol(path, "a", "next", "[next]");
+    right.order_rank = 2;
+    right.rehash();
+    let container = fixture_container(path, "");
+    let split = snapshot(vec![container.clone()], vec![left, right]);
+    let only_one = snapshot(
+        vec![container],
+        vec![fixture_symbol(path, "other", "standalone", term)],
+    );
+    let gates = [CleanupGate {
+        forbid: vec![term.into()],
+        scopes: vec![TermScope::Contents],
+        ..gate()
+    }];
+    for view in [&split, &only_one] {
+        let report = evaluate_cleanup_gates(view, &gates, None, 10);
+        assert_eq!(report.total_remaining, 1);
+        assert!(report.ready_to_retire.is_empty());
+        assert_eq!(
+            check_cleanup_tampering(&gates, &[], view, false, &BTreeSet::new()).len(),
+            1,
+        );
+    }
+
+    let policy = RepoPolicy {
+        forbid_terms: vec![ForbidTermRule {
+            id: "permanent".into(),
+            terms: vec![term.into()],
+            scopes: vec![TermScope::Contents],
+            case_insensitive: false,
+            paths: vec!["**".into()],
+            exclude: Vec::new(),
+        }],
+        ..RepoPolicy::default()
+    };
+    let caller = CallerPolicyScope::unrestricted_admin();
+    let context = PolicyContext::caller(&policy, &caller);
+    assert!(context.check_change(&Snapshot::default(), &split).is_err());
+    assert!(context.check_change(&split, &split).is_ok());
+}
+
+#[test]
 fn cleanup_tampering_requires_both_admin_and_explicit_cancellation_until_zero() {
     let path = "src/LEGACY";
     let dirty = snapshot(vec![fixture_container(path, "legacy old")], Vec::new());

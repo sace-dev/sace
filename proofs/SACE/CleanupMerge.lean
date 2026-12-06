@@ -34,4 +34,16 @@ theorem unfinished_cleanups_preserved {initial active : Rule → Prop}
       exact allowed
     · exact ih landing earlier
 
+/-- A boundary-spanning match contributes to the cleanup count regardless of the number
+of other matches. The old rule's count includes both disjoint classes. -/
+theorem boundary_match_preserves_cleanup {active : Rule → Prop}
+    {candidate : Candidate Rule} (allowed : admits active candidate)
+    {rule : Rule} (wasActive : active rule) (withinPart acrossParts : Nat)
+    (remaining : candidate.remainingUnderOldRule rule = withinPart + acrossParts)
+    (crosses : 0 < acrossParts) :
+    candidate.active rule ∧ candidate.preserves rule := by
+  apply allowed rule wasActive
+  rw [remaining]
+  omega
+
 end SACE.CleanupMerge

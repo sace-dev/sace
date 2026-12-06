@@ -207,6 +207,7 @@ fn join_project_root(current: &Path) -> Result<PathBuf> {
         .ancestors()
         .find(|candidate| candidate.join(".git").exists() || candidate.join("sace.toml").is_file())
         .unwrap_or(&current);
+    project::validate_project_root(root)?;
     Ok(root.to_path_buf())
 }
 

@@ -1253,10 +1253,10 @@ check_policy_gate() {
   obs "$f" "reachable: a rebased advisory at Error is blocked" adapter_policy_real obsRebasedAdvisoryBlocked
   obs "$f" "reachable: a merge publishes with an advisory at Warn" adapter_policy_real obsMergeWarningPublished
   obs "$f" "reachable: a non-admin policy removal is rejected" adapter_policy_real obsNonAdminRemovalBlocked
-  local f=cleanup_merge_gate.qnt
-  tlc "$f" "real: merges preserve unfinished target cleanups" cleanup_merge_real "UnfinishedCleanupsPreserved" ok
-  tlc "$f" "bug: a merge skips the cleanup gate" cleanup_merge_bug "UnfinishedCleanupsPreserved" violation
-  echo
+  tlc cleanup_merge_gate.qnt "real: merges preserve unfinished target cleanups" cleanup_merge_real "UnfinishedCleanupsPreserved" ok
+  tlc cleanup_merge_gate.qnt "bug: a merge skips the cleanup gate" cleanup_merge_bug "UnfinishedCleanupsPreserved" violation
+  tlc cleanup_merge_gate.qnt "real: multiline cleanup counts each match once" cleanup_boundary_real "CountsEachOccurrence" ok
+  tlc cleanup_merge_gate.qnt "bug: symbol-only scanning loses boundary matches" cleanup_boundary_bug "CountsEachOccurrence" violation
 }
 
 check_sgp_pipeline() {

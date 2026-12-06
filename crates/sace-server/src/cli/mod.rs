@@ -317,8 +317,16 @@ async fn local_pr(
         let defaults =
             crate::repo_layout::git_bridge_strict(&store, &registry.config().data_dir, &repo)?
                 .export_target();
-        let report =
-            sace_git::pr::export_pr(&mut store, adapter.as_ref(), root, &request, &defaults)?;
+        let mut host: &mut dyn sace_engine::ObjectStore = &mut store;
+        let (report, ()) = sace_sgp::SgpServer::export_pr_checked(
+            &mut host,
+            adapter.as_ref(),
+            root,
+            &request,
+            &defaults,
+            None,
+            |_, _| Ok(((), None)),
+        )?;
         Ok(serde_json::json!({ "ok": true, "repo": repo, "report": report }))
     })
     .await?
@@ -438,3 +446,84 @@ pub(crate) fn select_repo_in<'a>(
 }
 
 pub mod agent_templates;
+
+#[cfg(test)]
+mod pr_tests {
+    use super::{Result, local_pr};
+    use crate::auth::{Role, TokenStore};
+    use crate::registry::{RegistryConfig, RepoRegistry};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use http_body_util::BodyExt;
+    use sace_engine::LanguageAdapter;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn incomplete_cleanup_blocks_rest_and_local_pr_exports() -> Result<()> {
+        let home = sace_host::ScratchDir::new("pr-cleanup")?;
+        let registry = RepoRegistry::open(
+            RegistryConfig::new(home.path().join("data")),
+            Arc::new(sace_sgp::SystemClock),
+        )?;
+        let root = home.path().join("checkout");
+        std::fs::create_dir(&root)?;
+        let config = sace_adapter_config::ConfigAdapter::new()
+            .parse_in_memory(
+                "sace.toml",
+                "[[cleanup]]\nid = 'replace-api'\nforbid = 'legacy'\n",
+            )
+            .expect("valid cleanup configuration");
+        let mut snapshot = sace_adapter_md::MarkdownAdapter::new()
+            .parse_in_memory("README.md", "# Current API\nlegacy\n")
+            .expect("valid markdown fixture");
+        snapshot.symbols.extend(config.symbols);
+        snapshot.containers.extend(config.containers);
+        let snapshot = sace_model::Snapshot::from_maps(snapshot.symbols, snapshot.containers);
+        registry.import_snapshot(
+            registry.new_entry("demo", Some(root), Vec::new())?,
+            "test",
+            snapshot,
+        )?;
+
+        let auth = Arc::new(TokenStore::new());
+        let token = auth.mint_token("agent", Role::Commit, vec!["demo".into()])?;
+        let state = crate::AppState::new(
+            crate::ServerConfig::default(),
+            auth,
+            Arc::new(registry),
+            Arc::new(crate::metrics::ServerMetrics::new()),
+        );
+        let request = json!({ "dry_run": true });
+        let response = crate::rest::routes()
+            .with_state(state)
+            .oneshot(
+                Request::post("/v1/repos/demo/git/pr")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", token.token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(request.to_string()))?,
+            )
+            .await?;
+        let status = response.status();
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"]["code"], "export_pr_rejected");
+        assert!(
+            body["error"]["message"]
+                .to_string()
+                .contains("replace-api (1 remaining)"),
+            "{body}",
+        );
+
+        let error = local_pr(home.path(), "demo", request)
+            .await
+            .expect_err("the local fallback must enforce cleanup gates");
+        assert!(
+            error.to_string().contains("replace-api (1 remaining)"),
+            "{error}"
+        );
+        Ok(())
+    }
+}

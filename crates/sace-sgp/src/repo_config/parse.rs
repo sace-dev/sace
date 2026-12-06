@@ -21,17 +21,20 @@ pub(super) fn parse_root(text: &str) -> Result<BTreeMap<String, Value>, Vec<Conf
             format!("line {}: {}", e.line, e.message),
         )]
     })?;
-    if let Some(Value::Array(cleanups)) = root.get("cleanup")
-        && !cleanups.is_empty()
-        && !sace_adapter_config::toml::parse(text).is_ok_and(|(statements, _)| {
-            statements
-                .iter()
-                .filter(|statement| statement.display == "[[cleanup]]")
+    if let Some(cleanup) = root.get("cleanup") {
+        let removable = matches!(cleanup, Value::Array(gates) if !gates.is_empty()
+        && sace_adapter_config::toml::partition(text).is_some_and(|parts| {
+            parts.iter()
+                .filter(|part| part.kind == "array_table" && part.path == "cleanup")
                 .count()
-                == cleanups.len()
-        })
-    {
-        return Err(vec![ConfigIssue::new("cleanup", "use [[cleanup]] headers")]);
+                == gates.len()
+        }));
+        if !removable {
+            return Err(vec![ConfigIssue::new(
+                "cleanup",
+                "declare each cleanup gate as a top-level [[cleanup]] table block so it can be retired or cancelled cleanly",
+            )]);
+        }
     }
     Ok(root)
 }

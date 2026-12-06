@@ -16,7 +16,9 @@ const AGENT_RULE_FILES: &[&str] = &[
     CURSOR_RULE,
 ];
 
+// @sace-calls validate_project_root
 pub(super) fn configure(root: &Path, write_agent_md: bool) -> super::Result<()> {
+    validate_project_root(root)?;
     if write_agent_md {
         write_agent_docs(root)?;
     }
@@ -143,10 +145,38 @@ const CURSOR_HOOK_COMMAND: &str = "sgp hook-guard --exit-code";
 const CURSOR_HOOK_EVENTS: &[&str] = &["beforeShellExecution", "beforeReadFile"];
 const CURSOR_PRE_TOOL_MATCHER: &str = "Write|Edit|MultiEdit|Grep|Glob";
 
+/// Rejects global locations before any project files are written.
+pub(super) fn validate_project_root(root: &Path) -> super::Result<()> {
+    let root = match sace_host::canonical_plain(root) {
+        Ok(root) => root,
+        // Setup can create a new project directory. Without parent traversal, a missing
+        // path cannot turn into an existing home directory or filesystem root.
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && !root.components().any(|part| part == Component::ParentDir) =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let is_home = ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter(|path| !path.is_empty())
+        .filter_map(|path| sace_host::canonical_plain(Path::new(&path)).ok())
+        .any(|home| home == root);
+    if root.parent().is_none() || is_home {
+        return Err("run this command inside a repository directory with .git or sace.toml".into());
+    }
+    Ok(())
+}
+
 /// Installs zero-setup `sgp hook-guard` hooks for major agent platforms without clobbering
 /// existing user settings or hooks.
 // @sace-calls install_antigravity_hooks
+// @sace-calls validate_project_root
 pub(super) fn install_platform_hooks(root: &Path) -> super::Result<()> {
+    validate_project_root(root)?;
     install_antigravity_hooks(root)?;
     install_claude_hooks(root)?;
     install_cursor_hooks(root)?;
@@ -787,6 +817,69 @@ mod installation_tests {
 
         configure(&root.0, false)?;
         assert_eq!(fs::read_to_string(&path)?, first);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod root_tests {
+    use super::{Scratch, configure, install_platform_hooks};
+    use crate::cli::Result;
+
+    #[test]
+    fn project_setup_refuses_to_install_hooks_at_home() -> Result<()> {
+        const MOCK_HOME: &str = "SACE_TEST_PROJECT_SETUP_HOME";
+        if let Some(root) = std::env::var_os(MOCK_HOME) {
+            let root = std::path::PathBuf::from(root);
+            let invite = format!(
+                "sace://127.0.0.1:1/demo?tok={}{}&fp={}",
+                crate::auth::TOKEN_PREFIX,
+                "1".repeat(64),
+                "a".repeat(64),
+            );
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            for result in [
+                configure(&root, true),
+                install_platform_hooks(&root.join(".")),
+                runtime.block_on(crate::cli::share::join(&root, &invite)),
+            ] {
+                let error = result.expect_err("home directory must be refused");
+                assert!(
+                    error.to_string().contains("repository directory"),
+                    "{error}"
+                );
+            }
+            return Ok(());
+        }
+
+        let home = Scratch::new()?;
+        let output = sace_host::command(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "cli::project::root_tests::project_setup_refuses_to_install_hooks_at_home",
+            ])
+            .current_dir(&home.0)
+            .env(MOCK_HOME, &home.0)
+            .env("HOME", &home.0)
+            .env("USERPROFILE", &home.0)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        for file in [
+            ".claude/settings.json",
+            ".agents/hooks.json",
+            ".cursor/hooks.json",
+        ] {
+            assert!(!home.0.join(file).exists(), "{file}");
+        }
+        assert!(!home.0.join("AGENTS.md").exists());
+        assert!(!home.0.join("remotes.toml").exists());
         Ok(())
     }
 }

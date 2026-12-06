@@ -84,6 +84,7 @@ impl<'a> TermScan<'a> {
                 .any(|glob| policy_glob_matches(glob, path))
     }
 
+    // @sace-calls overlapping_offsets
     fn visit_text<'s>(&self, text: &str, mut hit: Hit<'s>, visit: &mut impl FnMut(Hit<'s>))
     where
         'a: 's,
@@ -94,22 +95,15 @@ impl<'a> TermScan<'a> {
         let text = comparison_text(text, self.case_insensitive);
         let first_line = hit.line;
         for (needle, &term) in &self.terms {
-            let mut search_from = 0;
             let mut previous_match = 0;
             hit.term = term;
             hit.line = first_line;
-            while let Some(relative) = text[search_from..].find(needle.as_ref()) {
-                let offset = search_from + relative;
+            for offset in overlapping_offsets(&text, needle) {
                 if let Some(line) = &mut hit.line {
                     *line += text[previous_match..offset].matches('\n').count();
                 }
                 visit(Hit { ..hit });
                 previous_match = offset;
-                // Start one character later so overlapping occurrences are counted too.
-                let Some(first) = text[offset..].chars().next() else {
-                    break;
-                };
-                search_from = offset + first.len_utf8();
             }
         }
     }
@@ -191,6 +185,77 @@ impl<'a> TermScan<'a> {
         }
     }
 
+    // @sace-calls ordered_content_parts
+    // @sace-calls overlapping_offsets
+    fn visit_content_boundaries<'s>(
+        &self,
+        container: &'s Container,
+        members: &[&SymbolVersion],
+        previous: &[ContentPart<'_>],
+        visit: &mut impl FnMut(Hit<'s>),
+    ) where
+        'a: 's,
+    {
+        let parts = ordered_content_parts(container, members);
+        if parts.len() < 2 || parts == previous {
+            return;
+        }
+        let previous_positions: BTreeMap<_, _> = previous
+            .iter()
+            .enumerate()
+            .map(|(index, (id, _))| (*id, index))
+            .collect();
+        let mut text = String::new();
+        let mut starts = Vec::with_capacity(parts.len());
+        let mut ends = Vec::with_capacity(parts.len());
+        for (index, (_, body)) in parts.iter().enumerate() {
+            if index > 0 && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            starts.push(text.len());
+            text.push_str(&comparison_text(body, self.case_insensitive));
+            ends.push(text.len());
+        }
+
+        for (needle, &term) in self
+            .terms
+            .iter()
+            .filter(|(needle, _)| needle.contains('\n'))
+        {
+            let mut line = 1;
+            let mut previous_match = 0;
+            for offset in overlapping_offsets(&text, needle) {
+                line += text[previous_match..offset].matches('\n').count();
+                previous_match = offset;
+                let first = starts.partition_point(|start| *start <= offset) - 1;
+                let last = ends.partition_point(|end| *end < offset + needle.len());
+                // The regular scanner already reports matches contained in a single part.
+                if first == last {
+                    continue;
+                }
+                let matched_parts = &parts[first..=last];
+                // Permanent rules skip matches in the same unedited sequence of parts.
+                if previous_positions
+                    .get(&parts[first].0)
+                    .is_some_and(|&start| {
+                        previous.get(start..start + matched_parts.len()) == Some(matched_parts)
+                    })
+                {
+                    continue;
+                }
+                visit(Hit {
+                    scope: TermScope::Contents,
+                    path: &container.path_meta,
+                    symbol: None,
+                    term,
+                    line: Some(line),
+                });
+            }
+        }
+    }
+
+    // @sace-calls ordered_content_parts
+    // @sace-calls visit_content_boundaries
     fn visit_snapshot<'s>(
         &self,
         snapshot: &'s Snapshot,
@@ -203,6 +268,11 @@ impl<'a> TermScan<'a> {
         containers
             .sort_unstable_by_key(|container| (&container.path_meta, &container.container_id));
         let symbols = snapshot.live_symbols_by_container();
+        let scan_boundaries = self.scopes.contains(&TermScope::Contents)
+            && self.terms.keys().any(|term| term.contains('\n'));
+        let previous_symbols = previous
+            .filter(|_| scan_boundaries)
+            .map(Snapshot::live_symbols_by_container);
         for container in containers {
             let path = container.path_meta.as_str();
             if !self.includes_path(path) {
@@ -212,17 +282,58 @@ impl<'a> TermScan<'a> {
                 .and_then(|old| old.containers.get(&container.container_id))
                 .filter(|old| old.path_meta == path);
             self.visit_container(container, old_container, &mut visit);
-            if let Some(members) = symbols.get(container.container_id.as_str()) {
-                for symbol in members {
-                    let old_symbol = previous
-                        .filter(|_| old_container.is_some())
-                        .and_then(|old| old.symbols.get(&symbol.symbol_id))
-                        .filter(|old| old.alive && old.container_id == container.container_id);
-                    self.visit_symbol(path, symbol, old_symbol, &mut visit);
-                }
+            let id = container.container_id.as_str();
+            let members = symbols.get(id).map_or(&[][..], Vec::as_slice);
+            for symbol in members {
+                let old_symbol = previous
+                    .filter(|_| old_container.is_some())
+                    .and_then(|old| old.symbols.get(&symbol.symbol_id))
+                    .filter(|old| old.alive && old.container_id == container.container_id);
+                self.visit_symbol(path, symbol, old_symbol, &mut visit);
+            }
+            if scan_boundaries {
+                let old_parts = old_container.map_or_else(Vec::new, |old| {
+                    let old_members = previous_symbols
+                        .as_ref()
+                        .and_then(|groups| groups.get(id))
+                        .map_or(&[][..], Vec::as_slice);
+                    ordered_content_parts(old, old_members)
+                });
+                self.visit_content_boundaries(container, members, &old_parts, &mut visit);
             }
         }
     }
+}
+
+type ContentPart<'a> = (Option<&'a str>, Cow<'a, str>);
+
+fn ordered_content_parts<'a>(
+    container: &Container,
+    members: &[&'a SymbolVersion],
+) -> Vec<ContentPart<'a>> {
+    let mut ordered = members.to_vec();
+    ordered.sort_unstable_by_key(|symbol| (symbol.order_rank, symbol.symbol_id.as_str()));
+    let imports = (!container.external_imports.is_empty())
+        .then(|| (None, Cow::Owned(container.external_imports.join("\n"))));
+    imports
+        .into_iter()
+        .chain(ordered.into_iter().map(|symbol| {
+            (
+                Some(symbol.symbol_id.as_str()),
+                Cow::Borrowed(symbol.body.as_str()),
+            )
+        }))
+        .collect()
+}
+
+fn overlapping_offsets<'a>(text: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let offset = from + text[from..].find(needle)?;
+        // Advance by one character so overlapping occurrences are counted too.
+        from = offset + text[offset..].chars().next()?.len_utf8();
+        Some(offset)
+    })
 }
 
 fn comparison_text(text: &str, case_insensitive: bool) -> Cow<'_, str> {
@@ -234,7 +345,8 @@ fn comparison_text(text: &str, case_insensitive: bool) -> Cow<'_, str> {
 }
 
 /// Report exact cleanup counts with at most `limit` occurrence records per gate.
-/// Body lines are symbol-relative and import lines are relative to the import block.
+/// Body lines are symbol-relative, import lines are import-relative, and matches across
+/// parts use the reconstructed container's line numbers.
 #[must_use]
 pub fn evaluate_cleanup_gates(
     snapshot: &Snapshot,

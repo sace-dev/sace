@@ -32,13 +32,15 @@ struct Fixture {
 
 impl Fixture {
     fn new(config: &str) -> Self {
+        Self::with_source(config, "docs/reference.txt", "legacy API\n")
+    }
+
+    fn with_source(config: &str, path: &str, content: &str) -> Self {
         let adapter = RouterAdapter::new()
             .with("config", Box::new(ConfigAdapter::new()))
             .with_fallback("text", Box::new(TextAdapter::new()));
         let settings = adapter.parse_in_memory("sace.toml", config).unwrap();
-        let source = adapter
-            .parse_in_memory("docs/reference.txt", "legacy API\n")
-            .unwrap();
+        let source = adapter.parse_in_memory(path, content).unwrap();
         let snapshot = sace_model::Snapshot::from_maps(
             settings.symbols.into_iter().chain(source.symbols).collect(),
             settings
@@ -105,6 +107,52 @@ impl Fixture {
             .unwrap()
             .unwrap()
     }
+}
+
+#[test]
+fn cleanup_configuration_requires_removable_top_level_blocks() {
+    for text in [
+        r#"cleanup = [{ id = "done", forbid = "legacy" }]"#,
+        "cleanup = []",
+        "[cleanup]\nid = 'done'\nforbid = 'legacy'\n",
+    ] {
+        let issues = repo_config::RepoConfig::parse(text).unwrap_err();
+        assert_eq!(issues[0].key, "cleanup");
+        assert_eq!(
+            issues[0].message,
+            "declare each cleanup gate as a top-level [[cleanup]] table block so it can be retired or cancelled cleanly",
+        );
+    }
+
+    let mut repo = Fixture::new(
+        "[[cleanup]]\nid = 'done'\nforbid = 'absent'\n\n[[cleanup]]\nid = 'active'\nforbid = 'legacy'\n",
+    );
+    assert_eq!(
+        repo.ok("cleanup_retire", json!({ "id": "done" }))["retired"],
+        json!(["done"]),
+    );
+    repo.server
+        .set_caller_policy_scope(CallerPolicyScope::unrestricted_admin());
+    assert_eq!(
+        repo.ok(
+            "cleanup_cancel",
+            json!({ "id": "active", "reason": "scope changed" }),
+        )["cancelled"],
+        json!(["active"]),
+    );
+    assert!(!repo.config().contains("[[cleanup]]"));
+}
+
+#[test]
+fn multiline_cleanup_cannot_retire_while_a_match_spans_symbols() {
+    let mut repo = Fixture::with_source(
+        "[[cleanup]]\nid = 'split'\nforbid = \"old = 1\\n[next]\"\npaths = ['fixture.toml']\n",
+        "fixture.toml",
+        "[first]\nold = 1\n[next]\nvalue = 2\n",
+    );
+    let status = repo.ok("cleanup_status", json!({ "id": "split" }));
+    assert_eq!(status["cleanups"][0]["remaining"], 1);
+    repo.fails("cleanup_retire", json!({ "id": "split" }), "1 remaining");
 }
 
 #[test]

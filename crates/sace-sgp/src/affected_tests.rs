@@ -297,6 +297,46 @@ fn take_option<T: DeserializeOwned>(
 }
 
 impl SgpServer {
+    /// Export a PR after checking cleanup gates on the active ref and the selected snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns the cleanup refusal or any error from preparing and exporting the PR.
+    pub fn export_pr_checked<T>(
+        host: &mut impl sace_git::pr::PrExportHost,
+        adapter: &dyn LanguageAdapter,
+        root: &Path,
+        request: &sace_git::pr::ExportPrRequest,
+        target: &sace_git::pr::GitTarget,
+        exporter: Option<&str>,
+        prepare_metadata: impl FnOnce(
+            &dyn ObjectStore,
+            sace_git::pr::PrExportRange<'_>,
+        ) -> Result<(T, Option<String>), GitBridgeError>,
+    ) -> Result<(sace_git::pr::ExportPrReport, T), GitBridgeError> {
+        let target_ref = request.target_ref.as_deref().unwrap_or("main");
+        host.with_store(|store| {
+            let head = store.get_ref(target_ref)?;
+            crate::server_tools::git_handlers::check_export_cleanups(store, &head)
+                .map_err(GitBridgeError::Invalid)
+        })?;
+        sace_git::pr::export_pr_with_host(
+            host,
+            adapter,
+            root,
+            request,
+            target,
+            exporter,
+            |store, range| {
+                // The export pins its own head after preflight. Check that exact commit too.
+                crate::server_tools::git_handlers::check_export_cleanups(store, range.head_commit)
+                    .and_then(|()| crate::cleanup::check_export_snapshot(range.head))
+                    .map_err(GitBridgeError::Invalid)?;
+                prepare_metadata(store, range)
+            },
+        )
+    }
+
     /// Run a PR export using the server's short store phases and its Git credentials.
     pub fn hosted_export_pr(
         host: &mut impl sace_git::pr::PrExportHost,
@@ -313,12 +353,8 @@ impl SgpServer {
         }
         let request: sace_git::pr::ExportPrRequest = serde_json::from_value(Value::Object(params))
             .map_err(|error| format!("invalid export_pr arguments: {error}"))?;
-        let target_ref = request.target_ref.as_deref().unwrap_or("main");
-        host.with_store(|store| {
-            let head = store.get_ref(target_ref).map_err(|e| e.to_string())?;
-            crate::server_tools::git_handlers::check_export_cleanups(store, &head)
-        })?;
-        let (report, manifest) = sace_git::pr::export_pr_with_host(
+        // @sace-calls export_pr_checked
+        let (report, manifest) = Self::export_pr_checked(
             host,
             adapter,
             root,
@@ -326,10 +362,6 @@ impl SgpServer {
             target,
             exporter,
             |store, range| {
-                // The export pins its own head after our preflight. Check that exact commit too.
-                crate::server_tools::git_handlers::check_export_cleanups(store, range.head_commit)
-                    .and_then(|()| crate::cleanup::check_export_snapshot(range.head))
-                    .map_err(GitBridgeError::Invalid)?;
                 let manifest = compute(store, adapter, &range);
                 write_manifest(root, artifact.as_deref(), &manifest)
                     .map_err(GitBridgeError::Invalid)?;

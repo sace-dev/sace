@@ -34,3 +34,36 @@ module cleanup_merge_real {
 module cleanup_merge_bug {
   import cleanup_merge_gate(SKIP_CLEANUP_GATE = true).*
 }
+
+module cleanup_boundary_scan {
+  const SCAN_BOUNDARY: bool
+
+  var withinPart: int
+  var acrossParts: int
+
+  action init = all {
+    withinPart' = 0,
+    acrossParts' = 0,
+  }
+
+  action step = {
+    // Summarize the disjoint matches in individual parts and the ordered container.
+    nondet inside = Set(0, 1, 2).oneOf()
+    nondet crossing = Set(0, 1, 2).oneOf()
+    all {
+      withinPart' = inside,
+      acrossParts' = crossing,
+    }
+  }
+
+  val remaining = withinPart + (if (SCAN_BOUNDARY) acrossParts else 0)
+  val CountsEachOccurrence = remaining == withinPart + acrossParts
+}
+
+module cleanup_boundary_real {
+  import cleanup_boundary_scan(SCAN_BOUNDARY = true).*
+}
+
+module cleanup_boundary_bug {
+  import cleanup_boundary_scan(SCAN_BOUNDARY = false).*
+}

@@ -517,6 +517,7 @@ impl Guard<'_> {
         }
     }
 
+    // @sace-calls git_add_is_dry_run
     fn git(&self, cwd: Option<&Path>, args: &[String]) -> Decision {
         let mut dir = cwd.map(Path::to_path_buf);
         let mut args = args.iter();
@@ -549,7 +550,8 @@ impl Guard<'_> {
         let rest = args.as_slice();
         if self.strict_git {
             let mutation = match subcommand {
-                "add" | "commit" | "rebase" | "push" | "cherry-pick" | "merge" => true,
+                "add" => !git_add_is_dry_run(rest),
+                "commit" | "rebase" | "push" | "cherry-pick" | "merge" => true,
                 "checkout" | "switch" => {
                     let branch_flags = if subcommand == "checkout" {
                         ['b', 'B']
@@ -817,6 +819,23 @@ fn canonical_best_effort(path: &Path) -> PathBuf {
         current = parent;
     }
     path.to_path_buf()
+}
+
+/// Only admit the dry-run form and flags that leave it in control of the operation.
+fn git_add_is_dry_run(args: &[String]) -> bool {
+    let mut dry_run = false;
+    for arg in args.iter().take_while(|arg| arg.as_str() != "--") {
+        match arg.as_str() {
+            "-n" | "--dry-run" => dry_run = true,
+            "-A" | "--all" | "-u" | "--update" | "-f" | "--force" | "-v" | "--verbose"
+            | "--ignore-missing" | "--ignore-errors" => {}
+            // Options such as --edit and --interactive take a different path in Git.
+            // Reject unknown options and options that consume the next argument.
+            option if option.starts_with('-') => return false,
+            _ => {}
+        }
+    }
+    dry_run
 }
 
 fn resolve_opt(base: Option<&Path>, raw: &str) -> Option<PathBuf> {
