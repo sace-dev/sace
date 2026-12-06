@@ -602,49 +602,92 @@ impl TestCacheCodec {
         }
     }
 
-    /// Persist a passing, non-timed-out, non-cached [`TestRunReport`] into `store`.
+    /// Persist a passing, non-timed-out [`TestRunReport`] into `store`.
+    ///
+    /// Stores fresh local passes (`!report.cached`) and backfills L2 remote cache hits
+    /// (`report.cached && report.projection_mode == "remote_cached"`), while skipping
+    /// Phase A L1 hits.
     pub fn store_report(
         store: &mut dyn ObjectStore,
         cache_key: &str,
         report: &TestRunReport,
         now_ms: u64,
     ) {
-        if !report.passed || report.timed_out || report.cached || report.exit_code != Some(0) {
+        let is_remote_backfill = report.cached && report.projection_mode == "remote_cached";
+        if !report.passed
+            || report.timed_out
+            || (report.cached && !is_remote_backfill)
+            || report.exit_code != Some(0)
+        {
             return;
         }
+        let duration_ms = if is_remote_backfill {
+            report.original_duration_ms.unwrap_or(report.duration_ms)
+        } else {
+            report.duration_ms
+        };
         let entry = CachedTestResult {
             exit_code: 0,
             stdout_tail: report.stdout.clone(),
             stderr_tail: report.stderr.clone(),
-            duration_ms: report.duration_ms,
+            duration_ms,
             created_at: now_ms,
             last_used_at: now_ms,
         };
         let _ = store.put_cached_test_result(cache_key, &entry);
     }
 
-    /// Persist a passing, non-timed-out, non-cached JSON `run_tests` result into `store`.
+    /// Persist a passing, non-timed-out JSON `run_tests` result into `store`.
+    ///
+    /// Stores fresh local passes (`cached != true`) and backfills L2 remote cache hits
+    /// (`cached == true && projection_mode == "remote_cached"`), while skipping Phase A L1 hits.
     pub fn store_json_result(
         store: &mut dyn ObjectStore,
         cache_key: &str,
         result: &serde_json::Value,
         now_ms: u64,
     ) {
+        let is_cached = result["cached"] == true;
+        let is_remote_backfill =
+            is_cached && result["projection_mode"].as_str() == Some("remote_cached");
         if result["passed"] != true
             || result["timed_out"] == true
-            || result["cached"] == true
+            || (is_cached && !is_remote_backfill)
             || result["exit_code"].as_i64() != Some(0)
         {
             return;
         }
+        let duration_ms = if is_remote_backfill {
+            result["original_duration_ms"]
+                .as_u64()
+                .or_else(|| result["duration_ms"].as_u64())
+                .unwrap_or(0)
+        } else {
+            result["duration_ms"].as_u64().unwrap_or(0)
+        };
         let entry = CachedTestResult {
             exit_code: 0,
             stdout_tail: result["stdout"].as_str().unwrap_or_default().to_string(),
             stderr_tail: result["stderr"].as_str().unwrap_or_default().to_string(),
-            duration_ms: result["duration_ms"].as_u64().unwrap_or(0),
+            duration_ms,
             created_at: now_ms,
             last_used_at: now_ms,
         };
         let _ = store.put_cached_test_result(cache_key, &entry);
+    }
+    /// Build the honest [`TestRunReport`] returned on an L2 remote cache hit (`cached: true`).
+    ///
+    /// Marks `projection_mode` as `"remote_cached"` so Phase C (`store_report` / `store_json_result`)
+    /// backfills L1 `SQLite` with `original_duration_ms` while continuing to skip Phase A L1 hits.
+    #[must_use]
+    pub fn report_from_remote_entry(
+        entry: &CachedTestResult,
+        snapshot_id: String,
+        tx_id: Option<u64>,
+        lookup_ms: u64,
+    ) -> TestRunReport {
+        let mut report = Self::report_from_entry(entry, snapshot_id, tx_id, lookup_ms);
+        report.projection_mode = "remote_cached".to_string();
+        report
     }
 }

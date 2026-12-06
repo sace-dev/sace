@@ -49,6 +49,7 @@ mod storage_and_tsgo_bench;
 mod swarm_e2e;
 mod swift_adapter_e2e;
 mod test_cache_dst;
+mod test_cache_scale_dst;
 mod test_gate_dst;
 mod text_containers_e2e;
 mod ts_adapter_e2e;

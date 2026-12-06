@@ -108,6 +108,12 @@ pub struct SgpServer {
     proposals: review_merge::ProposalStore,
     /// Instance-scoped toolchain version probe cache for `run_tests` (`models/test_cache.qnt`).
     toolchain_versions: test_runner::ToolchainVersionCache,
+    /// Bounded, thread-safe memoization cache for `ClosureDigest` (#361).
+    closure_cache: test_runner::ClosureDigestCache,
+    /// Single-flight coalescer for concurrent identical cacheable `run_tests` (#361).
+    test_coalescer: test_runner::InFlightTestCoalescer,
+    /// Optional L2 shared remote HTTP test cache client (`SACE_CACHE_URL`, #361).
+    remote_cache: Option<std::sync::Arc<test_runner::RemoteTestCacheClient>>,
 }
 
 /// One export receipt (#56): `(symbol_id, version_hash, provenance)`.
@@ -194,6 +200,11 @@ impl SgpServer {
             local_config_path: None,
             proposals: review_merge::ProposalStore::default(),
             toolchain_versions: test_runner::ToolchainVersionCache::new(),
+            closure_cache: test_runner::ClosureDigestCache::new(),
+            test_coalescer: test_runner::InFlightTestCoalescer::new(),
+            remote_cache: test_runner::RemoteTestCacheConfig::from_env()
+                .and_then(|cfg| test_runner::RemoteTestCacheClient::new(cfg).ok())
+                .map(std::sync::Arc::new),
         }
     }
 
@@ -308,6 +319,16 @@ impl SgpServer {
 
     pub fn repo_root(&self) -> Option<&Path> {
         self.repo_root.as_deref()
+    }
+
+    /// Bounded memoization cache for `ClosureDigest` computations (#361).
+    pub fn closure_cache(&self) -> &test_runner::ClosureDigestCache {
+        &self.closure_cache
+    }
+
+    /// Single-flight coalescer for concurrent identical cacheable `run_tests` (#361).
+    pub fn test_coalescer(&self) -> &test_runner::InFlightTestCoalescer {
+        &self.test_coalescer
     }
 
     /// Read-only view of the commit engine (open txs' base snapshot + staged overlay), e.g. for
@@ -674,6 +695,20 @@ impl SgpServer {
             warnings,
             result,
         }
+    }
+    /// Attach or clear the optional L2 shared remote HTTP test cache client (#361).
+    #[must_use]
+    pub fn with_remote_cache(
+        mut self,
+        client: Option<std::sync::Arc<test_runner::RemoteTestCacheClient>>,
+    ) -> Self {
+        self.remote_cache = client;
+        self
+    }
+    /// Optional L2 shared remote HTTP test cache client (`SACE_CACHE_URL`, #361).
+    #[must_use]
+    pub fn remote_cache(&self) -> Option<&std::sync::Arc<test_runner::RemoteTestCacheClient>> {
+        self.remote_cache.as_ref()
     }
 }
 

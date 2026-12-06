@@ -63,9 +63,14 @@ pub use crate::runner_port::{
     test_runner_kind,
 };
 pub(crate) use exec::committed_reference_paths;
+pub use remote_cache::{
+    DEFAULT_REMOTE_CACHE_TIMEOUT_MS, MAX_REMOTE_CACHE_TIMEOUT_MS, MAX_REMOTE_RESPONSE_BYTES,
+    MIN_REMOTE_CACHE_TIMEOUT_MS, RemoteTestCacheClient, RemoteTestCacheConfig, is_valid_cache_key,
+};
 use sace_engine::{LanguageAdapter, ObjectStore};
 use sace_model::{Commit, Snapshot};
 use serde::Serialize;
+pub use split::{TargetSplitPlan, merge_split_outputs, split_cached_targets};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -73,13 +78,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub mod cache;
+pub mod closure_cache;
+pub mod coalesce;
 mod config;
 mod delta;
 mod exec;
 mod linked_packages;
 mod overlay;
+pub mod remote_cache;
 mod server;
 mod slot_sync;
+pub mod split;
 
 #[cfg(test)]
 mod tests;
@@ -87,6 +96,14 @@ mod tests;
 mod warm_slot;
 
 pub use cache::{ClosureDigest, ExecContext, TestCacheCodec, ToolchainVersionCache};
+pub use closure_cache::{
+    ClosureCacheKey, ClosureCacheStats, ClosureDigestCache, ClosureScopeKey,
+    DEFAULT_CLOSURE_CACHE_CAPACITY,
+};
+pub use coalesce::{
+    CoalesceRole, CoalesceStats, CoalescedOutcome, InFlightFollower, InFlightLeader,
+    InFlightTestCoalescer,
+};
 pub(crate) use config::is_owned_slot_target_dir;
 pub use config::{
     BUILD_OUTPUT_DIRS, DEFAULT_MAX_SCAFFOLD_BYTES, DEFAULT_MAX_SCAFFOLD_FILES,
@@ -111,10 +128,10 @@ use exec::pathext_program;
 #[cfg(test)]
 use exec::{
     NICE_BIN, Outcome, WrapperAction, build_niceness, cargo_build_jobs,
-    cargo_profile_debug_defaults, child_args, child_command, elapsed_ms, go_env_overrides,
-    is_secret_env_key, rustc_wrapper_action, secret_env_to_scrub, spawn_and_wait,
+    cargo_profile_debug_defaults, child_args, child_command, go_env_overrides, is_secret_env_key,
+    rustc_wrapper_action, secret_env_to_scrub, spawn_and_wait,
 };
-use exec::{execute, package_root, write_new_file};
+use exec::{elapsed_ms, execute, package_root, write_new_file};
 #[cfg(all(test, windows))]
 use overlay::strip_verbatim_drive;
 use overlay::{Overlay, is_store_file};
@@ -665,6 +682,10 @@ pub struct PreparedTestRun {
     cache_key: Option<String>,
     /// Pre-resolved passing report when Phase A hit `test_result_cache`.
     cached_hit: Option<TestRunReport>,
+    /// Single-flight coalescer for concurrent identical cacheable misses (#361).
+    coalescer: Option<InFlightTestCoalescer>,
+    /// Optional L2 shared remote HTTP test cache client for off-lock GET/PUT (#361).
+    remote_cache: Option<std::sync::Arc<RemoteTestCacheClient>>,
 }
 
 #[derive(Debug, Clone)]
@@ -721,6 +742,8 @@ impl PreparedTestRun {
             warm_slot: None,
             cache_key: None,
             cached_hit: Some(report),
+            coalescer: None,
+            remote_cache: None,
         }
     }
 
@@ -743,11 +766,59 @@ impl PreparedTestRun {
         self
     }
 
+    /// Attach a single-flight coalescer for concurrent identical cacheable misses (#361).
+    #[must_use]
+    pub fn with_coalescer(mut self, coalescer: Option<InFlightTestCoalescer>) -> Self {
+        self.coalescer = coalescer;
+        self
+    }
+
     /// Phase B: project the plan through `adapter`, materialize the workspace, run the command
     /// (hard timeout, process-group kill) and remove an ephemeral workspace on every exit path.
     pub fn run(self, adapter: &dyn LanguageAdapter) -> Result<TestRunReport, String> {
         if let Some(hit) = self.cached_hit {
             return Ok(self.impact.finish(hit));
+        }
+        let leader = if let Some(coalescer) = self.coalescer.as_ref() {
+            match coalescer.acquire_if_eligible(self.cache_key.is_some(), self.cache_key.as_deref())
+            {
+                Some(CoalesceRole::Leader(leader)) => Some(leader),
+                Some(CoalesceRole::Follower(follower)) => {
+                    let wait_started = wall_clock_now();
+                    if let CoalescedOutcome::Hit(entry) = follower.wait() {
+                        let wait_ms = elapsed_ms(wait_started);
+                        let report = TestCacheCodec::report_from_entry(
+                            &entry,
+                            self.plan.snapshot.snapshot_id.clone(),
+                            self.tx_id,
+                            wait_ms,
+                        );
+                        return Ok(self.impact.finish(report));
+                    }
+                    None
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        if let (Some(key), Some(remote)) = (self.cache_key.as_deref(), self.remote_cache.as_ref()) {
+            let l2_started = wall_clock_now();
+            if let Some(entry) = remote.get(key)
+                && sace_engine::check_cacheable_test_result(&entry).is_ok()
+            {
+                let lookup_ms = elapsed_ms(l2_started);
+                if let Some(leader) = leader {
+                    leader.complete_pass(entry.clone());
+                }
+                let report = TestCacheCodec::report_from_remote_entry(
+                    &entry,
+                    self.plan.snapshot.snapshot_id.clone(),
+                    self.tx_id,
+                    lookup_ms,
+                );
+                return Ok(self.impact.finish(report));
+            }
         }
         let report = execute(
             adapter,
@@ -760,7 +831,39 @@ impl PreparedTestRun {
                 .map(|dir| (dir, self.warm_slot.as_ref())),
             self.batch.as_ref(),
         )?;
+        let cacheable_pass =
+            report.passed && !report.timed_out && !report.cached && report.exit_code == Some(0);
+        if cacheable_pass {
+            let entry = sace_engine::CachedTestResult {
+                exit_code: 0,
+                stdout_tail: report.stdout.clone(),
+                stderr_tail: report.stderr.clone(),
+                duration_ms: report.duration_ms,
+                created_at: 0,
+                last_used_at: 0,
+            };
+            if let Some(leader) = leader {
+                leader.complete_pass(entry.clone());
+            }
+            if let (Some(key), Some(remote)) =
+                (self.cache_key.as_deref(), self.remote_cache.as_ref())
+                && !remote.is_read_only()
+            {
+                let _ = remote.put(key, &entry);
+            }
+        } else if let Some(leader) = leader {
+            leader.complete_non_cacheable();
+        }
         Ok(self.impact.finish(report))
+    }
+    /// Attach an optional L2 shared remote HTTP test cache client for off-lock GET/PUT (#361).
+    #[must_use]
+    pub fn with_remote_cache(
+        mut self,
+        client: Option<std::sync::Arc<RemoteTestCacheClient>>,
+    ) -> Self {
+        self.remote_cache = client;
+        self
     }
 }
 
@@ -821,6 +924,8 @@ pub fn prepare_tests(
         warm_slot: None,
         cache_key: None,
         cached_hit: None,
+        coalescer: None,
+        remote_cache: None,
     })
 }
 
