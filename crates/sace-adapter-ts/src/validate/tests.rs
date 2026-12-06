@@ -316,6 +316,18 @@ fn in_place_check_prefers_tsgo_over_a_project_tsc_and_never_fakes_deletions() {
         in_place_request(&workspace(Checker::Auto), &overlay, &targets).is_none(),
         "a deleted source still on disk is checked in the scratch tree"
     );
+    std::fs::remove_file(root.join("src/gone.ts")).unwrap();
+    overlay.sources.insert(
+        "src/new_dir/moved.ts".to_owned(),
+        ValidationSource {
+            text: "export const moved = 1;\n".to_owned(),
+            ..ValidationSource::default()
+        },
+    );
+    assert!(
+        in_place_request(&workspace(Checker::Auto), &overlay, &targets).is_none(),
+        "a virtual source whose parent directory is absent from disk must fall back to the scratch tree"
+    );
 }
 
 #[test]

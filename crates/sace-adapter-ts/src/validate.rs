@@ -616,6 +616,12 @@ fn in_place_request<'a>(
             return None;
         }
         let absolute = root.join(path);
+        // `tsgo --lsp` resolves relative imports to virtual `didOpen` files only when the
+        // target parent directory exists on disk; fall back to the scratch tree when a move
+        // or create introduces a directory absent from the checkout.
+        if !absolute.parent().is_some_and(Path::is_dir) {
+            return None;
+        }
         if targets.contains(&path.as_str())
             || fs::read_to_string(&absolute).ok().as_ref() != Some(&file.text)
         {
