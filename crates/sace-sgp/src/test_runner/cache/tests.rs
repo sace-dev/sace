@@ -737,3 +737,61 @@ fn env_and_context_changes_invalidate_cache_key() {
     ctx2.toolchain_version_digest = "tc2".into();
     assert_ne!(ctx1.cache_key(&closure), ctx2.cache_key(&closure));
 }
+
+#[test]
+fn go_double_dash_and_python_attached_short_flags_fail_closed() {
+    let mut snap = Snapshot::default();
+    for (id, lang, path) in [
+        ("ctr_go", "go", "pkg/a/a_test.go"),
+        ("ctr_py", "python", "tests/test_a.py"),
+    ] {
+        snap.containers.insert(
+            id.into(),
+            Container {
+                container_id: id.into(),
+                language: lang.into(),
+                kind: "file".into(),
+                path_meta: path.into(),
+                members: Vec::new(),
+                dep_order: Vec::new(),
+                ordering_sensitive: false,
+                order_ver: 0,
+                external_imports: Vec::new(),
+                container_hash: format!("h_{id}"),
+            },
+        );
+    }
+    snap.compute_id();
+
+    for (program, args) in [
+        ("go", vec!["test", "--overlay=ov.json", "./pkg/a"]),
+        ("go", vec!["test", "--modfile=alt.mod", "./pkg/a"]),
+        ("go", vec!["test", "--C=subdir", "./pkg/a"]),
+        ("go", vec!["test", "--overlay", "ov.json", "./pkg/a"]),
+        ("go", vec!["test", "--modfile", "alt.mod", "./pkg/a"]),
+        ("go", vec!["test", "--C", "subdir", "./pkg/a"]),
+        (
+            "python3",
+            vec!["-mpytest", "--rootdir=other", "tests/test_a.py"],
+        ),
+        (
+            "python3",
+            vec!["-mpytest", "-cother.ini", "tests/test_a.py"],
+        ),
+        ("python3", vec!["-cimport os", "tests/test_a.py"]),
+        ("python3", vec!["-mcustom_runner", "tests/test_a.py"]),
+    ] {
+        let spec = TestRunSpec::new(
+            program,
+            args.into_iter().map(str::to_owned).collect(),
+            None,
+            None,
+        );
+        let d = ClosureDigest::compute(&snap, false, None, &spec, false);
+        assert!(
+            matches!(d, ClosureDigest::FullSnapshot { .. }),
+            "expected FullSnapshot fail-closed for {program} {:?}, got {d:?}",
+            spec.args
+        );
+    }
+}

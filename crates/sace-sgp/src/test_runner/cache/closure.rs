@@ -274,8 +274,8 @@ impl ClosureDigest {
             return Self::scan_path_args(
                 &args[1..],
                 "-run -skip -bench -count -timeout -tags -cpu -parallel -fuzz -fuzztime -outputdir",
-                "-modfile -overlay -C ./... ... .",
-                "-modfile= -overlay= -C=",
+                "-modfile --modfile -overlay --overlay -C --C ./... ... .",
+                "-modfile= --modfile= -overlay= --overlay= -C= --C=",
                 false,
                 false,
             )
@@ -748,22 +748,27 @@ impl ClosureDigest {
         let mut i = 0usize;
         while i < args.len() {
             let arg = args[i].as_str();
-            if arg == "-c" || arg == "-" {
+            if arg.starts_with("-c") || arg == "-" {
                 return None;
             }
-            if arg == "-m" {
-                return match args.get(i + 1)?.as_str() {
+            let module_spec = if arg == "-m" {
+                Some((args.get(i + 1)?.as_str(), &args[i + 2..]))
+            } else {
+                arg.strip_prefix("-m")
+                    .filter(|m| !m.is_empty())
+                    .map(|attached| (attached, &args[i + 1..]))
+            };
+            if let Some((module, rest)) = module_spec {
+                return match module {
                     "pytest" => Self::scan_path_args(
-                        &args[i + 2..],
+                        rest,
                         "-k -m --junitxml --maxfail --tb --durations -n --ignore --deselect",
                         "-c -o --rootdir --confcutdir --override-ini",
                         "-c -o --rootdir= --confcutdir= --override-ini=",
                         true,
                         true,
                     ),
-                    "unittest" => {
-                        Self::scan_path_args(&args[i + 2..], "-k", "discover", "", false, false)
-                    }
+                    "unittest" => Self::scan_path_args(rest, "-k", "discover", "", false, false),
                     _ => None,
                 };
             }
