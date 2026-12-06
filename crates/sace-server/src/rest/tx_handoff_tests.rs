@@ -555,3 +555,83 @@ async fn admin_can_abort_orphaned_tx_cleaning_engine_and_durable_store() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn former_owner_abort_tx_full_is_rejected_after_admin_adoption() {
+    let (state, dir, _clock, admin, worker_a, _worker_b, _reader) =
+        setup_server("abort-after-adopt");
+    let handle = state.registry.open_or_get("alpha").unwrap();
+    let app = build_router(state.clone());
+
+    let (engine_id, _durable_id) = stage_worker_file(
+        &app,
+        &worker_a,
+        "worker-orig",
+        "notes/adopted.txt",
+        "precious staged work\n",
+    )
+    .await;
+
+    // Admin force-adopts worker_a's open transaction.
+    let (status, adopted) = req(
+        &app,
+        "POST",
+        &format!("/v1/repos/alpha/tx/{engine_id}/adopt"),
+        &admin,
+        Some("admin-adopt"),
+        Some(json!({ "force": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{adopted}");
+    assert_eq!(adopted["tx"]["agent_id"], json!("admin"));
+
+    // Simulate an in-flight DELETE /tx/{id} from former owner `worker-a` that already passed
+    // `owned_tx` before adoption and now enters `abort_tx_full`: must fail closed with Forbidden!
+    let direct_err = handle
+        .abort_tx_full(
+            &engine_id.to_string(),
+            "worker-a",
+            false,
+            &state.sgp_sessions,
+        )
+        .expect_err("former owner must not abort an admin-adopted tx");
+    assert!(
+        matches!(
+            direct_err,
+            crate::repo_backend::TxHandoffError::Forbidden(_)
+        ),
+        "expected TxHandoffError::Forbidden, got {direct_err:?}"
+    );
+
+    // HTTP DELETE from former owner is also refused with 403 Forbidden.
+    let (status, http_err) = req(
+        &app,
+        "DELETE",
+        &format!("/v1/repos/alpha/tx/{engine_id}"),
+        &worker_a,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{http_err}");
+
+    // The adopted transaction must still be open in both engine and durable store, and committable by admin.
+    assert_eq!(handle.sgp().open_tx_count(), 1);
+    assert_eq!(handle.tx_store().list_active(None).unwrap().len(), 1);
+    let (status, committed) = req(
+        &app,
+        "POST",
+        "/v1/repos/alpha/sgp",
+        &admin,
+        Some("admin-adopt"),
+        Some(json!({
+            "tx": { "tx_id": engine_id },
+            "steps": [{ "op": "commit", "message": "admin commits adopted tx" }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert_eq!(committed["ok"], json!(true), "{committed}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

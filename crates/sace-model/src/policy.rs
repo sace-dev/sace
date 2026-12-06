@@ -25,6 +25,13 @@ pub struct RepoPolicy {
     pub cleanups: Vec<CleanupGate>,
     #[serde(default, alias = "adapter_rule", skip_serializing_if = "Vec::is_empty")]
     pub adapter_rules: Vec<AdapterRulePolicy>,
+    /// Branch protection rules governing direct writes, deletes, and bound review merges (#25).
+    #[serde(
+        default,
+        alias = "branch_protection",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub branch_protections: Vec<crate::BranchProtection>,
     /// Enforcement mode for bloat guardrails (`"warn"` | `"error"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enforcement: Option<PolicyEnforcement>,

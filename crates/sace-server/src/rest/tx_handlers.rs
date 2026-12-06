@@ -194,9 +194,12 @@ pub(super) async fn abort_tx<B: RestBackend>(
     path: Result<Path<(String, String)>, PathRejection>,
 ) -> RestResult {
     let Path((repo_id, tx_id)) = path.map_err(|e| path_error(&e))?;
-    owned_tx(&backend, &headers, &repo_id, &tx_id).await?;
+    let claims = authorize(&backend, &headers, Role::Commit, Some(&repo_id))?;
+    let (repo, tx_key) = (repo_id.clone(), tx_id.clone());
+    let tx = blocking(backend.clone(), move |b| b.get_tx(&repo, &tx_key)).await?;
+    ensure_tx_owner(&claims, &tx)?;
     let repo = repo_id.clone();
-    let tx = blocking(backend, move |b| b.abort_tx(&repo, &tx_id)).await?;
+    let tx = blocking(backend, move |b| b.abort_tx(&repo, &claims, &tx_id)).await?;
     let mut body = tx_body(&repo_id, &tx);
     body["aborted"] = Value::Bool(true);
     Ok(ok_json(StatusCode::OK, body))

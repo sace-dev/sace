@@ -82,7 +82,77 @@ impl MergeEngine {
         resolutions: &BTreeMap<SymbolId, MergeResolution>,
         policy: &PolicyContext<'_>,
     ) -> Result<Result<MergeReport, Vec<MergeConflict>>, StoreError> {
-        let target_head = store.get_ref(target_ref)?;
+        // @sace-calls merge_into_ref_inner
+        Self::merge_into_ref_inner(
+            store,
+            adapter,
+            branch_commits,
+            target_ref,
+            None,
+            sace_model::BranchAction::UnreviewedMerge,
+            agent_id,
+            resolutions,
+            policy,
+        )
+    }
+
+    /// Perform a resolving merge guarded by an exact `expected_head` CAS on `target_ref` (#25).
+    ///
+    /// Fails closed with [`StoreError::CasFailed`] if `target_ref` has moved away from
+    /// `expected_head` before merging or before the final ref CAS.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::CasFailed`] on HEAD movement or another store error on I/O failure.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors merge_into_ref_with_warnings with the explicit expected_head CAS guard"
+    )]
+    pub fn merge_into_ref_at_expected_head(
+        store: &mut dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        branch_commits: &[CommitId],
+        target_ref: &str,
+        expected_head: &CommitId,
+        agent_id: impl Into<AgentId>,
+        resolutions: &BTreeMap<SymbolId, MergeResolution>,
+        policy: &PolicyContext<'_>,
+    ) -> Result<Result<MergeReport, Vec<MergeConflict>>, StoreError> {
+        // @sace-calls merge_into_ref_inner
+        Self::merge_into_ref_inner(
+            store,
+            adapter,
+            branch_commits,
+            target_ref,
+            Some(expected_head),
+            sace_model::BranchAction::ReviewedMerge,
+            agent_id,
+            resolutions,
+            policy,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared landing path for unreviewed and CAS-guarded reviewed merges"
+    )]
+    fn merge_into_ref_inner(
+        store: &mut dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        branch_commits: &[CommitId],
+        target_ref: &str,
+        expected_head: Option<&CommitId>,
+        branch_action: sace_model::BranchAction,
+        agent_id: impl Into<AgentId>,
+        resolutions: &BTreeMap<SymbolId, MergeResolution>,
+        policy: &PolicyContext<'_>,
+    ) -> Result<Result<MergeReport, Vec<MergeConflict>>, StoreError> {
+        // @sace-calls check_merge_target
+        // @sace-calls stamp_and_commit_merge
+        let target_head =
+            match check_merge_target(store, target_ref, expected_head, branch_action, policy)? {
+                Ok(head) => head,
+                Err(conflicts) => return Ok(Err(conflicts)),
+            };
         let target_commit = store.get_commit(&target_head)?;
         let parents_vec = target_first_parents(&target_head, branch_commits);
         let target_snap = store.get_snapshot(&target_commit.snapshot_id)?;
@@ -158,56 +228,16 @@ impl MergeEngine {
                 } else {
                     Vec::new()
                 };
-                let mut max_seq = target_commit.seq;
-                for p in &parents_vec {
-                    max_seq = max_seq.max(store.get_commit(p)?.seq);
-                }
-                let next_seq = max_seq + 1;
-                let written = snap
-                    .symbols
-                    .iter()
-                    .filter(|(sid, sv)| {
-                        synthesized.versions.contains(*sid)
-                            || resolutions.contains_key(*sid)
-                            || target_snap.symbols.get(*sid) != Some(*sv)
-                    })
-                    .map(|(sid, _)| sid.clone())
-                    .collect();
-
-                // Build deterministic N-parent merge commit and stamp synthesized symbols' `last_commit`.
-                let provisional_id = Commit::new(
-                    parents_vec.clone(),
-                    snap.snapshot_id.clone(),
-                    agent_id.into(),
-                    next_seq,
-                    written,
-                );
-                for (sid, sv) in &mut snap.symbols {
-                    if resolutions.contains_key(sid) {
-                        // A successful merge used every resolution: the body is the merge's own.
-                        sv.last_commit.clone_from(&provisional_id.commit_id);
-                        sv.body_commit.clone_from(&provisional_id.commit_id);
-                        sv.meta_commit.clone_from(&provisional_id.commit_id);
-                        sv.sym_ver = next_seq;
-                        sv.rehash();
-                    } else if synthesized.versions.contains(sid) {
-                        sv.last_commit.clone_from(&provisional_id.commit_id);
-                        if synthesized.bodies.contains(sid) {
-                            // A `diff3` line merge: the body itself is the merge's own.
-                            sv.body_commit.clone_from(&provisional_id.commit_id);
-                        }
-                        sv.sym_ver = next_seq;
-                        sv.rehash();
-                    }
-                }
-                snap.compute_id();
-                // O(k) delta commit vs the target's HEAD (#79), never a full HEAD-index rebuild.
-                let final_commit = crate::store::commit_snapshot_onto(
+                let final_commit = stamp_and_commit_merge(
                     store,
                     target_ref,
-                    Some((&target_commit, &target_snap)),
+                    &target_commit,
+                    &target_snap,
+                    parents_vec,
+                    agent_id.into(),
+                    resolutions,
+                    &synthesized,
                     snap,
-                    provisional_id,
                 )?;
                 Ok(Ok(MergeReport {
                     commit: final_commit,
@@ -467,4 +497,100 @@ fn reapply_undone(
     }
     adapter.validate_scoped(&next, &to_check)?;
     Ok((next, to_check))
+}
+
+/// Enforce [`sace_model::BranchProtection`] for `branch_action` and optional `expected_head` CAS.
+fn check_merge_target(
+    store: &dyn ObjectStore,
+    target_ref: &str,
+    expected_head: Option<&CommitId>,
+    branch_action: sace_model::BranchAction,
+    policy: &PolicyContext<'_>,
+) -> Result<Result<CommitId, Vec<MergeConflict>>, StoreError> {
+    if let PolicyContext::Caller { policy, .. } = policy
+        && let Err(err) = crate::review_packet::check_branch_protection(
+            &policy.branch_protections,
+            target_ref,
+            branch_action,
+        )
+    {
+        return Ok(Err(vec![MergeConflict::PolicyDenied(Box::new(
+            crate::review_packet::protected_ref_policy_violation(&err),
+        ))]));
+    }
+    let target_head = store.get_ref(target_ref)?;
+    if let Some(expected) = expected_head
+        && target_head != *expected
+    {
+        return Err(StoreError::CasFailed {
+            ref_name: target_ref.to_string(),
+            expected: Some(expected.clone()),
+            actual: Some(target_head),
+        });
+    }
+    Ok(Ok(target_head))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal merge commit builder taking pre-validated target, parents, and synthesized state"
+)]
+fn stamp_and_commit_merge(
+    store: &mut dyn ObjectStore,
+    target_ref: &str,
+    target_commit: &Commit,
+    target_snap: &Snapshot,
+    parents_vec: Vec<CommitId>,
+    agent_id: AgentId,
+    resolutions: &BTreeMap<SymbolId, MergeResolution>,
+    synthesized: &Synthesized,
+    mut snap: Snapshot,
+) -> Result<Commit, StoreError> {
+    let mut max_seq = target_commit.seq;
+    for p in &parents_vec {
+        max_seq = max_seq.max(store.get_commit(p)?.seq);
+    }
+    let next_seq = max_seq + 1;
+    let written = snap
+        .symbols
+        .iter()
+        .filter(|(sid, sv)| {
+            synthesized.versions.contains(*sid)
+                || resolutions.contains_key(*sid)
+                || target_snap.symbols.get(*sid) != Some(*sv)
+        })
+        .map(|(sid, _)| sid.clone())
+        .collect();
+
+    let provisional_id = Commit::new(
+        parents_vec,
+        snap.snapshot_id.clone(),
+        agent_id,
+        next_seq,
+        written,
+    );
+    for (sid, sv) in &mut snap.symbols {
+        if resolutions.contains_key(sid) {
+            sv.last_commit.clone_from(&provisional_id.commit_id);
+            sv.body_commit.clone_from(&provisional_id.commit_id);
+            sv.meta_commit.clone_from(&provisional_id.commit_id);
+            sv.sym_ver = next_seq;
+            sv.rehash();
+        } else if synthesized.versions.contains(sid) {
+            sv.last_commit.clone_from(&provisional_id.commit_id);
+            if synthesized.bodies.contains(sid) {
+                sv.body_commit.clone_from(&provisional_id.commit_id);
+            }
+            sv.sym_ver = next_seq;
+            sv.rehash();
+        }
+    }
+    snap.compute_id();
+    crate::store::commit_snapshot_onto(
+        store,
+        target_ref,
+        Some((target_commit, target_snap)),
+        snap,
+        provisional_id,
+    )
 }

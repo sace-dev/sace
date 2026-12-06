@@ -264,3 +264,86 @@ allow = ["std"]
         "unique",
     );
 }
+
+#[test]
+fn parses_and_validates_branch_protections() {
+    let config = RepoConfig::parse(
+        r#"
+[[policy.branch_protection]]
+ref_pattern = "main"
+forbid_direct_writes = true
+forbid_delete = true
+require_bound_review_packet = true
+
+[[policy.branch_protection]]
+ref_pattern = "release/*"
+forbid_delete = true
+"#,
+    )
+    .expect("valid branch_protection rules");
+
+    assert_eq!(
+        config.policy.branch_protections,
+        vec![
+            sace_model::BranchProtection {
+                ref_pattern: "main".into(),
+                forbid_direct_writes: true,
+                forbid_delete: true,
+                require_bound_review_packet: true,
+            },
+            sace_model::BranchProtection {
+                ref_pattern: "release/*".into(),
+                forbid_direct_writes: false,
+                forbid_delete: true,
+                require_bound_review_packet: false,
+            },
+        ]
+    );
+
+    let plural = RepoConfig::parse(
+        r#"
+[[policy.branch_protections]]
+ref_pattern = "prod/**"
+require_bound_review_packet = true
+"#,
+    )
+    .expect("valid plural branch_protections");
+    assert_eq!(plural.policy.branch_protections.len(), 1);
+    assert_eq!(plural.policy.branch_protections[0].ref_pattern, "prod/**");
+    assert!(plural.policy.branch_protections[0].require_bound_review_packet);
+
+    for (toml, key, needle) in [
+        (
+            "[[policy.branch_protection]]\nref_pattern = \"\"\nforbid_delete = true\n",
+            "policy.branch_protections[0].ref_pattern",
+            "non-empty",
+        ),
+        (
+            "[[policy.branch_protection]]\nref_pattern = \"/main\"\n",
+            "policy.branch_protections[0].ref_pattern",
+            "start or end",
+        ),
+        (
+            "[[policy.branch_protection]]\nref_pattern = \"release/../main\"\n",
+            "policy.branch_protections[0].ref_pattern",
+            "..",
+        ),
+        (
+            "[[policy.branch_protection]]\nref_pattern = \"release//v1\"\n",
+            "policy.branch_protections[0].ref_pattern",
+            "//",
+        ),
+        (
+            "[[policy.branch_protection]]\nref_pattern = \"main branch\"\n",
+            "policy.branch_protections[0].ref_pattern",
+            "only contain",
+        ),
+        (
+            "[[policy.branch_protection]]\nref_pattern = \"main\"\nunknown = true\n",
+            "policy",
+            "unknown field",
+        ),
+    ] {
+        assert_policy_issue(toml, key, needle);
+    }
+}

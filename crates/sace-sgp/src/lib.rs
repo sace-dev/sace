@@ -520,7 +520,7 @@ impl SgpServer {
 
             "begin_tx" | "write_symbol" | "replace_in_symbol" | "rename_symbol" | "move_symbol"
             | "delete_symbol" | "rebase_tx" | "commit" | "abort" | "merge_branches"
-            | "preview_merge" => self.handle_tx_tool(
+            | "preview_merge" => self.handle_tx_tool_guarded(
                 store,
                 adapter,
                 req,
@@ -605,7 +605,7 @@ impl SgpServer {
                 }),
 
             "create_branch" | "list_branches" | "delete_branch" => {
-                self.branch_tool(store, req.tool.as_str(), &req.params)
+                self.branch_tool(store, req.tool.as_str(), &req.params, &mut failure_detail)
             }
             "propose_merge" | "approve_merge" => {
                 self.handle_review_merge_tool(store, adapter, req, &mut failure_detail)

@@ -300,3 +300,33 @@ pub fn check_branch_protection(
 
 #[cfg(test)]
 mod tests;
+
+/// Convert a [`ReviewApprovalError::ProtectedRefViolation`] into a structured [`sace_model::PolicyViolation`].
+#[must_use]
+pub fn protected_ref_policy_violation(error: &ReviewApprovalError) -> sace_model::PolicyViolation {
+    match error {
+        ReviewApprovalError::ProtectedRefViolation {
+            ref_name,
+            rule_pattern,
+            action,
+            reason,
+        } => sace_model::PolicyViolation {
+            rule_id: format!("branch_protection:{rule_pattern}"),
+            code: "protected_ref_violation".to_string(),
+            path: ref_name.clone(),
+            symbol_id: None,
+            reason: format!("protected ref `{ref_name}` denies `{action}`: {reason}"),
+            fix_hint: "Use propose_merge followed by admin approve_merge for protected refs."
+                .to_string(),
+        },
+        other => sace_model::PolicyViolation {
+            rule_id: "branch_protection".to_string(),
+            code: "protected_ref_violation".to_string(),
+            path: String::new(),
+            symbol_id: None,
+            reason: other.to_string(),
+            fix_hint: "Use propose_merge followed by admin approve_merge for protected refs."
+                .to_string(),
+        },
+    }
+}

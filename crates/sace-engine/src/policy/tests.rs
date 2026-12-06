@@ -582,3 +582,114 @@ fn snapshot_merge_and_resolved_same_layer_refs_respect_allow_only_and_seal_inbou
         .expect_err("cross-layer resolved dep must be denied");
     assert!(err.reason.contains("src/storage/db.rs"), "{}", err.reason);
 }
+
+#[test]
+fn redteam_boundary_parser_bypasses_are_closed() {
+    // 1. Whitespace and inline comments around separators normalize cleanly.
+    assert_eq!(
+        split_segments("rusqlite :: Connection"),
+        vec!["rusqlite", "Connection"]
+    );
+    assert_eq!(split_segments("foo . bar"), vec!["foo", "bar"]);
+    assert_eq!(
+        extract_import_targets("from foo . bar import baz"),
+        vec!["foo.bar.baz"]
+    );
+    assert_eq!(
+        split_segments(&extract_import_targets("import foo . bar;")[0]),
+        vec!["foo", "bar"]
+    );
+    assert_eq!(
+        split_segments(&extract_import_targets("use rusqlite :: Connection;")[0]),
+        vec!["rusqlite", "Connection"]
+    );
+    assert_eq!(
+        split_segments(&extract_import_targets("use rusqlite/* */::Connection;")[0]),
+        vec!["rusqlite", "Connection"]
+    );
+    assert!(target_matches_pattern(
+        "src/domain/order.rs",
+        "rusqlite :: Connection",
+        "rusqlite/**"
+    ));
+
+    // 2. Nested block comments and mixed quoted/unquoted statements never hide unquoted imports.
+    assert_eq!(
+        extract_import_targets("/* /* */ \"std\" */ use rusqlite::Connection;"),
+        vec!["rusqlite::Connection"]
+    );
+    assert_eq!(
+        extract_import_targets("/* /* */ import \"rusqlite\";"),
+        vec!["rusqlite"]
+    );
+    let mixed = extract_import_targets("\"std\" use rusqlite::Connection;");
+    assert!(
+        mixed.iter().any(|t| t == "rusqlite::Connection"),
+        "unquoted import after string literal must not be dropped: {mixed:?}"
+    );
+
+    // 3. Deep brace nesting (>32 levels) and unbalanced braces fail closed without raw `{` tokens.
+    let deep_nested = format!(
+        "use {}rusqlite::Connection{};",
+        "{".repeat(40),
+        "}".repeat(40)
+    );
+    assert_eq!(
+        extract_import_targets(&deep_nested),
+        vec!["rusqlite::Connection"]
+    );
+    let deep_grouped = format!(
+        "use crate::{}db::x, auth::y{};",
+        "{".repeat(40),
+        "}".repeat(40)
+    );
+    assert_eq!(
+        extract_import_targets(&deep_grouped),
+        vec!["crate::db::x", "crate::auth::y"]
+    );
+    assert_eq!(
+        extract_import_targets("use {rusqlite::Connection"),
+        vec!["rusqlite::Connection"]
+    );
+
+    // End-to-end policy enforcement: all bypass attempts are rejected by forbid_imports and allow_only.
+    let policy = RepoPolicy {
+        forbid_imports: vec![ForbidImportRule {
+            id: "no-rusqlite".into(),
+            from: vec!["src/domain/**".into()],
+            exclude: Vec::new(),
+            to: vec!["rusqlite".into(), "foo.bar".into()],
+        }],
+        allow_only: vec![AllowOnlyRule {
+            id: "domain-std-only".into(),
+            from: vec!["src/domain/**".into()],
+            allow: vec!["std".into()],
+            exclude: Vec::new(),
+            reason: None,
+        }],
+        ..RepoPolicy::default()
+    };
+    let caller = CallerPolicyScope::unrestricted_admin();
+
+    for bypass in [
+        "use rusqlite :: Connection;".to_string(),
+        "use rusqlite/* */::Connection;".to_string(),
+        "from foo . bar import baz".to_string(),
+        "import foo . bar;".to_string(),
+        "/* /* */ \"std\" */ use rusqlite::Connection;".to_string(),
+        "\"std\" use rusqlite::Connection;".to_string(),
+        deep_nested,
+    ] {
+        let imports = vec![bypass.clone()];
+        let err = evaluate_stage_policy(
+            &policy,
+            &caller,
+            &boundary_edit("src/domain/order.rs", None, &imports, &[]),
+        )
+        .expect_err(&format!("bypass must be rejected: {bypass}"));
+        assert_eq!(
+            err.code, "forbidden_import",
+            "bypass={bypass:?} err={err:?}"
+        );
+    }
+}

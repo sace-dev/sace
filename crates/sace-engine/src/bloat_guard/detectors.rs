@@ -387,14 +387,7 @@ pub(super) fn detect_duplicate_helpers(
             || sv
                 .refs
                 .iter()
-                .any(|edge| matches!(edge.kind, EdgeKind::TraitImpl | EdgeKind::Implements))
-            || (sv.kind == "impl"
-                && sv
-                    .body
-                    .split('{')
-                    .next()
-                    .unwrap_or(&sv.body)
-                    .contains(" for "));
+                .any(|edge| matches!(edge.kind, EdgeKind::TraitImpl | EdgeKind::Implements));
         if is_trait_parent {
             trait_impl_parents.insert(sid.as_str());
         }
@@ -525,7 +518,7 @@ pub(super) fn detect_orphan_symbols(
     let mut declared_targets: BTreeSet<&str> = BTreeSet::new();
 
     for (sid, sv) in after.live_symbols() {
-        if matches!(sv.kind.as_str(), "trait" | "interface") {
+        if matches!(sv.kind.as_str(), "trait" | "interface" | "trait_impl") {
             trait_impl_parents.insert(sid.as_str());
         }
         for edge in &sv.refs {

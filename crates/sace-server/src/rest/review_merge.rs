@@ -17,7 +17,6 @@ use axum::body::Bytes;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use sace_model::review_packet::BranchProtection;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -35,8 +34,6 @@ struct ProposeMergeRequest {
     resolutions: Option<Value>,
     #[serde(default)]
     verification_digests: BTreeMap<String, String>,
-    #[serde(default)]
-    protection_rules: Vec<BranchProtection>,
 }
 
 /// `POST /v1/repos/{repo}/merge/approve` request body.
@@ -67,9 +64,6 @@ fn propose_tool_params(request: &ProposeMergeRequest) -> Value {
             "verification_digests".into(),
             json!(request.verification_digests),
         );
-    }
-    if !request.protection_rules.is_empty() {
-        map.insert("protection_rules".into(), json!(request.protection_rules));
     }
     Value::Object(map)
 }

@@ -230,8 +230,14 @@ impl RestBackend for MockRestBackend {
         })
     }
 
-    fn abort_tx(&self, repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError> {
-        self.get_tx(repo_id, tx_id)?;
+    fn abort_tx(
+        &self,
+        repo_id: &str,
+        claims: &AgentClaims,
+        tx_id: &str,
+    ) -> Result<DurableTxMeta, RestError> {
+        let tx = self.get_tx(repo_id, tx_id)?;
+        super::handlers::ensure_tx_owner(claims, &tx)?;
         self.with(|s| Ok(s.txs.remove(tx_id).unwrap()))
     }
 

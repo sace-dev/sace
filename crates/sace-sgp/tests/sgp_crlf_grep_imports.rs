@@ -397,3 +397,53 @@ fn grep_overlays_staged_tx_and_supports_alternation_with_loud_regex_errors() {
         );
     }
 }
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "hostile-input DoS regression test bounds wall-clock parse time"
+)]
+fn grep_rejects_deeply_nested_hostile_alternation_patterns_without_crashing() {
+    use std::time::{Duration, Instant};
+
+    let (mut server, mut store, adapter) = seed_rust_store(&[("src/lib.rs", "pub fn a() {}\n")]);
+
+    let over_depth = format!("{}a|b{}", "(".repeat(33), ")".repeat(33));
+    let depth_resp = call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "grep_graph",
+        json!({ "pattern": over_depth }),
+    );
+    assert!(!depth_resp.ok, "{}", depth_resp.result);
+    assert!(
+        depth_resp.result["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("grep pattern nesting depth exceeds maximum of 32")),
+        "{}",
+        depth_resp.result
+    );
+
+    let hostile = format!("{}a|b{}", "(".repeat(10_000), ")".repeat(10_000));
+    let start = Instant::now();
+    let sgp_resp = call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "sgp",
+        json!({
+            "steps": [
+                { "op": "grep", "pattern": hostile }
+            ]
+        }),
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "hostile grep took {:?}",
+        start.elapsed()
+    );
+    assert!(!sgp_resp.ok, "{}", sgp_resp.result);
+    let err_text = sgp_resp.result.to_string();
+    assert!(err_text.contains("grep_graph:"), "{err_text}");
+}

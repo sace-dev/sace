@@ -116,6 +116,7 @@ pub enum TxHandoffError {
         remaining_ms: u64,
         idle_ms: u64,
     },
+    Forbidden(String),
     Conflict(String),
     Internal(String),
 }
@@ -696,46 +697,101 @@ impl RepoHandle {
     }
 
     /// Abort a transaction cleanly across BOTH the in-memory SGP engine (`CommitEngine`,
-    /// `SgpRuntime` lease link, `SgpSessionTable`) and durable `SQLite` (`sgp_txs` + `active_txs`).
+    /// `SgpRuntime` lease link, `SgpSessionTable`) and durable `SQLite` (`sgp_txs` + `active_txs`),
+    /// atomically re-verifying caller ownership under the runtime lock and `SQLite` write check so
+    /// a concurrent admin adoption cannot be aborted by the former owner (#318).
     pub fn abort_tx_full(
         &self,
         raw_tx_id: &str,
+        caller_agent_id: &str,
+        is_admin: bool,
         sgp_sessions: &SgpSessionTable,
     ) -> Result<DurableTxMeta, TxHandoffError> {
+        let map_abort_err = |err: crate::tx_store::TxStoreError| match err {
+            crate::tx_store::TxStoreError::WrongOwner(_) => TxHandoffError::Forbidden(format!(
+                "transaction `{raw_tx_id}` is no longer owned by `{caller_agent_id}`"
+            )),
+            crate::tx_store::TxStoreError::NotFound(_) => {
+                TxHandoffError::NotFound(format!("transaction not found: {raw_tx_id}"))
+            }
+            other => TxHandoffError::Internal(other.to_string()),
+        };
         match resolve_tx(self, raw_tx_id)? {
             ResolvedTx::Sgp { row, lease } => {
+                let mut inner = self.sgp().lock();
+                if inner.committing.contains(&row.engine_tx_id) {
+                    return Err(TxHandoffError::Busy(format!(
+                        "transaction {} is currently committing",
+                        row.engine_tx_id
+                    )));
+                }
+                if !is_admin
+                    && inner
+                        .server
+                        .commit_engine()
+                        .active_tx(row.engine_tx_id)
+                        .is_some_and(|tx| tx.agent_id != caller_agent_id)
+                {
+                    return Err(TxHandoffError::Forbidden(format!(
+                        "transaction `{raw_tx_id}` is no longer owned by `{caller_agent_id}`"
+                    )));
+                }
+                let current = self
+                    .tx_store()
+                    .store()
+                    .get_active_tx(&lease.tx_id)
+                    .map_err(|e| TxHandoffError::Internal(e.to_string()))?
+                    .ok_or_else(|| {
+                        TxHandoffError::NotFound(format!("transaction not found: {raw_tx_id}"))
+                    })?;
+                if !is_admin && current.agent_id != caller_agent_id {
+                    return Err(TxHandoffError::Forbidden(format!(
+                        "transaction `{raw_tx_id}` is no longer owned by `{caller_agent_id}`"
+                    )));
+                }
+                let expected_owner = if is_admin {
+                    current.agent_id.as_str()
+                } else {
+                    caller_agent_id
+                };
+                let aborted = self
+                    .tx_store()
+                    .abort_tx(&lease.tx_id, expected_owner)
+                    .map_err(map_abort_err)?;
                 let abort = json!({
                     "jsonrpc": "2.0",
                     "id": 0,
                     "method": "tools/call",
                     "params": { "name": "abort", "arguments": { "tx_id": row.engine_tx_id } },
                 });
-                let counted = self
-                    .sgp()
-                    .handle_abort_jsonrpc(
-                        self.adapter().as_ref(),
-                        INTERNAL_SESSION,
-                        &abort,
-                        row.engine_tx_id,
-                    )
-                    .map_err(|TxBusy| {
-                        TxHandoffError::Busy(format!(
-                            "transaction {} is currently committing",
-                            row.engine_tx_id
-                        ))
-                    })?;
+                let counted = self.sgp().run_locked(
+                    &mut inner,
+                    self.adapter().as_ref(),
+                    INTERNAL_SESSION,
+                    &abort,
+                );
+                drop(inner);
                 let _ = self.apply_counts(counted);
                 self.sgp().unlink_lease(row.engine_tx_id);
                 self.close_binding(row.engine_tx_id, SgpTxState::Aborted);
                 sgp_sessions.release_tx(self.repo_id(), row.engine_tx_id);
-                self.tx_store()
-                    .abort_tx(&lease.tx_id, &lease.agent_id)
-                    .map_err(|e| TxHandoffError::Internal(e.to_string()))
+                Ok(aborted)
             }
-            ResolvedTx::Durable { lease } => self
-                .tx_store()
-                .abort_tx(&lease.tx_id, &lease.agent_id)
-                .map_err(|e| TxHandoffError::Internal(e.to_string())),
+            ResolvedTx::Durable { lease } => {
+                if !is_admin && lease.agent_id != caller_agent_id {
+                    return Err(TxHandoffError::Forbidden(format!(
+                        "transaction `{raw_tx_id}` is no longer owned by `{caller_agent_id}`"
+                    )));
+                }
+                let expected_owner = if is_admin {
+                    lease.agent_id.as_str()
+                } else {
+                    caller_agent_id
+                };
+                self.tx_store()
+                    .abort_tx(&lease.tx_id, expected_owner)
+                    .map_err(map_abort_err)
+            }
         }
     }
 }

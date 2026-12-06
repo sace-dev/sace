@@ -24,7 +24,8 @@ struct ReviewMergeFixture {
 impl ReviewMergeFixture {
     fn new(files: &[(&str, &str)]) -> Self {
         // @sace-calls new
-        let adapter = RouterAdapter::new().with_fallback("text", Box::new(TextAdapter::new()));
+        let adapter = RouterAdapter::new()
+            .with_fallback("text", Box::new(TextAdapter::from_spec("**").unwrap()));
         let mut symbols = std::collections::BTreeMap::new();
         let mut containers = std::collections::BTreeMap::new();
         for (path, content) in files {
@@ -406,6 +407,27 @@ fn review_merge_binds_conflict_resolutions_and_verification_digests() {
         .unwrap();
     let sym_id = snap.live_symbols().next().unwrap().0.clone();
 
+    // Client-supplied `protection_rules` must be rejected fail-closed.
+    let untrusted = fx.call_as(
+        "agent-1",
+        "propose_merge",
+        json!({
+            "source_ref": "feat/conflict",
+            "target_ref": "main",
+            "resolutions": { &sym_id: "resolved-both\n" },
+            "protection_rules": [{
+                "ref_pattern": "main",
+                "forbid_direct_writes": false,
+                "forbid_delete": false,
+                "require_bound_review_packet": false
+            }]
+        }),
+    );
+    assert!(
+        !untrusted.ok,
+        "client-supplied protection_rules must be rejected"
+    );
+
     let proposed = fx.ok_as(
         "agent-1",
         "propose_merge",
@@ -413,13 +435,7 @@ fn review_merge_binds_conflict_resolutions_and_verification_digests() {
             "source_ref": "feat/conflict",
             "target_ref": "main",
             "resolutions": { &sym_id: "resolved-both\n" },
-            "verification_digests": { "cargo_test": "a".repeat(64) },
-            "protection_rules": [{
-                "ref_pattern": "main",
-                "forbid_direct_writes": true,
-                "forbid_delete": true,
-                "require_bound_review_packet": true
-            }]
+            "verification_digests": { "cargo_test": "a".repeat(64) }
         }),
     );
     assert_eq!(proposed["resolved_conflict_count"], json!(1));
@@ -443,4 +459,223 @@ fn review_merge_binds_conflict_resolutions_and_verification_digests() {
         fx.read_file_at("main", "docs/shared.txt"),
         "resolved-both\n"
     );
+}
+
+#[test]
+fn protected_branch_blocks_direct_commit_unreviewed_merge_and_delete_and_allows_bound_review() {
+    let policy_toml = r#"
+[[policy.branch_protection]]
+ref_pattern = "main"
+forbid_direct_writes = true
+forbid_delete = true
+require_bound_review_packet = true
+
+[[policy.branch_protection]]
+ref_pattern = "release/*"
+forbid_direct_writes = true
+forbid_delete = true
+require_bound_review_packet = true
+"#;
+    let mut fx = ReviewMergeFixture::new(&[("sace.toml", policy_toml), ("docs/app.txt", "v1\n")]);
+    let main_head = fx.ref_head("main");
+    fx.ok_as(
+        "agent-1",
+        "create_branch",
+        json!({ "name": "feat/work", "from_ref": "main" }),
+    );
+    fx.ok_as(
+        "agent-1",
+        "create_branch",
+        json!({ "name": "release/v1", "from_ref": "main" }),
+    );
+    fx.commit_file("agent-1", "feat/work", "docs/app.txt", "v2\n");
+
+    // 1. Direct commit onto protected `main` is rejected with ProtectedRefViolation.
+    fx.as_non_admin();
+    let tx = fx.ok_as("agent-1", "begin_tx", json!({ "ref": "main" }))["tx_id"]
+        .as_u64()
+        .unwrap();
+    fx.ok_as(
+        "agent-1",
+        "write_file",
+        json!({ "tx_id": tx, "path": "docs/app.txt", "content": "direct\n", "overwrite": true }),
+    );
+    let direct_commit = fx.call_as(
+        "agent-1",
+        "commit",
+        json!({ "tx_id": tx, "message": "bypass main" }),
+    );
+    assert!(
+        !direct_commit.ok,
+        "direct commit to protected main must fail"
+    );
+    assert_eq!(
+        direct_commit.result["error_code"],
+        json!("ProtectedRefViolation")
+    );
+    assert_eq!(direct_commit.result["tx_alive"], json!(true));
+    assert_eq!(fx.ref_head("main"), main_head);
+    fx.ok_as("agent-1", "abort", json!({ "tx_id": tx }));
+
+    // 2. Unreviewed `merge_branches` onto protected `main` is rejected.
+    let unreviewed_merge = fx.call_as(
+        "agent-1",
+        "merge_branches",
+        json!({ "commits": ["feat/work"], "target_ref": "main" }),
+    );
+    assert!(
+        !unreviewed_merge.ok,
+        "unreviewed merge to protected main must fail"
+    );
+    assert_eq!(
+        unreviewed_merge.result["error_code"],
+        json!("ProtectedRefViolation")
+    );
+    assert_eq!(fx.ref_head("main"), main_head);
+
+    // 3. `delete_branch` on protected `release/v1` is rejected.
+    let delete_release = fx.call_as("agent-1", "delete_branch", json!({ "name": "release/v1" }));
+    assert!(!delete_release.ok, "deleting protected release/* must fail");
+    assert_eq!(
+        delete_release.result["error_code"],
+        json!("ProtectedRefViolation")
+    );
+    assert_eq!(fx.ref_head("release/v1"), main_head);
+
+    // 4. Direct commit via `propose_merge` + admin `approve_merge` succeeds.
+    let proposed = fx.ok_as(
+        "agent-1",
+        "propose_merge",
+        json!({ "source_ref": "feat/work", "target_ref": "main" }),
+    );
+    assert_eq!(fx.ref_head("main"), main_head);
+    fx.as_admin();
+    let approved = fx.ok_as(
+        "admin-1",
+        "approve_merge",
+        json!({
+            "proposal_id": proposed["proposal_id"],
+            "packet_digest": proposed["packet_digest"],
+            "expected_head": main_head,
+        }),
+    );
+    assert_eq!(approved["approved"], json!(true));
+    assert_eq!(fx.read_file_at("main", "docs/app.txt"), "v2\n");
+}
+
+#[test]
+fn policy_drift_between_propose_and_approve_triggers_stale_review() {
+    let dir = std::env::temp_dir().join(format!("sace-policy-drift-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("sace.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[[policy.branch_protection]]
+ref_pattern = "main"
+forbid_direct_writes = true
+require_bound_review_packet = true
+"#,
+    )
+    .unwrap();
+
+    let adapter = RouterAdapter::new().with_fallback("text", Box::new(TextAdapter::new()));
+    let parsed = adapter.parse_in_memory("docs/spec.txt", "v1\n").unwrap();
+    let snapshot = sace_model::Snapshot::from_maps(parsed.symbols, parsed.containers);
+    let mut server = SgpServer::new(3, 64).with_repo_root(&dir);
+    server.set_caller_policy_scope(CallerPolicyScope::default());
+    let mut fx = ReviewMergeFixture {
+        adapter,
+        server,
+        store: MemoryStore::init_with_root(snapshot, "main").0,
+    };
+
+    let main_head = fx.ref_head("main");
+    fx.ok_as(
+        "agent-1",
+        "create_branch",
+        json!({ "name": "feat/pdrift", "from_ref": "main" }),
+    );
+    fx.commit_file("agent-1", "feat/pdrift", "docs/spec.txt", "v2\n");
+
+    fx.as_non_admin();
+    let proposed = fx.ok_as(
+        "agent-1",
+        "propose_merge",
+        json!({ "source_ref": "feat/pdrift", "target_ref": "main" }),
+    );
+
+    // Mutate RepoPolicy on disk without moving `main` HEAD -> approve_merge must reject StaleReview.
+    std::fs::write(
+        &cfg_path,
+        r#"
+[[policy.branch_protection]]
+ref_pattern = "main"
+forbid_direct_writes = true
+forbid_delete = true
+require_bound_review_packet = true
+"#,
+    )
+    .unwrap();
+
+    fx.as_admin();
+    let drifted = fx.call_as(
+        "admin-1",
+        "approve_merge",
+        json!({
+            "proposal_id": proposed["proposal_id"],
+            "packet_digest": proposed["packet_digest"],
+            "expected_head": main_head,
+        }),
+    );
+    assert!(!drifted.ok, "policy drift must reject approval");
+    assert_eq!(drifted.result["error_code"], json!("StaleReview"));
+    assert_eq!(fx.ref_head("main"), main_head);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn merge_into_ref_at_expected_head_rejects_concurrent_head_advance() {
+    let mut fx = ReviewMergeFixture::new(&[("docs/a.txt", "a0\n"), ("docs/b.txt", "b0\n")]);
+    let head0 = fx.ref_head("main");
+    fx.ok_as(
+        "agent-1",
+        "create_branch",
+        json!({ "name": "feat/cas", "from_ref": "main" }),
+    );
+    let branch_head = fx.commit_file("agent-1", "feat/cas", "docs/b.txt", "b1\n");
+
+    // Advance `main` concurrently before calling merge_into_ref_at_expected_head with stale `head0`.
+    let head1 = fx.commit_file("admin-1", "main", "docs/a.txt", "a1\n");
+    assert_ne!(head0, head1);
+
+    let policy = sace_model::RepoPolicy::default();
+    let caller = CallerPolicyScope::unrestricted_admin();
+    let ctx = sace_engine::PolicyContext::caller(&policy, &caller);
+    let err = sace_engine::MergeEngine::merge_into_ref_at_expected_head(
+        &mut fx.store,
+        &fx.adapter,
+        &[branch_head],
+        "main",
+        &head0,
+        "admin-1",
+        &std::collections::BTreeMap::new(),
+        &ctx,
+    )
+    .expect_err("stale expected_head must fail closed with CasFailed");
+    assert!(
+        matches!(
+            err,
+            sace_engine::StoreError::CasFailed {
+                ref expected,
+                ref actual,
+                ..
+            } if expected.as_deref() == Some(head0.as_str())
+                && actual.as_deref() == Some(head1.as_str())
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(fx.ref_head("main"), head1);
 }

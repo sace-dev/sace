@@ -318,10 +318,20 @@ impl RestBackend for AppState {
             .map_err(|e| tx_store_error(&e))
     }
 
-    fn abort_tx(&self, repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError> {
+    fn abort_tx(
+        &self,
+        repo_id: &str,
+        claims: &AgentClaims,
+        tx_id: &str,
+    ) -> Result<DurableTxMeta, RestError> {
         let handle = repo_handle(self, repo_id)?;
         handle
-            .abort_tx_full(tx_id, &self.sgp_sessions)
+            .abort_tx_full(
+                tx_id,
+                &claims.agent_id,
+                claims.role == crate::auth::Role::Admin,
+                &self.sgp_sessions,
+            )
             .map_err(|e| tx_handoff_error(&e))
     }
 
@@ -490,6 +500,28 @@ pub(super) fn branch_tool_on_runtime(
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("tool call failed");
+        let code = result
+            .get("error_code")
+            .and_then(Value::as_str)
+            .or_else(|| result.get("code").and_then(Value::as_str))
+            .unwrap_or("");
+        if matches!(code, "ProtectedRefViolation" | "protected_ref_violation") {
+            let detail: serde_json::Map<String, Value> = result
+                .as_object()
+                .map(|obj| {
+                    obj.iter()
+                        .filter(|(k, _)| !matches!(k.as_str(), "error" | "code" | "error_code"))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let err = RestError::new(StatusCode::FORBIDDEN, "ProtectedRefViolation", message);
+            return Err(if detail.is_empty() {
+                err
+            } else {
+                err.with_detail(detail)
+            });
+        }
         Err(RestError::from_tool_error(message))
     }
 }
@@ -574,6 +606,7 @@ pub(super) fn tx_handoff_error(err: &TxHandoffError) -> RestError {
             detail.insert("idle_ms".into(), json!(idle_ms));
             RestError::new(StatusCode::CONFLICT, "active_lease", message).with_detail(detail)
         }
+        TxHandoffError::Forbidden(msg) => RestError::forbidden(msg),
         TxHandoffError::Conflict(msg) => RestError::conflict(msg),
         TxHandoffError::Internal(msg) => RestError::internal(msg),
     }

@@ -37,7 +37,7 @@ pub(crate) struct StoredMergeProposal {
     resolved_commits: Vec<CommitId>,
     resolutions: BTreeMap<SymbolId, MergeResolution>,
     verification_digests: BTreeMap<String, ReviewDigest>,
-    protection_rules: Vec<BranchProtection>,
+    policy_digest: ReviewDigest,
     proposer: String,
     approved_commit: Option<CommitId>,
 }
@@ -106,8 +106,6 @@ struct ProposeMergeArgs {
     resolutions: Option<Value>,
     #[serde(default)]
     verification_digests: BTreeMap<String, ReviewDigest>,
-    #[serde(default)]
-    protection_rules: Vec<BranchProtection>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,21 +162,6 @@ pub(crate) fn review_merge_tool_schemas() -> [Value; 2] {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
                         "description": "Optional check_name -> SHA-256 digest map bound into the ReviewPacket"
-                    },
-                    "protection_rules": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["ref_pattern"],
-                            "properties": {
-                                "ref_pattern": { "type": "string" },
-                                "forbid_direct_writes": { "type": "boolean" },
-                                "forbid_delete": { "type": "boolean" },
-                                "require_bound_review_packet": { "type": "boolean" }
-                            }
-                        },
-                        "description": "Optional BranchProtection rules bound into the ReviewPacket"
                     }
                 }
             }
@@ -255,7 +238,7 @@ fn compute_merge_base(
         .and_then(|bases| bases.into_iter().next())
 }
 
-fn record_review_error(
+pub(crate) fn record_review_error(
     failure_detail: &mut Option<Value>,
     error: &ReviewApprovalError,
 ) -> Result<Value, String> {
@@ -315,6 +298,67 @@ fn record_review_error(
 }
 
 impl SgpServer {
+    /// Guard `commit` and `merge_branches` against live `RepoPolicy.branch_protections` (#25)
+    /// before delegating to [`Self::handle_tx_tool`].
+    pub(crate) fn handle_tx_tool_guarded(
+        &mut self,
+        store: &mut dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        req: &ToolRequest,
+        ref_name: &str,
+        include_refs: bool,
+        failure_detail: &mut Option<Value>,
+    ) -> Result<Value, String> {
+        // @sace-calls handle_tx_tool_guarded
+        // @sace-calls handle_tx_tool
+        // @sace-calls record_review_error
+        if req.tool == "commit" {
+            let tx_id = crate::tx_param(&req.params);
+            if let Some(tx) = self.commit_engine.active_tx(tx_id) {
+                let target_ref = tx.target_ref.clone();
+                let rules = Self::load_effective_branch_protections(
+                    store,
+                    &target_ref,
+                    self.repo_root.as_deref(),
+                )?;
+                if let Err(err) =
+                    check_branch_protection(&rules, &target_ref, BranchAction::DirectWrite)
+                {
+                    let reply = record_review_error(failure_detail, &err);
+                    if let Some(Value::Object(obj)) = failure_detail.as_mut() {
+                        obj.insert("tx_id".into(), json!(tx_id));
+                        obj.insert("tx_alive".into(), json!(true));
+                    }
+                    return reply;
+                }
+            }
+        } else if req.tool == "merge_branches" {
+            let has_commits = req
+                .params
+                .get("commits")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            if has_commits {
+                let target_ref = req
+                    .params
+                    .get("target_ref")
+                    .and_then(Value::as_str)
+                    .unwrap_or("main");
+                let rules = Self::load_effective_branch_protections(
+                    store,
+                    target_ref,
+                    self.repo_root.as_deref(),
+                )?;
+                if let Err(err) =
+                    check_branch_protection(&rules, target_ref, BranchAction::UnreviewedMerge)
+                {
+                    return record_review_error(failure_detail, &err);
+                }
+            }
+        }
+        self.handle_tx_tool(store, adapter, req, ref_name, include_refs, failure_detail)
+    }
+
     /// Dispatch `propose_merge` and `approve_merge`.
     pub(crate) fn handle_review_merge_tool(
         &mut self,
@@ -380,6 +424,11 @@ impl SgpServer {
             }
         };
 
+        let policy =
+            Self::load_repo_policy_with_root(store, target_ref, self.repo_root.as_deref())?;
+        let protection_rules =
+            Self::load_effective_branch_protections(store, target_ref, self.repo_root.as_deref())?;
+        let policy_digest = sace_model::content_hash(&(&policy, &protection_rules));
         let merge_base = compute_merge_base(store, &target_head, &resolved_commits);
         let input = ReviewPacketInput {
             target_ref,
@@ -391,7 +440,7 @@ impl SgpServer {
             candidate_snapshot: &candidate_snapshot,
             resolutions: &resolutions,
             verification_digests: &args.verification_digests,
-            protection_rules: &args.protection_rules,
+            protection_rules: &protection_rules,
         };
         let packet = compute_review_packet(&input);
         let digest = packet.digest();
@@ -421,7 +470,7 @@ impl SgpServer {
             resolved_commits,
             resolutions,
             verification_digests: args.verification_digests,
-            protection_rules: args.protection_rules,
+            policy_digest,
             proposer,
             approved_commit: None,
         });
@@ -471,9 +520,9 @@ impl SgpServer {
             return record_review_error(failure_detail, &review_err);
         }
 
-        let live_digest =
-            match Self::compute_live_packet_digest(store, adapter, &stored, &current_head) {
-                Ok(digest) => digest,
+        let (live_digest, live_protection_rules) =
+            match self.compute_live_packet_digest(store, adapter, &stored, &current_head) {
+                Ok(live) => live,
                 Err(stale_err) => return record_review_error(failure_detail, &stale_err),
             };
 
@@ -497,7 +546,7 @@ impl SgpServer {
         }
 
         if let Err(protection_err) = check_branch_protection(
-            &stored.protection_rules,
+            &live_protection_rules,
             &target_ref,
             BranchAction::ReviewedMerge,
         ) {
@@ -539,11 +588,12 @@ impl SgpServer {
             .with_adapter(adapter)
             .with_snapshot_check(repo_config::snapshot::check_merge_cleanups);
 
-        match MergeEngine::merge_into_ref_with_warnings(
+        match MergeEngine::merge_into_ref_at_expected_head(
             store,
             adapter,
             &stored.resolved_commits,
             target_ref,
+            &args.expected_head,
             self.author_for(session_id),
             &stored.resolutions,
             &context,
@@ -605,11 +655,12 @@ impl SgpServer {
     }
 
     fn compute_live_packet_digest(
+        &self,
         store: &dyn ObjectStore,
         adapter: &dyn LanguageAdapter,
         stored: &StoredMergeProposal,
         current_head: &CommitId,
-    ) -> Result<ReviewDigest, ReviewApprovalError> {
+    ) -> Result<(ReviewDigest, Vec<BranchProtection>), ReviewApprovalError> {
         let stale = |reason: &str| ReviewApprovalError::StaleReview {
             expected_digest: stored.proposal.digest.clone(),
             actual_digest: format!("drift:{reason}"),
@@ -640,9 +691,16 @@ impl SgpServer {
             }
         };
 
+        let target_ref = &stored.proposal.packet.target_ref;
+        let live_policy =
+            Self::load_repo_policy_with_root(store, target_ref, self.repo_root.as_deref())
+                .map_err(|_| stale("live_policy_unavailable"))?;
+        let live_protection_rules =
+            Self::load_effective_branch_protections(store, target_ref, self.repo_root.as_deref())
+                .map_err(|_| stale("live_policy_unavailable"))?;
         let merge_base = compute_merge_base(store, current_head, &live_commits);
         let input = ReviewPacketInput {
-            target_ref: &stored.proposal.packet.target_ref,
+            target_ref,
             target_head: current_head,
             source_ref: &stored.proposal.packet.source_ref,
             source_head: live_source_head,
@@ -651,8 +709,16 @@ impl SgpServer {
             candidate_snapshot: &candidate_snapshot,
             resolutions: &stored.resolutions,
             verification_digests: &stored.verification_digests,
-            protection_rules: &stored.protection_rules,
+            protection_rules: &live_protection_rules,
         };
-        Ok(compute_review_packet(&input).digest())
+        let digest = compute_review_packet(&input).digest();
+        let live_policy_digest = sace_model::content_hash(&(&live_policy, &live_protection_rules));
+        if digest == stored.proposal.digest && live_policy_digest != stored.policy_digest {
+            return Err(ReviewApprovalError::StaleReview {
+                expected_digest: stored.proposal.digest.clone(),
+                actual_digest: format!("drift:policy:{live_policy_digest}"),
+            });
+        }
+        Ok((digest, live_protection_rules))
     }
 }

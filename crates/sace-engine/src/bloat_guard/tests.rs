@@ -206,7 +206,7 @@ fn same_name_with_unrelated_body_and_contract_is_not_a_duplicate() {
         "impl_LanguageAdapter_for_PrismaAdapter",
         "private",
         "impl LanguageAdapter for PrismaAdapter {}",
-        &[],
+        &[("sym_prisma_impl", EdgeKind::TraitImpl)],
     );
 
     let mut new_method = make_symbol(
@@ -662,4 +662,160 @@ fn growth_guardrails_scales_linearly_across_many_containers_and_symbols() {
         "{}",
         signal.summary
     );
+}
+
+#[test]
+fn inherent_impl_with_for_text_is_not_exempt_while_trait_impl_metadata_is() {
+    let existing = make_symbol(
+        "sym_existing_dup",
+        "ctr_a",
+        "function",
+        "compute_checksum_digest",
+        "private",
+        "fn compute_checksum_digest(buf: &[u8]) -> u64 { fold_crc_bytes(buf, seed_state) }",
+        &[],
+    );
+    let before = snapshot_from(
+        vec![make_container(
+            "ctr_a",
+            "crates/a/src/lib",
+            &["sym_existing_dup"],
+        )],
+        vec![existing.clone()],
+    );
+
+    // 1. Inherent impl whose doc comment contains " for " must NOT be exempted.
+    let doc_inherent_impl = make_symbol(
+        "sym_doc_impl",
+        "ctr_b",
+        "impl",
+        "impl_Foo",
+        "private",
+        "/// Helper for Foo\nimpl Foo {}",
+        &[],
+    );
+    let mut doc_method = make_symbol(
+        "sym_doc_dup",
+        "ctr_b",
+        "function",
+        "compute_checksum_digest",
+        "private",
+        "fn compute_checksum_digest(buf: &[u8]) -> u64 { fold_crc_bytes(buf, seed_state) }",
+        &[],
+    );
+    doc_method.parent_id = Some("sym_doc_impl".to_owned());
+
+    // 2. Inherent impl with HRTB `for<'a>` bound must NOT be exempted.
+    let hrtb_inherent_impl = make_symbol(
+        "sym_hrtb_impl",
+        "ctr_c",
+        "impl",
+        "impl_Foo",
+        "private",
+        "impl<F> Foo<F> where F: for<'a> Fn(&'a str) {}",
+        &[],
+    );
+    let mut hrtb_method = make_symbol(
+        "sym_hrtb_dup",
+        "ctr_c",
+        "function",
+        "compute_checksum_digest",
+        "private",
+        "fn compute_checksum_digest(buf: &[u8]) -> u64 { fold_crc_bytes(buf, seed_state) }",
+        &[],
+    );
+    hrtb_method.parent_id = Some("sym_hrtb_impl".to_owned());
+
+    // 3. Multi-line trait impl tagged via `EdgeKind::TraitImpl` IS exempted.
+    let trait_impl_edge = make_symbol(
+        "sym_trait_edge_impl",
+        "ctr_d",
+        "impl",
+        "impl_MyTrait_for_Foo",
+        "private",
+        "impl MyTrait\nfor Foo {}",
+        &[("sym_trait_edge_impl", EdgeKind::TraitImpl)],
+    );
+    let mut trait_edge_method = make_symbol(
+        "sym_trait_edge_dup",
+        "ctr_d",
+        "function",
+        "compute_checksum_digest",
+        "private",
+        "fn compute_checksum_digest(buf: &[u8]) -> u64 { fold_crc_bytes(buf, seed_state) }",
+        &[],
+    );
+    trait_edge_method.parent_id = Some("sym_trait_edge_impl".to_owned());
+
+    // 4. Trait impl tagged via `kind == "trait_impl"` IS exempted.
+    let trait_impl_kind = make_symbol(
+        "sym_trait_kind_impl",
+        "ctr_e",
+        "trait_impl",
+        "impl_OtherTrait_for_Bar",
+        "private",
+        "impl OtherTrait\nfor Bar {}",
+        &[],
+    );
+    let mut trait_kind_method = make_symbol(
+        "sym_trait_kind_dup",
+        "ctr_e",
+        "function",
+        "compute_checksum_digest",
+        "private",
+        "fn compute_checksum_digest(buf: &[u8]) -> u64 { fold_crc_bytes(buf, seed_state) }",
+        &[],
+    );
+    trait_kind_method.parent_id = Some("sym_trait_kind_impl".to_owned());
+
+    let after = snapshot_from(
+        vec![
+            make_container("ctr_a", "crates/a/src/lib", &["sym_existing_dup"]),
+            make_container(
+                "ctr_b",
+                "crates/b/src/lib",
+                &["sym_doc_impl", "sym_doc_dup"],
+            ),
+            make_container(
+                "ctr_c",
+                "crates/c/src/lib",
+                &["sym_hrtb_impl", "sym_hrtb_dup"],
+            ),
+            make_container(
+                "ctr_d",
+                "crates/d/src/lib",
+                &["sym_trait_edge_impl", "sym_trait_edge_dup"],
+            ),
+            make_container(
+                "ctr_e",
+                "crates/e/src/lib",
+                &["sym_trait_kind_impl", "sym_trait_kind_dup"],
+            ),
+        ],
+        vec![
+            existing,
+            doc_inherent_impl,
+            doc_method,
+            hrtb_inherent_impl,
+            hrtb_method,
+            trait_impl_edge,
+            trait_edge_method,
+            trait_impl_kind,
+            trait_kind_method,
+        ],
+    );
+
+    let options = BloatPolicyOptions {
+        enforcement: PolicyEnforcement::Error,
+        duplicate_helpers: true,
+        ..BloatPolicyOptions::default()
+    };
+    let report = analyze_snapshots(&before, &after, None, &options);
+    assert!(report.blocked);
+    let flagged: BTreeSet<&str> = report
+        .signals
+        .iter()
+        .flat_map(|s| s.symbol_ids.iter().map(String::as_str))
+        .collect();
+    assert_eq!(flagged, BTreeSet::from(["sym_doc_dup", "sym_hrtb_dup"]));
 }

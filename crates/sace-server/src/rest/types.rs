@@ -402,8 +402,13 @@ pub trait RestBackend: TxAdminBackend + Clone + Send + Sync + 'static {
     /// Extend the lease; an expired lease must be `410`.
     fn heartbeat_tx(&self, repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError>;
 
-    /// Abort the transaction and release its GC pin.
-    fn abort_tx(&self, repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError>;
+    /// Abort the transaction and release its GC pin (re-verifying `claims` ownership).
+    fn abort_tx(
+        &self,
+        repo_id: &str,
+        claims: &AgentClaims,
+        tx_id: &str,
+    ) -> Result<DurableTxMeta, RestError>;
 
     /// Git sync status of `target_ref` against the mirror `tracking_ref`
     /// (`GET /v1/repos/{repo}/git/status`). A missing `target_ref` must be `404`; a missing

@@ -5,9 +5,6 @@ use super::evaluation::{
 };
 use sace_model::{EdgeKind, PolicyViolation, RepoPolicy};
 
-/// Guard against adversarial deeply nested brace groups in import lines.
-const MAX_BRACE_DEPTH: usize = 32;
-
 /// Whether `policy` configures any import or dependency boundary rules.
 pub(super) fn has_import_boundary_rules(policy: &RepoPolicy) -> bool {
     // @sace-calls has_import_boundary_rules
@@ -223,6 +220,7 @@ pub(super) fn split_segments(raw: &str) -> Vec<&str> {
     // @sace-calls consume_leading_relative_dots
     // @sace-calls consume_slash_relative_segment
     // @sace-calls push_non_empty
+    let raw = raw.trim();
     let mut segments = Vec::new();
     let bytes = raw.as_bytes();
     let mut i = consume_leading_relative_dots(raw, &mut segments);
@@ -246,7 +244,7 @@ pub(super) fn split_segments(raw: &str) -> Vec<&str> {
                 start = i;
             }
             b':' => {
-                segments.push(&raw[start..=i]);
+                push_non_empty(&mut segments, &raw[start..=i]);
                 i += 1;
                 start = i;
             }
@@ -260,8 +258,9 @@ pub(super) fn split_segments(raw: &str) -> Vec<&str> {
 }
 
 fn push_non_empty<'a>(segments: &mut Vec<&'a str>, part: &'a str) {
-    if !part.is_empty() {
-        segments.push(part);
+    let trimmed = part.trim();
+    if !trimmed.is_empty() {
+        segments.push(trimmed);
     }
 }
 
@@ -328,6 +327,7 @@ fn consume_slash_relative_segment<'a>(
 /// Resolve a dot-relative import target against `source_path`'s directory.
 pub(super) fn resolve_relative_target(source_path: &str, target: &str) -> Option<String> {
     // @sace-calls resolve_relative_target
+    let target = target.trim();
     let bytes = target.as_bytes();
     if bytes.first() != Some(&b'.') {
         return None;
@@ -345,12 +345,12 @@ pub(super) fn resolve_relative_target(source_path: &str, target: &str) -> Option
 
     if slash_relative {
         for part in target.split(['/', '\\']) {
-            match part {
+            match part.trim() {
                 "" | "." => {}
                 ".." => {
                     parts.pop()?;
                 }
-                _ => parts.push(part),
+                trimmed => parts.push(trimmed),
             }
         }
     } else {
@@ -362,8 +362,9 @@ pub(super) fn resolve_relative_target(source_path: &str, target: &str) -> Option
             parts.pop()?;
         }
         for part in target[dots..].split('.') {
-            if !part.is_empty() {
-                parts.push(part);
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
             }
         }
     }
@@ -405,8 +406,11 @@ fn single_target_matches_pattern(target: &str, pattern: &str) -> bool {
 fn normalize_for_glob(raw: &str) -> String {
     raw.replace("::", "/")
         .replace('\\', "/")
-        .trim_matches('/')
-        .to_string()
+        .split('/')
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Whether `target` stays within `source_path`'s local/relative module scope or `from_globs`.
@@ -558,13 +562,28 @@ fn skip_to_newline(bytes: &[u8], mut i: usize) -> usize {
 }
 
 fn skip_block_comment(bytes: &[u8], mut i: usize) -> usize {
+    let mut depth = 1usize;
+    let mut first_close = None;
     while i + 1 < bytes.len() {
+        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+            continue;
+        }
         if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-            return i + 2;
+            depth -= 1;
+            i += 2;
+            if first_close.is_none() {
+                first_close = Some(i);
+            }
+            if depth == 0 {
+                return i;
+            }
+            continue;
         }
         i += 1;
     }
-    bytes.len()
+    first_close.unwrap_or(bytes.len())
 }
 
 fn skip_hash_comment_or_attr(bytes: &[u8], i: usize, at_line_start: bool) -> Option<usize> {
@@ -657,57 +676,38 @@ fn split_statements(input: &str) -> Vec<&str> {
 }
 
 fn extract_statement_targets(stmt: &str, out: &mut Vec<String>) {
-    // @sace-calls extract_quoted_strings
-    // @sace-calls extract_angle_directive_target
-    // @sace-calls extract_from_import_targets
-    // @sace-calls strip_leading_import_keywords
-    // @sace-calls expand_braced_paths
-    let quoted = extract_quoted_strings(stmt);
+    // @sace-calls scan_quoted_strings
+    // @sace-calls strip_keyword
+    // @sace-calls find_keyword_boundary
+    // @sace-calls extract_unquoted_targets
+    let (quoted, pure_quoted_import, unquoted) = scan_quoted_strings(stmt);
     if !quoted.is_empty() {
         out.extend(quoted);
-        return;
-    }
-    if let Some(angled) = extract_angle_directive_target(stmt) {
-        out.push(angled);
-        return;
-    }
-    if extract_from_import_targets(stmt, out) {
-        return;
-    }
-    let expr = strip_leading_import_keywords(stmt);
-    if !expr.is_empty() {
-        expand_braced_paths(expr, 0, out);
-    }
-}
-
-fn extract_quoted_strings(stmt: &str) -> Vec<String> {
-    let bytes = stmt.as_bytes();
-    let mut results = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'"' | b'\'' | b'`') {
-            let quote = bytes[i];
-            let start = i + 1;
-            i = start;
-            while i < bytes.len() && bytes[i] != quote {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if i < bytes.len() {
-                let value = stmt[start..i].trim();
-                if !value.is_empty() {
-                    results.push(value.to_string());
-                }
-                i += 1;
-            }
-        } else {
-            i += 1;
+        if pure_quoted_import {
+            return;
         }
+        let trimmed = unquoted.trim();
+        if !trimmed.is_empty() {
+            let candidate = if [
+                "use", "using", "import", "from", "pub", "export", "global", "extern",
+            ]
+            .into_iter()
+            .any(|kw| strip_keyword(trimmed, kw).is_some())
+            {
+                trimmed
+            } else {
+                ["use", "from", "import", "using", "extern"]
+                    .into_iter()
+                    .find_map(|kw| {
+                        find_keyword_boundary(trimmed, kw, true).map(|(s, _)| &trimmed[s..])
+                    })
+                    .unwrap_or(trimmed)
+            };
+            extract_unquoted_targets(candidate, out);
+        }
+        return;
     }
-    results
+    extract_unquoted_targets(stmt, out);
 }
 
 fn extract_angle_directive_target(stmt: &str) -> Option<String> {
@@ -723,20 +723,19 @@ fn extract_angle_directive_target(stmt: &str) -> Option<String> {
 
 fn extract_from_import_targets(stmt: &str, out: &mut Vec<String>) -> bool {
     // @sace-calls strip_keyword
+    // @sace-calls find_keyword_boundary
     // @sace-calls strip_alias
     let Some(rest) = strip_keyword(stmt, "from") else {
         return false;
     };
-    let mut split = rest.splitn(2, char::is_whitespace);
-    let Some(base) = split.next().map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some((import_start, import_end)) = find_keyword_boundary(rest, "import", false) else {
         return false;
     };
-    let Some(tail) = split.next().map(str::trim_start) else {
+    let base: String = rest[..import_start].split_whitespace().collect();
+    if base.is_empty() {
         return false;
-    };
-    let Some(items_raw) = strip_keyword(tail, "import") else {
-        return false;
-    };
+    }
+    let items_raw = rest[import_end..].trim_start();
     let items_inner = items_raw
         .trim()
         .strip_prefix('(')
@@ -749,7 +748,7 @@ fn extract_from_import_targets(stmt: &str, out: &mut Vec<String>) -> bool {
             continue;
         }
         if item == "*" {
-            out.push(base.to_string());
+            out.push(base.clone());
         } else if base.ends_with('.') {
             out.push(format!("{base}{item}"));
         } else {
@@ -758,7 +757,7 @@ fn extract_from_import_targets(stmt: &str, out: &mut Vec<String>) -> bool {
         emitted = true;
     }
     if !emitted {
-        out.push(base.to_string());
+        out.push(base);
     }
     true
 }
@@ -834,76 +833,37 @@ fn strip_leading_paren_group(input: &str) -> &str {
     trimmed
 }
 
-fn expand_braced_paths(expr: &str, depth: usize, out: &mut Vec<String>) {
-    // @sace-calls split_top_level_commas
-    // @sace-calls find_outer_braces
-    for raw_item in split_top_level_commas(expr) {
-        let item = strip_alias(raw_item.trim()).trim_end_matches(';').trim();
-        if item.is_empty() {
-            continue;
-        }
-        if depth < MAX_BRACE_DEPTH
-            && let Some((open, close)) = find_outer_braces(item)
-        {
-            let prefix = item[..open].trim();
-            let inner = &item[open + 1..close];
-            let mut children = Vec::new();
-            expand_braced_paths(inner, depth + 1, &mut children);
-            for child in children {
-                if child == "self" {
-                    let trimmed = prefix.trim_end_matches([':', '/', '\\', '.']);
-                    if !trimmed.is_empty() {
-                        out.push(trimmed.to_string());
-                    }
-                } else if prefix.is_empty() {
-                    out.push(child);
-                } else {
-                    out.push(format!("{prefix}{child}"));
+fn expand_braced_paths(expr: &str, out: &mut Vec<String>) {
+    // @sace-calls push_expanded_leaf
+    let mut running_prefix = String::new();
+    let mut prefix_lens: Vec<usize> = Vec::new();
+    let mut current = String::new();
+
+    for ch in expr.chars() {
+        match ch {
+            '{' => {
+                prefix_lens.push(running_prefix.len());
+                let seg = current.trim();
+                if !seg.is_empty() {
+                    running_prefix.push_str(seg);
                 }
+                current.clear();
             }
-            continue;
-        }
-        out.push(item.to_string());
-    }
-}
-
-fn split_top_level_commas(input: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0;
-    for (idx, ch) in input.char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                parts.push(&input[start..idx]);
-                start = idx + 1;
+            ',' => {
+                push_expanded_leaf(&running_prefix, &current, out);
+                current.clear();
             }
-            _ => {}
-        }
-    }
-    if start < input.len() {
-        parts.push(&input[start..]);
-    }
-    parts
-}
-
-fn find_outer_braces(input: &str) -> Option<(usize, usize)> {
-    let open = input.find('{')?;
-    let mut depth = 0usize;
-    for (idx, ch) in input[open..].char_indices() {
-        match ch {
-            '{' => depth += 1,
             '}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some((open, open + idx));
+                push_expanded_leaf(&running_prefix, &current, out);
+                current.clear();
+                if let Some(prev_len) = prefix_lens.pop() {
+                    running_prefix.truncate(prev_len);
                 }
             }
-            _ => {}
+            _ => current.push(ch),
         }
     }
-    None
+    push_expanded_leaf(&running_prefix, &current, out);
 }
 
 fn strip_alias(item: &str) -> &str {
@@ -927,4 +887,112 @@ fn strip_alias(item: &str) -> &str {
         i += 1;
     }
     item
+}
+
+fn find_keyword_boundary(
+    input: &str,
+    keyword: &str,
+    allow_punct_before: bool,
+) -> Option<(usize, usize)> {
+    let (bytes, kw) = (input.as_bytes(), keyword.as_bytes());
+    for i in 0..=bytes.len().saturating_sub(kw.len()) {
+        let prev_ok = i == 0
+            || bytes[i - 1].is_ascii_whitespace()
+            || (allow_punct_before && matches!(bytes[i - 1], b')' | b']' | b'}' | b'/'));
+        let next_ok =
+            matches!(bytes.get(i + kw.len()), Some(&b) if b.is_ascii_whitespace() || b == b'(');
+        if prev_ok && next_ok && &bytes[i..i + kw.len()] == kw {
+            return Some((i, i + kw.len()));
+        }
+    }
+    None
+}
+
+fn push_expanded_leaf(prefix: &str, raw_leaf: &str, out: &mut Vec<String>) {
+    // @sace-calls strip_alias
+    let item = strip_alias(raw_leaf.trim()).trim_end_matches(';').trim();
+    if item.is_empty() {
+        return;
+    }
+    if item == "self" {
+        let trimmed = prefix.trim_end_matches(|c: char| {
+            matches!(c, ':' | '/' | '\\' | '.') || c.is_ascii_whitespace()
+        });
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    } else if prefix.is_empty() {
+        out.push(item.to_string());
+    } else {
+        out.push(format!("{prefix}{item}"));
+    }
+}
+
+fn scan_quoted_strings(stmt: &str) -> (Vec<String>, bool, String) {
+    // @sace-calls strip_keyword
+    let bytes = stmt.as_bytes();
+    let (mut quoted, mut unquoted) = (Vec::new(), String::with_capacity(stmt.len()));
+    let (mut copy_start, mut first_quote, mut last_quote_end, mut i) = (0, None, None, 0);
+    while i < bytes.len() {
+        if matches!(bytes[i], b'"' | b'\'' | b'`') {
+            first_quote.get_or_insert(i);
+            unquoted.push_str(&stmt[copy_start..i]);
+            unquoted.push(' ');
+            let quote = bytes[i];
+            let start = i + 1;
+            i = start;
+            while i < bytes.len() && bytes[i] != quote {
+                i += if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    2
+                } else {
+                    1
+                };
+            }
+            if i < bytes.len() {
+                let value = stmt[start..i].trim();
+                if !value.is_empty() {
+                    quoted.push(value.to_string());
+                }
+                i += 1;
+                last_quote_end = Some(i);
+            }
+            copy_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    unquoted.push_str(&stmt[copy_start..]);
+    let pure_quoted_import = first_quote
+        .zip(last_quote_end)
+        .is_some_and(|(first, last_end)| {
+            let (before, after) = (stmt[..first].trim(), stmt[last_end..].trim());
+            after
+                .bytes()
+                .all(|b| b.is_ascii_whitespace() || matches!(b, b')' | b'}' | b';' | b','))
+                && strip_keyword(before, "use").is_none()
+                && strip_keyword(before, "using").is_none()
+                && strip_keyword(before, "from").is_none()
+                && strip_keyword(before, "extern")
+                    .and_then(|r| strip_keyword(r, "crate"))
+                    .is_none()
+        });
+    (quoted, pure_quoted_import, unquoted)
+}
+
+fn extract_unquoted_targets(stmt: &str, out: &mut Vec<String>) {
+    // @sace-calls extract_angle_directive_target
+    // @sace-calls extract_from_import_targets
+    // @sace-calls strip_leading_import_keywords
+    // @sace-calls expand_braced_paths
+    if let Some(angled) = extract_angle_directive_target(stmt) {
+        out.push(angled);
+        return;
+    }
+    if extract_from_import_targets(stmt, out) {
+        return;
+    }
+    let expr = strip_leading_import_keywords(stmt);
+    if !expr.is_empty() {
+        expand_braced_paths(expr, out);
+    }
 }

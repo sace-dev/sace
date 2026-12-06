@@ -30,18 +30,25 @@ struct GrepContext<'a> {
 
 impl GrepMatcher {
     /// Parse `pattern` into a literal or alternation matcher, returning a loud error on
-    /// unsupported regex metasyntax or empty alternation branches.
+    /// unsupported regex metasyntax, excessive nesting/length, or empty alternation branches.
     pub(crate) fn parse(pattern: &str) -> Result<Self, String> {
         // @sace-calls check_unsupported_regex
         // @sace-calls has_single_unescaped_pipe
         // @sace-calls unescape_pipes
+        // @sace-calls alternation_group_opens
         // @sace-calls parse_alt
         check_unsupported_regex(pattern)?;
         if !has_single_unescaped_pipe(pattern) {
             return Ok(Self::Literal(unescape_pipes(pattern)));
         }
+        if pattern.len() > MAX_ALT_PATTERN_BYTES {
+            return Err(format!(
+                "grep_graph: alternation pattern exceeds maximum length of {MAX_ALT_PATTERN_BYTES} bytes"
+            ));
+        }
+        let alt_groups = alternation_group_opens(pattern);
         let mut pos = 0;
-        let branches = parse_alt(pattern, &mut pos, false)?;
+        let branches = parse_alt(pattern, &mut pos, false, 0, &alt_groups)?;
         let mut unique = Vec::with_capacity(branches.len());
         let mut seen = BTreeSet::new();
         for branch in branches {
@@ -90,6 +97,8 @@ fn check_unsupported_regex(pattern: &str) -> Result<(), String> {
     // @sace-calls find_unescaped_byte
     // @sace-calls is_regex_quantifier
     let bytes = pattern.as_bytes();
+    let mut no_more_rbracket = false;
+    let mut no_more_rbrace = false;
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
@@ -119,22 +128,27 @@ fn check_unsupported_regex(pattern: &str) -> Result<(), String> {
         if b == b'(' && bytes.get(i + 1) == Some(&b'?') && bytes.get(i + 2) != Some(&b':') {
             return Err(unsupported_regex(pattern, "(?..."));
         }
-        if b == b'['
-            && let Some(close) = find_unescaped_byte(bytes, i + 1, b']')
-        {
-            let inner = &bytes[i + 1..close];
-            let has_range = inner.windows(3).any(|w| {
-                w[1] == b'-' && w[0].is_ascii_alphanumeric() && w[2].is_ascii_alphanumeric()
-            });
-            if inner.starts_with(b"^") || has_range {
-                return Err(unsupported_regex(pattern, &pattern[i..=close]));
+        if b == b'[' && !no_more_rbracket {
+            if let Some(close) = find_unescaped_byte(bytes, i + 1, b']') {
+                let inner = &bytes[i + 1..close];
+                let has_range = inner.windows(3).any(|w| {
+                    w[1] == b'-' && w[0].is_ascii_alphanumeric() && w[2].is_ascii_alphanumeric()
+                });
+                if inner.starts_with(b"^") || has_range {
+                    return Err(unsupported_regex(pattern, &pattern[i..=close]));
+                }
+            } else {
+                no_more_rbracket = true;
             }
         }
-        if b == b'{'
-            && let Some(close) = find_unescaped_byte(bytes, i + 1, b'}')
-            && is_regex_quantifier(&bytes[i + 1..close])
-        {
-            return Err(unsupported_regex(pattern, &pattern[i..=close]));
+        if b == b'{' && !no_more_rbrace {
+            if let Some(close) = find_unescaped_byte(bytes, i + 1, b'}') {
+                if is_regex_quantifier(&bytes[i + 1..close]) {
+                    return Err(unsupported_regex(pattern, &pattern[i..=close]));
+                }
+            } else {
+                no_more_rbrace = true;
+            }
         }
         i += 1;
     }
@@ -205,23 +219,34 @@ fn unescape_pipes(pattern: &str) -> String {
     out
 }
 
-/// Whether `(` at `open_idx` closes at a matching `)` and contains at least one unescaped single `|`.
-fn is_alternation_group(pattern: &str, open_idx: usize) -> bool {
+/// Maximum nested alternation group depth allowed in a `grep_graph` pattern.
+const MAX_ALT_DEPTH: usize = 32;
+
+/// Maximum byte length of an alternation pattern accepted by `grep_graph`.
+const MAX_ALT_PATTERN_BYTES: usize = 4096;
+
+/// Single O(N) pass marking every `(` byte index that closes at a matching `)` and contains at
+/// least one unescaped single `|`.
+fn alternation_group_opens(pattern: &str) -> Vec<bool> {
     let bytes = pattern.as_bytes();
-    let mut i = open_idx + 1;
-    let mut depth = 1usize;
-    let mut saw_pipe = false;
+    let mut opens = vec![false; bytes.len()];
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => {
                 i += 2;
                 continue;
             }
-            b'(' => depth += 1,
+            b'(' => stack.push((i, false)),
             b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return saw_pipe;
+                if let Some((open_idx, saw_pipe)) = stack.pop()
+                    && saw_pipe
+                {
+                    opens[open_idx] = true;
+                    if let Some(parent) = stack.last_mut() {
+                        parent.1 = true;
+                    }
                 }
             }
             b'|' => {
@@ -229,22 +254,35 @@ fn is_alternation_group(pattern: &str, open_idx: usize) -> bool {
                     i += 2;
                     continue;
                 }
-                saw_pipe = true;
+                if let Some(top) = stack.last_mut() {
+                    top.1 = true;
+                }
             }
             _ => {}
         }
         i += 1;
     }
-    false
+    opens
 }
 
-fn parse_alt(pattern: &str, pos: &mut usize, in_group: bool) -> Result<Vec<String>, String> {
+fn parse_alt(
+    pattern: &str,
+    pos: &mut usize,
+    in_group: bool,
+    depth: usize,
+    alt_groups: &[bool],
+) -> Result<Vec<String>, String> {
     // @sace-calls parse_seq
-    let mut out = parse_seq(pattern, pos, in_group)?;
+    if depth > MAX_ALT_DEPTH {
+        return Err(format!(
+            "grep_graph: grep pattern nesting depth exceeds maximum of {MAX_ALT_DEPTH}"
+        ));
+    }
+    let mut out = parse_seq(pattern, pos, in_group, depth, alt_groups)?;
     let bytes = pattern.as_bytes();
     while *pos < bytes.len() && bytes[*pos] == b'|' && bytes.get(*pos + 1) != Some(&b'|') {
         *pos += 1;
-        let next = parse_seq(pattern, pos, in_group)?;
+        let next = parse_seq(pattern, pos, in_group, depth, alt_groups)?;
         if out.len().saturating_add(next.len()) > MAX_ALT_BRANCHES {
             return Err(format!(
                 "grep_graph: alternation in `{pattern}` exceeds the {MAX_ALT_BRANCHES}-branch limit"
@@ -255,8 +293,13 @@ fn parse_alt(pattern: &str, pos: &mut usize, in_group: bool) -> Result<Vec<Strin
     Ok(out)
 }
 
-fn parse_seq(pattern: &str, pos: &mut usize, in_group: bool) -> Result<Vec<String>, String> {
-    // @sace-calls is_alternation_group
+fn parse_seq(
+    pattern: &str,
+    pos: &mut usize,
+    in_group: bool,
+    depth: usize,
+    alt_groups: &[bool],
+) -> Result<Vec<String>, String> {
     // @sace-calls parse_alt
     // @sace-calls unsupported_regex
     let bytes = pattern.as_bytes();
@@ -286,12 +329,12 @@ fn parse_seq(pattern: &str, pos: &mut usize, in_group: bool) -> Result<Vec<Strin
             *pos += 2;
             continue;
         }
-        if b == b'(' && is_alternation_group(pattern, *pos) {
+        if b == b'(' && alt_groups.get(*pos).copied().unwrap_or(false) {
             *pos += 1;
             if bytes.get(*pos) == Some(&b'?') && bytes.get(*pos + 1) == Some(&b':') {
                 *pos += 2;
             }
-            let group = parse_alt(pattern, pos, true)?;
+            let group = parse_alt(pattern, pos, true, depth + 1, alt_groups)?;
             if bytes.get(*pos) == Some(&b')') {
                 *pos += 1;
             }
@@ -664,6 +707,7 @@ fn grep_batch(
 #[cfg(test)]
 mod tests {
     use super::GrepMatcher;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn parses_literals_and_alternation_patterns() {
@@ -726,5 +770,45 @@ mod tests {
             let err = GrepMatcher::parse(bad).expect_err(bad);
             assert!(err.contains("grep_graph:"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "hostile-input DoS regression test bounds wall-clock parse time"
+    )]
+    fn rejects_deeply_nested_and_hostile_alternation_patterns_without_overflow() {
+        let at_limit = format!("{}a|b{}", "(".repeat(32), ")".repeat(32));
+        assert_eq!(
+            GrepMatcher::parse(&at_limit).expect("depth 32 allowed"),
+            GrepMatcher::AnyOf(vec!["a".to_owned(), "b".to_owned()])
+        );
+
+        let over_limit = format!("{}a|b{}", "(".repeat(33), ")".repeat(33));
+        let err = GrepMatcher::parse(&over_limit).expect_err("depth 33 must fail");
+        assert!(
+            err.contains("grep pattern nesting depth exceeds maximum of 32"),
+            "{err}"
+        );
+
+        let hostile = format!("{}a|b{}", "(".repeat(10_000), ")".repeat(10_000));
+        let start = Instant::now();
+        let err = GrepMatcher::parse(&hostile).expect_err("10k nested parens must fail cleanly");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "hostile pattern took {:?}",
+            start.elapsed()
+        );
+        assert!(err.contains("grep_graph:"), "{err}");
+
+        let unmatched = format!("{}a|b", "(".repeat(2_000));
+        let start = Instant::now();
+        let parsed = GrepMatcher::parse(&unmatched).expect("unmatched parens stay literal");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "unmatched parens took {:?}",
+            start.elapsed()
+        );
+        assert!(matches!(parsed, GrepMatcher::AnyOf(_)));
     }
 }

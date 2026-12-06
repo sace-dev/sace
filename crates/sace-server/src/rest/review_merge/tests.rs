@@ -458,3 +458,169 @@ async fn https_sgp_propose_source_drift_refuses_stale_review_and_repropose_appro
         .to_owned();
     assert_eq!(srv.fetch_ref_head(&admin_tok, "main").await, new_head);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn https_protected_branch_blocks_direct_commit_merge_delete_and_allows_bound_review() {
+    let srv = ReviewMergeHttpsHarness::boot("protected-policy").await;
+    let agent_tok = srv.mint_role_token("agent-dev", auth::Role::Commit);
+    let admin_tok = srv.mint_role_token("admin-ops", auth::Role::Admin);
+
+    // Enable branch protection on `main` and `release/*` via sace.toml on `main`.
+    let policy_toml = r#"
+[[policy.branch_protection]]
+ref_pattern = "main"
+forbid_direct_writes = true
+forbid_delete = true
+require_bound_review_packet = true
+
+[[policy.branch_protection]]
+ref_pattern = "release/*"
+forbid_direct_writes = true
+forbid_delete = true
+require_bound_review_packet = true
+"#;
+    srv.commit_review_edit(&admin_tok, "main", "sace.toml", policy_toml)
+        .await;
+    let main_before = srv.fetch_ref_head(&admin_tok, "main").await;
+
+    // Create a feature branch and a protected release branch.
+    srv.create_review_branch(&agent_tok, "feat/protected", "reviewed change\n")
+        .await;
+    let release = srv
+        .post_review(
+            "/v1/repos/repo-a/branches",
+            &agent_tok,
+            &json!({ "name": "release/v1", "from_ref": "main" }),
+        )
+        .await;
+    assert_eq!(
+        release.status,
+        StatusCode::CREATED,
+        "{}",
+        release.text_body()
+    );
+
+    // 1. Direct SGP commit onto protected `main` (via two_phase_commit) is rejected.
+    let direct_commit = srv
+        .post_review(
+            "/v1/repos/repo-a/sgp",
+            &agent_tok,
+            &json!({
+                "tx": { "ref": "main" },
+                "steps": [
+                    { "op": "write_file", "path": "notes.txt", "content": "bypass\n", "overwrite": true },
+                    { "op": "commit", "message": "direct bypass" }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(
+        direct_commit.json_body()["ok"],
+        json!(false),
+        "{}",
+        direct_commit.text_body()
+    );
+    assert_eq!(srv.fetch_ref_head(&admin_tok, "main").await, main_before);
+
+    // 2. Unreviewed `merge` (`merge_branches`) onto protected `main` is rejected.
+    let unreviewed_merge = srv
+        .post_review(
+            "/v1/repos/repo-a/sgp",
+            &agent_tok,
+            &json!({
+                "steps": [{ "op": "merge", "commits": ["feat/protected"], "target_ref": "main" }]
+            }),
+        )
+        .await;
+    let merge_json = unreviewed_merge.json_body();
+    assert_eq!(
+        merge_json["ok"],
+        json!(false),
+        "{}",
+        unreviewed_merge.text_body()
+    );
+    assert_eq!(
+        merge_json["result"]["error"]["code"],
+        json!("protected_ref_violation"),
+        "{}",
+        unreviewed_merge.text_body()
+    );
+    assert_eq!(srv.fetch_ref_head(&admin_tok, "main").await, main_before);
+
+    // 3. `DELETE /v1/repos/repo-a/branches/release/v1` is rejected with 403 ProtectedRefViolation.
+    let delete_release = srv
+        .exchange_https(
+            Method::DELETE,
+            "/v1/repos/repo-a/branches/release/v1",
+            &agent_tok,
+            None,
+        )
+        .await;
+    assert_eq!(
+        delete_release.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        delete_release.text_body()
+    );
+    assert_eq!(
+        delete_release.json_body()["error"]["code"],
+        json!("ProtectedRefViolation")
+    );
+    assert_eq!(
+        srv.fetch_ref_head(&admin_tok, "release/v1").await,
+        main_before
+    );
+
+    // 4. Client-supplied `protection_rules` on REST `propose` is rejected fail-closed (400).
+    let untrusted = srv
+        .post_review(
+            "/v1/repos/repo-a/merge/propose",
+            &agent_tok,
+            &json!({
+                "source_ref": "feat/protected",
+                "target_ref": "main",
+                "protection_rules": [{ "ref_pattern": "main", "forbid_direct_writes": false }]
+            }),
+        )
+        .await;
+    assert_eq!(
+        untrusted.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        untrusted.text_body()
+    );
+
+    // 5. Bound `propose_merge` + admin `approve_merge` succeeds and advances `main`.
+    let proposed = srv
+        .post_review(
+            "/v1/repos/repo-a/merge/propose",
+            &agent_tok,
+            &json!({ "source_ref": "feat/protected", "target_ref": "main" }),
+        )
+        .await;
+    assert_eq!(
+        proposed.status,
+        StatusCode::CREATED,
+        "{}",
+        proposed.text_body()
+    );
+    let prop = proposed.json_body();
+    let approved = srv
+        .post_review(
+            "/v1/repos/repo-a/merge/approve",
+            &admin_tok,
+            &json!({
+                "proposal_id": prop["proposal_id"],
+                "packet_digest": prop["packet_digest"],
+                "expected_head": main_before,
+            }),
+        )
+        .await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.text_body());
+    let new_head = approved.json_body()["new_head"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(new_head, main_before);
+    assert_eq!(srv.fetch_ref_head(&admin_tok, "main").await, new_head);
+}

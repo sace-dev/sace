@@ -488,3 +488,125 @@ fn out_of_line_cfg_test_module_resolves_super_glob_and_crate_paths() {
         "bar"
     ));
 }
+
+#[test]
+fn trait_impl_edges_distinguish_multiline_trait_impls_from_inherent_impls_with_for_text() {
+    use sace_engine::bloat_guard::{BloatPolicyOptions, analyze_snapshots};
+    use sace_model::PolicyEnforcement;
+
+    let base_src = r"
+pub struct Foo;
+pub struct Bar<F>(pub F);
+pub trait LocalTrait {
+    fn compute_digest(&self, buf: &[u8]) -> u64;
+}
+pub fn compute_digest(buf: &[u8]) -> u64 {
+    let acc = buf.len() as u64;
+    acc.wrapping_mul(31)
+}
+";
+    let before = build_snapshot(&[("src/lib.rs".into(), base_src.into())]);
+
+    let after_src = format!(
+        "{base_src}\n{}",
+        r"
+/// Helper for Foo
+impl Foo {
+    pub fn compute_digest(&self, buf: &[u8]) -> u64 {
+        let acc = buf.len() as u64;
+        acc.wrapping_mul(31)
+    }
+}
+
+impl<F> Bar<F>
+where
+    F: for<'a> Fn(&'a str),
+{
+    pub fn compute_digest(&self, buf: &[u8]) -> u64 {
+        let acc = buf.len() as u64;
+        acc.wrapping_mul(31)
+    }
+}
+
+impl ExternalTrait
+for Foo {
+    fn compute_digest(&self, buf: &[u8]) -> u64 {
+        let acc = buf.len() as u64;
+        acc.wrapping_mul(31)
+    }
+}
+
+impl LocalTrait
+for Foo {
+    fn compute_digest(&self, buf: &[u8]) -> u64 {
+        let acc = buf.len() as u64;
+        acc.wrapping_mul(31)
+    }
+}
+"
+    );
+    let after = build_snapshot(&[("src/lib.rs".into(), after_src)]);
+
+    let find = |name: &str| {
+        after
+            .symbols
+            .values()
+            .find(|sv| sv.display_name == name)
+            .unwrap_or_else(|| panic!("missing symbol {name}"))
+    };
+    let doc_impl = find("impl_Foo");
+    let hrtb_impl = find("impl_Bar");
+    let ext_trait_impl = find("impl_ExternalTrait_for_Foo");
+    let local_trait_impl = find("impl_LocalTrait_for_Foo");
+
+    assert!(
+        !doc_impl
+            .refs
+            .iter()
+            .any(|e| matches!(e.kind, EdgeKind::TraitImpl | EdgeKind::Implements)),
+        "inherent impl with `for` in doc comment must not emit trait-impl edge: {:?}",
+        doc_impl.refs
+    );
+    assert!(
+        !hrtb_impl
+            .refs
+            .iter()
+            .any(|e| matches!(e.kind, EdgeKind::TraitImpl | EdgeKind::Implements)),
+        "inherent impl with HRTB `for<'a>` must not emit trait-impl edge: {:?}",
+        hrtb_impl.refs
+    );
+    assert!(
+        ext_trait_impl
+            .refs
+            .iter()
+            .any(|e| e.kind == EdgeKind::TraitImpl),
+        "external multi-line trait impl must emit EdgeKind::TraitImpl: {:?}",
+        ext_trait_impl.refs
+    );
+    assert!(
+        local_trait_impl
+            .refs
+            .iter()
+            .any(|e| e.kind == EdgeKind::Implements),
+        "local multi-line trait impl must emit EdgeKind::Implements: {:?}",
+        local_trait_impl.refs
+    );
+
+    let options = BloatPolicyOptions {
+        enforcement: PolicyEnforcement::Error,
+        duplicate_helpers: true,
+        ..BloatPolicyOptions::default()
+    };
+    let report = analyze_snapshots(&before, &after, None, &options);
+    assert!(report.blocked, "{report:?}");
+    let flagged_parents: BTreeSet<&str> = report
+        .signals
+        .iter()
+        .flat_map(|s| s.symbol_ids.iter())
+        .filter_map(|sid| after.symbols.get(sid)?.parent_id.as_deref())
+        .collect();
+    assert_eq!(
+        flagged_parents,
+        BTreeSet::from([doc_impl.symbol_id.as_str(), hrtb_impl.symbol_id.as_str()])
+    );
+}

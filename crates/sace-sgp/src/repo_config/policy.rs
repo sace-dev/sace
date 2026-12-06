@@ -131,6 +131,7 @@ pub(super) mod parser {
     ) -> sace_model::RepoPolicy {
         // @sace-calls check_boundary_rules
         // @sace-calls check_forbid_terms
+        // @sace-calls check_branch_protections
         let policy: sace_model::RepoPolicy = match serde_json::from_value(config_json(value)) {
             Ok(policy) => policy,
             Err(error) => {
@@ -167,6 +168,7 @@ pub(super) mod parser {
             check_required_policy_strings(&key, "rules", &rule.rules, false, issues);
             check_policy_strings(&format!("{key}.exclude"), &rule.exclude, true, issues);
         }
+        super::check_branch_protections(&policy.branch_protections, issues);
         for (warn_key, warn, max_key, max) in [
             (
                 "policy.warn_container_lines",
@@ -264,6 +266,62 @@ pub(super) mod parser {
     }
 }
 
+pub(crate) fn collect_effective_branch_protections(
+    store: &dyn sace_engine::ObjectStore,
+    target_ref: &str,
+    repo_root: Option<&std::path::Path>,
+) -> Result<Vec<sace_model::BranchProtection>, String> {
+    let mut rules = BTreeSet::new();
+    let mut load_if_present = |ref_name: &str| -> Result<(), String> {
+        match store.get_ref(ref_name) {
+            Ok(head) => {
+                let commit = store.get_commit(&head).map_err(|e| e.to_string())?;
+                let policy = crate::SgpServer::load_repo_policy_at_snapshot(
+                    store,
+                    &commit.snapshot_id,
+                    repo_root,
+                )?;
+                rules.extend(policy.branch_protections);
+                Ok(())
+            }
+            Err(sace_engine::StoreError::RefNotFound(_)) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
+    };
+    load_if_present(target_ref)?;
+    if target_ref != crate::branches::MAIN_REF {
+        load_if_present(crate::branches::MAIN_REF)?;
+    }
+    Ok(rules.into_iter().collect())
+}
+
+pub(crate) fn load_checked_commit_policy(
+    store: &dyn sace_engine::ObjectStore,
+    target_ref: &str,
+    snapshot_id: &str,
+    repo_root: Option<&std::path::Path>,
+) -> Result<sace_model::RepoPolicy, sace_engine::CommitError> {
+    let mut policy = crate::SgpServer::load_repo_policy_at_snapshot(store, snapshot_id, repo_root)
+        .map_err(sace_engine::CommitError::PolicyUnavailable)?;
+    if target_ref != crate::branches::MAIN_REF {
+        let extra = collect_effective_branch_protections(store, target_ref, repo_root)
+            .map_err(sace_engine::CommitError::PolicyUnavailable)?;
+        let merged: BTreeSet<sace_model::BranchProtection> =
+            policy.branch_protections.into_iter().chain(extra).collect();
+        policy.branch_protections = merged.into_iter().collect();
+    }
+    if let Err(err) = sace_engine::review_packet::check_branch_protection(
+        &policy.branch_protections,
+        target_ref,
+        sace_model::BranchAction::DirectWrite,
+    ) {
+        return Err(sace_engine::CommitError::PolicyDenied(Box::new(
+            sace_engine::review_packet::protected_ref_policy_violation(&err),
+        )));
+    }
+    Ok(policy)
+}
+
 mod tools {
     use crate::{SgpServer, repo_config, str_param};
     use sace_engine::{CommitError, ObjectStore};
@@ -301,6 +359,35 @@ mod tools {
                 .map_err(|error| error.to_string())?;
             let commit = store.get_commit(&head).map_err(|error| error.to_string())?;
             Self::load_repo_policy_at_snapshot(store, &commit.snapshot_id, repo_root)
+        }
+
+        /// Read effective branch protection rules governing `target_ref` (union of `target_ref`
+        /// and `main`, deduplicated and sorted).
+        ///
+        /// # Errors
+        /// Returns a diagnostic if an active policy source cannot be read or parsed.
+        pub fn load_effective_branch_protections(
+            store: &dyn ObjectStore,
+            target_ref: &str,
+            repo_root: Option<&Path>,
+        ) -> Result<Vec<sace_model::BranchProtection>, String> {
+            // @sace-calls collect_effective_branch_protections
+            super::collect_effective_branch_protections(store, target_ref, repo_root)
+        }
+
+        /// Load write policy at `snapshot_id`, merge `main` branch protections, and enforce
+        /// `BranchAction::DirectWrite` for `target_ref`.
+        ///
+        /// # Errors
+        /// Returns `CommitError::PolicyDenied` on protected-ref violation or `PolicyUnavailable`.
+        pub fn load_commit_policy_at_snapshot(
+            store: &dyn ObjectStore,
+            target_ref: &str,
+            snapshot_id: &str,
+            repo_root: Option<&Path>,
+        ) -> Result<sace_model::RepoPolicy, CommitError> {
+            // @sace-calls load_checked_commit_policy
+            super::load_checked_commit_policy(store, target_ref, snapshot_id, repo_root)
         }
 
         /// Read write policy from the snapshot the commit would replace.
@@ -385,3 +472,42 @@ mod tools {
 
 #[cfg(test)]
 mod tests;
+
+fn check_branch_protections(rules: &[sace_model::BranchProtection], issues: &mut Vec<ConfigIssue>) {
+    for (index, rule) in rules.iter().enumerate() {
+        let key = format!("policy.branch_protections[{index}].ref_pattern");
+        let pattern = rule.ref_pattern.as_str();
+        if pattern.is_empty() {
+            issues.push(ConfigIssue::new(key, "must be non-empty"));
+            continue;
+        }
+        if pattern.len() > crate::branches::MAX_BRANCH_NAME_LEN {
+            issues.push(ConfigIssue::new(
+                key,
+                format!("longer than {} bytes", crate::branches::MAX_BRANCH_NAME_LEN),
+            ));
+            continue;
+        }
+        if pattern
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-' | '*' | '?')))
+        {
+            issues.push(ConfigIssue::new(
+                key,
+                "may only contain [A-Za-z0-9._/*?-] characters",
+            ));
+            continue;
+        }
+        if pattern.contains("..") {
+            issues.push(ConfigIssue::new(key, "must not contain `..`"));
+            continue;
+        }
+        if pattern.starts_with('/') || pattern.ends_with('/') {
+            issues.push(ConfigIssue::new(key, "must not start or end with `/`"));
+            continue;
+        }
+        if pattern.contains("//") {
+            issues.push(ConfigIssue::new(key, "must not contain empty `//` segment"));
+        }
+    }
+}
