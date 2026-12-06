@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Runs the fast, exhaustive SACE formal verification suite.
 #
-# Usage: ./check.sh [--changed] [--no-cache] [model...]
+# Usage: ./check.sh [--changed] [--cache | --no-cache] [model...]
 #        ./check.sh             locally: only the models whose .qnt changed vs origin/main
 #                               (same as --changed); with CI set or no origin/main: all
 #        ./check.sh --changed   models whose .qnt differs from the merge base with origin/main
 #                               (committed, staged, unstaged or untracked), plus any named models
-#        ./check.sh --no-cache  re-run every check (the result cache is also off when CI is set)
+#        ./check.sh --cache     enable the content-hashed result cache (also via QUINT_USE_CACHE=1 in CI)
+#        ./check.sh --no-cache  re-run every check (default in CI unless --cache or QUINT_USE_CACHE=1)
 #        ./check.sh all         all models (gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, merge, commit, warnings)
 #        ./check.sh commit      Model 1: language-agnostic commit protocol
 #        ./check.sh merge       Model 2: N-way causal DAG branch merge
@@ -48,8 +49,10 @@
 #        ./check.sh traces     regenerate ITF fixtures and replay them in Rust
 #        ./check.sh itf        fresh unscripted Quint ITF commit traces (random seeds) replayed in Rust (ITF_SEEDS, ITF_STEPS)
 # Check kinds: holds (TLC [ok]), bug (planted [violation]), obs (reachability witness), sim (randomized [ok]).
-# Speed (#297): QUINT_JOBS (pool size, 1=serial), QUINT_TLC_HEAP (default 1g), QUINT_PORT_BASE (per-slot port),
-# logs/.cache/ (content-hashed pass cache; off with --no-cache or CI=true); Apalache checks run exclusively.
+# Speed (#297, #360): QUINT_JOBS (pool size, 1=serial), QUINT_TLC_HEAP (default 1g),
+# QUINT_PORT_BASE (starting non-ephemeral port; each verify attempt gets a unique monotonic port),
+# logs/.cache/ (content-hashed pass cache; on locally, opt-in in CI via --cache or QUINT_USE_CACHE=1);
+# Apalache-backend checks run exclusively.
 set -u
 cd "$(dirname "$0")"
 mkdir -p logs _apalache-out/server
@@ -106,194 +109,8 @@ select_changed_models() {
   fi
 }
 
-# ---- worker pool -------------------------------------------------------------------------------
-default_jobs() {
-  local cpus mem_mb jobs
-  cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 2)
-  jobs=$((cpus / 2))
-  [ "$jobs" -gt 8 ] && jobs=8
-  mem_mb=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null)
-  if [ -z "$mem_mb" ]; then
-    mem_mb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1048576 ))
-  fi
-  if [ "$mem_mb" -gt 0 ] && [ $((mem_mb / 1024)) -lt "$jobs" ]; then jobs=$((mem_mb / 1024)); fi
-  [ "$jobs" -lt 1 ] && jobs=1
-  echo "$jobs"
-}
-# Size the worker pool, per-run scratch dir, TLC config, Apalache ports and result cache.
-setup_pool() {
-  QUINT_JOBS="${QUINT_JOBS:-$(default_jobs)}"
-  case "$QUINT_JOBS" in '' | *[!0-9]* | 0) echo "QUINT_JOBS must be a positive integer"; exit 2 ;; esac
-  run_dir=$(mktemp -d "${TMPDIR:-/tmp}/quint-check.XXXXXX")
-  trap 'rm -rf "$run_dir"' EXIT
-  tlc_config=""
-  if [ "$QUINT_JOBS" -gt 1 ]; then
-    cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 2)
-    tlc_workers=$((cpus / QUINT_JOBS))
-    [ "$tlc_workers" -lt 1 ] && tlc_workers=1
-    tlc_config="$run_dir/tlc-config.json"
-    printf '{"maxHeap": "-Xmx%s", "workers": "%s"}\n' "${QUINT_TLC_HEAP:-1g}" "$tlc_workers" >"$tlc_config"
-  fi
-  port_base="${QUINT_PORT_BASE:-$((20000 + ($$ % 3000) * 10))}"
-  if [ -x node_modules/.bin/quint ]; then
-    QUINT_BIN=(node_modules/.bin/quint)
-  elif command -v quint >/dev/null 2>&1; then
-    QUINT_BIN=(quint)
-  else
-    QUINT_BIN=(npx quint)
-  fi
-  cache_dir=logs/.cache
-  tool_fp=""
-  if [ "$use_cache" -eq 1 ]; then
-    mkdir -p "$cache_dir"
-    tool_fp="quint $("${QUINT_BIN[@]}" --version 2>&1 | tail -1); $(java -version 2>&1 | head -1); $(ls "$HOME/.quint" 2>/dev/null | tr '\n' ' ')"
-  fi
-  if command -v sha256sum >/dev/null 2>&1; then hash_cmd=(sha256sum); else hash_cmd=(shasum -a 256); fi
-  job_seq=0
-}
-
-# The model file and every .qnt it imports (transitively), one path per line.
-model_sources() {
-  local queue="$1" seen=" " cur dep
-  while [ -n "$queue" ]; do
-    cur=${queue%% *}
-    queue=${queue#"$cur"}
-    queue=${queue# }
-    case "$seen" in *" $cur "*) continue ;; esac
-    seen="$seen$cur "
-    [ -f "$cur" ] || continue
-    echo "$cur"
-    for dep in $(grep -oE 'from "\./[A-Za-z0-9_/]+(\.qnt)?"' "$cur" | sed -E 's/^from "\.\/(.*)"$/\1/'); do
-      case "$dep" in *.qnt) ;; *) dep="$dep.qnt" ;; esac
-      queue="$queue $dep"
-    done
-  done
-}
-
-# check_key <file> <expected> <quint args...>: cache key of one check.
-check_key() {
-  local file="$1" src
-  shift
-  { printf '%s\n' "$tool_fp" "$@"
-    model_sources "$file" | while read -r src; do printf '== %s\n' "$src"; cat "$src"; done
-  } | "${hash_cmd[@]}" | cut -c1-64
-}
-
-# Claim a free worker slot (1..QUINT_JOBS) and print it; polls because `wait -n` needs
-# bash >= 4.3. A slot is held while $run_dir/slot.<k> exists.
-claim_slot() {
-  local k
-  while :; do
-    for k in $(seq 1 "$QUINT_JOBS"); do
-      if mkdir "$run_dir/slot.$k" 2>/dev/null; then
-        echo "$k"
-        return 0
-      fi
-    done
-    sleep 0.2
-  done
-}
-
-# Whether something already listens on localhost:<port>.
-port_in_use() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
-
-# Apalache server port for worker slot <k> (empty when serial: quint's default 8822).
-slot_port() {
-  local port=$((port_base + $1))
-  [ "$QUINT_JOBS" -gt 1 ] || return 0
-  while port_in_use "$port"; do port=$((port + QUINT_JOBS)); done
-  echo "$port"
-}
-
-# run_job <slot> <id> <kind> <label> <expected> <detail> <log> <key> <quint args...>: one quint
-# run; writes the formatted result line to $run_dir/<id>.out, marks <id>.done, frees the slot.
-run_job() {
-  local slot="$1" id="$2" kind="$3" label="$4" expected="$5" detail="$6" log="$7" key="$8"
-  shift 8
-  local t0 t1 got states mark line port
-  local -a extra=()
-  if [ "$1" = verify ]; then
-    port=$(slot_port "$slot")
-    if [ -n "$port" ]; then extra+=(--server-endpoint "localhost:$port"); fi
-    if [ -n "$tlc_config" ] && [[ " $* " == *" --backend tlc "* ]]; then
-      extra+=(--tlc-config "$tlc_config")
-    fi
-  fi
-  t0=$(date +%s)
-  "${QUINT_BIN[@]}" "$@" ${extra[@]+"${extra[@]}"} >"$log" 2>&1
-  t1=$(date +%s)
-  if [ "$kind" = obs ]; then
-    got="unreachable"
-    grep -q '^\[violation\]' "$log" && got="reached"
-  else
-    got="error"
-    grep -q '^\[ok\]' "$log" && got="ok"
-    grep -qE '^\[violation\]|Error: The invariant of .* is equal to FALSE' "$log" && got="violation"
-  fi
-  mark="PASS"
-  if [ "$got" != "$expected" ]; then mark="FAIL"; fi
-  case "$kind" in
-    tlc)
-      states=$(grep -o '[0-9]* distinct states found' "$log" | tail -1 | grep -o '^[0-9]*')
-      line=$(printf '%-4s  %-52s %-9s %9s states  %3ds' "$mark" "$label" "$got" "${states:-?}" "$((t1 - t0))") ;;
-    sim)
-      line=$(printf '%-4s  %-52s %-9s %9s traces  %3ds' "$mark" "$label" "$got" "$detail" "$((t1 - t0))") ;;
-    *)
-      line=$(printf '%-4s  %-52s %-9s %16s  %3ds' "$mark" "$label" "$got" "" "$((t1 - t0))") ;;
-  esac
-  printf '%s\n' "$line" >"$run_dir/$id.out"
-  if [ "$mark" = PASS ] && [ -n "$key" ]; then
-    printf '%s\n' "$line" >"$cache_dir/$key.tmp.$$.$id" && mv "$cache_dir/$key.tmp.$$.$id" "$cache_dir/$key"
-  fi
-  : >"$run_dir/$id.done"
-  rmdir "$run_dir/slot.$slot"
-}
-
-# queue_check <kind> <file> <label> <expected> <detail> <log> <quint args...>: replay a cached
-# pass, or run the check on the worker pool. Prints an ordering placeholder that `render` swaps
-# for the result line.
-queue_check() {
-  local kind="$1" file="$2" label="$3" expected="$4" detail="$5" log="$6"
-  shift 6
-  local id slot key=""
-  job_seq=$((job_seq + 1))
-  id=$(printf '%06d' "$job_seq")
-  printf '@@quint-job %s@@\n' "$id"
-  if [ "$use_cache" -eq 1 ]; then
-    key=$(check_key "$file" "$expected" "$@")
-    if [ -f "$cache_dir/$key" ]; then
-      printf '%s (cached)\n' "$(cat "$cache_dir/$key")" >"$run_dir/$id.out"
-      : >"$run_dir/$id.done"
-      return 0
-    fi
-  fi
-  # Two checks with the same log name would clobber each other's log when run in parallel.
-  if grep -qxF "$log" "$run_dir/logs" 2>/dev/null; then log="${log%.log}-$id.log"; fi
-  echo "$log" >>"$run_dir/logs"
-  if [ "$1" = verify ] && [[ " $* " != *" --backend tlc "* ]]; then
-    wait # An Apalache-backend check runs alone.
-    slot=$(claim_slot)
-    run_job "$slot" "$id" "$kind" "$label" "$expected" "$detail" "$log" "$key" "$@" </dev/null >/dev/null 2>&1
-    return 0
-  fi
-  slot=$(claim_slot)
-  run_job "$slot" "$id" "$kind" "$label" "$expected" "$detail" "$log" "$key" "$@" </dev/null >/dev/null 2>&1 &
-}
-
-# Copy the producer's output, replacing each job placeholder with its result once it is done.
-render() {
-  local line id
-  while IFS= read -r line || [ -n "$line" ]; do
-    if [[ "$line" == '@@quint-job '*'@@' ]]; then
-      id=${line#@@quint-job }
-      id=${id%@@}
-      while [ ! -f "$run_dir/$id.done" ]; do sleep 0.2; done
-      cat "$run_dir/$id.out"
-    else
-      printf '%s\n' "$line"
-    fi
-  done
-}
+# ---- worker pool (models/check_pool.sh) --------------------------------------------------------
+source ./check_pool.sh
 
 # tlc <file> <label> <module> <invariants...> <expected: ok|violation> [temporal]
 tlc() {
@@ -1411,6 +1228,7 @@ case "$which" in
   extract)   check_extract ;;
   dag)       check_dag ;;
   rust)      check_rust_validator ;;
+  rust_validator) check_rust_validator ;;
   authoring) check_authoring ;;
   polyglot)  check_polyglot ;;
   scale)     check_scale_discovery ;;
@@ -1451,18 +1269,29 @@ esac
   return "$status"
 }
 # ---- main --------------------------------------------------------------------------------------
-want_changed=0 use_cache=1
+want_changed=0
+if is_ci; then
+  case "${QUINT_USE_CACHE:-}" in
+    1 | true | TRUE | yes | YES) use_cache=1 ;;
+    *) use_cache=0 ;;
+  esac
+else
+  case "${QUINT_USE_CACHE:-}" in
+    0 | false | FALSE | no | NO) use_cache=0 ;;
+    *) use_cache=1 ;;
+  esac
+fi
 models=()
 for arg in "$@"; do
   case "$arg" in
     --changed) want_changed=1 ;;
+    --cache) use_cache=1 ;;
     --no-cache) use_cache=0 ;;
     -h | --help) sed -n '2,/^set -u$/p' "$self" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
-    -*) echo "unknown flag: $arg (use --changed, --no-cache or a model name)"; exit 2 ;;
+    -*) echo "unknown flag: $arg (use --changed, --cache, --no-cache or a model name)"; exit 2 ;;
     *) models+=("$arg") ;;
   esac
 done
-if is_ci; then use_cache=0; fi
 if [ "${#models[@]}" -eq 0 ] && [ "$want_changed" -eq 0 ]; then
   if ! is_ci && git rev-parse --verify --quiet origin/main >/dev/null 2>&1; then
     want_changed=1

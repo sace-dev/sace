@@ -28,3 +28,4 @@ adapters/quint/dist/
 
 # SACE local caches (`sace impacted-tests` symbol graph)
 .sace/
+.sace-ci-cache/
