@@ -221,7 +221,17 @@ impl SgpServer {
             .map_err(|issues| repo_config::render_issues(repo_config::CONFIG_PATH, &issues))?;
         require_gate(&config.policy, cancel_id)?;
         let edited = remove_blocks(&text, &config.policy, &ids)?;
-        self.commit_engine.set_policy(config.policy);
+        let protections =
+            Self::load_effective_branch_protections(store, ref_name, self.repo_root.as_deref())?;
+        sace_engine::review_packet::check_branch_protection(
+            &protections,
+            ref_name,
+            sace_model::BranchAction::DirectWrite,
+        )
+        .map_err(|err| err.to_string())?;
+        let mut policy = config.policy;
+        policy.branch_protections = protections;
+        self.commit_engine.set_policy(policy);
         let tx_id = self.begin_from_commit(store, author, ref_name, &head)?;
         // This private transaction can edit only the generated cleanup removal. The caller's
         // token must already cover the config path. A regular call cannot borrow this scope.

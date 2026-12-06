@@ -497,6 +497,15 @@ impl CommitEngine {
         classify: crate::policy::TestClassifier,
         adapter: Option<&dyn LanguageAdapter>,
     ) -> Result<(), CommitError> {
+        if let Err(err) = crate::review_packet::check_branch_protection(
+            &policy.branch_protections,
+            &tx.target_ref,
+            sace_model::BranchAction::DirectWrite,
+        ) {
+            return Err(CommitError::PolicyDenied(Box::new(
+                crate::review_packet::protected_ref_policy_violation(&err),
+            )));
+        }
         crate::policy::check_tx(
             store,
             tx,
@@ -559,14 +568,23 @@ impl CommitEngine {
         if !crate::policy::is_active(&self.policy, &self.caller_policy_scope) {
             return Ok(());
         }
-        Self::check_commit_policy_with_adapter(
+        let derived = BTreeMap::new();
+        crate::policy::check_tx(
             store,
             tx,
             &tx.base_snapshot_id,
-            &BTreeMap::new(),
+            &derived,
             &self.policy,
             &self.caller_policy_scope,
             self.test_classifier,
+            adapter,
+        )?;
+        crate::bloat_guard::check_tx_bloat_policy(
+            store,
+            tx,
+            &tx.base_snapshot_id,
+            &derived,
+            &self.policy,
             adapter,
         )
     }

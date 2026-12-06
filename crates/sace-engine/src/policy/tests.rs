@@ -693,3 +693,25 @@ fn redteam_boundary_parser_bypasses_are_closed() {
         );
     }
 }
+
+#[test]
+fn redteam_dotted_glob_whitespace_bypass_is_closed() {
+    let policy = RepoPolicy {
+        forbid_imports: vec![ForbidImportRule {
+            id: "no-foo-star".into(),
+            from: vec!["src/**".into()],
+            to: vec!["foo.*".into()],
+            exclude: Vec::new(),
+        }],
+        ..RepoPolicy::default()
+    };
+    let caller = CallerPolicyScope::unrestricted_admin();
+    let imports = vec!["import foo . bar;".to_string()];
+    let err = evaluate_stage_policy(
+        &policy,
+        &caller,
+        &boundary_edit("src/app.py", None, &imports, &[]),
+    )
+    .expect_err("whitespace around `.` must not bypass dotted glob `foo.*`");
+    assert_eq!(err.code, "forbidden_import");
+}

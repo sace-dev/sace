@@ -299,6 +299,7 @@ pub(crate) fn is_active(policy: &RepoPolicy, caller: &CallerPolicyScope) -> bool
         || !policy.forbid_patterns.is_empty()
         || !policy.forbid_terms.is_empty()
         || !policy.cleanups.is_empty()
+        || !policy.branch_protections.is_empty()
         || !caller.allow_paths.is_empty()
         || !caller.deny_paths.is_empty()
 }

@@ -679,3 +679,86 @@ fn merge_into_ref_at_expected_head_rejects_concurrent_head_advance() {
     );
     assert_eq!(fx.ref_head("main"), head1);
 }
+
+#[test]
+fn protected_branch_blocks_cleanup_retire_and_direct_commit_policy_check() {
+    let config_body = r#"[policy]
+[[policy.branch_protections]]
+ref_pattern = "main"
+forbid_direct_writes = true
+require_bound_review_packet = true
+
+[[cleanup]]
+id = "old-token"
+terms = ["DEPRECATED_TOKEN"]
+"#;
+    let mut fx = ReviewMergeFixture::new(&[
+        ("sace.toml", config_body),
+        (
+            "src/app.txt",
+            "clean
+",
+        ),
+    ]);
+    let head = fx.store.get_ref("main").expect("main ref");
+    let snap_id = fx.store.get_commit(&head).expect("commit").snapshot_id;
+
+    // Direct policy check (used by install_packages / deps) must reject protected main even for admin.
+    let load_err = SgpServer::load_commit_policy_at_snapshot(&fx.store, "main", &snap_id, None)
+        .expect_err("load_commit_policy_at_snapshot must fail on protected main");
+    assert!(
+        format!("{load_err:?}").contains("protected_ref_violation"),
+        "expected protected ref denial, got: {load_err:?}"
+    );
+    let policy = SgpServer::load_repo_policy_at_snapshot(&fx.store, &snap_id, None)
+        .expect("load raw repo policy");
+    let delta = sace_engine::TxHandle {
+        tx_id: 0,
+        agent_id: "dep-bot".into(),
+        target_ref: "main".into(),
+        base_commit: head,
+        base_snapshot_id: snap_id.clone(),
+        writes: std::collections::BTreeMap::new(),
+        order_touched: std::collections::BTreeSet::new(),
+        contract_overrides: std::collections::BTreeMap::new(),
+        container_writes: std::collections::BTreeMap::new(),
+        deleted_containers: std::collections::BTreeSet::new(),
+        container_bases: std::collections::BTreeMap::new(),
+        unresolved_ratchet: sace_engine::graph_audit::UnresolvedRatchet::Off,
+    };
+    let err = sace_engine::CommitEngine::check_commit_policy_with_derived(
+        &fx.store,
+        &delta,
+        &snap_id,
+        &std::collections::BTreeMap::new(),
+        &policy,
+        &CallerPolicyScope::unrestricted_admin(),
+        |_, _| false,
+    )
+    .expect_err("install_packages/deps direct commit policy check must fail on protected main");
+    assert!(
+        format!("{err:?}").contains("protected_ref_violation"),
+        "expected protected ref denial, got: {err:?}"
+    );
+
+    // cleanup_retire on protected main must also be rejected.
+    fx.as_admin();
+    let res = fx.server.handle(
+        &mut fx.store,
+        &fx.adapter,
+        &ToolRequest {
+            tool: "cleanup_retire".into(),
+            params: json!({ "ref": "main", "id": "old-token" }),
+            session_id: "test".into(),
+        },
+    );
+    assert!(
+        !res.ok,
+        "cleanup_retire must be refused on protected main, got: {res:?}"
+    );
+    let err_msg = res.result.to_string();
+    assert!(
+        err_msg.contains("protected") || err_msg.contains("direct writes"),
+        "expected protected-ref error message, got: {err_msg}"
+    );
+}

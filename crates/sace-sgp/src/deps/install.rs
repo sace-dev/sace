@@ -212,10 +212,13 @@ impl RanInstall {
         removed: BTreeSet<ContainerId>,
     ) -> Result<sace_engine::TxHandle, DepsError> {
         let head_snap = plan.head_snap;
-        let policy =
-            SgpServer::load_repo_policy_at_snapshot(store, &head_snap.snapshot_id, plan.repo_root)
-                .map_err(sace_engine::CommitError::PolicyUnavailable)
-                .map_err(DepsError::from_policy_error)?;
+        let policy = SgpServer::load_commit_policy_at_snapshot(
+            store,
+            plan.branch,
+            &head_snap.snapshot_id,
+            plan.repo_root,
+        )
+        .map_err(DepsError::from_policy_error)?;
         let delta = sace_engine::TxHandle {
             tx_id: 0,
             agent_id: plan.agent_id.to_owned(),

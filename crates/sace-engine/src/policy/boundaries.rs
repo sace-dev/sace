@@ -404,13 +404,19 @@ fn single_target_matches_pattern(target: &str, pattern: &str) -> bool {
 }
 
 fn normalize_for_glob(raw: &str) -> String {
-    raw.replace("::", "/")
-        .replace('\\', "/")
-        .split('/')
-        .map(str::trim)
-        .filter(|seg| !seg.is_empty())
-        .collect::<Vec<_>>()
-        .join("/")
+    let mut out = Vec::new();
+    for seg in raw.replace("::", "/").replace('\\', "/").split('/') {
+        let s: String = seg
+            .trim()
+            .split('.')
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(".");
+        if !s.is_empty() {
+            out.push(s);
+        }
+    }
+    out.join("/")
 }
 
 /// Whether `target` stays within `source_path`'s local/relative module scope or `from_globs`.
@@ -942,11 +948,7 @@ fn scan_quoted_strings(stmt: &str) -> (Vec<String>, bool, String) {
             let start = i + 1;
             i = start;
             while i < bytes.len() && bytes[i] != quote {
-                i += if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    2
-                } else {
-                    1
-                };
+                i += 1 + usize::from(bytes[i] == b'\\' && i + 1 < bytes.len());
             }
             if i < bytes.len() {
                 let value = stmt[start..i].trim();
@@ -969,9 +971,9 @@ fn scan_quoted_strings(stmt: &str) -> (Vec<String>, bool, String) {
             after
                 .bytes()
                 .all(|b| b.is_ascii_whitespace() || matches!(b, b')' | b'}' | b';' | b','))
-                && strip_keyword(before, "use").is_none()
-                && strip_keyword(before, "using").is_none()
-                && strip_keyword(before, "from").is_none()
+                && ["use", "using", "from"]
+                    .iter()
+                    .all(|kw| strip_keyword(before, kw).is_none())
                 && strip_keyword(before, "extern")
                     .and_then(|r| strip_keyword(r, "crate"))
                     .is_none()
