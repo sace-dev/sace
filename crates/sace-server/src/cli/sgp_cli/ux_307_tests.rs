@@ -141,3 +141,73 @@ fn usage_teaches_main_first_slice_pr_and_four_rare_branch_cases() {
     assert!(USAGE.contains("release/v0.1"));
     assert!(USAGE.contains("quarantined"));
 }
+
+#[test]
+fn pr_cli_forwards_export_dir_commits_and_agent() -> super::Result<()> {
+    assert!(USAGE.contains("--export-dir"));
+    assert!(USAGE.contains("--commits"));
+    assert!(USAGE.contains("--agent"));
+
+    let raw: Vec<String> = [
+        "pr",
+        "--stack",
+        "--draft",
+        "--dry-run",
+        "--title",
+        "Local slice",
+        "--export-dir",
+        "rel-pr-out",
+        "--commits",
+        " c1 , c2 ",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let parsed = parse(&raw)?;
+    let expected_dir = std::path::absolute("rel-pr-out")?
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        plan(&parsed, false, &|_, _, _| unreachable!())?,
+        Plan::Steps(vec![json!({
+            "op": "pr",
+            "stack": true,
+            "draft": true,
+            "dry_run": true,
+            "title": "Local slice",
+            "export_dir": expected_dir,
+            "commits": ["c1", "c2"],
+        })])
+    );
+
+    let agent_raw: Vec<String> = ["pr", "--export-dir", "agent-out", "--agent", "alice"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let agent_parsed = parse(&agent_raw)?;
+    let agent_dir = std::path::absolute("agent-out")?
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        plan(&agent_parsed, false, &|_, _, _| unreachable!())?,
+        Plan::Steps(vec![json!({
+            "op": "pr",
+            "export_dir": agent_dir,
+            "agent": "alice",
+        })])
+    );
+
+    for bad in [
+        vec!["pr", "--commits", " , "],
+        vec!["pr", "--export-dir", "  "],
+        vec!["pr", "--agent", "  "],
+    ] {
+        let args: Vec<String> = bad.into_iter().map(str::to_owned).collect();
+        let p = parse(&args)?;
+        assert!(
+            plan(&p, false, &|_, _, _| unreachable!()).is_err(),
+            "{args:?}"
+        );
+    }
+    Ok(())
+}

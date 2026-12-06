@@ -281,12 +281,18 @@ pub(crate) fn export_pr_tool(
     params: serde_json::Map<String, Value>,
     exporter: &str,
 ) -> Result<Value, String> {
-    let root = server
-        .repo_root()
-        .ok_or("export_pr requires a configured repo root")?;
-    let target = server
-        .git_bridge_strict(store)?
-        .export_target_for_repo(root);
+    let has_export_dir = params
+        .get("export_dir")
+        .is_some_and(|value| !value.is_null());
+    if has_export_dir && !server.commit_engine.caller_policy_scope().is_admin {
+        return Err("export_dir writes to the server filesystem and requires Admin role".into());
+    }
+    let bridge = server.git_bridge_strict(store)?;
+    let (root, target) = match server.repo_root() {
+        Some(root) => (root, bridge.export_target_for_repo(root)),
+        None if has_export_dir => (Path::new(""), bridge.export_target()),
+        None => return Err("export_pr requires a configured repo root".into()),
+    };
     SgpServer::hosted_export_pr(&mut store, adapter, root, &target, params, Some(exporter))
 }
 
@@ -351,6 +357,9 @@ impl SgpServer {
         let artifact = take_option::<PathBuf>(&mut params, "affected_tests_file")?;
         let include_in_body = take_option::<bool>(&mut params, "include_affected_tests_in_body")?;
         if let Some(path) = &artifact {
+            if root.as_os_str().is_empty() {
+                return Err("affected_tests_file requires a configured repo root".into());
+            }
             validate_artifact_path(path)?;
         }
         let request: sace_git::pr::ExportPrRequest = serde_json::from_value(Value::Object(params))

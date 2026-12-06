@@ -1,6 +1,6 @@
 # SACE Architecture
 
-For full wire schemas and protocol rules, read [SACE-v2-spec.md](./SACE-v2-spec.md). For the 3-ring maintenance boundary (Ring 0 frozen substrate vs. Ring 1 language adapters vs. Ring 2 framework/runner surface), see [MAINTENANCE_SURFACE.md](./MAINTENANCE_SURFACE.md). This document summarizes how the running system fits together.
+For full wire schemas and protocol rules, read [SACE-v2-spec.md](./SACE-v2-spec.md). For the 3-ring maintenance boundary (Ring 0 frozen substrate vs. Ring 1 language adapters vs. Ring 2 framework/runner surface), see [MAINTENANCE_SURFACE.md](./MAINTENANCE_SURFACE.md). For the `main`-first workflow, `[policy.branches]` enforcement, and local PR export, see [MAIN_FIRST_WORKFLOW.md](./MAIN_FIRST_WORKFLOW.md). This document summarizes how the running system fits together.
 
 ## Three-Layer Separation
 
@@ -15,7 +15,7 @@ flowchart TD
     Core -. "commit events & CAS refs" .-> CI["Layer 3 (Parked): Optional CI / Verification Consumers"]
 ```
 
-- **Layer 1 (`crates/sace-model`, `sace-engine`, `sace-store-sqlite`, `sace-adapter-stdio`, `sace-git`, `sace-sgp`; crate DAG in [`CRATE_ARCHITECTURE.md`](./CRATE_ARCHITECTURE.md)):** Owns immutable symbols, containers, dependency edges, handle-only transactions, two-phase commits, interactive `rebase_tx`, N-way causal merges, snapshot pinning, GC, and the SGP operation interface. Contains zero language-specific parsing or type rules.
+- **Layer 1 (`crates/sace-model`, `sace-engine`, `sace-store-sqlite`, `sace-adapter-stdio`, `sace-git`, `sace-sgp`; crate DAG in [`CRATE_ARCHITECTURE.md`](./CRATE_ARCHITECTURE.md)):** Owns immutable symbols, containers, dependency edges, handle-only transactions, two-phase commits, interactive `rebase_tx`, N-way causal merges, `[policy.branches]` enforcement, snapshot pinning, GC, and the SGP operation interface. Contains zero language-specific parsing or type rules.
 - **Layer 2 (`adapters/`):** Implements the 7-method stdio JSON-RPC `LanguageAdapter` protocol (`import_repo`, `project_container`, `validate_scoped`, `impacted`, `compute_derived_writes`, `classify_compat`, plus parse/extract hooks). Any adapter satisfying the locality and reverse-impact axioms inherits the Lean 4 global soundness proofs.
 - **Layer 3 (Parked):** Test selection, coverage maps, `green` ref promotion, and auto-revert policies sit outside the core.
 
@@ -63,3 +63,15 @@ During `gc_sweep()`, `SqliteStore` compacts synced delta `HEAD` snapshots in-pla
 - **Schema & durability:** Runs with `journal_mode = WAL`, `synchronous = NORMAL`, `auto_vacuum = INCREMENTAL`, and `CHECK (exit_code = 0)` (`NoCachedFailure`). Opening a file-backed store performs a best-effort one-time migration of legacy `test_result_cache` rows out of `<repo>.sace.db` and fails open on corrupt or unwritable sidecar files so commits and test runs are never blocked.
 - **Byte-budgeted LRU, TTL, and auto-sizing:** Evicts oldest LRU entries atomically whenever `stored_bytes > max_bytes` or `entries > max_entries` (default `100,000`), skips storing single entries larger than `max_bytes`, and expires entries untouched for more than 14 days (`ttl_ms = 14d`; `0` disables expiry). The byte budget auto-sizes to `5%` of available disk space clamped to `256 MiB`–`10 GiB` (fallback `1 GiB` when free space is unknown), overridable via `SACE_TEST_CACHE_MAX_BYTES`, `SACE_TEST_CACHE_MAX_ENTRIES`, and `SACE_TEST_CACHE_TTL_SECS`.
 - **CLI & CI bundles:** `sace cache stats|clear|prune|export|import` inspects cache utilization, clears entries, triggers immediate TTL/budget pruning (`--max-bytes`, `--max-age`), and exports/imports passing entries as portable versioned zstd (`.zst`) CI bundles.
+
+## Main-First Branch Policy & Formal Verification
+
+SACE enforces its `main`-first workflow directly in `sace-engine` (`evaluate_branch_create`, `policy.main_first`) and `sace-server` via `[policy.branches]` in `sace.toml` (see [MAIN_FIRST_WORKFLOW.md](./MAIN_FIRST_WORKFLOW.md)). `Role::Commit` tokens are denied routine `create_branch` calls by default (`POLICY_DENIED`, HTTP `403`); opt-in agent branching and optional admin-reason checks validate against the typed `BranchReason` enum (`experiment`, `breaking_migration`, `release`, `quarantine`), while `list_branches` and `sace status` expose `reason` and `created_by` audit metadata.
+
+Recent subsystems extend the formal verification catalog in [VERIFICATION.md](./VERIFICATION.md) with paired Quint models, unbounded Lean 4 proofs (zero `sorry`), and deterministic simulation tests:
+
+| Subsystem | Quint Model (`models/`) | Lean 4 Proof (`proofs/`) | Runtime / DST Coverage |
+| --- | --- | --- | --- |
+| Test cache eviction & TTL | `models/test_cache_eviction.qnt` | `proofs/SACE/TestCache/Eviction.lean` | Sidecar byte-budget LRU, TTL expiry, oversized skip, `NoCachedFailure` |
+| Test cache scale & L2 sharing | `models/test_cache_scale.qnt` | `proofs/SACE/TestCache/Scale.lean` | Single-flight coalescing, read-only fork L2 hits, partial batch split |
+| Main-first branch policy | `models/branch_policy.qnt` | `proofs/SACE/BranchPolicy.lean` | `crates/sace-sim/tests/it/branch_policy_dst.rs` (`Role::Commit` denial, `BranchReason` gating, admin override, audit visibility) |

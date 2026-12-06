@@ -148,18 +148,25 @@ sgp grep 'fn parse_config'                # also: search, list, callers, split
 sgp read crates/app/src/config.rs::parse_config
 sgp split crates/app/src/config.rs        # plan cohesive module split + visibility boundaries
 sgp rename crates/app/src/config.rs::parse_config parse_app_config [--metadata-only]
-sgp edit crates/app/src/config.rs::parse_config <<'EOF'
+sgp edit crates/app/src/config.rs::parse_config <<'CODE'
 pub fn parse_config(text: &str) -> Result<Config, Error> {
     toml::from_str(text).map_err(Error::from)
 }
-EOF
+CODE
 sgp test --impacted-only -- cargo test    # or: sgp test --suite unit --impacted-only
 sgp diff
 sgp commit -m "Parse config with toml"
-sgp pr                                    # or: sgp export-git --out /tmp/out [--branch <b>] [--surgical]
+sgp pr                                    # cut & push a clean PR off main
+sgp pr --export-dir ./out/pr-feature --title "feat: parse config"   # credential-free local export
+sgp pr --stack --export-dir ./out/pr-stack                          # stacked local slices (slice-01/, slice-02/, ...)
+sgp pr --commits <c1,c2> --export-dir ./out/pr-slice                # explicit dependency-closed commit subset
+sgp pr --agent agent-1 --export-dir ./out/pr-agent-1                # filter by authoring agent
+sgp pr --export-dir ./out/pr --dry-run                              # preview slice plan without writing
 ```
 
-- **Sticky transaction:** the first write opens a transaction on `main`, and subsequent `edit`, `write-file`, `rename`, `move`, `test`, `diff`, and `commit` commands in the same session attach to it automatically. Set distinct `SACE_AGENT` and `SACE_SGP_SESSION` values per parallel agent.
+- **Sticky transaction on `main`:** the first write opens a transaction on `main`, and subsequent `edit`, `write-file`, `rename`, `move`, `test`, `diff`, and `commit` commands in the same session attach to it automatically. Set distinct `SACE_AGENT` and `SACE_SGP_SESSION` values per parallel agent.
+- **Main-first branch policy (`[policy.branches]`):** `Role::Commit` tokens are denied routine `create_branch` calls by default (`POLICY_DENIED`, `rule_id: "policy.main_first"`, HTTP `403`). Branches are reserved for the 4 sanctioned `BranchReason` exceptions (`experiment`, `breaking_migration`, `release`, `quarantine`); see [MAIN_FIRST_WORKFLOW.md](./MAIN_FIRST_WORKFLOW.md).
+- **Credential-free local PR export (`sgp pr --export-dir`):** materializes clean, compiling single or stacked (`--stack`) slices plus a `sace-pr.json` manifest to a local directory with zero server Git credentials. Host-path export requires `Role::Admin` and enforces strict Windows + POSIX path safety (rejecting `..`, drive/UNC prefixes, and Windows reserved device names `CON`/`PRN`/`AUX`/`NUL`/`COM1`–`9`/`LPT1`–`9`).
 - **Pipelines:** pipe multi-step JSON to `sgp run` on stdin (see [SGP.md](./SGP.md)).
 - **Remote servers:** pass `--server <url>` with `--token`, `--token-file`, or `$SACE_TOKEN` (and `$SACE_CA_PEM` for a custom CA).
 
@@ -351,13 +358,13 @@ sace doctor --runtime: `myrepo` is healthy
 
 Add the [SACE agent template](./SACE_AGENT_TEMPLATE.md) to your project's `AGENTS.md` or `CLAUDE.md` and point each agent at `sgp` with a distinct `SACE_AGENT` and `SACE_SGP_SESSION`.
 
-Give each agent a distinct set of symbols directly on `main`. Each agent opens its own sticky transaction on first write, stages and runs impacted tests, rebases when needed, and commits small compiling slices straight to `main`. Dependent agents read the latest `main` after a commit lands.
+Give each agent a distinct set of symbols directly on `main`. Each agent opens its own sticky transaction on first write, stages and runs impacted tests, rebases when needed, and commits small compiling slices straight to `main`. Dependent agents read the latest `main` after a commit lands. By default, `[policy.branches]` rejects routine `create_branch` calls from `Role::Commit` tokens (`policy.main_first`) so agents stay on `main` and cut PRs with `sgp pr` (see [MAIN_FIRST_WORKFLOW.md](./MAIN_FIRST_WORKFLOW.md)).
 
 To opt a repository into SACE's 3-stage **Blind Red-Team → Hot-Context SACE Fixer → Fresh Round 2 Verifier** pipeline ([`REVIEW.md`](../REVIEW.md) §2), run `sace connect --red-team` (adds the opt-in Red-Team rule block to repo agent instruction files and installs the `/sace-red-team` skill) and generate stage prompts with `sace agent template reviewer`, `sace agent template fixer`, and `sace agent template verifier`.
 
 ## Optional `sgp hook-guard` for Claude Code
 
-This step is optional. `sgp hook-guard` is a Claude Code `PreToolUse` hook that steers agents to `sgp` inside SACE-managed repositories. It runs as a short-lived process (no resident memory), reads only local files (no network, daemon or subprocess calls), and finishes in about a millisecond. Add it to `.claude/settings.json` (project) or `~/.claude/settings.json` (user):
+This step is optional. `sgp hook-guard` is a cross-platform (Windows, Linux, macOS) Claude Code `PreToolUse` hook that steers agents to `sgp` directly on `main` inside SACE-managed repositories. It runs as a short-lived process (no resident memory), reads only local files (no network, daemon or subprocess calls), and finishes in about a millisecond. Add it to `.claude/settings.json` (project) or `~/.claude/settings.json` (user) — see [MAIN_FIRST_WORKFLOW.md](./MAIN_FIRST_WORKFLOW.md#cross-platform-sgp-hook-guard-windows-linux-macos) for Windows PowerShell/`cmd.exe`, macOS, and Linux configuration examples:
 
 ```json
 {
@@ -372,18 +379,20 @@ This step is optional. `sgp hook-guard` is a Claude Code `PreToolUse` hook that 
 }
 ```
 
-For a locally registered repository, the guard reads `$SACE_HOME/data/registry.json` (default `~/.sace/data/registry.json`) to identify the checkout root. Inside the registered repository:
+For a locally registered repository, the guard reads `$SACE_HOME/data/registry.json` (default `~/.sace/data/registry.json`) to identify the checkout root and inspects `sace.toml` for `[policy.branches]`. Shell and path parsing works identically across Linux (`sh`/`bash`/`zsh`), macOS (`zsh`/`bash`), and Windows (PowerShell `pwsh.exe`/`powershell.exe`, `cmd.exe /c`, Git Bash, `.exe`/`.cmd`/`.bat`/`.ps1` normalization, `Set-Location`/`sl`, `&` call operator, and drive/backslash paths). Inside the registered repository:
 
 | Tool call | Decision |
 | --- | --- |
 | `Edit`, `Write`, `MultiEdit`, `NotebookEdit` on a tracked path | Deny: use `sgp edit` / `sgp write-file` |
 | `Read`, `Grep`, `Glob` on tracked source | Deny: use `sgp read` / `sgp grep` / `sgp list`. Allowed with `--mutations-only` or `SACE_GUARD_READS=0` |
 | `Bash`: `rg`, `grep -r`, `sed -i`, `tee` or `>` redirects on tracked files | Searches follow the `Read` rule; writes follow the `Edit` rule |
-| `Bash`: `git worktree` | Deny: work in the existing workspace through `sgp` |
-| `Bash`: `git commit`, `git rebase`, `git push`, `git merge --squash` | Deny only while an `sgp` session holds an open transaction for this repository: run `sgp commit`, then `sgp export-git` / `sgp pr` |
+| `Bash`: `git worktree` | Deny: work directly on SACE `main` through `sgp` and cut PRs with `sgp pr` |
+| `Bash`: routine `sgp branch create`, `sgp run` branch-create payloads, or mutating `sgp --ref <non-main>` | Deny by default; allowed when `[policy.branches] allow_agent_create = true` in `sace.toml` with a valid `--reason`, or when `SACE_ALLOW_BRANCH=1` is set |
+| `Bash`: read-only `sgp --ref origin-main read ...`, `sgp diff` | Allow |
+| `Bash`: `git commit`, `git rebase`, `git push`, `git merge --squash` | Deny only while an `sgp` session holds an open transaction for this repository: run `sgp commit`, then `sgp pr` / `sgp export-git` |
 | Everything else, including `sgp`, `sace`, `cargo`, `npm`, `pytest` and read-only Git (`status`, `diff`, `log`) | Allow |
 
-The hook never guards paths outside the repository root, `.git/`, `.sace/`, `target/`, `node_modules/`, log files, or files matched by the root `.gitignore` or `.sace/ignore`. Here-document bodies, such as code piped to `sgp edit`, are not parsed as commands. Set `SACE_BYPASS_GUARD=1` to turn the hook off for a session. A denial is Claude Code's `permissionDecision: "deny"` JSON with exit code 0. Pass `--exit-code` for harnesses that expect exit status 2 with the reason on stderr. An empty or malformed payload is allowed with a warning on stderr, so a hook problem never blocks a session.
+The hook never guards paths outside the repository root, `.git/`, `.sace/`, `target/`, `node_modules/`, log files, or files matched by the root `.gitignore` or `.sace/ignore`. Here-document bodies, such as code piped to `sgp edit`, are not parsed as commands. Set `SACE_ALLOW_BRANCH=1` to allow sanctioned branch commands or `SACE_BYPASS_GUARD=1` to turn the hook off for a session. A denial is Claude Code's `permissionDecision: "deny"` JSON with exit code 0. Pass `--exit-code` for harnesses that expect exit status 2 with the reason on stderr. An empty or malformed payload is allowed with a warning on stderr, so a hook problem never blocks a session.
 
 ## Upgrade a Running Server (`upgrade`)
 

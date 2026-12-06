@@ -298,21 +298,8 @@ pub(super) fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Re
                 put("message", json!(message));
             }
         }
-        "pr" => {
-            put("op", json!("pr"));
-            for (flag, key) in [
-                ("stack", "stack"),
-                ("draft", "draft"),
-                ("dry-run", "dry_run"),
-            ] {
-                if parsed.flag(flag) {
-                    put(key, json!(true));
-                }
-            }
-            if let Some(title) = parsed.value("title") {
-                put("title", json!(title));
-            }
-        }
+        // @sace-calls plan_pr
+        "pr" => return plan_pr(parsed),
         "export-git" => {
             let out = parsed
                 .value("out")
@@ -381,4 +368,48 @@ pub(super) fn plan_step(parsed: &Parsed, mut step: Map<String, Value>) -> Result
         step.insert("no_cache".into(), json!(true));
     }
     Ok(Plan::Steps(vec![Value::Object(step)]))
+}
+
+fn plan_pr(parsed: &Parsed) -> Result<Plan> {
+    let mut step = Map::new();
+    step.insert("op".into(), json!("pr"));
+    for (flag, key) in [
+        ("stack", "stack"),
+        ("draft", "draft"),
+        ("dry-run", "dry_run"),
+    ] {
+        if parsed.flag(flag) {
+            step.insert(key.into(), json!(true));
+        }
+    }
+    if let Some(title) = parsed.value("title") {
+        step.insert("title".into(), json!(title));
+    }
+    if let Some(export_dir) = parsed.value("export-dir") {
+        if export_dir.trim().is_empty() {
+            return Err(usage("--export-dir must not be empty"));
+        }
+        // @sace-calls absolute
+        step.insert("export_dir".into(), json!(absolute(export_dir)?));
+    }
+    if let Some(commits) = parsed.value("commits") {
+        let ids: Vec<&str> = commits
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .collect();
+        if ids.is_empty() {
+            return Err(usage("--commits needs at least one commit ID"));
+        }
+        step.insert("commits".into(), json!(ids));
+    }
+    if let Some(agent) = parsed.value("agent") {
+        let agent = agent.trim();
+        if agent.is_empty() {
+            return Err(usage("--agent must not be empty"));
+        }
+        step.insert("agent".into(), json!(agent));
+    }
+    // @sace-calls plan_step
+    plan_step(parsed, step)
 }

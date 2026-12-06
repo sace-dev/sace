@@ -1,6 +1,6 @@
 # Contributing to SACE
 
-SACE (*Symbol-Addressed Code Engine*, pronounced "sayce") is MIT-licensed. Contributions from both humans and AI coding agents are welcome. Read [`AGENTS.md`](./AGENTS.md) if you are using an AI agent to work in this repository.
+SACE (*Symbol-Addressed Code Engine*, pronounced "sayce") is MIT-licensed. Contributions from both humans and AI coding agents are welcome. Read [`AGENTS.md`](./AGENTS.md) and [`docs/MAIN_FIRST_WORKFLOW.md`](./docs/MAIN_FIRST_WORKFLOW.md) if you are using an AI agent to work directly on SACE `main`.
 
 ## Maintainers
 
@@ -60,7 +60,7 @@ Do not write code and hope it works. SACE is a concurrent database and protocol 
    - **Quint model + planted bug** (`models/*.qnt`, passing `./models/check.sh`) verifying state-machine invariants and proving the planted bug triggers a violation.
    - **Lean 4 unbounded proof** (`proofs/SACE/*.lean`, passing `lake build` and `cargo xtask check-sorry` with zero `sorry`, `admit`, or custom axioms).
    - **Deterministic Simulation Test (DST) or property test** (`crates/sace-sim/tests/it/`).
-2. **SACE-native development & 3-Stage Red-Team Gate:** Non-trivial PRs should be developed via SACE (`sgp`) and pass the 3-stage Red-Team Gate ([`AGENTS.md`](./AGENTS.md) §2.6 / [`REVIEW.md`](./REVIEW.md) §2) before requesting merge: Stage 1 blind, fresh-context, read-only reviewer (proof-of-harm burden only) → on `BLOCK`, Stage 2 hot-context promote-to-fixer strictly via `sgp` → Stage 3 fresh-context, read-only Round 2 verifier (scope-locked, max 2 rounds). External teams can adopt the same pipeline with `sace connect --red-team` and `sace agent template <reviewer|fixer|verifier>`.
+2. **SACE-native `main`-first development & 3-Stage Red-Team Gate:** Non-trivial PRs should be developed directly on SACE `main` via `sgp` (slicing clean PRs with `sgp pr` or `sgp pr --export-dir`; see [`docs/MAIN_FIRST_WORKFLOW.md`](./docs/MAIN_FIRST_WORKFLOW.md)) and pass the 3-stage Red-Team Gate ([`AGENTS.md`](./AGENTS.md) §2.6 / [`REVIEW.md`](./REVIEW.md) §2) before requesting merge: Stage 1 blind, fresh-context, read-only reviewer (proof-of-harm burden only) → on `BLOCK`, Stage 2 hot-context promote-to-fixer strictly via `sgp` → Stage 3 fresh-context, read-only Round 2 verifier (scope-locked, max 2 rounds). External teams can adopt the same pipeline with `sace connect --red-team` and `sace agent template <reviewer|fixer|verifier>`.
 3. **Bug fixes MUST add a regression test** that fails without the fix. Parser, decoder, or crash fixes must also add their trigger input to hostile-input or fuzz tests (`fuzz/`).
 4. **Real-world layout corpus:** Every real-world layout bug must add a sample repo to the layout corpus (`crates/sace-server/tests/layout_corpus_*.rs`) alongside the fix, exercising import, comment-only validation on an untouched symbol (zero false diagnostics), symbol edit/commit, and surgical `export_git` with a byte-exact `git diff`.
 5. **Never weaken or skip tests:** Never delete, weaken, or `#[ignore]` an existing test to make a check pass. Never report a check that did not run as passed.

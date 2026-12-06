@@ -384,40 +384,8 @@ impl RepoHandle {
                 Some(self.sgp_export_git(session_key, msg, &call))
             }
             ("export_pr" | "pull_from_git", None) => {
-                let execute = || {
-                    let entry = self.entry();
-                    let bridge = self.sgp().git_bridge_strict(self.store().as_ref())?;
-                    let mut host = crate::cli::git::RepoGitHost(self);
-                    let agent = call.claims.map(|claims| claims.agent_id.as_str());
-                    if call.tool == "pull_from_git" {
-                        return sace_sgp::repo_config::run_hosted_pull(
-                            &bridge,
-                            &mut host,
-                            self.adapter().as_ref(),
-                            entry.repo_root.as_deref(),
-                            call.args,
-                            agent.unwrap_or("git-pull"),
-                        );
-                    }
-                    let root = entry
-                        .repo_root
-                        .as_deref()
-                        .ok_or("export_pr requires a configured repo root")?;
-                    let params = call
-                        .args
-                        .as_object()
-                        .cloned()
-                        .ok_or("export_pr arguments must be an object")?;
-                    SgpServer::hosted_export_pr(
-                        &mut host,
-                        self.adapter().as_ref(),
-                        root,
-                        &bridge.export_target_for_repo(root),
-                        params,
-                        agent,
-                    )
-                };
-                let response = match execute() {
+                // @sace-calls execute_hosted_git_op
+                let response = match self.execute_hosted_git_op(&call) {
                     Ok(result) => ToolResponse {
                         ok: true,
                         result,
@@ -530,6 +498,53 @@ impl RepoHandle {
                 o.insert("export_receipts".into(), summary);
             }
         })
+    }
+    fn execute_hosted_git_op(&self, call: &ToolCall<'_>) -> Result<Value, String> {
+        let entry = self.entry();
+        let bridge = self.sgp().git_bridge_strict(self.store().as_ref())?;
+        let mut host = crate::cli::git::RepoGitHost(self);
+        let agent = call.claims.map(|claims| claims.agent_id.as_str());
+        if call.tool == "pull_from_git" {
+            return sace_sgp::repo_config::run_hosted_pull(
+                &bridge,
+                &mut host,
+                self.adapter().as_ref(),
+                entry.repo_root.as_deref(),
+                call.args,
+                agent.unwrap_or("git-pull"),
+            );
+        }
+        let has_export_dir = call
+            .args
+            .get("export_dir")
+            .is_some_and(|value| !value.is_null());
+        if has_export_dir
+            && call
+                .claims
+                .is_some_and(|claims| claims.role != crate::auth::Role::Admin)
+        {
+            return Err(
+                "export_dir writes to the server filesystem and requires Admin role".into(),
+            );
+        }
+        let (root, target) = match entry.repo_root.as_deref() {
+            Some(root) => (root, bridge.export_target_for_repo(root)),
+            None if has_export_dir => (std::path::Path::new(""), bridge.export_target()),
+            None => return Err("export_pr requires a configured repo root".into()),
+        };
+        let params = call
+            .args
+            .as_object()
+            .cloned()
+            .ok_or("export_pr arguments must be an object")?;
+        SgpServer::hosted_export_pr(
+            &mut host,
+            self.adapter().as_ref(),
+            root,
+            &target,
+            params,
+            agent,
+        )
     }
 }
 

@@ -223,6 +223,32 @@ while violations under those rules remain in the candidate snapshot.
 `sgp cleanup cancel <id> --reason "<why>"`. SACE records the reason in the cancellation commit.
 See [cleanup commands](SGP.md#cleanup-commands) for status and examples.
 
+### Branch policy
+
+Use `[policy.branches]` to configure SACE's `main`-first branch creation guard (see
+[MAIN_FIRST_WORKFLOW.md](./MAIN_FIRST_WORKFLOW.md)):
+
+~~~toml
+[policy.branches]
+allow_agent_create = false        # default: Role::Commit tokens are denied branch creation
+require_reason_for_admin = false  # default: Role::Admin can create branches with optional reason
+allowed_reasons = ["experiment", "breaking_migration", "release", "quarantine"]
+~~~
+
+- **Default (`allow_agent_create = false`):** `Role::Commit` tokens calling `create_branch`
+  (via SGP `{"op":"branch","action":"create"}`, JSON-RPC `create_branch`, or REST
+  `POST /v1/repos/{repo}/branches`) fail closed with `POLICY_DENIED`
+  (`rule_id: "policy.main_first"`, HTTP `403`) and a fix hint pointing to `main` and
+  `sgp pr` / `slice_pr`.
+- **Opt-in agent branching (`allow_agent_create = true`):** `Role::Commit` tokens may create a
+  branch only when supplying a typed `reason` listed in `allowed_reasons` (`experiment`,
+  `breaking_migration`, `release`, `quarantine`). Missing or disallowed reasons are denied.
+- **Admin branching (`Role::Admin`):** Admins may create branches by default (and any supplied
+  `reason` is validated against `allowed_reasons`). Set `require_reason_for_admin = true` to
+  require an explicit reason for admin tokens as well.
+- **Audit visibility:** `list_branches` and `sace status` surface `reason`, `created_by`, and
+  warnings for non-`main` branches.
+
 ## Impact-scoped test suites
 
 `run_tests(suite: "frontend", tx_id: ?, impacted_only: true)` uses the suite's working

@@ -389,7 +389,11 @@ fn run_sgp_step<E: SgpEnv>(
             );
         }
     };
-    let needed = required_role(tool);
+    let needed = if tool == "export_pr" && args.get("export_dir").is_some_and(|v| !v.is_null()) {
+        Role::Admin
+    } else {
+        required_role(tool)
+    };
     if ctx.claims.role < needed {
         return step_error(
             "forbidden",

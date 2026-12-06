@@ -2221,6 +2221,7 @@ dependencies = [
  "sace-host",
  "sace-model",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
