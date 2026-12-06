@@ -805,7 +805,6 @@ pub fn plan_slices_with_options(
     let mut slices: Vec<PrSlice> = Vec::new();
     let mut cumulative_changes = BTreeSet::new();
     let mut cumulative_ctr_updates = BTreeSet::new();
-    let mut untracked_verified = hints.untracked_verified;
     for seed in seeds {
         let mut cum_seed = applied.clone();
         cum_seed.extend(seed);
@@ -881,16 +880,13 @@ pub fn plan_slices_with_options(
                 cumulative_changes.extend(ctx.diff.extra_sym_ctrs.iter().cloned());
             }
         }
-        let mut slice_hints = slice_validation_hints_for_updates(
+        let slice_hints = slice_validation_hints_for_updates(
             hints,
             base,
             &snap,
             &cumulative_ctr_updates,
             cumulative_changes.clone(),
         );
-        slice_hints.untracked_verified |= slice_hints.base_matches_checkout && untracked_verified;
-        let delta_checked =
-            slice_hints.base_matches_checkout && slice_hints.changed_containers.is_some();
         let (checked, res) = validate_slice(
             adapter,
             &snap,
@@ -900,7 +896,6 @@ pub fn plan_slices_with_options(
             Some(&ctx.live_by_ctr),
             slice_hints,
         );
-        untracked_verified |= delta_checked && !checked.is_empty() && res.is_ok();
         let symbol_names = introduced
             .iter()
             .filter_map(|s| target.symbols.get(s).or_else(|| base.symbols.get(s)))

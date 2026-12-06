@@ -108,6 +108,7 @@ fn expand_moves(
         }
     }
 
+    validate_no_prefix_collisions(&all_containers, &renames)?;
     Ok(renames)
 }
 
@@ -655,6 +656,30 @@ pub(crate) fn plan(
         .sort_by(|a, b| a.from_path.cmp(&b.from_path));
     plan.file_rewrites.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(plan)
+}
+
+fn validate_no_prefix_collisions(
+    all_containers: &BTreeMap<&str, &Container>,
+    renames: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut final_paths: BTreeSet<&str> = all_containers
+        .keys()
+        .copied()
+        .filter(|path| !renames.contains_key(*path))
+        .collect();
+    final_paths.extend(renames.values().map(String::as_str));
+    for &path in &final_paths {
+        let mut cursor = path;
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            if final_paths.contains(parent) {
+                return Err(format!(
+                    "plan_move_containers: path `{path}` collides with container `{parent}`"
+                ));
+            }
+            cursor = parent;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

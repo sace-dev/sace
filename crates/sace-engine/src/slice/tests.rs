@@ -993,3 +993,46 @@ fn slice_planning_scales_o_edits_on_10k_symbols_in_under_200ms() {
         "10k-symbol 4-slice plan took {elapsed_ms}ms (budget: < 200ms)"
     );
 }
+
+struct RecHints(
+    crate::adapter::test_support::VocabAdapter,
+    std::sync::Mutex<Vec<bool>>,
+);
+
+crate::delegate_language_adapter! {
+    impl LanguageAdapter for RecHints => |this| this.0;
+    fn validate_scoped_with_hints(&self, s: &Snapshot, ids: &BTreeSet<SymbolId>, h: ValidationHints) -> Result<(), Vec<Diagnostic>> {
+        self.1.lock().unwrap().push(h.untracked_verified);
+        self.0.validate_scoped_with_hints(s, ids, h)
+    }
+}
+
+#[test]
+fn plan_slices_never_flips_untracked_verified_from_false_to_true() {
+    use super::{SliceOptions, plan_slices_with_options as plan};
+    use crate::adapter::ValidationHints;
+    use crate::adapter::test_support::{VocabAdapter, symbol};
+    let build = |off: usize| -> Snapshot {
+        let (mut s, mut c) = (BTreeMap::new(), BTreeMap::new());
+        for i in 0..3usize {
+            let mut sv = symbol("visible", &format!("fn f{i}(){{{}}}", i + off));
+            (sv.symbol_id, sv.container_id) = (format!("s{i}"), format!("c{i}"));
+            sv.rehash();
+            let mut ctr = Container::new(format!("c{i}"), "toy", "file", format!("m{i}"), false);
+            ctr.members = vec![format!("s{i}")];
+            ctr.rehash();
+            s.insert(format!("s{i}"), sv);
+            c.insert(format!("c{i}"), ctr);
+        }
+        Snapshot::from_maps(s, c)
+    };
+    let (base, target) = (build(0), build(10));
+    for v in [false, true] {
+        let r = RecHints(VocabAdapter::default(), std::sync::Mutex::default());
+        let mut h = ValidationHints::default();
+        (h.base_matches_checkout, h.untracked_verified) = (true, v);
+        let p = plan(&r, &base, &target, None, &h, SliceOptions::default()).unwrap();
+        assert!(p.slices.len() == 3 && p.slices.iter().all(|x| x.valid && !x.checked.is_empty()));
+        assert_eq!(*r.1.lock().unwrap(), vec![v; 3]);
+    }
+}

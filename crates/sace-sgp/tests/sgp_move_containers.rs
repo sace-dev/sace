@@ -453,3 +453,124 @@ fn move_containers_reports_unsupported_adapters_and_bad_input() {
     assert!(names.contains(&"move_containers".to_string()));
     assert!(names.contains(&"plan_move_containers".to_string()));
 }
+
+#[test]
+fn polyglot_move_rejects_cross_language_file_vs_directory_prefix_collisions() {
+    let validations = Arc::new(AtomicUsize::new(0));
+    let mut router = RouterAdapter::new();
+    router.register(
+        "toy",
+        Box::new(Toy {
+            move_supported: true,
+            validations: Arc::clone(&validations),
+        }),
+    );
+    let mut snapshot = Snapshot::default();
+    let mut syms = BTreeMap::new();
+    for (cid, p, sid, body) in [
+        ("ctr_ts", "src/a.ts", "foo", "export const a = 1;"),
+        ("ctr_b", "b/User.toy", "user", "uses src/a.ts"),
+    ] {
+        syms.insert(sid.to_string(), symbol(sid, cid, body));
+        let mut c = Container::new(cid, "toy", "module", p, false);
+        c.members = vec![sid.into()];
+        c.rehash();
+        snapshot.containers.insert(cid.to_string(), c);
+    }
+    snapshot.symbols = syms;
+    let md = MarkdownAdapter::new();
+    for (p, body) in [("docs/guide.md", "# Guide\n"), ("other.md", "# Other\n")] {
+        let part = md.parse_in_memory(p, body).unwrap();
+        snapshot.containers.extend(part.containers);
+        snapshot.symbols.extend(part.symbols);
+    }
+    snapshot.compute_id();
+
+    let mut store = MemoryStore::init_with_root(snapshot, "main").0;
+    let mut server = SgpServer::new(3, 64);
+    let adapter = MarkdownOverlay::new(Box::new(router), md);
+    let tx = server
+        .handle(
+            &mut store,
+            &adapter,
+            &ToolRequest {
+                session_id: "agent".into(),
+                tool: "begin_tx".into(),
+                params: json!({}),
+            },
+        )
+        .result["tx_id"]
+        .as_u64()
+        .unwrap();
+
+    for tool in ["plan_move_containers", "move_containers"] {
+        let resp = server.handle(
+            &mut store,
+            &adapter,
+            &ToolRequest {
+                session_id: "agent".into(),
+                tool: tool.into(),
+                params: json!({
+                    "tx_id": tx,
+                    "moves": [{ "from_path": "src/a.ts", "to_path": "docs/guide.md/a.ts" }]
+                }),
+            },
+        );
+        assert!(
+            !resp.ok,
+            "{tool} should reject prefix collision: {}",
+            resp.result
+        );
+        assert!(
+            resp.result.to_string().contains("collides"),
+            "{tool} error: {}",
+            resp.result
+        );
+    }
+
+    let rev = server.handle(
+        &mut store,
+        &adapter,
+        &ToolRequest {
+            session_id: "agent".into(),
+            tool: "plan_move_containers".into(),
+            params: json!({
+                "tx_id": tx,
+                "moves": [{ "from_path": "src/a.ts", "to_path": "docs" }]
+            }),
+        },
+    );
+    assert!(
+        !rev.ok,
+        "should reject file onto directory prefix: {}",
+        rev.result
+    );
+    assert!(
+        rev.result.to_string().contains("collides"),
+        "{}",
+        rev.result
+    );
+
+    let md_under_code = server.handle(
+        &mut store,
+        &adapter,
+        &ToolRequest {
+            session_id: "agent".into(),
+            tool: "plan_move_containers".into(),
+            params: json!({
+                "tx_id": tx,
+                "moves": [{ "from_path": "other.md", "to_path": "src/a.ts/other.md" }]
+            }),
+        },
+    );
+    assert!(
+        !md_under_code.ok,
+        "should reject markdown move under code file: {}",
+        md_under_code.result
+    );
+    assert!(
+        md_under_code.result.to_string().contains("collides"),
+        "{}",
+        md_under_code.result
+    );
+}

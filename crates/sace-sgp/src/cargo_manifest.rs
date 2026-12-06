@@ -38,6 +38,9 @@ pub struct CargoManifest {
     pub has_patch_or_replace: bool,
     /// Custom `[package] build` value when present and not `false`.
     pub build_script: Option<String>,
+    /// Explicit `path` fields declared in `[lib]`, `[[bin]]`, `[[test]]`, `[[bench]]`,
+    /// and `[[example]]` target tables.
+    pub target_paths: Vec<String>,
     /// Every dependency of every kind and target, in manifest order.
     pub dependencies: Vec<CargoDependency>,
     /// `[workspace.dependencies]`, by key.
@@ -79,10 +82,31 @@ impl CargoManifest {
         if package.is_some_and(|p| !p.is_table()) || lib.is_some_and(|l| !l.is_table()) {
             return Err("`package` and `lib` must be tables".into());
         }
+        let lib_path = string(lib, "path")?;
+        let mut target_paths = Vec::new();
+        if let Some(p) = &lib_path {
+            target_paths.push(p.clone());
+        }
+        for table_key in ["bin", "test", "bench", "example"] {
+            let Some(entries) = root.get(table_key) else {
+                continue;
+            };
+            let Some(array) = entries.as_array() else {
+                target_paths.push("..".to_string());
+                continue;
+            };
+            for item in array {
+                match item.as_table().and_then(|t| t.get("path")) {
+                    None => {}
+                    Some(toml::Value::String(p)) => target_paths.push(p.clone()),
+                    Some(_) => target_paths.push("..".to_string()),
+                }
+            }
+        }
         let mut manifest = Self {
             package: string(package, "name")?,
             lib_name: string(lib, "name")?,
-            lib_path: string(lib, "path")?,
+            lib_path,
             has_lib_table: lib.is_some(),
             workspace: root.contains_key("workspace"),
             has_patch_or_replace: root.contains_key("patch") || root.contains_key("replace"),
@@ -91,6 +115,7 @@ impl CargoManifest {
                 toml::Value::String(s) => Some(s.clone()),
                 other => Some(format!("{other:?}")),
             }),
+            target_paths,
             ..Self::default()
         };
         manifest.read_dependencies(&root)?;

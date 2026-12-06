@@ -342,7 +342,7 @@ pub(in crate::resolve) fn build_hierarchy(
                 }
                 match edge.kind {
                     EdgeKind::Implements if sv.kind == "class" => {
-                        add_supertype(&mut hierarchy, sid, &edge.to)
+                        add_supertype(&mut hierarchy, sid, &edge.to);
                     }
                     EdgeKind::Extends if matches!(sv.kind.as_str(), "class" | "interface") => {
                         add_supertype(&mut hierarchy, sid, &edge.to);
@@ -662,7 +662,7 @@ pub(in crate::resolve) fn dispatch_member_targets(
         };
         match root_sym.kind.as_str() {
             "interface" => {
-                dispatch_interface_member(hierarchy, snapshot, lookup, &root, query, targets)?
+                dispatch_interface_member(hierarchy, snapshot, lookup, &root, query, targets)?;
             }
             "class" => {
                 if (lookup.lookup_member)(&root, query.name, false).is_empty() {

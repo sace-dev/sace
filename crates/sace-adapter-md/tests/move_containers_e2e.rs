@@ -541,3 +541,32 @@ fn rejects_collisions_path_traversal_and_non_markdown_fail_closed() {
         "{err}"
     );
 }
+
+#[test]
+fn rejects_file_vs_directory_prefix_collisions_fail_closed() {
+    let h = MoveHarness::new_overlay(
+        &[
+            ("docs/guide.md", "# Guide\n"),
+            ("other.md", "# Other\n"),
+            ("nested/dir.md/child.md", "# Child\n"),
+        ],
+        &["src/lib.rs"],
+    );
+
+    let err = h.plan(&[("other.md", "docs/guide.md/sub.md")]).unwrap_err();
+    assert!(err.contains("collides"), "{err}");
+
+    let err = h.plan(&[("other.md", "nested/dir.md")]).unwrap_err();
+    assert!(err.contains("collides"), "{err}");
+
+    let err = h.plan(&[("other.md", "src/lib.rs/other.md")]).unwrap_err();
+    assert!(err.contains("collides"), "{err}");
+
+    let err = h
+        .plan(&[
+            ("docs/guide.md", "out/doc.md"),
+            ("other.md", "out/doc.md/sub.md"),
+        ])
+        .unwrap_err();
+    assert!(err.contains("collides"), "{err}");
+}

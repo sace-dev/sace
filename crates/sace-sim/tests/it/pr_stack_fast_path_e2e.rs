@@ -4,8 +4,8 @@
 //! `export_pr` on a 4-slice stack:
 //! 1. Hits `ObjectStore::load_diff_snapshots` with zero full `get_snapshot` loads (S1).
 //! 2. Skips intermediate SHA-256 `snapshot_id` computation (`compute_snapshot_ids: false`) (S1/S2).
-//! 3. Passes `base_git_sha: Some(base_sha)` on all 4 slices and sets `untracked_verified` to
-//!    `false` on slice 0 and `true` on slices 1..=3 (S3).
+//! 3. Passes `base_git_sha: Some(base_sha)` and `untracked_verified: true` on all 4 slices
+//!    when `checkout_matches_commit` proved a clean checkout (S3).
 //! 4. Produces bit-for-bit identical exported Git trees, branches, symbols, and file lists as the
 //!    full-snapshot control path (`load_diff_snapshots` returning `Ok(None)`).
 //! 5. Falls back safely to full snapshots when an adapter rejects the scoped view.
@@ -393,10 +393,9 @@ fn four_slice_export_pr_wires_diff_load_warm_base_sha_and_single_untracked_scan(
             call.changed_containers.is_some(),
             "slice {idx} must carry changed_containers delta hint"
         );
-        assert_eq!(
+        assert!(
             call.untracked_verified,
-            idx > 0,
-            "slice {idx} untracked_verified should be false on slice 0 and true on slices 1..3"
+            "slice {idx} untracked_verified should be true when checkout_matches_commit proved clean checkout"
         );
         assert_eq!(
             call.container_count, SLICE_COUNT,

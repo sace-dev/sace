@@ -9,8 +9,8 @@
 //!    and fails closed to `FullSnapshot` on unknown crates/deps, `EdgeKind::Unresolved`, or
 //!    unscoped/shell/batch commands.
 //! 3. **Cacheability gates (`failed_dirty_or_nocache_never_cached_or_hit`):**
-//!    `no_cache`, `suite.cacheable == false`, dirty checkout, or failed/timed-out runs bypass
-//!    lookup and/or store.
+//!    `no_cache`, `suite.cacheable == false`, dirty/non-Git checkout, or failed/timed-out runs
+//!    bypass lookup and/or store.
 
 mod closure;
 
@@ -20,15 +20,20 @@ mod tests;
 pub use closure::ClosureDigest;
 
 use super::exec::secret_env_to_scrub;
-use super::{TestRunReport, TestRunSpec, child_path_var};
+use super::{TestRunReport, TestRunSpec, child_path_var, wall_clock_now};
 use sace_engine::{CachedTestResult, ObjectStore};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 const CACHE_KEY_SCHEMA_VERSION: u32 = 1;
+
+/// Short bounded TTL for cached toolchain probes so proxy binaries (e.g. `rustup`) pick up
+/// out-of-band toolchain updates without re-spawning on every rapid test call.
+const TOOLCHAIN_PROBE_TTL: Duration = Duration::from_secs(30);
 
 /// Canonical root files hashed from `repo_root` on disk ONLY when absent from the snapshot.
 pub(super) const DISK_ROOT_CANDIDATES: &[&str] = &[
@@ -60,10 +65,12 @@ pub struct ContainerDigest {
     pub(super) symbols: Vec<(String, String)>,
 }
 
+type ProbeCacheEntry = (Instant, Option<String>);
+
 /// Server-instance-scoped cache of probed toolchain version strings.
 #[derive(Debug, Default, Clone)]
 pub struct ToolchainVersionCache {
-    entries: Arc<Mutex<BTreeMap<String, Option<String>>>>,
+    entries: Arc<Mutex<BTreeMap<String, ProbeCacheEntry>>>,
 }
 
 impl ToolchainVersionCache {
@@ -77,6 +84,8 @@ impl ToolchainVersionCache {
     /// version-probable toolchain or its version probe fails.
     // @sace-calls probe_program
     // @sace-calls probe_cached
+    // @sace-calls effective_rustup_toolchain
+    // @sace-calls rust_toolchain_file_digest
     // @sace-calls resolve_bin
     // @sace-calls resolve_in_path
     // @sace-calls resolve_python
@@ -86,27 +95,52 @@ impl ToolchainVersionCache {
         &self,
         spec: &TestRunSpec,
         batch: Option<&[(String, Vec<String>)]>,
+        repo_root: Option<&Path>,
     ) -> Option<String> {
         let effective_path = child_path_var(spec);
+        let rustup_toolchain = Self::effective_rustup_toolchain(spec);
+        let toolchain_files = Self::rust_toolchain_file_digest(repo_root);
         let mut digests = Vec::new();
         if let Some(commands) = batch {
             for (program, _) in commands {
-                digests.push(self.probe_program(program, effective_path.as_deref())?);
+                digests.push(self.probe_program(
+                    program,
+                    effective_path.as_deref(),
+                    repo_root,
+                    rustup_toolchain.as_deref(),
+                    &toolchain_files,
+                )?);
             }
         } else {
-            digests.push(self.probe_program(&spec.command, effective_path.as_deref())?);
+            digests.push(self.probe_program(
+                &spec.command,
+                effective_path.as_deref(),
+                repo_root,
+                rustup_toolchain.as_deref(),
+                &toolchain_files,
+            )?);
         }
         Some(sace_model::content_hash(&digests))
     }
 
-    fn probe_program(&self, program: &str, effective_path: Option<&OsStr>) -> Option<String> {
+    fn probe_program(
+        &self,
+        program: &str,
+        effective_path: Option<&OsStr>,
+        repo_root: Option<&Path>,
+        rustup_toolchain: Option<&str>,
+        toolchain_files: &str,
+    ) -> Option<String> {
         let name = Self::program_basename(program);
         let mut parts: Vec<String> = Vec::new();
+        let probe = |bin: &Path, args: &[&str]| {
+            self.probe_cached(bin, args, repo_root, rustup_toolchain, toolchain_files)
+        };
         if matches!(name.as_str(), "cargo" | "rustc" | "rustup") || name.starts_with("cargo-") {
             let cargo_bin = Self::resolve_bin(program, "cargo", effective_path)?;
             let rustc_bin = Self::resolve_in_path("rustc", effective_path)?;
-            parts.push(self.probe_cached(&cargo_bin, &["-V"])?);
-            parts.push(self.probe_cached(&rustc_bin, &["-V"])?);
+            parts.push(probe(&cargo_bin, &["-V"])?);
+            parts.push(probe(&rustc_bin, &["-V"])?);
         } else if matches!(
             name.as_str(),
             "node"
@@ -126,14 +160,14 @@ impl ToolchainVersionCache {
             } else {
                 Self::resolve_in_path("node", effective_path)?
             };
-            parts.push(self.probe_cached(&node_bin, &["-v"])?);
+            parts.push(probe(&node_bin, &["-v"])?);
             if matches!(name.as_str(), "npm" | "pnpm" | "yarn") {
                 let pm_bin = Self::resolve_bin(program, &name, effective_path)?;
-                parts.push(self.probe_cached(&pm_bin, &["--version"])?);
+                parts.push(probe(&pm_bin, &["--version"])?);
             }
         } else if matches!(name.as_str(), "bun" | "deno") {
             let bin = Self::resolve_bin(program, &name, effective_path)?;
-            parts.push(self.probe_cached(&bin, &["--version"])?);
+            parts.push(probe(&bin, &["--version"])?);
         } else if name == "python"
             || name == "python3"
             || name.starts_with("python3.")
@@ -141,56 +175,99 @@ impl ToolchainVersionCache {
         {
             if matches!(name.as_str(), "pytest" | "uv" | "poetry" | "tox") {
                 let tool_bin = Self::resolve_bin(program, &name, effective_path)?;
-                parts.push(self.probe_cached(&tool_bin, &["--version"])?);
+                parts.push(probe(&tool_bin, &["--version"])?);
                 let py_bin = Self::resolve_python(effective_path)?;
-                parts.push(self.probe_cached(&py_bin, &["--version"])?);
+                parts.push(probe(&py_bin, &["--version"])?);
             } else {
                 let py_bin = Self::resolve_in_path(program, effective_path)
                     .or_else(|| Self::resolve_python(effective_path))?;
-                parts.push(self.probe_cached(&py_bin, &["--version"])?);
+                parts.push(probe(&py_bin, &["--version"])?);
             }
         } else if name == "go" {
             let go_bin = Self::resolve_bin(program, "go", effective_path)?;
-            parts.push(self.probe_cached(&go_bin, &["version"])?);
+            parts.push(probe(&go_bin, &["version"])?);
         } else if name == "swift" {
             let swift_bin = Self::resolve_bin(program, "swift", effective_path)?;
-            parts.push(self.probe_cached(&swift_bin, &["--version"])?);
+            parts.push(probe(&swift_bin, &["--version"])?);
         } else if matches!(name.as_str(), "lake" | "lean") {
             let lean_bin = Self::resolve_in_path("lean", effective_path)?;
-            parts.push(self.probe_cached(&lean_bin, &["--version"])?);
+            parts.push(probe(&lean_bin, &["--version"])?);
         } else if name == "quint" {
             let quint_bin = Self::resolve_bin(program, "quint", effective_path)?;
-            parts.push(self.probe_cached(&quint_bin, &["--version"])?);
+            parts.push(probe(&quint_bin, &["--version"])?);
         } else {
             return None;
         }
         Some(sace_model::content_hash(&parts))
     }
 
-    fn probe_cached(&self, bin: &Path, args: &[&str]) -> Option<String> {
+    fn probe_cached(
+        &self,
+        bin: &Path,
+        args: &[&str],
+        repo_root: Option<&Path>,
+        rustup_toolchain: Option<&str>,
+        toolchain_files: &str,
+    ) -> Option<String> {
         let meta = std::fs::metadata(bin).ok()?;
         let mtime = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos());
+        let root_str = repo_root.map_or_else(String::new, |p| p.display().to_string());
         let cache_key = format!(
-            "{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}",
             bin.display(),
             meta.len(),
             mtime,
-            args.join(" ")
+            args.join(" "),
+            root_str,
+            toolchain_files,
+            rustup_toolchain.unwrap_or(""),
         );
+        let now = wall_clock_now();
         {
             let guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(cached) = guard.get(&cache_key) {
+            if let Some((probed_at, cached)) = guard.get(&cache_key)
+                && now.saturating_duration_since(*probed_at) < TOOLCHAIN_PROBE_TTL
+            {
                 return cached.clone();
             }
         }
-        let probed = Self::run_version_probe(bin, args);
+        let probed = Self::run_version_probe(bin, args, repo_root, rustup_toolchain);
         let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.insert(cache_key, probed.clone());
+        guard.insert(cache_key, (wall_clock_now(), probed.clone()));
         probed
+    }
+
+    fn effective_rustup_toolchain(spec: &TestRunSpec) -> Option<String> {
+        spec.env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "RUSTUP_TOOLCHAIN")
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var("RUSTUP_TOOLCHAIN").ok())
+    }
+
+    fn rust_toolchain_file_digest(repo_root: Option<&Path>) -> String {
+        let Some(root) = repo_root else {
+            return String::new();
+        };
+        let mut files: Vec<(&str, String)> = Vec::new();
+        for rel in ["rust-toolchain", "rust-toolchain.toml"] {
+            let path = root.join(rel);
+            if path.is_file()
+                && let Ok(bytes) = std::fs::read(&path)
+            {
+                files.push((rel, sace_model::sha256_hex(&bytes)));
+            }
+        }
+        if files.is_empty() {
+            String::new()
+        } else {
+            sace_model::content_hash(&files)
+        }
     }
 
     fn resolve_in_path(name: &str, effective_path: Option<&OsStr>) -> Option<PathBuf> {
@@ -225,8 +302,23 @@ impl ToolchainVersionCache {
         sace_host::resolve_python(None)
     }
 
-    fn run_version_probe(bin: &Path, args: &[&str]) -> Option<String> {
-        let output = sace_host::command(bin).args(args).output().ok()?;
+    fn run_version_probe(
+        bin: &Path,
+        args: &[&str],
+        repo_root: Option<&Path>,
+        rustup_toolchain: Option<&str>,
+    ) -> Option<String> {
+        let mut cmd = sace_host::command(bin);
+        cmd.args(args);
+        if let Some(root) = repo_root
+            && root.is_dir()
+        {
+            cmd.current_dir(root);
+        }
+        if let Some(tc) = rustup_toolchain {
+            cmd.env("RUSTUP_TOOLCHAIN", tc);
+        }
+        let output = cmd.output().ok()?;
         if !output.status.success() {
             return None;
         }
@@ -344,22 +436,63 @@ impl ExecContext {
         sace_model::content_hash(&effective)
     }
 
-    /// Whether the backing checkout / overlay is verified clean (`checkout_clean` in
-    /// `SACE.TestCache`).
+    /// Resolve the current Git `HEAD` commit SHA for `root`, or `None` if unavailable.
     #[must_use]
-    pub fn is_checkout_clean(repo_root: Option<&Path>, is_delta: bool) -> bool {
-        let Some(root) = repo_root else {
-            return true;
-        };
-        if root.join(".git").exists() {
-            return sace_host::command("git")
-                .arg("-C")
-                .arg(root)
-                .args(["status", "--porcelain"])
-                .output()
-                .is_ok_and(|out| out.status.success() && out.stdout.is_empty());
+    pub fn git_head(root: &Path) -> Option<String> {
+        let output = sace_host::command("git")
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", "--verify", "HEAD"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
         }
-        !is_delta
+        let head = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (!head.is_empty()).then_some(head)
+    }
+
+    /// Verify that `repo_root` (when present) is inside a clean Git work tree with a valid `HEAD`.
+    ///
+    /// Returns:
+    /// - `Some(None)` when `repo_root` is `None` (no on-disk backing checkout),
+    /// - `Some(Some(head_sha))` when `repo_root` is inside a clean Git work tree (including Git
+    ///   subdirectories and worktrees) with a valid `HEAD`,
+    /// - `None` (fail closed) when `repo_root` is not inside a Git work tree, has uncommitted or
+    ///   untracked changes, or lacks a valid `HEAD`.
+    #[must_use]
+    pub fn verified_checkout_head(repo_root: Option<&Path>) -> Option<Option<String>> {
+        let Some(root) = repo_root else {
+            return Some(None);
+        };
+        let inside = sace_host::command("git")
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .output()
+            .ok()?;
+        if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
+            return None;
+        }
+        let status = sace_host::command("git")
+            .arg("-C")
+            .arg(root)
+            .args(["status", "--porcelain"])
+            .output()
+            .ok()?;
+        if !status.status.success() || !status.stdout.is_empty() {
+            return None;
+        }
+        let head = Self::git_head(root)?;
+        Some(Some(head))
+    }
+
+    /// Whether the backing checkout is verified clean (`checkout_clean` in `SACE.TestCache`).
+    /// Non-Git `repo_root` directories, dirty Git work trees (including subdirectories and
+    /// worktrees), and repos without a valid `HEAD` all fail closed (`false`).
+    #[must_use]
+    pub fn is_checkout_clean(repo_root: Option<&Path>) -> bool {
+        Self::verified_checkout_head(repo_root).is_some()
     }
 
     fn keep_inherited_sace_knob(key: &str) -> bool {
@@ -401,7 +534,6 @@ impl ExecContext {
                 | "CARGO_MANIFEST_PATH"
                 | "CARGO_PRIMARY_PACKAGE"
                 | "CARGO_TARGET_DIR"
-                | "GOENV"
                 | "GOPATH"
                 | "GOMODCACHE"
                 | "GOCACHE"
