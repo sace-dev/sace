@@ -19,6 +19,7 @@ pub(super) fn sgp_server(
     repo_root: Option<&std::path::PathBuf>,
     tx_warn_threshold: usize,
     dep_cache: &SharedDepCache,
+    branch_audit: &sace_sgp::branches::SharedBranchAudit,
 ) -> SgpServer {
     let server = SgpServer::with_limits(
         SGP_MAX_RETRIES,
@@ -29,7 +30,8 @@ pub(super) fn sgp_server(
     .with_stable_pin_prefix("sgp-server")
     .with_clock(Arc::clone(clock))
     .with_tx_warn_threshold(tx_warn_threshold)
-    .with_shared_dep_cache(dep_cache.clone());
+    .with_shared_dep_cache(dep_cache.clone())
+    .with_shared_branch_audit(branch_audit.clone());
     match repo_root {
         Some(root) => server.with_repo_root(root.clone()),
         None => server,

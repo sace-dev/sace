@@ -32,6 +32,9 @@ pub struct RepoPolicy {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub branch_protections: Vec<crate::BranchProtection>,
+    /// Main-first branch creation policy (`[policy.branches]`).
+    #[serde(default, skip_serializing_if = "BranchPolicy::is_default")]
+    pub branches: BranchPolicy,
     /// Enforcement mode for bloat guardrails (`"warn"` | `"error"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enforcement: Option<PolicyEnforcement>,
@@ -342,4 +345,106 @@ impl RepoPolicy {
             || self.warn_container_lines.is_some()
             || self.warn_symbol_lines.is_some()
     }
+}
+
+/// Typed justification for creating a non-`main` SACE branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchReason {
+    /// Throwaway experiment or A/B bake-off.
+    Experiment,
+    /// Multi-step breaking migration that should not churn live agents mid-flight.
+    BreakingMigration,
+    /// Shipped release maintenance branch (for example `release/v0.1`).
+    Release,
+    /// Quarantined or untrusted agent execution.
+    Quarantine,
+}
+
+impl BranchReason {
+    /// All valid branch creation reasons in canonical order.
+    #[must_use]
+    pub fn all() -> Vec<Self> {
+        vec![
+            Self::Experiment,
+            Self::BreakingMigration,
+            Self::Release,
+            Self::Quarantine,
+        ]
+    }
+
+    /// Canonical `snake_case` wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Experiment => "experiment",
+            Self::BreakingMigration => "breaking_migration",
+            Self::Release => "release",
+            Self::Quarantine => "quarantine",
+        }
+    }
+
+    /// Parse a canonical `snake_case` branch creation reason.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "experiment" => Some(Self::Experiment),
+            "breaking_migration" => Some(Self::BreakingMigration),
+            "release" => Some(Self::Release),
+            "quarantine" => Some(Self::Quarantine),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for BranchReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Repository policy governing non-`main` SACE branch creation (`[policy.branches]`).
+///
+/// SACE is main-first: by default (`allow_agent_create = false`), non-admin (`Role::Commit`)
+/// callers cannot create branches and should work directly on `main` via symbol-level MVCC,
+/// cutting clean PRs with `sgp pr` / `slice_pr`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BranchPolicy {
+    /// Whether non-admin (`Role::Commit`) callers may create branches with an allowed reason.
+    pub allow_agent_create: bool,
+    /// Whether administrators (`Role::Admin`) must also supply an allowed reason.
+    pub require_reason_for_admin: bool,
+    /// Typed reasons permitted for branch creation. Defaults to all four canonical reasons.
+    #[serde(default = "BranchReason::all")]
+    pub allowed_reasons: Vec<BranchReason>,
+}
+
+impl Default for BranchPolicy {
+    fn default() -> Self {
+        Self {
+            allow_agent_create: false,
+            require_reason_for_admin: false,
+            allowed_reasons: BranchReason::all(),
+        }
+    }
+}
+
+impl BranchPolicy {
+    /// Whether this branch policy equals the default main-first policy.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Audit metadata recorded when a SACE branch is created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchAuditRecord {
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<BranchReason>,
+    pub created_by: String,
+    pub from_ref: String,
+    pub created_at_ms: i64,
 }

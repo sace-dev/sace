@@ -68,6 +68,10 @@ pub(super) struct BranchStatus {
     last_agent_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) reason: Option<sace_model::BranchReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) created_by: Option<String>,
 }
 
 pub(super) fn graph_status(

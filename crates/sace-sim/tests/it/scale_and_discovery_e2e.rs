@@ -2686,7 +2686,7 @@ fn prototype_branches_create_commit_test_merge_delete_and_gc() {
             lb["branches"],
             json!([
                 { "name": "main", "commit_id": &main0.commit_id, "snapshot_id": &main0.snapshot_id },
-                { "name": "proto/experiment", "commit_id": &exp_commit, "snapshot_id": &exp_snapshot },
+                { "name": "proto/experiment", "commit_id": &exp_commit, "snapshot_id": &exp_snapshot, "created_by": "a" },
             ]),
             "{label}"
         );

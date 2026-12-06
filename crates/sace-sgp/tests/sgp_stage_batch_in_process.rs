@@ -380,7 +380,7 @@ fn tx_size_advisory_fires_at_the_threshold_and_never_blocks_commit() {
         "{text}"
     );
     assert!(
-        text.contains("create_branch") && text.contains("commit"),
+        !text.contains("create_branch") && text.contains("commit") && text.contains("slice_pr"),
         "{text}"
     );
     for res in r.result["results"].as_array().unwrap() {

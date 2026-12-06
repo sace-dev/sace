@@ -114,6 +114,8 @@ pub struct SgpServer {
     test_coalescer: test_runner::InFlightTestCoalescer,
     /// Optional L2 shared remote HTTP test cache client (`SACE_CACHE_URL`, #361).
     remote_cache: Option<std::sync::Arc<test_runner::RemoteTestCacheClient>>,
+    /// Shared in-memory audit metadata for branches created through this server and its pooled readers (#367).
+    branch_audit: branches::SharedBranchAudit,
 }
 
 /// One export receipt (#56): `(symbol_id, version_hash, provenance)`.
@@ -205,6 +207,7 @@ impl SgpServer {
             remote_cache: test_runner::RemoteTestCacheConfig::from_env()
                 .and_then(|cfg| test_runner::RemoteTestCacheClient::new(cfg).ok())
                 .map(std::sync::Arc::new),
+            branch_audit: branches::new_shared_branch_audit(),
         }
     }
 
@@ -629,7 +632,7 @@ impl SgpServer {
                 }),
 
             "create_branch" | "list_branches" | "delete_branch" => {
-                self.branch_tool(store, req.tool.as_str(), &req.params, &mut failure_detail)
+                self.branch_tool(store, req, &mut failure_detail)
             }
             "propose_merge" | "approve_merge" => {
                 self.handle_review_merge_tool(store, adapter, req, &mut failure_detail)

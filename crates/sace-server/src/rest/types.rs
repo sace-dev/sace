@@ -227,6 +227,8 @@ pub struct CreateBranchRequest {
     pub name: String,
     /// Ref name, SACE commit id or Git SHA to fork from (default `main`).
     pub from_ref: Option<String>,
+    /// Optional typed justification (`experiment`, `breaking_migration`, `release`, `quarantine`).
+    pub reason: Option<String>,
 }
 
 /// `POST /v1/repos/{repo}/adapters` body: `adapters` (array of specs) OR `adapter` (one spec),

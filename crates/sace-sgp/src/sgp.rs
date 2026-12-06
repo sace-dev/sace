@@ -303,72 +303,37 @@ impl Failure {
                 None,
                 None,
             ),
-            Some("test_pending") => (
-                "test_pending",
-                "Poll the queued test with test_status before committing this transaction.",
-                None,
-                None,
-            ),
-            Some("test_gate_failed") => (
-                "test_gate_failed",
-                "Fix the failure and run tests again in the retained transaction.",
-                None,
-                None,
-            ),
-            Some("test_stale") => (
-                "test_stale",
-                "Rebase the retained transaction and rerun tests before committing.",
-                None,
-                None,
-            ),
-            Some("test_job_not_found") => (
-                "test_job_not_found",
-                "Run tests again in the retained transaction if this job cannot be resumed.",
-                None,
-                None,
-            ),
+            _ if detail["code"] == "policy_denied"
+                || detail["error_code"] == "POLICY_DENIED"
+                || detail.get("policy_violation").is_some() =>
+            {
+                (
+                    "policy_denied",
+                    detail
+                        .pointer("/policy_violation/fix_hint")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            detail
+                                .pointer("/error/data/fix_hint")
+                                .and_then(Value::as_str)
+                        })
+                        .or_else(|| detail["fix_hint"].as_str())
+                        .unwrap_or("Inspect policy_violation in detail for remediation."),
+                    None,
+                    None,
+                )
+            }
             Some("test_queue_full") => (
                 "test_queue_full",
                 "Retry the test later in the retained transaction.",
                 extract_retry_after_ms(&detail),
                 None,
             ),
-            Some("forbidden") => (
-                "forbidden",
-                "Use credentials with the required role and a transaction owned by your session.",
-                None,
-                None,
-            ),
-            Some("stale_review") => (
-                "stale_review",
-                "ReviewPacket drifted; re-run propose_merge and approve using the fresh packet_digest.",
-                None,
-                None,
-            ),
-            Some("head_moved") => (
-                "head_moved",
-                "Target ref HEAD moved; re-run propose_merge against the current target HEAD.",
-                None,
-                None,
-            ),
-            Some("proposal_not_found") => (
-                "proposal_not_found",
-                "Check proposal_id or call propose_merge first.",
-                None,
-                None,
-            ),
-            Some("protected_ref_violation") => (
-                "protected_ref_violation",
-                "Use propose_merge followed by admin approve_merge for protected refs.",
-                None,
-                None,
-            ),
-            Some("lease_expired") => (
-                "lease_expired",
-                "Open a new transaction and retry the operation.",
-                None,
-                None,
-            ),
+            Some(code) if known_tool_error(code).is_some() => {
+                // @sace-calls known_tool_error
+                let (mapped, hint) = known_tool_error(code).unwrap_or(("step_failed", ""));
+                (mapped, hint, None, None)
+            }
             _ if detail["code"] == "multi_item_body"
                 || reason.contains("must contain exactly one") =>
             {
@@ -816,4 +781,50 @@ fn finish_deferred_validation<D: FnMut(&str, Value) -> ToolResponse>(
     let preview = check_reply("preview_tx", reply)?;
     pipeline.staged_since_validation = false;
     Ok(Some(preview))
+}
+
+fn known_tool_error(code: &str) -> Option<(&'static str, &'static str)> {
+    match code {
+        "test_pending" => Some((
+            "test_pending",
+            "Poll the queued test with test_status before committing this transaction.",
+        )),
+        "test_gate_failed" => Some((
+            "test_gate_failed",
+            "Fix the failure and run tests again in the retained transaction.",
+        )),
+        "test_stale" => Some((
+            "test_stale",
+            "Rebase the retained transaction and rerun tests before committing.",
+        )),
+        "test_job_not_found" => Some((
+            "test_job_not_found",
+            "Run tests again in the retained transaction if this job cannot be resumed.",
+        )),
+        "forbidden" => Some((
+            "forbidden",
+            "Use credentials with the required role and a transaction owned by your session.",
+        )),
+        "stale_review" => Some((
+            "stale_review",
+            "ReviewPacket drifted; re-run propose_merge and approve using the fresh packet_digest.",
+        )),
+        "head_moved" => Some((
+            "head_moved",
+            "Target ref HEAD moved; re-run propose_merge against the current target HEAD.",
+        )),
+        "proposal_not_found" => Some((
+            "proposal_not_found",
+            "Check proposal_id or call propose_merge first.",
+        )),
+        "protected_ref_violation" => Some((
+            "protected_ref_violation",
+            "Use propose_merge followed by admin approve_merge for protected refs.",
+        )),
+        "lease_expired" => Some((
+            "lease_expired",
+            "Open a new transaction and retry the operation.",
+        )),
+        _ => None,
+    }
 }

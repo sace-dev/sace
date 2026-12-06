@@ -68,6 +68,18 @@ impl ReviewMergeFixture {
         )
     }
 
+    fn create_branch_as_admin(&mut self, session: &str, name: &str, from_ref: &str) -> Value {
+        // @sace-calls create_branch_as_admin
+        self.as_admin();
+        let reply = self.ok_as(
+            session,
+            "create_branch",
+            json!({ "name": name, "from_ref": from_ref }),
+        );
+        self.as_non_admin();
+        reply
+    }
+
     fn ok_as(&mut self, session: &str, tool: &str, params: Value) -> Value {
         // @sace-calls ok_as
         let reply = self.call_as(session, tool, params);
@@ -134,11 +146,7 @@ fn review_merge_non_admin_proposes_deterministic_packet() {
 
     let mut fx = ReviewMergeFixture::new(&[("docs/spec.txt", "line 1\n")]);
     let main_head = fx.ref_head("main");
-    fx.ok_as(
-        "agent-1",
-        "create_branch",
-        json!({ "name": "feat/a", "from_ref": "main" }),
-    );
+    fx.create_branch_as_admin("admin", "feat/a", "main");
     fx.commit_file("agent-1", "feat/a", "docs/spec.txt", "line 1\nline 2\n");
 
     fx.as_non_admin();
@@ -172,11 +180,7 @@ fn review_merge_non_admin_proposes_deterministic_packet() {
 fn review_merge_non_admin_approve_is_rejected() {
     let mut fx = ReviewMergeFixture::new(&[("docs/spec.txt", "base\n")]);
     let main_head = fx.ref_head("main");
-    fx.ok_as(
-        "agent-1",
-        "create_branch",
-        json!({ "name": "feat/b", "from_ref": "main" }),
-    );
+    fx.create_branch_as_admin("admin", "feat/b", "main");
     fx.commit_file("agent-1", "feat/b", "docs/spec.txt", "base\nfeature\n");
 
     fx.as_non_admin();
@@ -222,11 +226,7 @@ fn review_merge_non_admin_approve_is_rejected() {
 fn review_merge_admin_rejects_tampered_digest_and_source_drift() {
     let mut fx = ReviewMergeFixture::new(&[("docs/spec.txt", "v0\n")]);
     let main_head = fx.ref_head("main");
-    fx.ok_as(
-        "agent-1",
-        "create_branch",
-        json!({ "name": "feat/c", "from_ref": "main" }),
-    );
+    fx.create_branch_as_admin("admin", "feat/c", "main");
     fx.commit_file("agent-1", "feat/c", "docs/spec.txt", "v1\n");
 
     fx.as_non_admin();
@@ -281,11 +281,7 @@ fn review_merge_admin_rejects_tampered_digest_and_source_drift() {
 fn review_merge_admin_checks_expected_head_and_lands_exact_proposal() {
     let mut fx = ReviewMergeFixture::new(&[("docs/a.txt", "a0\n"), ("docs/b.txt", "b0\n")]);
     let head0 = fx.ref_head("main");
-    fx.ok_as(
-        "agent-1",
-        "create_branch",
-        json!({ "name": "feat/d", "from_ref": "main" }),
-    );
+    fx.create_branch_as_admin("admin", "feat/d", "main");
     fx.commit_file("agent-1", "feat/d", "docs/b.txt", "b1\n");
 
     fx.as_non_admin();
@@ -377,11 +373,7 @@ fn review_merge_admin_checks_expected_head_and_lands_exact_proposal() {
 #[test]
 fn review_merge_binds_conflict_resolutions_and_verification_digests() {
     let mut fx = ReviewMergeFixture::new(&[("docs/shared.txt", "line\n")]);
-    fx.ok_as(
-        "agent-1",
-        "create_branch",
-        json!({ "name": "feat/conflict", "from_ref": "main" }),
-    );
+    fx.create_branch_as_admin("admin", "feat/conflict", "main");
     fx.commit_file(
         "agent-1",
         "feat/conflict",
@@ -478,16 +470,8 @@ require_bound_review_packet = true
 "#;
     let mut fx = ReviewMergeFixture::new(&[("sace.toml", policy_toml), ("docs/app.txt", "v1\n")]);
     let main_head = fx.ref_head("main");
-    fx.ok_as(
-        "agent-1",
-        "create_branch",
-        json!({ "name": "feat/work", "from_ref": "main" }),
-    );
-    fx.ok_as(
-        "agent-1",
-        "create_branch",
-        json!({ "name": "release/v1", "from_ref": "main" }),
-    );
+    fx.create_branch_as_admin("admin", "feat/work", "main");
+    fx.create_branch_as_admin("admin", "release/v1", "main");
     fx.commit_file("agent-1", "feat/work", "docs/app.txt", "v2\n");
 
     // 1. Direct commit onto protected `main` is rejected with ProtectedRefViolation.
@@ -592,11 +576,7 @@ require_bound_review_packet = true
     };
 
     let main_head = fx.ref_head("main");
-    fx.ok_as(
-        "agent-1",
-        "create_branch",
-        json!({ "name": "feat/pdrift", "from_ref": "main" }),
-    );
+    fx.create_branch_as_admin("admin", "feat/pdrift", "main");
     fx.commit_file("agent-1", "feat/pdrift", "docs/spec.txt", "v2\n");
 
     fx.as_non_admin();
@@ -640,11 +620,7 @@ require_bound_review_packet = true
 fn merge_into_ref_at_expected_head_rejects_concurrent_head_advance() {
     let mut fx = ReviewMergeFixture::new(&[("docs/a.txt", "a0\n"), ("docs/b.txt", "b0\n")]);
     let head0 = fx.ref_head("main");
-    fx.ok_as(
-        "agent-1",
-        "create_branch",
-        json!({ "name": "feat/cas", "from_ref": "main" }),
-    );
+    fx.create_branch_as_admin("admin", "feat/cas", "main");
     let branch_head = fx.commit_file("agent-1", "feat/cas", "docs/b.txt", "b1\n");
 
     // Advance `main` concurrently before calling merge_into_ref_at_expected_head with stale `head0`.

@@ -108,6 +108,7 @@ pub(crate) fn bench_timer() -> std::time::Instant {
     std::time::Instant::now()
 }
 
+mod branch_policy_dst;
 mod divergent_disk_validation_e2e;
 mod git_export_safety_dst;
 mod pr_stack_fast_path_e2e;

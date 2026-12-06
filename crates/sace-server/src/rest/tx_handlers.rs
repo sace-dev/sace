@@ -272,7 +272,18 @@ pub(super) async fn run_branch_tool<B: RestBackend>(
     let result = blocking(backend, move |b| {
         b.call_tool(&repo_id, &claims, tool, &params)
     })
-    .await?;
+    .await
+    .map_err(|mut err| {
+        if err.code == "POLICY_DENIED"
+            || err.detail.as_ref().is_some_and(|detail| {
+                detail.contains_key("policy_violation") || detail.contains_key("rule_id")
+            })
+        {
+            err.status = StatusCode::FORBIDDEN;
+            err.code = "policy_denied";
+        }
+        err
+    })?;
     Ok(ok_json(
         status,
         json!({ "ok": true, "repo_id": response_repo, "result": result }),
@@ -298,8 +309,9 @@ pub(super) async fn list_branches<B: RestBackend>(
     .await
 }
 
-/// `POST /v1/repos/{repo}/branches` (`Commit`), body `{ "name", "from_ref"? }`: `201` with the
-/// new branch, `409` when it already exists.
+/// `POST /v1/repos/{repo}/branches` (`Commit` subject to `[policy.branches]`), body
+/// `{ "name", "from_ref"?, "reason"? }`: `201` with the new branch, `403` when denied by
+/// `policy.main_first`, `409` when it already exists.
 pub(super) async fn create_branch<B: RestBackend>(
     State(backend): State<B>,
     headers: HeaderMap,
@@ -312,6 +324,7 @@ pub(super) async fn create_branch<B: RestBackend>(
     let params = tool_params(vec![
         ("name", Some(Value::String(request.name))),
         ("from_ref", request.from_ref.map(Value::String)),
+        ("reason", request.reason.map(Value::String)),
     ]);
     run_branch_tool(
         backend,

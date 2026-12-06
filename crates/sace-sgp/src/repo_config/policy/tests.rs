@@ -347,3 +347,58 @@ require_bound_review_packet = true
         assert_policy_issue(toml, key, needle);
     }
 }
+
+#[test]
+fn policy_branches_parses_defaults_and_rejects_invalid_config() {
+    let default_cfg = RepoConfig::parse("").expect("empty config");
+    assert_eq!(
+        default_cfg.policy.branches,
+        sace_model::BranchPolicy::default()
+    );
+    assert!(!default_cfg.policy.branches.allow_agent_create);
+    assert!(!default_cfg.policy.branches.require_reason_for_admin);
+    assert_eq!(
+        default_cfg.policy.branches.allowed_reasons,
+        sace_model::BranchReason::all()
+    );
+
+    let custom = RepoConfig::parse(
+        r#"
+[policy.branches]
+allow_agent_create = true
+require_reason_for_admin = true
+allowed_reasons = ["experiment", "release"]
+"#,
+    )
+    .expect("valid [policy.branches]");
+    assert!(custom.policy.branches.allow_agent_create);
+    assert!(custom.policy.branches.require_reason_for_admin);
+    assert_eq!(
+        custom.policy.branches.allowed_reasons,
+        vec![
+            sace_model::BranchReason::Experiment,
+            sace_model::BranchReason::Release,
+        ]
+    );
+
+    assert_policy_issue(
+        "[policy.branches]\nallow_agent_create = true\nunknown_key = true\n",
+        "policy",
+        "unknown field",
+    );
+    assert_policy_issue(
+        "[policy.branches]\nallowed_reasons = [\"feature\"]\n",
+        "policy",
+        "unknown variant",
+    );
+    assert_policy_issue(
+        "[policy.branches]\nallow_agent_create = true\nallowed_reasons = []\n",
+        "policy.branches.allowed_reasons",
+        "at least one reason",
+    );
+    assert_policy_issue(
+        "[policy.branches]\nrequire_reason_for_admin = true\nallowed_reasons = []\n",
+        "policy.branches.allowed_reasons",
+        "at least one reason",
+    );
+}

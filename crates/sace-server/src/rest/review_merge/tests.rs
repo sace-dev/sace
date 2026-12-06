@@ -220,13 +220,19 @@ impl ReviewMergeHttpsHarness {
             .to_owned()
     }
 
-    async fn create_review_branch(&self, token: &str, branch: &str, content: &str) {
+    async fn create_review_branch(
+        &self,
+        admin_token: &str,
+        commit_token: &str,
+        branch: &str,
+        content: &str,
+    ) {
         // @sace-calls create_review_branch
         let created = self
             .post_review(
                 "/v1/repos/repo-a/branches",
-                token,
-                &json!({ "name": branch, "from_ref": "main" }),
+                admin_token,
+                &json!({ "name": branch, "from_ref": "main", "reason": "experiment" }),
             )
             .await;
         assert_eq!(
@@ -235,7 +241,7 @@ impl ReviewMergeHttpsHarness {
             "{}",
             created.text_body()
         );
-        self.commit_review_edit(token, branch, "notes.txt", content)
+        self.commit_review_edit(commit_token, branch, "notes.txt", content)
             .await;
     }
 
@@ -272,6 +278,7 @@ async fn https_rest_agent_propose_admin_approve_stale_review_and_head_moved() {
     let main_before = srv.fetch_ref_head(&agent_tok, "main").await;
 
     srv.create_review_branch(
+        &admin_tok,
         &agent_tok,
         "feat/review-slice",
         "initial line\nagent feature line\n",
@@ -388,7 +395,7 @@ async fn https_sgp_propose_source_drift_refuses_stale_review_and_repropose_appro
     let admin_tok = srv.mint_role_token("admin-ops", auth::Role::Admin);
     let main_before = srv.fetch_ref_head(&agent_tok, "main").await;
 
-    srv.create_review_branch(&agent_tok, "feat/drift", "v1\n")
+    srv.create_review_branch(&admin_tok, &agent_tok, "feat/drift", "v1\n")
         .await;
 
     let propose_req = json!({
@@ -484,21 +491,18 @@ require_bound_review_packet = true
     let main_before = srv.fetch_ref_head(&admin_tok, "main").await;
 
     // Create a feature branch and a protected release branch.
-    srv.create_review_branch(&agent_tok, "feat/protected", "reviewed change\n")
-        .await;
+    srv.create_review_branch(
+        &admin_tok,
+        &agent_tok,
+        "feat/protected",
+        "reviewed change\n",
+    )
+    .await;
+    let rel_body = json!({ "name": "release/v1", "from_ref": "main", "reason": "release" });
     let release = srv
-        .post_review(
-            "/v1/repos/repo-a/branches",
-            &agent_tok,
-            &json!({ "name": "release/v1", "from_ref": "main" }),
-        )
+        .post_review("/v1/repos/repo-a/branches", &admin_tok, &rel_body)
         .await;
-    assert_eq!(
-        release.status,
-        StatusCode::CREATED,
-        "{}",
-        release.text_body()
-    );
+    assert_eq!(release.status, StatusCode::CREATED);
 
     // 1. Direct SGP commit onto protected `main` (via two_phase_commit) is rejected.
     let direct_commit = srv

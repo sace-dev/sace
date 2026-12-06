@@ -35,6 +35,7 @@ fn status_snapshot(state: &AppState, claims: Option<&AgentClaims>, window: Optio
         .status
         .telemetry_status(&state.config.data_dir, now_ms, window, allowed);
     let mut adapters = BTreeMap::new();
+    let mut branch_audits = BTreeMap::new();
     let mut queue_depth = 0;
     let mut active_workers = 0;
     let mut worker_capacity = 0;
@@ -46,6 +47,10 @@ fn status_snapshot(state: &AppState, claims: Option<&AgentClaims>, window: Optio
             handle.repo_id().to_owned(),
             adapter_status(state, &handle.entry(), Some(&handle)),
         );
+        branch_audits.insert(
+            handle.repo_id().to_owned(),
+            handle.sgp().branch_audit_snapshot(),
+        );
         let pool = handle.compiler_pool();
         queue_depth += pool.queued();
         active_workers += pool.active_workers();
@@ -54,7 +59,15 @@ fn status_snapshot(state: &AppState, claims: Option<&AgentClaims>, window: Optio
     let repos: Vec<_> = entries
         .iter()
         .filter(|entry| allowed(&entry.repo_id))
-        .map(|entry| repo_status(state, entry, adapters.remove(&entry.repo_id), now_ms))
+        .map(|entry| {
+            repo_status(
+                state,
+                entry,
+                adapters.remove(&entry.repo_id),
+                &branch_audits.remove(&entry.repo_id).unwrap_or_default(),
+                now_ms,
+            )
+        })
         .collect();
     let recent_clients = state.status.recent_clients(allowed);
     let connected_machines = connected_machines(&recent_clients, now_ms);

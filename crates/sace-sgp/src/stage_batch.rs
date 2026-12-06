@@ -62,9 +62,9 @@ impl SgpServer {
         (threshold > 0 && staged >= threshold).then(|| {
             format!(
                 "tx {tx_id} has {staged} staged items (advisory threshold {threshold}): commit a \
-                 small compiling slice now, or move the remaining work to its own branch with \
-                 `create_branch`, to reduce rebase and conflict risk. Advisory only: commit is \
-                 not blocked"
+                 small compiling slice directly to `main` now (then cut clean PRs with `sgp pr` / \
+                 `slice_pr`) to reduce rebase and conflict risk. Advisory only: commit is not \
+                 blocked"
             )
         })
     }
