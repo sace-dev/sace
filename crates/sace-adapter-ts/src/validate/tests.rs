@@ -757,12 +757,7 @@ fn discover_ts7_lsp_prefers_tsc_native_and_caches_tsc_probe_by_mtime() {
     std::fs::create_dir_all(&local_bin).unwrap();
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("tsconfig.json"), r#"{"include":["src"]}"#).unwrap();
-    std::fs::write(
-        root.join("src/a.ts"),
-        "export const a = 1;
-",
-    )
-    .unwrap();
+    std::fs::write(root.join("src/a.ts"), "export const a = 1;\n").unwrap();
     let tsc_native = native_bin.join("tsc");
     std::fs::write(&tsc_native, "").unwrap();
     std::fs::write(local_bin.join("tsc"), "").unwrap();
@@ -775,9 +770,7 @@ fn discover_ts7_lsp_prefers_tsc_native_and_caches_tsc_probe_by_mtime() {
     overlay.sources.insert(
         "src/a.ts".into(),
         ValidationSource {
-            text: "export const a = 1;
-"
-            .into(),
+            text: "export const a = 1;\n".into(),
             ..ValidationSource::default()
         },
     );
@@ -794,11 +787,18 @@ fn discover_ts7_lsp_prefers_tsc_native_and_caches_tsc_probe_by_mtime() {
             .ends_with("node_modules/tsc-native/bin/tsc")
     );
 
-    // Without tsgo or tsc-native, a non-TS7 `node_modules/.bin/tsc` falls back cleanly and
-    // caches probe results keyed by `(path, mtime)`.
+    // Without tsgo or tsc-native, a non-TS7 `node_modules/.bin/tsc` is rejected (falling back
+    // only to a real `tsgo` on PATH if present) and probe results are cached by `(path, mtime)`.
     std::fs::remove_file(&tsc_native).unwrap();
     let pool = LspPool::default();
-    assert!(in_place_request(&pool, &workspace, &overlay, &["src/a.ts"]).is_none());
+    let path_tsgo = sace_host::resolve_program("tsgo", None);
+    match in_place_request(&pool, &workspace, &overlay, &["src/a.ts"]) {
+        None => assert!(path_tsgo.is_none()),
+        Some(fallback) => {
+            assert_ne!(fallback.executable, local_bin.join("tsc"));
+            assert_eq!(Some(fallback.executable), path_tsgo);
+        }
+    }
 
     let probe_pool = LspPool::default();
     let fake_tsc = local_bin.join("tsc");

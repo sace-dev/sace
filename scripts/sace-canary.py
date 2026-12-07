@@ -82,17 +82,29 @@ def build_ssl_context(ca_pem: str | None) -> ssl.SSLContext | None:
 class CanarySgpClient:
     """Keep-alive HTTPS/HTTP SGP client with throwaway-branch & tx tracking."""
 
-    def __init__(self, server: str, repo: str, token: str, ca_pem: str | None) -> None:
+    def __init__(
+        self,
+        server: str,
+        repo: str,
+        token: str,
+        ca_pem: str | None,
+        *,
+        sgp_bin: str = "sgp",
+        transport: str = "auto",
+    ) -> None:
         self.origin, self.sgp_path, self.rest_root = resolve_urls(server, repo)
         self.parsed = urllib.parse.urlsplit(self.origin)
         self.repo = repo
         self.token = token
         self.ca_pem = ca_pem
+        self.sgp_bin = sgp_bin
+        self.transport = transport
         self.ssl_ctx = build_ssl_context(ca_pem) if self.parsed.scheme == "https" else None
         self.session_id = f"canary-{uuid.uuid4().hex[:12]}"
         self.conn: http.client.HTTPConnection | None = None
         self.created_branches: list[str] = []
         self.open_txs: set[int] = set()
+
 
     def _connect(self) -> http.client.HTTPConnection:
         if self.conn is None:
@@ -142,8 +154,52 @@ class CanarySgpClient:
         # @sace-calls CanarySgpClient._http_json
         if not steps:
             raise CanaryFailure("SGP pipeline steps must not be empty")
+
+        def run_sgp_cli() -> tuple[int, dict]:
+            env = dict(os.environ)
+            env["SACE_TOKEN"] = self.token
+            if self.ca_pem:
+                env["SACE_CA_PEM"] = self.ca_pem
+            proc = subprocess.run(
+                [
+                    self.sgp_bin,
+                    "--server",
+                    self.origin,
+                    "--repo",
+                    self.repo,
+                    "--no-tx",
+                    "--session",
+                    self.session_id,
+                    "run",
+                ],
+                input=json.dumps({"tx": tx, "steps": steps}),
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=300,
+            )
+            raw = proc.stdout.strip()
+            if not raw:
+                raise CanaryFailure(f"sgp run exited {proc.returncode}: {proc.stderr.strip()}")
+            try:
+                reply = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise CanaryFailure(
+                    f"sgp run invalid JSON (rc={proc.returncode}): {raw[:200]} {proc.stderr.strip()[:200]}"
+                ) from exc
+            return (200 if reply.get("ok") else 400), reply
+
         for attempt in range(5):
-            status, reply = self._http_json("POST", self.sgp_path, {"tx": tx, "steps": steps})
+            if self.transport == "sgp":
+                status, reply = run_sgp_cli()
+            else:
+                try:
+                    status, reply = self._http_json("POST", self.sgp_path, {"tx": tx, "steps": steps})
+                except ssl.SSLError:
+                    if self.transport != "auto":
+                        raise
+                    self.transport = "sgp"
+                    status, reply = run_sgp_cli()
             if status == 200 and reply.get("ok"):
                 res = reply["result"]
                 if res.get("tx_alive") and isinstance(res.get("tx_id"), int):
@@ -158,6 +214,7 @@ class CanarySgpClient:
             err = _format_sgp_error(reply, status)
             raise CanaryFailure(err)
         raise CanaryFailure("SGP pipeline exhausted retries")
+
 
     def step(self, op: str, args: dict, *, ref: str = "main", tx_id: int | None = None) -> dict:
         # @sace-calls CanarySgpClient.pipeline
@@ -224,10 +281,19 @@ class CanarySgpClient:
 
     def delete_branch(self, name: str) -> None:
         # @sace-calls CanarySgpClient._http_json
+        if self.transport == "sgp":
+            return
         quoted = urllib.parse.quote(name, safe="/")
-        status, reply = self._http_json("DELETE", f"{self.rest_root}/branches/{quoted}", None)
+        try:
+            status, reply = self._http_json("DELETE", f"{self.rest_root}/branches/{quoted}", None)
+        except ssl.SSLError:
+            if self.transport == "auto":
+                self.transport = "sgp"
+                return
+            raise
         if status not in {200, 204, 404}:
             raise CanaryFailure(f"delete_branch {name} HTTP {status}: {reply}")
+
 
     def cleanup(self) -> list[str]:
         # @sace-calls CanarySgpClient.abort_tx
@@ -765,9 +831,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pr-targets")
     p.add_argument("--pr-max-s", type=float, default=5.0)
     p.add_argument("--sgp-bin", default="sgp")
+    p.add_argument("--transport", choices=["auto", "http", "sgp"], default="auto")
     return p
-
-
 def run_check(cid: int, name: str, fn, *fn_args) -> CheckResult:
     t0 = time.perf_counter()
     try:
@@ -780,7 +845,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     enabled = parse_only(args.only)
     token = read_token(args.token_file)
-    client = CanarySgpClient(args.server, args.repo, token, args.ca_pem)
+    client = CanarySgpClient(args.server, args.repo, token, args.ca_pem, sgp_bin=args.sgp_bin, transport=args.transport)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:6]
     work_branch = f"{args.branch_prefix}/{run_id}-work"
     pr_branch = f"{args.branch_prefix}/{run_id}-pr"
