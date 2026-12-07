@@ -48,7 +48,7 @@ pub(super) fn strip_trailing_separators(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
-fn has_parent_traversal(path: &Path) -> bool {
+pub(super) fn has_parent_traversal(path: &Path) -> bool {
     if path
         .components()
         .any(|component| matches!(component, Component::ParentDir))
@@ -74,7 +74,7 @@ fn is_windows_root_str(text: &str) -> bool {
 }
 
 // @sace-calls is_windows_root_str
-fn is_filesystem_root(path: &Path) -> bool {
+pub(super) fn is_filesystem_root(path: &Path) -> bool {
     if path.parent().is_none() {
         return true;
     }
@@ -92,7 +92,7 @@ fn normalize_lexical(path: &Path) -> String {
 }
 
 // @sace-calls normalize_lexical
-fn matches_any_home_lexical(path: &Path, homes: &[PathBuf]) -> bool {
+pub(super) fn matches_any_home_lexical(path: &Path, homes: &[PathBuf]) -> bool {
     let norm = normalize_lexical(path);
     homes.iter().any(|home| normalize_lexical(home) == norm)
 }
@@ -160,7 +160,7 @@ fn check_target_metadata(abs: &Path) -> std::result::Result<(), WipeRefusal> {
     Ok(())
 }
 
-fn reject_home_or_ancestor(
+pub(super) fn reject_home_or_ancestor(
     abs: &Path,
     canonical: &Path,
     homes: &[PathBuf],
@@ -215,7 +215,7 @@ pub(super) fn has_sace_marker(dir: &Path) -> std::io::Result<bool> {
 }
 
 /// Collect `HOME` and `USERPROFILE` values from the process environment.
-fn user_home_dirs() -> Vec<PathBuf> {
+pub(super) fn user_home_dirs() -> Vec<PathBuf> {
     let mut homes = Vec::new();
     for key in ["HOME", "USERPROFILE"] {
         if let Some(val) = std::env::var_os(key)

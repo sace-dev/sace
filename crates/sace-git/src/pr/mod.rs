@@ -553,6 +553,53 @@ fn publish_git_pr_slices(
     }
 }
 
+/// True when a scoped `base` snapshot contains stubbed or incomplete containers/references
+/// (such as `load_diff_snapshots`'s empty-member forward-ref / `dep_order` stubs). Running
+/// `excuse_inherited` against such a base can trigger identical spurious diagnostics on both
+/// `scoped_base` and `scoped_target`, falsely excusing a real error and skipping full-snapshot
+/// validation.
+fn scoped_base_has_stubs(base: &Snapshot) -> bool {
+    for ctr in base.containers.values() {
+        if ctr.members.is_empty() {
+            return true;
+        }
+        if ctr
+            .members
+            .iter()
+            .any(|sid| !base.symbols.contains_key(sid))
+        {
+            return true;
+        }
+        if ctr
+            .dep_order
+            .iter()
+            .any(|dep| !base.containers.contains_key(&dep.container_id))
+        {
+            return true;
+        }
+    }
+    for sv in base.live_symbols().map(|(_, sv)| sv) {
+        if !base.containers.contains_key(&sv.container_id) {
+            return true;
+        }
+        if let Some(pid) = &sv.parent_id
+            && !base.symbols.contains_key(pid)
+        {
+            return true;
+        }
+        for edge in sv.refs.iter().filter(|edge| edge.kind.is_resolved()) {
+            let Some(target) = base.symbols.get(&edge.to) else {
+                return true;
+            };
+            if !base.containers.contains_key(&target.container_id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// @sace-calls scoped_base_has_stubs
 fn load_and_plan_pr(
     store: &mut dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
@@ -637,10 +684,18 @@ fn load_and_plan_pr(
         }
     };
     let mut plan = plan_for(&base, &target)?;
+    // Excuse inherited base diagnostics before deciding whether a scoped validation failure
+    // requires reloading the full snapshots — ONLY when `base` is full or a stub-free,
+    // self-contained scoped snapshot. Stubbed containers in `scoped_base` can emit identical
+    // spurious diagnostics on both `scoped_base` and `scoped_target`, falsely excusing real errors.
+    if !used_scoped || !scoped_base_has_stubs(&base) {
+        excuse_inherited(adapter, &base, &mut plan);
+    }
     // A scoped snapshot omits unchanged non-caller containers and stubs forward-ref targets.
-    // If validation fails on the scoped view (e.g. an adapter that fell back from checkout
-    // delta validation to a scratch tree), re-validate against the full snapshots so a stub
-    // never triggers a spurious failure and real errors report authoritative diagnostics.
+    // If validation still fails on the scoped view (e.g. a real introduced error, an unchecked
+    // diagnostic, a stubbed base container, or an adapter that fell back from checkout delta
+    // validation to a scratch tree), re-validate against the full snapshots so a stub never
+    // triggers a spurious failure or false excuse and real errors report authoritative diagnostics.
     if used_scoped && !plan.all_valid() {
         let full_base = store.get_snapshot(&base_snap_id)?;
         let full_target = pr_target(
@@ -653,8 +708,8 @@ fn load_and_plan_pr(
         plan = plan_for(&full_base, &full_target)?;
         base = full_base;
         target = full_target;
+        excuse_inherited(adapter, &base, &mut plan);
     }
-    excuse_inherited(adapter, &base, &mut plan);
     ensure_plan_valid(&plan)?;
     phase("plan", start);
     Ok((base_commit_id, base, target, plan))

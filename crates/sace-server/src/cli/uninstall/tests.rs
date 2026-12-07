@@ -11,7 +11,7 @@ use super::safety::{
 };
 use super::{DataAction, DataStatus, UninstallConfig, execute, run};
 
-fn populate_fake_instance(bin_dir: &Path, data_dir: &Path, origin: &str) {
+pub(super) fn populate_fake_instance(bin_dir: &Path, data_dir: &Path, origin: &str) {
     fs::create_dir_all(bin_dir).expect("create bin_dir");
     fs::create_dir_all(data_dir.join("sgp-sessions")).expect("create sgp-sessions");
     fs::create_dir_all(data_dir.join("blobs")).expect("create blobs");
@@ -46,14 +46,15 @@ fn populate_fake_instance(bin_dir: &Path, data_dir: &Path, origin: &str) {
     .expect("write session");
 }
 
-fn base_config(bin_dir: PathBuf, data_dir: PathBuf) -> UninstallConfig {
+pub(super) fn base_config(bin_dir: PathBuf, data_dir: PathBuf) -> UninstallConfig {
     UninstallConfig {
         bin_dir,
         data_dir,
         current_exe: None,
         service: None,
         origin: None,
-        project: None,
+        projects: Vec::new(),
+        keep_projects: false,
         data_action: DataAction::Preserve,
         dry_run: false,
         manage_services: false,
@@ -72,7 +73,7 @@ async fn dry_run_deletes_zero_files_or_dirs() {
 
     let mut config = base_config(bin_dir.clone(), data_dir.clone());
     config.dry_run = true;
-    config.project = Some(repo.clone());
+    config.projects = vec![repo.clone()];
     config.data_action = DataAction::Wipe { confirmed: true };
 
     let report = execute(&config).await.expect("dry-run succeeds");
@@ -296,7 +297,7 @@ async fn trailing_slash_symlinks_are_rejected_for_data_dir_and_project() {
     {
         let repo_link_slash = PathBuf::from(format!("{}/", repo_link.display()));
         let mut proj_cfg = base_config(bin_dir, valid_sace);
-        proj_cfg.project = Some(repo_link_slash);
+        proj_cfg.projects = vec![repo_link_slash];
         assert!(
             execute(&proj_cfg).await.is_err(),
             "trailing-slash symlink --project must be rejected"
@@ -434,9 +435,10 @@ async fn project_cleanup_strips_sace_hooks_rules_skills_and_metadata_preserving_
     assert!(repo.join(".cursor/rules/sace.mdc").exists());
 
     let mut config = base_config(bin_dir, data_dir);
-    config.project = Some(repo.clone());
+    config.projects = vec![repo.clone()];
     let report = execute(&config).await.expect("project cleanup succeeds");
-    let cleaned = report.project.expect("project report present");
+    assert_eq!(report.projects.len(), 1);
+    let cleaned = &report.projects[0];
     assert!(!cleaned.hooks.is_empty());
     assert!(!cleaned.rules.is_empty());
     assert_eq!(cleaned.skills.len(), 6);
@@ -500,11 +502,12 @@ async fn project_cleanup_deletes_crlf_cursor_rule_file_when_empty() {
     .expect("write CRLF cursor rule");
 
     let mut config = base_config(bin_dir, data_dir);
-    config.project = Some(repo.clone());
+    config.projects = vec![repo.clone()];
     let report = execute(&config)
         .await
         .expect("CRLF project cleanup succeeds");
-    let cleaned = report.project.expect("project report present");
+    assert_eq!(report.projects.len(), 1);
+    let cleaned = &report.projects[0];
     assert_eq!(cleaned.rules.len(), 1);
     assert_eq!(cleaned.rules[0].action, "remove_rule_file");
     assert!(
@@ -657,4 +660,356 @@ async fn cli_run_requires_purge_all_or_data_and_yes_before_wiping_data() {
         .expect("wipe with --yes succeeds");
         assert!(!data_dir.exists(), "{flag} --yes must wipe data_dir");
     }
+}
+
+fn seed_multi_hook_repo(repo: &Path) {
+    fs::create_dir_all(repo).expect("create repo");
+    project::configure(repo, true).expect("configure repo");
+
+    // Standalone .agents/hooks/sace-guard.json with SACE hook.
+    fs::create_dir_all(repo.join(".agents/hooks")).expect("create .agents/hooks");
+    fs::write(
+        repo.join(".agents/hooks/sace-guard.json"),
+        serde_json::to_vec_pretty(&json!({
+            "sace-guard": {
+                "PreToolUse": [{
+                    "matcher": "run_command|read_file|write_file|edit_file",
+                    "hooks": [{ "type": "command", "command": "sgp hook-guard --antigravity" }]
+                }]
+            }
+        }))
+        .expect("json"),
+    )
+    .expect("write .agents/hooks/sace-guard.json");
+
+    // .gemini/settings.json with both SACE and unrelated user hook.
+    fs::create_dir_all(repo.join(".gemini")).expect("create .gemini");
+    fs::write(
+        repo.join(".gemini/settings.json"),
+        serde_json::to_vec_pretty(&json!({
+            "theme": "apollo",
+            "hooks": {
+                "PreToolUse": [
+                    { "matcher": "Shell", "hooks": [{ "type": "command", "command": "gemini-user-hook" }] },
+                    { "matcher": "Write", "hooks": [{ "type": "command", "command": "/home/alice/.local/bin/sgp hook-guard" }] }
+                ]
+            }
+        }))
+        .expect("json"),
+    )
+    .expect("write .gemini/settings.json");
+
+    // .codex/hooks.json with only SACE hook.
+    fs::create_dir_all(repo.join(".codex")).expect("create .codex");
+    fs::write(
+        repo.join(".codex/hooks.json"),
+        serde_json::to_vec_pretty(&json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "Bash",
+                    "hooks": [{ "type": "command", "command": "sgp hook-guard" }]
+                }]
+            }
+        }))
+        .expect("json"),
+    )
+    .expect("write .codex/hooks.json");
+
+    // .claude/settings.local.json with user hook + SACE hook.
+    fs::write(
+        repo.join(".claude/settings.local.json"),
+        serde_json::to_vec_pretty(&json!({
+            "hooks": {
+                "PreToolUse": [
+                    { "matcher": "Read", "hooks": [{ "type": "command", "command": "echo sgp hook-guard" }] },
+                    { "matcher": "Edit", "hooks": [{ "type": "command", "command": "SACE_GUARD_READS=0 sgp hook-guard" }] }
+                ]
+            }
+        }))
+        .expect("json"),
+    )
+    .expect("write .claude/settings.local.json");
+}
+
+#[tokio::test]
+async fn auto_discovers_registered_repos_and_strips_all_hook_variants_preserving_user_hooks() {
+    let scratch = sace_host::ScratchDir::new("uninstall-discover").expect("scratch");
+    let bin_dir = scratch.path().join("bin");
+    let home_dir = scratch.path().join("sace-home");
+    let repo_a = scratch.path().join("repo-a");
+    let repo_b = scratch.path().join("repo-b");
+    let missing_repo = scratch.path().join("deleted-repo");
+
+    populate_fake_instance(&bin_dir, &home_dir, "http://127.0.0.1:8442");
+    fs::create_dir_all(home_dir.join("data")).expect("create data subdir");
+    fs::write(
+        home_dir.join("data/registry.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "repos": [
+                { "repo_id": "repo-a", "repo_root": repo_a },
+                { "repo_id": "deleted", "repo_root": missing_repo }
+            ]
+        }))
+        .expect("json"),
+    )
+    .expect("write nested registry.json");
+
+    let repo_b_canon = {
+        fs::create_dir_all(&repo_b).expect("create repo-b");
+        sace_host::canonical_plain(&repo_b).expect("canon repo-b")
+    };
+    fs::write(
+        home_dir.join("remotes.toml"),
+        format!(
+            "\"{}\" = \"sace://127.0.0.1:8442/repo-b\"\n",
+            repo_b_canon.display().to_string().replace('\\', "\\\\")
+        ),
+    )
+    .expect("write remotes.toml");
+
+    seed_multi_hook_repo(&repo_a);
+
+    // Repo B uses top-level PreToolUse in .gemini/sace-guard.json plus a custom hook in .claude/sace-guard.json.
+    fs::create_dir_all(repo_b.join(".gemini")).expect("create repo_b/.gemini");
+    fs::write(
+        repo_b.join(".gemini/sace-guard.json"),
+        serde_json::to_vec_pretty(&json!({
+            "PreToolUse": [{
+                "matcher": "run_command",
+                "hooks": [{ "type": "command", "command": "sgp hook-guard --antigravity" }]
+            }]
+        }))
+        .expect("json"),
+    )
+    .expect("write repo_b/.gemini/sace-guard.json");
+    fs::create_dir_all(repo_b.join(".claude")).expect("create repo_b/.claude");
+    fs::write(
+        repo_b.join(".claude/sace-guard.json"),
+        serde_json::to_vec_pretty(&json!({
+            "sace-guard": {
+                "PreToolUse": [
+                    { "matcher": "Bash", "hooks": [{ "type": "command", "command": "custom-audit" }] },
+                    { "matcher": "Edit", "hooks": [{ "type": "command", "command": "sgp.exe hook-guard" }] }
+                ]
+            }
+        }))
+        .expect("json"),
+    )
+    .expect("write repo_b/.claude/sace-guard.json");
+    fs::create_dir_all(repo_b.join(".agents/hooks")).expect("create repo_b/.agents/hooks");
+    fs::write(
+        repo_b.join(".agents/hooks/sace-guard.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "sace-guard": {
+                "PreToolUse": [{
+                    "matcher": "write_file",
+                    "hooks": [{ "type": "command", "command": "sgp hook-guard --antigravity" }]
+                }]
+            }
+        }))
+        .expect("json"),
+    )
+    .expect("write repo_b/.agents/hooks/sace-guard.json");
+
+    // Run `sace uninstall` via CLI with NO `--project` flag.
+    run(
+        &home_dir,
+        &[
+            "--bin-dir".into(),
+            bin_dir.display().to_string(),
+            "--data-dir".into(),
+            home_dir.display().to_string(),
+        ],
+    )
+    .await
+    .expect("uninstall without --project succeeds");
+
+    assert!(!bin_dir.join("sgp").exists());
+    assert!(!bin_dir.join("sace").exists());
+
+    // Repo A: all SACE hooks/files stripped, unrelated user hooks preserved.
+    assert!(!repo_a.join(".agents/hooks.json").exists());
+    assert!(!repo_a.join(".agents/hooks/sace-guard.json").exists());
+    assert!(!repo_a.join(".agents").exists());
+    assert!(!repo_a.join(".claude/settings.json").exists());
+    assert!(!repo_a.join(".codex").exists());
+    assert!(!repo_a.join(".cursor").exists());
+
+    let gemini: Value = serde_json::from_str(
+        &fs::read_to_string(repo_a.join(".gemini/settings.json")).expect("read gemini"),
+    )
+    .expect("parse gemini");
+    assert_eq!(gemini["theme"], "apollo");
+    let gemini_pre = gemini["hooks"]["PreToolUse"]
+        .as_array()
+        .expect("gemini pre");
+    assert_eq!(gemini_pre.len(), 1);
+    assert_eq!(gemini_pre[0]["hooks"][0]["command"], "gemini-user-hook");
+
+    let claude_local: Value = serde_json::from_str(
+        &fs::read_to_string(repo_a.join(".claude/settings.local.json")).expect("read claude local"),
+    )
+    .expect("parse claude local");
+    let claude_local_pre = claude_local["hooks"]["PreToolUse"]
+        .as_array()
+        .expect("claude local pre");
+    assert_eq!(claude_local_pre.len(), 1);
+    assert_eq!(
+        claude_local_pre[0]["hooks"][0]["command"],
+        "echo sgp hook-guard"
+    );
+
+    // Repo B: empty sace-guard.json files removed, custom hook in .claude/sace-guard.json kept.
+    assert!(!repo_b.join(".gemini/sace-guard.json").exists());
+    assert!(!repo_b.join(".gemini").exists());
+    assert!(!repo_b.join(".agents/hooks/sace-guard.json").exists());
+    assert!(!repo_b.join(".agents").exists());
+
+    let repo_b_guard: Value = serde_json::from_str(
+        &fs::read_to_string(repo_b.join(".claude/sace-guard.json")).expect("read repo_b guard"),
+    )
+    .expect("parse repo_b guard");
+    let repo_b_pre = repo_b_guard["sace-guard"]["PreToolUse"]
+        .as_array()
+        .expect("repo_b pre");
+    assert_eq!(repo_b_pre.len(), 1);
+    assert_eq!(repo_b_pre[0]["hooks"][0]["command"], "custom-audit");
+}
+
+#[tokio::test]
+async fn dry_run_auto_discovers_all_registered_projects_without_mutating_disk() {
+    let scratch = sace_host::ScratchDir::new("uninstall-discover-dry").expect("scratch");
+    let bin_dir = scratch.path().join("bin");
+    let home_dir = scratch.path().join("sace-home");
+    let repo_a = scratch.path().join("repo-a");
+    let repo_b = scratch.path().join("repo-b");
+
+    populate_fake_instance(&bin_dir, &home_dir, "http://127.0.0.1:8442");
+    fs::create_dir_all(home_dir.join("data")).expect("create data subdir");
+    fs::write(
+        home_dir.join("data/registry.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "repos": [
+                { "repo_id": "repo-a", "repo_root": repo_a },
+                { "repo_id": "repo-b", "repo_root": repo_b }
+            ]
+        }))
+        .expect("json"),
+    )
+    .expect("write registry.json");
+
+    seed_multi_hook_repo(&repo_a);
+    seed_multi_hook_repo(&repo_b);
+
+    let mut config = base_config(bin_dir.clone(), home_dir);
+    config.dry_run = true;
+    let report = execute(&config).await.expect("dry-run succeeds");
+    assert_eq!(report.projects.len(), 2);
+    for proj in &report.projects {
+        assert!(!proj.hooks.is_empty());
+        assert!(proj.hooks.iter().all(|item| !item.applied));
+    }
+    let rendered = report.render_text();
+    assert!(rendered.contains(&repo_a.file_name().unwrap().to_string_lossy().to_string()));
+    assert!(rendered.contains(&repo_b.file_name().unwrap().to_string_lossy().to_string()));
+    assert!(rendered.contains("[planned]"));
+
+    assert!(bin_dir.join("sgp").exists());
+    assert!(repo_a.join(".agents/hooks/sace-guard.json").exists());
+    assert!(repo_b.join(".agents/hooks.json").exists());
+    assert!(repo_b.join(".codex/hooks.json").exists());
+}
+
+#[tokio::test]
+async fn keep_projects_skips_discovered_project_cleanup_and_rejects_project_flag() {
+    let scratch = sace_host::ScratchDir::new("uninstall-keep-projects").expect("scratch");
+    let bin_dir = scratch.path().join("bin");
+    let home_dir = scratch.path().join("sace-home");
+    let repo = scratch.path().join("repo");
+
+    populate_fake_instance(&bin_dir, &home_dir, "http://127.0.0.1:8442");
+    fs::create_dir_all(home_dir.join("data")).expect("create data subdir");
+    fs::write(
+        home_dir.join("data/registry.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "repos": [{ "repo_id": "repo", "repo_root": repo }]
+        }))
+        .expect("json"),
+    )
+    .expect("write registry.json");
+    seed_multi_hook_repo(&repo);
+
+    let err = run(
+        &home_dir,
+        &[
+            "--keep-projects".into(),
+            "--project".into(),
+            repo.display().to_string(),
+            "--bin-dir".into(),
+            bin_dir.display().to_string(),
+            "--data-dir".into(),
+            home_dir.display().to_string(),
+        ],
+    )
+    .await
+    .expect_err("--keep-projects and --project must conflict");
+    assert!(err.to_string().contains("--keep-projects"), "{err}");
+
+    run(
+        &home_dir,
+        &[
+            "--keep-projects".into(),
+            "--bin-dir".into(),
+            bin_dir.display().to_string(),
+            "--data-dir".into(),
+            home_dir.display().to_string(),
+        ],
+    )
+    .await
+    .expect("--keep-projects succeeds");
+
+    assert!(!bin_dir.join("sgp").exists());
+    assert!(repo.join(".agents/hooks.json").exists());
+    assert!(repo.join(".agents/hooks/sace-guard.json").exists());
+    assert!(repo.join(".claude/settings.json").exists());
+    assert!(repo.join(".gemini/settings.json").exists());
+    assert!(repo.join(".codex/hooks.json").exists());
+}
+
+#[tokio::test]
+async fn cli_run_accepts_repeated_project_flags() {
+    let scratch = sace_host::ScratchDir::new("uninstall-multi-project").expect("scratch");
+    let bin_dir = scratch.path().join("bin");
+    let data_dir = scratch.path().join("data");
+    let repo1 = scratch.path().join("repo-1");
+    let repo2 = scratch.path().join("repo-2");
+    populate_fake_instance(&bin_dir, &data_dir, "http://127.0.0.1:8442");
+    seed_multi_hook_repo(&repo1);
+    seed_multi_hook_repo(&repo2);
+
+    run(
+        &data_dir,
+        &[
+            "--project".into(),
+            repo1.display().to_string(),
+            "--project".into(),
+            repo2.display().to_string(),
+            "--bin-dir".into(),
+            bin_dir.display().to_string(),
+            "--data-dir".into(),
+            data_dir.display().to_string(),
+        ],
+    )
+    .await
+    .expect("repeated --project succeeds");
+
+    assert!(!bin_dir.join("sgp").exists());
+    assert!(!repo1.join(".agents/hooks.json").exists());
+    assert!(!repo1.join(".agents/hooks/sace-guard.json").exists());
+    assert!(!repo2.join(".agents/hooks.json").exists());
+    assert!(!repo2.join(".agents/hooks/sace-guard.json").exists());
 }

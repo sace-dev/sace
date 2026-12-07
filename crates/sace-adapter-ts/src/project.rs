@@ -25,7 +25,7 @@ use std::ops::Range;
 use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
-const SKIP_DIRS: &[&str] = &[
+pub(crate) const SKIP_DIRS: &[&str] = &[
     ".git",
     ".next",
     ".nx",

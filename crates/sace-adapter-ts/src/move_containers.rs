@@ -165,7 +165,7 @@ fn expand_moves(
     Ok(renames)
 }
 
-fn dir_of(path: &str) -> &str {
+pub(crate) fn dir_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
@@ -176,7 +176,7 @@ fn split_ts_extension(path: &str) -> (&str, &str) {
         .unwrap_or((path, ""))
 }
 
-fn join_and_normalize(base_dir: &str, rel: &str) -> Option<String> {
+pub(crate) fn join_and_normalize(base_dir: &str, rel: &str) -> Option<String> {
     let mut parts: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
     for segment in rel.split('/') {
         match segment {

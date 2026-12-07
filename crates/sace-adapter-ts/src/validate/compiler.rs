@@ -358,7 +358,16 @@ pub(super) fn collect_compiler_diagnostics(
         let relative = diagnostic_path(path, root);
         if relative.as_deref() == Some(probe) {
             type_checked |= record.code == PROBE_CODE;
-        } else if let Some(file) = relative.as_ref().and_then(|path| overlay.sources.get(path)) {
+        } else if let Some((source_path, file)) = relative
+            .as_ref()
+            .and_then(|path| overlay.sources.get_key_value(path))
+        {
+            if !context.check_all
+                && file.checked.is_none()
+                && overlay.ambient_only.contains(source_path)
+            {
+                continue;
+            }
             let byte = compiler_byte(&file.text, line, column).ok_or_else(|| {
                 format!("invalid TypeScript checker location {path}({line},{column})")
             })?;

@@ -7,6 +7,9 @@ mod safety;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod project_clean_tests;
+
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,6 +33,8 @@ sace uninstall [options]
   --service <name>    Specific service name to stop & disable instead of the default service
   --origin <url>      Only delete sticky sessions in sgp-sessions/ matching this origin URL
   --project <path>    Strip SACE-managed hooks, rule blocks, skills, and .sace/ from a repo
+                      (repeatable; cleaned in addition to all registered projects)
+  --keep-projects     Skip cleaning SACE-managed files from registered or explicit projects
   --json              Emit machine-readable JSON output";
 
 /// Whether `sace uninstall` preserves or wipes `--data-dir`.
@@ -56,7 +61,8 @@ pub(super) struct UninstallConfig {
     pub(super) current_exe: Option<PathBuf>,
     pub(super) service: Option<String>,
     pub(super) origin: Option<String>,
-    pub(super) project: Option<PathBuf>,
+    pub(super) projects: Vec<PathBuf>,
+    pub(super) keep_projects: bool,
     pub(super) data_action: DataAction,
     pub(super) dry_run: bool,
     pub(super) manage_services: bool,
@@ -102,8 +108,8 @@ pub(super) struct UninstallReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) deferred_self_delete: Option<DeferredSelfDelete>,
     pub(super) sessions: Vec<ActionItem>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) project: Option<ProjectCleanupReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) projects: Vec<ProjectCleanupReport>,
     pub(super) warnings: Vec<String>,
 }
 
@@ -140,7 +146,7 @@ impl UninstallReport {
             );
         }
         render_section(&mut out, "Sessions", &self.sessions);
-        if let Some(project) = &self.project {
+        for project in &self.projects {
             let _ = writeln!(out, "Project ({}):", project.root.display());
             render_section(&mut out, "  Hooks", &project.hooks);
             render_section(&mut out, "  Rules", &project.rules);
@@ -427,6 +433,7 @@ fn apply_data_action(validated_wipe: Option<&Path>, dry_run: bool) -> Result<Dat
 // @sace-calls handle_daemons
 // @sace-calls apply_data_action
 // @sace-calls clean_project
+// @sace-calls clean_discovered_projects
 // @sace-calls plan_session_sweep
 // @sace-calls remove_sessions
 // @sace-calls plan_bin_sweep
@@ -437,10 +444,23 @@ pub(super) async fn execute(config: &UninstallConfig) -> Result<UninstallReport>
 
     let services = handle_services(config, &mut warnings);
     let daemons = handle_daemons(config, &mut warnings).await;
-    let project = match &config.project {
-        Some(path) => Some(project_clean::clean_project(path, config.dry_run)?),
-        None => None,
-    };
+    let mut projects = Vec::new();
+    if !config.keep_projects {
+        let mut seen_roots = std::collections::BTreeSet::new();
+        for explicit in &config.projects {
+            let report =
+                project_clean::clean_project(explicit, Some(&config.data_dir), config.dry_run)?;
+            if seen_roots.insert(report.root.clone()) {
+                projects.push(report);
+            }
+        }
+        projects.extend(project_clean::clean_discovered_projects(
+            &config.data_dir,
+            &mut seen_roots,
+            config.dry_run,
+            &mut warnings,
+        ));
+    }
     let planned_sessions =
         binaries::plan_session_sweep(&config.data_dir, config.origin.as_deref())?;
     let sessions = binaries::remove_sessions(&config.data_dir, &planned_sessions, config.dry_run)?;
@@ -461,7 +481,7 @@ pub(super) async fn execute(config: &UninstallConfig) -> Result<UninstallReport>
         binaries,
         deferred_self_delete,
         sessions,
-        project,
+        projects,
         warnings,
     })
 }
@@ -470,6 +490,8 @@ pub(super) async fn execute(config: &UninstallConfig) -> Result<UninstallReport>
 // @sace-calls execute
 // @sace-calls render_text
 // @sace-calls spawn_windows_self_delete
+// @sace-calls parse_with_multi
+// @sace-calls multi_values
 pub(super) async fn run(default_home: &Path, args: &[String]) -> Result<()> {
     if args
         .iter()
@@ -478,7 +500,7 @@ pub(super) async fn run(default_home: &Path, args: &[String]) -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
-    let options = Options::parse(
+    let options = Options::parse_with_multi(
         args,
         &[
             "dry-run",
@@ -488,8 +510,10 @@ pub(super) async fn run(default_home: &Path, args: &[String]) -> Result<()> {
             "wipe-data",
             "yes",
             "json",
+            "keep-projects",
         ],
-        &["bin-dir", "data-dir", "service", "origin", "project"],
+        &["bin-dir", "data-dir", "service", "origin"],
+        &["project"],
         0,
     )?;
     let current_exe = std::env::current_exe().ok();
@@ -504,6 +528,15 @@ pub(super) async fn run(default_home: &Path, args: &[String]) -> Result<()> {
     let data_dir = options
         .value("data-dir")
         .map_or_else(|| default_home.to_path_buf(), PathBuf::from);
+    let keep_projects = options.flag("keep-projects");
+    let projects: Vec<PathBuf> = options
+        .multi_values("project")
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    if keep_projects && !projects.is_empty() {
+        return Err("cannot combine --keep-projects with --project".into());
+    }
     let wipe = options.flag("purge-all")
         || options.flag("data")
         || options.flag("all")
@@ -521,7 +554,8 @@ pub(super) async fn run(default_home: &Path, args: &[String]) -> Result<()> {
         current_exe,
         service: options.value("service").map(ToOwned::to_owned),
         origin: options.value("origin").map(ToOwned::to_owned),
-        project: options.value("project").map(PathBuf::from),
+        projects,
+        keep_projects,
         data_action,
         dry_run: options.flag("dry-run"),
         manage_services: true,
