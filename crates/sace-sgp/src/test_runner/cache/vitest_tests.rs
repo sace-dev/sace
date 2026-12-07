@@ -396,7 +396,11 @@ fn js_bin_path_prepends_package_and_repo_node_modules_bin() {
         None,
         None,
     );
-    spec.env.push(("PATH".into(), "/usr/bin:/bin".into()));
+    let base_path = std::env::join_paths([Path::new("/usr/bin"), Path::new("/bin")])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    spec.env.push(("PATH".into(), base_path));
     let updated = super::with_js_bin_path(spec, Some(&repo.0));
     let path_val = updated
         .env
@@ -408,6 +412,7 @@ fn js_bin_path_prepends_package_and_repo_node_modules_bin() {
     assert_eq!(entries[0], repo.0.join("apps/web/node_modules/.bin"));
     assert_eq!(entries[1], repo.0.join("node_modules/.bin"));
     assert_eq!(entries[2], PathBuf::from("/usr/bin"));
+    assert_eq!(entries[3], PathBuf::from("/bin"));
 }
 
 #[cfg(unix)]
