@@ -75,6 +75,9 @@ struct ValidationOverlay {
     unchanged_sources: BTreeSet<String>,
     /// Caller already proved no untracked checkout sources collide with this snapshot.
     untracked_verified: bool,
+    /// Unchecked snapshot sources included in the scratch program only via ambient
+    /// augmentations (not reachable from `targets`); their diagnostics never fail targets.
+    ambient_only: BTreeSet<String>,
 }
 
 fn load_overlay_configs(
@@ -102,6 +105,7 @@ fn check_in_scratch(
     workspace: &ValidationWorkspace<'_>,
     context: &CheckContext<'_>,
     targets: &[&str],
+    project_ambient: &BTreeMap<Option<String>, Vec<String>>,
     tools: ScratchTools,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<(), String> {
@@ -123,6 +127,13 @@ fn check_in_scratch(
     };
     for (project, mut paths) in projects {
         let probe = probe_path(paths.first().copied().unwrap_or_default());
+        if let Some(ambient) = project_ambient.get(&project) {
+            for path in ambient {
+                if !paths.contains(&path.as_str()) {
+                    paths.push(path.as_str());
+                }
+            }
+        }
         paths.push(&probe);
         let (wrapper, config) = compiler_config(project.as_deref(), &paths);
         if overlay.configs.contains_key(&wrapper) || overlay.sources.contains_key(&probe) {
@@ -264,16 +275,20 @@ pub(crate) fn validate(
     if in_place && !lint {
         return finish(diagnostics);
     }
-    if !in_place {
-        backfill_checkout_sources(workspace, snapshot, &mut overlay, &targets).map_err(
-            |error| {
-                fail(format!(
-                    "cannot read unchanged TypeScript dependencies: {error}"
-                ))
-            },
-        )?;
+    let project_ambient = if in_place {
+        BTreeMap::new()
+    } else {
+        let projects = group_targets(workspace, &overlay.configs, &targets).map_err(fail)?;
+        let ambient =
+            backfill_checkout_sources(workspace, snapshot, &mut overlay, &targets, &projects)
+                .map_err(|error| {
+                    fail(format!(
+                        "cannot read unchanged TypeScript dependencies: {error}"
+                    ))
+                })?;
         load_overlay_configs(workspace, &mut overlay, &auxiliary).map_err(config_error)?;
-    }
+        ambient
+    };
     let context = CheckContext {
         overlay: &overlay,
         to_check,
@@ -284,7 +299,15 @@ pub(crate) fn validate(
         type_check: !in_place,
         lint,
     };
-    check_in_scratch(workspace, &context, &targets, tools, &mut diagnostics).map_err(fail)?;
+    check_in_scratch(
+        workspace,
+        &context,
+        &targets,
+        &project_ambient,
+        tools,
+        &mut diagnostics,
+    )
+    .map_err(fail)?;
     finish(diagnostics)
 }
 
@@ -964,3 +987,5 @@ fn compiler_byte(text: &str, line: usize, column: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) mod ambient;

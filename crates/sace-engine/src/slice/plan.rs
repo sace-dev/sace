@@ -5,8 +5,8 @@ use super::graph::{
     is_dependency_closed,
 };
 use super::{
-    PROJECTION_SLICE_MIN_CONTAINERS, SliceError, container_meta_eq, projection_key,
-    projection_view, same_record, text_changed_containers,
+    PROJECTION_SLICE_MIN_CONTAINERS, SliceError, collect_path_watchers, container_meta_eq,
+    projection_key, projection_view, same_record,
 };
 use crate::adapter::{LanguageAdapter, ValidationHints};
 use crate::store::ObjectStore;
@@ -92,8 +92,8 @@ pub(super) struct EndpointDiff {
     pub(super) changed_ctrs: BTreeSet<ContainerId>,
     /// Containers added, removed, or with `!container_meta_eq(b, t)`.
     pub(super) meta_changed_ctrs: BTreeSet<ContainerId>,
-    /// True if any `base` container was deleted or changed `path_meta` in `target`.
-    pub(super) path_renamed_or_deleted: bool,
+    /// `base` containers deleted or with changed `path_meta` in `target`.
+    pub(super) moved: BTreeSet<ContainerId>,
     /// Containers whose `dep_order` mentions any container ID absent from `base` or `target`.
     pub(super) dep_order_watchers: BTreeSet<ContainerId>,
 }
@@ -123,7 +123,7 @@ pub(super) fn compute_endpoint_diff(base: &Snapshot, target: &Snapshot) -> Endpo
 
     let mut changed_ctrs = BTreeSet::new();
     let mut meta_changed_ctrs = BTreeSet::new();
-    let mut path_renamed_or_deleted = false;
+    let mut moved = BTreeSet::new();
     let mut dep_order_watchers = BTreeSet::new();
     let mut watch_deps = |cid: &ContainerId, ctr: &Container| {
         if ctr.dep_order.iter().any(|d| {
@@ -148,7 +148,7 @@ pub(super) fn compute_endpoint_diff(base: &Snapshot, target: &Snapshot) -> Endpo
                 if let Some((bk, bv)) = bc.next() {
                     changed_ctrs.insert(bk.clone());
                     meta_changed_ctrs.insert(bk.clone());
-                    path_renamed_or_deleted = true;
+                    moved.insert(bk.clone());
                     watch_deps(bk, bv);
                 }
             }
@@ -168,7 +168,7 @@ pub(super) fn compute_endpoint_diff(base: &Snapshot, target: &Snapshot) -> Endpo
                             meta_changed_ctrs.insert(bk.clone());
                         }
                         if bv.path_meta != tv.path_meta {
-                            path_renamed_or_deleted = true;
+                            moved.insert(bk.clone());
                         }
                         watch_deps(tk, tv);
                     }
@@ -181,7 +181,7 @@ pub(super) fn compute_endpoint_diff(base: &Snapshot, target: &Snapshot) -> Endpo
         extra_sym_ctrs,
         changed_ctrs,
         meta_changed_ctrs,
-        path_renamed_or_deleted,
+        moved,
         dep_order_watchers,
     }
 }
@@ -271,6 +271,7 @@ struct SliceContext<'a> {
     edits_by_ctr: BTreeMap<ContainerId, BTreeSet<SymbolId>>,
     meta_changed_no_edits: BTreeSet<ContainerId>,
     reverse_refs: BTreeMap<SymbolId, Vec<&'a SymbolId>>,
+    path_watchers: BTreeMap<ContainerId, BTreeSet<ContainerId>>,
     live_by_ctr: BTreeMap<ContainerId, BTreeSet<SymbolId>>,
     /// Every container whose text or records any slice can change.
     candidates: BTreeSet<ContainerId>,
@@ -298,11 +299,19 @@ fn new_slice_context<'a>(base: &'a Snapshot, target: &'a Snapshot) -> SliceConte
         .cloned()
         .collect();
     let reverse_refs = slice_reverse_refs(base, target, &graph.edits);
+    // @sace-calls collect_path_watchers
+    let path_watchers = collect_path_watchers(
+        (base, target),
+        &diff.moved,
+        &diff.changed_ctrs,
+        &graph.edits,
+    );
 
     let mut all_candidates: BTreeSet<ContainerId> = edits_by_ctr.keys().cloned().collect();
     all_candidates.extend(diff.changed_ctrs.iter().cloned());
     all_candidates.extend(diff.meta_changed_ctrs.iter().cloned());
     all_candidates.extend(diff.dep_order_watchers.iter().cloned());
+    all_candidates.extend(path_watchers.values().flatten().cloned());
     for caller in reverse_refs.values().flatten().copied() {
         all_candidates.extend(
             [base.symbols.get(caller), target.symbols.get(caller)]
@@ -321,6 +330,7 @@ fn new_slice_context<'a>(base: &'a Snapshot, target: &'a Snapshot) -> SliceConte
         edits_by_ctr,
         meta_changed_no_edits,
         reverse_refs,
+        path_watchers,
         live_by_ctr,
         candidates: all_candidates,
     }
@@ -474,18 +484,17 @@ fn slice_text_changed(
     slice_ctr_updates: &BTreeSet<ContainerId>,
     saved_prev_live: &BTreeMap<ContainerId, BTreeSet<SymbolId>>,
 ) -> BTreeSet<ContainerId> {
-    let path_changed_or_deleted = slice_ctr_updates.iter().any(|cid| {
-        match (prev.containers.get(cid), snap.containers.get(cid)) {
+    let mut candidates: BTreeSet<ContainerId> = slice_ctr_updates.clone();
+    for cid in slice_ctr_updates {
+        let path_changed_or_deleted = match (prev.containers.get(cid), snap.containers.get(cid)) {
             (Some(before), Some(after)) => before.path_meta != after.path_meta,
             (Some(_), None) => true,
             _ => false,
+        };
+        if path_changed_or_deleted && let Some(watchers) = ctx.path_watchers.get(cid) {
+            candidates.extend(watchers.iter().cloned());
         }
-    });
-    if path_changed_or_deleted {
-        return text_changed_containers(prev, snap);
     }
-
-    let mut candidates: BTreeSet<ContainerId> = slice_ctr_updates.clone();
     for s in introduced {
         for rec in [prev.symbols.get(s), snap.symbols.get(s)]
             .into_iter()
@@ -785,10 +794,9 @@ fn plan_stack(
     let mut slices: Vec<PrSlice> = Vec::new();
     let mut cumulative_changes = BTreeSet::new();
     let mut cumulative_ctr_updates = BTreeSet::new();
-    // A view keeps what exporters read of a large snapshot; a rename or removal can reword any
-    // container, so those stacks keep everything.
+    // A view keeps what exporters read of a large snapshot when candidates (including watchers of
+    // renamed or removed containers) remain a minority of the repository.
     let keep_views = export.projection_only
-        && !ctx.diff.path_renamed_or_deleted
         && target.containers.len() > PROJECTION_SLICE_MIN_CONTAINERS
         && ctx.candidates.len().saturating_mul(2) < target.containers.len();
     let mut carried = None;

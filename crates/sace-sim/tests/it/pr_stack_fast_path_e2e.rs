@@ -487,3 +487,184 @@ fn four_slice_export_pr_falls_back_to_full_snapshots_if_scoped_validation_fails(
         "expected initial scoped attempt followed by full-snapshot re-validation"
     );
 }
+
+struct NoValidateRouter<'a>(&'a sace_engine::RouterAdapter);
+
+sace_engine::delegate_language_adapter! {
+    impl LanguageAdapter for NoValidateRouter<'_> => |this| this.0;
+
+    fn validate_scoped(
+        &self,
+        _snapshot: &Snapshot,
+        _to_check: &BTreeSet<SymbolId>,
+    ) -> Result<(), Vec<Diagnostic>> {
+        Ok(())
+    }
+
+    fn validate_scoped_with_hints(
+        &self,
+        _snapshot: &Snapshot,
+        _to_check: &BTreeSet<SymbolId>,
+        _hints: ValidationHints,
+    ) -> Result<(), Vec<Diagnostic>> {
+        Ok(())
+    }
+}
+
+fn seed_barrel_repo(repo: &Path, remote: &Path) -> String {
+    fs::create_dir_all(remote).unwrap();
+    run_git(remote, &["init", "--bare", "-q", "-b", "main"]);
+    fs::create_dir_all(repo.join("src")).unwrap();
+    run_git(repo, &["init", "-q", "-b", "main"]);
+    run_git(repo, &["config", "user.name", "sace-test"]);
+    run_git(repo, &["config", "user.email", "sace-test@example.invalid"]);
+    run_git(repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    for (rel, body) in [
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions":{"strict":true,"target":"ES2022","module":"ESNext","moduleResolution":"Bundler","noEmit":true},"include":["src"]}"#,
+        ),
+        (
+            "src/c.ts",
+            "export function helper(x: number): number {\n    return x;\n}\n",
+        ),
+        ("src/b.ts", "export * from \"./c\";\n"),
+        (
+            "src/a.ts",
+            "import { helper } from \"./b\";\nexport function caller(): number {\n    return helper(42);\n}\n",
+        ),
+        ("src/unused.ts", "export const unused = 1;\n"),
+    ] {
+        fs::write(repo.join(rel), body).unwrap();
+    }
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-q", "-m", "seed barrel repo"]);
+    run_git(repo, &["push", "-q", "-u", "origin", "main"]);
+    run_git(repo, &["rev-parse", "HEAD"])
+}
+
+// @sace-calls seed_barrel_repo
+#[test]
+fn stubbed_barrel_scoped_base_does_not_falsely_excuse_introduced_ts_error() {
+    let has_tsc = sace_host::command("tsc")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_tsc {
+        eprintln!("skipping barrel-stub TS regression test: tsc is not installed");
+        return;
+    }
+
+    let root = sace_host::ScratchDir::new("pr-barrel-stub-ts").unwrap();
+    let remote = root.path().join("remote.git");
+    let repo = root.path().join("repo");
+    let base_git_sha = seed_barrel_repo(&repo, &remote);
+
+    let mut router = sace_engine::RouterAdapter::new();
+    router.register(
+        "typescript",
+        Box::new(
+            sace_adapter_ts::TsAdapter::with_repo_root(repo.clone())
+                .with_checker(sace_adapter_ts::Checker::Tsc),
+        ),
+    );
+    router.register(
+        "config",
+        Box::new(sace_adapter_config::ConfigAdapter::new()),
+    );
+
+    let mut store = SqliteStore::open(root.path().join("sace.sqlite"), 0).unwrap();
+    let rel_paths = [
+        "tsconfig.json",
+        "src/c.ts",
+        "src/b.ts",
+        "src/a.ts",
+        "src/unused.ts",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    let base_snap = router
+        .import_files(repo.to_str().unwrap(), &rel_paths)
+        .unwrap();
+    let base_snap_id = store.put_snapshot(base_snap).unwrap();
+    let base_cid = store
+        .put_commit(Commit::new(
+            vec![],
+            base_snap_id,
+            "seed",
+            0,
+            BTreeSet::new(),
+        ))
+        .unwrap();
+    store
+        .cas_ref("origin-main", None, base_cid.clone())
+        .unwrap();
+    store.record_git_sha(&base_git_sha, &base_cid).unwrap();
+    store
+        .record_git_checkout_provenance(&base_cid, &base_git_sha, "")
+        .unwrap();
+    store
+        .record_git_ref_cursor("origin-main", &base_git_sha, &base_cid)
+        .unwrap();
+    store.cas_ref("main", None, base_cid).unwrap();
+
+    let seed_adapter = NoValidateRouter(&router);
+    let mut engine = CommitEngine::new(1);
+    let head_cid = store.get_ref("main").unwrap();
+    let head_snap = store
+        .get_snapshot(&store.get_commit(&head_cid).unwrap().snapshot_id)
+        .unwrap();
+    let tx = engine.begin_tx(&mut store, "agent-ts", "main").unwrap();
+    let unused_ctr = head_snap
+        .containers
+        .values()
+        .find(|c| c.path_meta == "src/unused.ts")
+        .unwrap()
+        .container_id
+        .clone();
+    for sv in head_snap
+        .symbols
+        .values()
+        .filter(|s| s.alive && s.container_id == unused_ctr)
+    {
+        let mut dead = sv.clone();
+        dead.alive = false;
+        dead.rehash();
+        engine
+            .stage_write(&store, &seed_adapter, tx, dead, BTreeSet::new())
+            .unwrap();
+    }
+    let mut caller = head_snap
+        .symbols
+        .values()
+        .find(|s| s.alive && s.display_name == "caller")
+        .unwrap()
+        .clone();
+    caller.body = caller.body.replace("helper(42)", "helper(\"wrong\")");
+    caller.rehash();
+    engine
+        .stage_write(&store, &seed_adapter, tx, caller, BTreeSet::new())
+        .unwrap();
+    engine.commit(&mut store, &seed_adapter, tx).unwrap();
+
+    let mut counting = CountingSqliteStore::new(&mut store, true);
+    let req = ExportPrRequest {
+        stack: true,
+        dry_run: true,
+        ..ExportPrRequest::default()
+    };
+    let err = export_pr(&mut counting, &router, &repo, &req, &GitTarget::default())
+        .expect_err("introduced TS2345 must not be masked by stubbed barrel TS2307");
+    assert!(
+        err.to_string().contains("TS2345"),
+        "expected TS2345, got: {err}"
+    );
+    assert_eq!(counting.diff_hits(), 1);
+    assert!(
+        counting.full_loads() >= 1,
+        "stubbed scoped_base must fall back to full snapshots"
+    );
+}

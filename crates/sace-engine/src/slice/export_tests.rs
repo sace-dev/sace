@@ -7,7 +7,9 @@ use super::{
 };
 use crate::adapter::ValidationHints;
 use crate::adapter::test_support::{VocabAdapter, symbol};
-use sace_model::{Container, ContainerId, DependencyEdge, EdgeKind, Snapshot, SymbolVersion};
+use sace_model::{
+    Container, ContainerId, DepOrderEntry, DependencyEdge, EdgeKind, Snapshot, SymbolVersion,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One symbol per file, far more files than a projection needs; `s1` refers to `s40` and
@@ -69,54 +71,65 @@ fn export(base: &Snapshot, target: &Snapshot, export: ExportPlan<'_>) -> SlicePl
     .unwrap()
 }
 
-#[test]
-fn export_plans_hold_only_what_each_slice_projects_from() {
-    let base = repo();
-    let target = edited(&base, &["s1", "s2", "s3"]);
+fn assert_views_match_full(
+    base: &Snapshot,
+    target: &Snapshot,
+    max_view_symbols: usize,
+) -> SlicePlan {
     let groups = [vec!["s1".into()], vec!["s2".into()], vec!["s3".into()]];
     let options = SliceOptions {
         compute_snapshot_ids: false,
     };
     let full = plan_slices_with_options(
         &VocabAdapter::default(),
-        &base,
-        &target,
+        base,
+        target,
         Some(&groups),
         &ValidationHints::default(),
         options,
     )
     .unwrap();
     let views = export(
-        &base,
-        &target,
+        base,
+        target,
         ExportPlan {
             projection_only: true,
             ..ExportPlan::default()
         },
     );
 
-    assert_eq!(views.slices.len(), 3);
+    assert_eq!(views.slices.len(), full.slices.len());
     let stack: BTreeSet<&ContainerId> = full.slices.iter().flat_map(|s| &s.containers).collect();
-    for (full, view) in full.slices.iter().zip(&views.slices) {
-        assert_eq!(view.containers, full.containers);
-        assert_eq!(view.checked, full.checked);
-        assert_eq!(view.valid, full.valid);
+    for (full_slice, view_slice) in full.slices.iter().zip(&views.slices) {
+        assert_eq!(view_slice.containers, full_slice.containers);
+        assert_eq!(view_slice.paths, full_slice.paths);
+        assert_eq!(view_slice.checked, full_slice.checked);
+        assert_eq!(view_slice.valid, full_slice.valid);
         assert!(
-            view.snapshot.symbols.len() < 8,
-            "slice {} retains {} of {} symbols",
-            view.index,
-            view.snapshot.symbols.len(),
-            full.snapshot.symbols.len()
+            view_slice.snapshot.symbols.len() < max_view_symbols,
+            "slice {} retains {} of {} symbols (expected < {max_view_symbols})",
+            view_slice.index,
+            view_slice.snapshot.symbols.len(),
+            full_slice.snapshot.symbols.len()
         );
         for cid in &stack {
             assert_eq!(
-                projected(&view.snapshot, cid),
-                projected(&full.snapshot, cid),
+                projected(&view_slice.snapshot, cid),
+                projected(&full_slice.snapshot, cid),
                 "slice {} projects {cid} differently",
-                view.index
+                view_slice.index
             );
         }
     }
+    views
+}
+
+#[test]
+fn export_plans_hold_only_what_each_slice_projects_from() {
+    let base = repo();
+    let target = edited(&base, &["s1", "s2", "s3"]);
+    let views = assert_views_match_full(&base, &target, 8);
+    assert_eq!(views.slices.len(), 3);
 }
 
 #[test]
@@ -139,4 +152,74 @@ fn the_final_slice_also_checks_what_the_merge_left_unchecked() {
         .map(|slice| slice.checked.contains("s50"))
         .collect();
     assert_eq!(checks, vec![false, false, true]);
+}
+
+#[test]
+fn export_views_stay_slim_on_path_rename_and_track_watchers() {
+    let mut base = repo();
+    let c61 = base.containers.get_mut("c61").unwrap();
+    c61.dep_order.push(DepOrderEntry {
+        container_id: "c2".into(),
+        side_effect_only: true,
+    });
+    c61.rehash();
+    let s56 = base.symbols.get_mut("s56").unwrap();
+    s56.refs.insert(DependencyEdge {
+        to: "s55".into(),
+        kind: EdgeKind::Calls,
+    });
+    s56.rehash();
+    let c57 = base.containers.get_mut("c57").unwrap();
+    c57.dep_order.push(DepOrderEntry {
+        container_id: "c55".into(),
+        side_effect_only: true,
+    });
+    c57.rehash();
+    base.compute_id();
+
+    let mut target = edited(&base, &["s1", "s2", "s3"]);
+    let c2 = target.containers.get_mut("c2").unwrap();
+    c2.path_meta = "m2_renamed".into();
+    c2.rehash();
+    let c55 = target.containers.get_mut("c55").unwrap();
+    c55.path_meta = "m55_renamed".into();
+    c55.rehash();
+    target.compute_id();
+
+    let views = assert_views_match_full(&base, &target, 16);
+    assert_eq!(views.slices.len(), 3);
+    assert!(views.slices[0].containers.contains("c1"));
+    assert!(views.slices[0].containers.contains("c55"));
+    assert!(views.slices[0].containers.contains("c56"));
+    assert!(views.slices[0].containers.contains("c57"));
+    assert!(views.slices[1].containers.contains("c2"));
+    assert!(views.slices[1].containers.contains("c60"));
+    assert!(views.slices[1].containers.contains("c61"));
+    assert!(views.slices[2].containers.contains("c3"));
+}
+
+#[test]
+fn export_views_stay_slim_on_container_delete_and_track_watchers() {
+    let mut base = repo();
+    let c61 = base.containers.get_mut("c61").unwrap();
+    c61.dep_order.push(DepOrderEntry {
+        container_id: "c2".into(),
+        side_effect_only: true,
+    });
+    c61.rehash();
+    base.compute_id();
+
+    let mut target = edited(&base, &["s1", "s3"]);
+    let s2 = target.symbols.get_mut("s2").unwrap();
+    s2.alive = false;
+    s2.rehash();
+    target.containers.remove("c2");
+    target.compute_id();
+
+    let views = assert_views_match_full(&base, &target, 16);
+    assert_eq!(views.slices.len(), 3);
+    assert!(views.slices[1].containers.contains("c2"));
+    assert!(views.slices[1].containers.contains("c60"));
+    assert!(views.slices[1].containers.contains("c61"));
+    assert!(!views.slices[1].snapshot.containers.contains_key("c2"));
 }

@@ -224,6 +224,54 @@ pub fn projection_slice(
     }
 }
 
+/// Containers whose projected text can change when any container in `moved` is renamed or removed:
+/// every container with a `dep_order` entry pointing at a moved container or a live symbol holding
+/// a resolved edge to a symbol in a moved container.
+pub(super) fn collect_path_watchers(
+    (base, target): (&Snapshot, &Snapshot),
+    moved: &BTreeSet<ContainerId>,
+    changed_ctrs: &BTreeSet<ContainerId>,
+    edits: &BTreeSet<SymbolId>,
+) -> BTreeMap<ContainerId, BTreeSet<ContainerId>> {
+    if moved.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut watchers: BTreeMap<ContainerId, BTreeSet<ContainerId>> = BTreeMap::new();
+    let target_ctrs = changed_ctrs
+        .iter()
+        .filter_map(|cid| target.containers.get_key_value(cid));
+    for (cid, ctr) in base.containers.iter().chain(target_ctrs) {
+        for dep in &ctr.dep_order {
+            if dep.container_id != *cid && moved.contains(&dep.container_id) {
+                watchers
+                    .entry(dep.container_id.clone())
+                    .or_default()
+                    .insert(cid.clone());
+            }
+        }
+    }
+    let target_syms = edits
+        .iter()
+        .filter_map(|id| target.symbols.get(id))
+        .filter(|sv| sv.alive);
+    for sv in base.live_symbols().map(|(_, sv)| sv).chain(target_syms) {
+        for edge in sv.refs.iter().filter(|e| e.kind.is_resolved()) {
+            for to in [base.symbols.get(&edge.to), target.symbols.get(&edge.to)]
+                .into_iter()
+                .flatten()
+            {
+                if to.container_id != sv.container_id && moved.contains(&to.container_id) {
+                    watchers
+                        .entry(to.container_id.clone())
+                        .or_default()
+                        .insert(sv.container_id.clone());
+                }
+            }
+        }
+    }
+    watchers
+}
+
 /// What projecting `containers` of `snap` reads: their symbols, the symbols those refer to and
 /// every container record; a [`projection_slice`] of each at once.
 fn projection_view(snap: &Snapshot, containers: &BTreeSet<ContainerId>) -> Snapshot {

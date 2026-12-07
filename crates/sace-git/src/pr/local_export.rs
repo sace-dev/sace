@@ -14,7 +14,7 @@ use sace_engine::slice::{
     strip_banner,
 };
 use sace_engine::{LanguageAdapter, ObjectStore, StoreError, ValidationHints};
-use sace_model::{Snapshot, SymbolId};
+use sace_model::{ContainerId, Snapshot, SymbolId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -358,7 +358,7 @@ fn resolve_offline_base(
     Ok((base_commit_id, base_git_sha))
 }
 
-fn load_and_plan_offline(
+pub(super) fn load_and_plan_offline(
     store: &dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
     target_ref: &str,
@@ -393,7 +393,13 @@ fn load_and_plan_offline(
             &base,
             &target,
             request.groups.as_deref(),
-            (&hints, ExportPlan::default()),
+            (
+                &hints,
+                ExportPlan {
+                    projection_only: true,
+                    ..ExportPlan::default()
+                },
+            ),
         )?
     } else {
         plan_single_pr_with_hints(adapter, &base, &target, &hints)
@@ -412,17 +418,50 @@ struct ProjectedSlice {
     files_deleted: Vec<String>,
 }
 
+/// Carries full-tree projections across stacked slices when each `PrSlice::snapshot` is a slim
+/// projection view (holding only changed/watched containers''' symbols, not unchanged files).
+struct TreeProjectionCache<'a> {
+    base: MemberIndex<'a>,
+    by_ctr: BTreeMap<ContainerId, Vec<(String, String)>>,
+}
+
+fn project_container_files(
+    adapter: &dyn LanguageAdapter,
+    idx: &MemberIndex<'_>,
+    cid: &ContainerId,
+    stacked: bool,
+) -> Result<Vec<(String, String)>, GitBridgeError> {
+    let proj = idx.project(adapter, cid).map_err(GitBridgeError::Adapter)?;
+    let mut entries = Vec::with_capacity(proj.files.len());
+    for (rel, text) in proj.files {
+        // @sace-calls validate_export_rel_path
+        validate_export_rel_path(&rel)?;
+        if !stacked && rel.eq_ignore_ascii_case(MANIFEST_FILE) {
+            return Err(GitBridgeError::Invalid(format!(
+                "exported path `{rel}` collides with `{MANIFEST_FILE}`"
+            )));
+        }
+        entries.push((rel, strip_banner(&text)));
+    }
+    Ok(entries)
+}
+
 fn project_slice(
     adapter: &dyn LanguageAdapter,
     prev_snap: &Snapshot,
     slice: &sace_engine::PrSlice,
     stacked: bool,
-    project_full_tree: bool,
+    mut tree_cache: Option<&mut TreeProjectionCache<'_>>,
 ) -> Result<ProjectedSlice, GitBridgeError> {
     let idx = MemberIndex::new(&slice.snapshot);
     let mut files = BTreeMap::new();
     let mut written = BTreeSet::new();
     let mut current_paths = BTreeSet::new();
+    if let Some(cache) = tree_cache.as_deref_mut() {
+        cache
+            .by_ctr
+            .retain(|cid, _| slice.snapshot.containers.contains_key(cid));
+    }
 
     for (cid, ctr) in &slice.snapshot.containers {
         // @sace-calls validate_export_rel_path
@@ -434,21 +473,33 @@ fn project_slice(
             )));
         }
         current_paths.insert(ctr.path_meta.clone());
-        if project_full_tree || slice.containers.contains(cid) {
-            let proj = idx.project(adapter, cid).map_err(GitBridgeError::Adapter)?;
-            for (rel, text) in proj.files {
-                validate_export_rel_path(&rel)?;
-                if !stacked && rel.eq_ignore_ascii_case(MANIFEST_FILE) {
-                    return Err(GitBridgeError::Invalid(format!(
-                        "exported path `{rel}` collides with `{MANIFEST_FILE}`"
-                    )));
+        if slice.containers.contains(cid) {
+            // @sace-calls project_container_files
+            let entries = project_container_files(adapter, &idx, cid, stacked)?;
+            for (rel, _) in &entries {
+                written.insert(rel.clone());
+            }
+            if let Some(cache) = tree_cache.as_deref_mut() {
+                for (rel, text) in &entries {
+                    files.insert(rel.clone(), text.clone());
                 }
-                if slice.containers.contains(cid) {
-                    written.insert(rel.clone());
-                }
-                if project_full_tree {
-                    files.insert(rel, strip_banner(&text));
-                }
+                cache.by_ctr.insert(cid.clone(), entries);
+            }
+        } else if let Some(cache) = tree_cache.as_deref_mut() {
+            let entries = if let Some(cached) = cache.by_ctr.get(cid) {
+                cached
+            } else {
+                let source = if cache.base.snapshot.containers.contains_key(cid) {
+                    &cache.base
+                } else {
+                    &idx
+                };
+                // @sace-calls project_container_files
+                let projected = project_container_files(adapter, source, cid, stacked)?;
+                cache.by_ctr.entry(cid.clone()).or_insert(projected)
+            };
+            for (rel, text) in entries {
+                files.insert(rel.clone(), text.clone());
             }
         }
     }
@@ -545,6 +596,10 @@ fn materialize_local_slices(
     let manifest_display = ctx.dest.join(MANIFEST_FILE).to_string_lossy().into_owned();
 
     let mut prev_snap = base;
+    let mut tree_cache = ctx.stage_root.is_some().then(|| TreeProjectionCache {
+        base: MemberIndex::new(base),
+        by_ctr: BTreeMap::new(),
+    });
     let mut base_branch = ctx.git_target.branch.clone();
     let mut exported = Vec::with_capacity(plan.slices.len());
     let mut manifest = Vec::with_capacity(plan.slices.len());
@@ -561,8 +616,7 @@ fn materialize_local_slices(
         };
         let rel_dir = if stacked { name.clone() } else { ".".into() };
         // @sace-calls project_slice
-        let projected =
-            project_slice(adapter, prev_snap, slice, stacked, ctx.stage_root.is_some())?;
+        let projected = project_slice(adapter, prev_snap, slice, stacked, tree_cache.as_mut())?;
         if let Some(root) = ctx.stage_root {
             let slice_stage_dir = if stacked {
                 root.join(&name)

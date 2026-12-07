@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "unit test suite")]
 
-use super::local_export::{LocalPrManifest, validate_export_rel_path};
+use super::local_export::{LocalPrManifest, load_and_plan_offline, validate_export_rel_path};
 use super::{ExportPrRequest, GitTarget, export_pr};
 use sace_adapter_py::PyAdapter;
+use sace_engine::slice::PROJECTION_SLICE_MIN_CONTAINERS;
 use sace_engine::{MemoryStore, ObjectStore};
 use sace_model::{Commit, Container, Contract, Snapshot, SymbolVersion};
 use std::collections::BTreeSet;
@@ -581,5 +582,174 @@ fn local_export_refuses_symlinked_ancestor_pointing_to_repo_root() {
     assert!(
         !repo_root.join("out").exists(),
         "must not write inside repo_root via symlinked ancestor"
+    );
+}
+
+fn fixture_large_stack_with_rename_and_delete(total: usize) -> (MemoryStore, String) {
+    let mut base = Snapshot::default();
+    for i in 0..total {
+        // @sace-calls add_py_fn
+        add_py_fn(
+            &mut base,
+            &format!("m{i:02}.py"),
+            &format!("fn_{i:02}"),
+            &format!("def fn_{i:02}():\n    return {i}\n"),
+        );
+    }
+    let (mut store, c0) = MemoryStore::init_with_root(base.clone(), "main");
+
+    let mut s1 = base;
+    add_py_fn(&mut s1, "m01.py", "fn_01", "def fn_01():\n    return 101\n");
+    {
+        let ctr = s1.containers.get_mut("ctr_py_m05.py").unwrap();
+        ctr.path_meta = "m05_renamed.py".into();
+        ctr.rehash();
+        let sv = s1.symbols.get_mut("sym_py_m05.py__fn_05").unwrap();
+        sv.body = "def fn_05():\n    return 105\n".into();
+        sv.rehash();
+        s1.compute_id();
+    }
+    // @sace-calls commit_snapshot
+    let c1 = commit_snapshot(
+        &mut store,
+        &c0,
+        "agent-a",
+        "edit m01 and rename m05",
+        s1.clone(),
+    );
+
+    let mut s2 = s1;
+    add_py_fn(&mut s2, "m02.py", "fn_02", "def fn_02():\n    return 202\n");
+    {
+        let sv = s2.symbols.get_mut("sym_py_m06.py__fn_06").unwrap();
+        sv.alive = false;
+        sv.rehash();
+        s2.containers.remove("ctr_py_m06.py");
+        s2.compute_id();
+    }
+    let c2 = commit_snapshot(&mut store, &c1, "agent-b", "edit m02 and delete m06", s2);
+    (store, c2)
+}
+
+fn assert_file_contains(dir: &Path, rel: &str, needle: &str) {
+    let content = fs::read_to_string(dir.join(rel)).unwrap();
+    assert!(
+        content.contains(needle),
+        "{rel} missing `{needle}`: {content:?}"
+    );
+}
+
+#[test]
+fn offline_stacked_export_large_repo_uses_view_mode_losslessly() {
+    let total = PROJECTION_SLICE_MIN_CONTAINERS + 16;
+    // @sace-calls fixture_large_stack_with_rename_and_delete
+    let (mut store, c2) = fixture_large_stack_with_rename_and_delete(total);
+    let adapter = PyAdapter::new();
+    let tmp = TempDir::new("large-view");
+    let out_dir = tmp.0.join("stack-view-out");
+    let req = ExportPrRequest {
+        export_dir: Some(out_dir.to_string_lossy().into_owned()),
+        stack: true,
+        groups: Some(vec![
+            vec!["m01.py".into(), "m05_renamed.py".into()],
+            vec!["m02.py".into(), "m06.py".into()],
+        ]),
+        title: Some("Large stacked local export".into()),
+        ..ExportPrRequest::default()
+    };
+
+    let (_base_cid, _base_sha, planned_base, _planned_target, plan) = load_and_plan_offline(
+        &store,
+        &adapter,
+        "main",
+        &c2,
+        &req,
+        &GitTarget::default(),
+        None,
+    )
+    .expect("plan large offline stack");
+    assert_eq!(plan.slices.len(), 2);
+    for slice in &plan.slices {
+        assert!(
+            slice.snapshot.symbols.len() < planned_base.symbols.len() / 2,
+            "slice {} retained {} of {} symbols; expected slim view mode",
+            slice.index,
+            slice.snapshot.symbols.len(),
+            planned_base.symbols.len()
+        );
+    }
+
+    let report = export_pr(
+        &mut store,
+        &adapter,
+        Path::new(""),
+        &req,
+        &GitTarget::default(),
+    )
+    .expect("export large stacked PR");
+    assert_eq!(report.slices.len(), 2);
+    assert!(report.receipts_recorded >= 3);
+
+    // Slice 1: m01 edited, m05 renamed to m05_renamed, m02/m06/unchanged intact.
+    let s1_dir = out_dir.join("slice-01");
+    // @sace-calls assert_file_contains
+    assert_file_contains(&s1_dir, "m01.py", "return 101");
+    assert_file_contains(&s1_dir, "m05_renamed.py", "return 105");
+    assert!(!s1_dir.join("m05.py").exists());
+    assert_file_contains(&s1_dir, "m02.py", "return 2");
+    assert_file_contains(&s1_dir, "m06.py", "return 6");
+    for unchanged in [0usize, 40, total - 1] {
+        assert_file_contains(
+            &s1_dir,
+            &format!("m{unchanged:02}.py"),
+            &format!("return {unchanged}"),
+        );
+    }
+
+    // Slice 2: preserves slice 1 edits, applies m02 edit and m06 delete, keeps unchanged files.
+    let s2_dir = out_dir.join("slice-02");
+    assert_file_contains(&s2_dir, "m01.py", "return 101");
+    assert_file_contains(&s2_dir, "m05_renamed.py", "return 105");
+    assert!(!s2_dir.join("m05.py").exists());
+    assert_file_contains(&s2_dir, "m02.py", "return 202");
+    assert!(!s2_dir.join("m06.py").exists());
+    for unchanged in [0usize, 40, total - 1] {
+        assert_file_contains(
+            &s2_dir,
+            &format!("m{unchanged:02}.py"),
+            &format!("return {unchanged}"),
+        );
+    }
+
+    let manifest: LocalPrManifest = serde_json::from_slice(
+        &fs::read(out_dir.join("sace-pr.json")).expect("read stack manifest"),
+    )
+    .expect("parse stack manifest");
+    assert!(manifest.stacked);
+    assert_eq!(manifest.slices.len(), 2);
+    assert!(
+        manifest.slices[0]
+            .files_written
+            .contains(&"m01.py".to_owned())
+    );
+    assert!(
+        manifest.slices[0]
+            .files_written
+            .contains(&"m05_renamed.py".to_owned())
+    );
+    assert!(
+        manifest.slices[0]
+            .files_deleted
+            .contains(&"m05.py".to_owned())
+    );
+    assert!(
+        manifest.slices[1]
+            .files_written
+            .contains(&"m02.py".to_owned())
+    );
+    assert!(
+        manifest.slices[1]
+            .files_deleted
+            .contains(&"m06.py".to_owned())
     );
 }

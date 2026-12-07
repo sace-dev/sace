@@ -27,7 +27,7 @@ fn text_changed_among_edits(
     symbols: &BTreeSet<SymbolId>,
     reverse_refs: &BTreeMap<SymbolId, Vec<&SymbolId>>,
 ) -> BTreeSet<ContainerId> {
-    if diff.path_renamed_or_deleted {
+    if !diff.moved.is_empty() {
         return text_changed_containers(base, target);
     }
     let mut candidates = diff.meta_changed_ctrs.clone();

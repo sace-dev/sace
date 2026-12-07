@@ -87,7 +87,7 @@ pub(super) fn load_checkout_configs(
 }
 
 /// Largest checkout file copied into the scratch tree (the adapter's own import limit).
-const MAX_BACKFILL_BYTES: u64 = 8 * 1024 * 1024;
+pub(super) const MAX_BACKFILL_BYTES: u64 = 8 * 1024 * 1024;
 
 struct Backfill<'a> {
     root: PathBuf,
@@ -165,7 +165,10 @@ impl Backfill<'_> {
     }
 
     /// Breadth-first walk of the import graph from `targets`, one parallel level at a time.
-    fn reachable(&self, targets: &[&str]) -> Result<BTreeMap<String, ValidationSource>, String> {
+    fn reachable(
+        &self,
+        targets: &[&str],
+    ) -> Result<(BTreeMap<String, ValidationSource>, BTreeSet<String>), String> {
         let mut found = BTreeMap::<String, ValidationSource>::new();
         let mut seen: BTreeSet<String> = targets.iter().map(|path| (*path).to_owned()).collect();
         let mut frontier: Vec<String> = seen.iter().cloned().collect();
@@ -192,46 +195,133 @@ impl Backfill<'_> {
             found.extend(copies.into_iter().flatten());
             frontier = next;
         }
-        Ok(found)
+        Ok((found, seen))
     }
 }
 
-/// Add to `overlay` every unchanged checkout file that `targets` reach through their imports.
+/// Add to `overlay` every unchanged checkout file that `targets` reach through their imports,
+/// plus ambient augmentation files (`declare module`, `declare global`, ambient `.d.ts`) in each
+/// touched `tsconfig` project and their transitive imports.
 ///
 /// The validation snapshot is a dependency closure, so modules reached through `tsconfig`
-/// `paths` or package names are usually not in it. The in-place language server reads them from
-/// the checkout; the scratch tree (used whenever a move or delete cannot be shown to the
-/// server) must too, or each such import is a false TS2307. A checkout file whose declarations
-/// the snapshot holds elsewhere was moved or deleted by the transaction and is never copied,
-/// so a stale import of it still fails. Untracked sources stay out of the tree (#137).
+/// `paths`, package names, or ambient module augmentations are usually not in it. The in-place
+/// language server reads them from the checkout; the scratch tree must too, or each such import
+/// or augmented type is a false error. A checkout file whose declarations the snapshot holds
+/// elsewhere was moved or deleted by the transaction and is never copied, so a stale import of
+/// it still fails. Untracked non-declaration sources stay out of the tree (#137), and unchecked
+/// snapshot sources pulled in only via ambient augmentations are recorded in `overlay.ambient_only`
+/// so unrelated diagnostics in them never fail narrow target validation.
 pub(super) fn backfill_checkout_sources(
     workspace: &ValidationWorkspace<'_>,
     snapshot: &Snapshot,
     overlay: &mut ValidationOverlay,
     targets: &[&str],
-) -> io::Result<()> {
-    let Some(root) = workspace.repo_root.filter(|root| root.is_dir()) else {
-        return Ok(());
+    projects: &BTreeMap<Option<String>, Vec<&str>>,
+) -> io::Result<BTreeMap<Option<String>, Vec<String>>> {
+    let overlay_reachable = |sources: &BTreeMap<String, ValidationSource>, seeds: &[&str]| {
+        let projected: BTreeSet<&str> = sources.keys().map(String::as_str).collect();
+        let mut seen: BTreeSet<String> = seeds.iter().map(|path| (*path).to_owned()).collect();
+        let mut frontier: Vec<String> = seen.iter().cloned().collect();
+        while !frontier.is_empty() {
+            let mut next = Vec::new();
+            for path in &frontier {
+                let Some(file) = sources.get(path) else {
+                    continue;
+                };
+                if !is_source(path) {
+                    continue;
+                }
+                for specifier in crate::extract::module_requests(&file.text) {
+                    let relative = matches!(specifier.as_str(), "." | "..")
+                        || specifier.starts_with("./")
+                        || specifier.starts_with("../");
+                    if relative
+                        && let Some((found, _)) =
+                            resolve_relative_target(path, &specifier, &projected, false)
+                        && seen.insert(found.to_owned())
+                    {
+                        next.push(found.to_owned());
+                    }
+                }
+            }
+            frontier = next;
+        }
+        seen
     };
-    let root = sace_host::canonical_plain(root)?;
-    let untracked = sace_host::git_ls_files(
-        &root,
-        &["--others", "--exclude-standard"],
-        sace_host::DEFAULT_GIT_TIMEOUT,
-    )
-    .map(|listed| listed.paths.into_iter().collect())
-    .unwrap_or_default();
-    let backfill = Backfill {
-        resolver: module_resolver(&root, workspace.project),
-        root,
-        snapshot,
-        projected: overlay.sources.keys().map(String::as_str).collect(),
-        overlay,
-        untracked,
+    let canonical_root = workspace
+        .repo_root
+        .filter(|root| root.is_dir())
+        .map(sace_host::canonical_plain)
+        .transpose()?;
+    let untracked: BTreeSet<String> = canonical_root
+        .as_deref()
+        .and_then(|root| {
+            sace_host::git_ls_files(
+                root,
+                &["--others", "--exclude-standard"],
+                sace_host::DEFAULT_GIT_TIMEOUT,
+            )
+        })
+        .map(|listed| listed.paths.into_iter().collect())
+        .unwrap_or_default();
+
+    let target_reachable = if let Some(root) = canonical_root.as_deref() {
+        let backfill = Backfill {
+            resolver: module_resolver(root, workspace.project),
+            root: root.to_path_buf(),
+            snapshot,
+            projected: overlay.sources.keys().map(String::as_str).collect(),
+            overlay,
+            untracked: untracked.clone(),
+        };
+        let (found, seen) = Backfill::reachable(&backfill, targets).map_err(io::Error::other)?;
+        overlay.sources.extend(found);
+        seen
+    } else {
+        overlay_reachable(&overlay.sources, targets)
     };
-    let found = Backfill::reachable(&backfill, targets).map_err(io::Error::other)?;
-    overlay.sources.extend(found);
-    Ok(())
+
+    // @sace-calls collect_project_ambient_sources
+    let project_ambient = super::ambient::collect_project_ambient_sources(
+        workspace, snapshot, overlay, projects, &untracked,
+    )?;
+
+    let ambient_paths: Vec<String> = project_ambient
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !ambient_paths.is_empty() {
+        let seeds: Vec<&str> = ambient_paths.iter().map(String::as_str).collect();
+        let ambient_reachable = if let Some(root) = canonical_root.as_deref() {
+            let backfill = Backfill {
+                resolver: module_resolver(root, workspace.project),
+                root: root.to_path_buf(),
+                snapshot,
+                projected: overlay.sources.keys().map(String::as_str).collect(),
+                overlay,
+                untracked,
+            };
+            let (found, seen) = Backfill::reachable(&backfill, &seeds).map_err(io::Error::other)?;
+            overlay.sources.extend(found);
+            seen
+        } else {
+            overlay_reachable(&overlay.sources, &seeds)
+        };
+        for path in ambient_reachable {
+            if !target_reachable.contains(&path)
+                && overlay
+                    .sources
+                    .get(&path)
+                    .is_some_and(|file| file.checked.is_none() && !file.checkout)
+            {
+                overlay.ambient_only.insert(path);
+            }
+        }
+    }
+    Ok(project_ambient)
 }
 
 pub(super) fn materialize_overlay(
