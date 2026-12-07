@@ -211,7 +211,8 @@ def post_sgp(
     steps: list[dict],
     ref: str,
 ) -> dict:
-    body = json.dumps({"tx": {"ref": ref}, "steps": steps}).encode("utf-8")
+    payload = {"tx": {"ref": ref}, "steps": steps}
+    body = json.dumps(payload).encode("utf-8")
     headers = {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
@@ -219,17 +220,49 @@ def post_sgp(
         "X-Sace-Session": session,
         "X-Sace-Client": "caller-oracle",
     }
+    def run_sgp_cli() -> dict:
+        parsed = urllib.parse.urlsplit(url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        parts = [p for p in parsed.path.split("/") if p]
+        repo = urllib.parse.unquote(parts[2]) if len(parts) >= 4 and parts[0] == "v1" and parts[1] == "repos" else "command"
+        env = dict(os.environ)
+        env["SACE_TOKEN"] = token
+        sgp_bin = env.get("SACE_SGP_BIN", "sgp")
+        proc = subprocess.run(
+            [sgp_bin, "--server", origin, "--repo", repo, "--no-tx", "--session", session, "run"],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=180,
+        )
+        raw = proc.stdout.strip()
+        if not raw:
+            raise RuntimeError(f"sgp run exited {proc.returncode}: {proc.stderr.strip()}")
+        return json.loads(raw)
+    transport = os.environ.get("SACE_ORACLE_TRANSPORT", "auto")
     for attempt in range(5):
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=180, context=ssl_ctx) as resp:
-                reply = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as err:
-            raw = err.read().decode("utf-8", errors="replace")
-            if err.code in {429, 503} and attempt < 4:
-                time.sleep(1.0 * (attempt + 1))
-                continue
-            raise RuntimeError(f"SGP HTTP {err.code}: {raw}") from err
+        if transport == "sgp":
+            reply = run_sgp_cli()
+        else:
+            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=180, context=ssl_ctx) as resp:
+                    reply = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as err:
+                raw = err.read().decode("utf-8", errors="replace")
+                if err.code in {429, 503} and attempt < 4:
+                    time.sleep(1.0 * (attempt + 1))
+                    continue
+                raise RuntimeError(f"SGP HTTP {err.code}: {raw}") from err
+            except (ssl.SSLError, urllib.error.URLError) as err:
+                reason = err.reason if isinstance(err, urllib.error.URLError) else err
+                if transport == "auto" and isinstance(reason, ssl.SSLError):
+                    os.environ["SACE_ORACLE_TRANSPORT"] = "sgp"
+                    transport = "sgp"
+                    reply = run_sgp_cli()
+                else:
+                    raise
         if reply.get("ok"):
             return reply["result"]
         if attempt < 4 and "retry_after_ms" in json.dumps(reply):
@@ -237,8 +270,6 @@ def post_sgp(
             continue
         raise RuntimeError(f"SGP step failed: {reply.get('error') or reply}")
     raise RuntimeError("SGP request exhausted retries")
-
-
 def select_ts_paths(all_paths: list[str], prefixes: list[str], max_files: int) -> list[str]:
     ts_paths = [
         p
@@ -441,6 +472,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ts-module")
     p.add_argument("--node-bin", default="node")
     p.add_argument("--json-out")
+    p.add_argument("--sgp-bin", default="sgp")
+    p.add_argument("--transport", choices=["auto", "http", "sgp"], default="auto")
     return p
 
 
@@ -448,6 +481,10 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     token = load_bearer_token(args.token_file)
     url = sgp_endpoint(args.server, args.repo)
+    if args.ca_pem:
+        os.environ["SACE_CA_PEM"] = args.ca_pem
+    os.environ["SACE_SGP_BIN"] = args.sgp_bin
+    os.environ["SACE_ORACLE_TRANSPORT"] = args.transport
     ssl_ctx = ssl.create_default_context(cafile=args.ca_pem) if args.ca_pem and url.startswith("https") else None
     session = f"oracle-{uuid.uuid4().hex[:12]}"
     prefixes: list[str] = []

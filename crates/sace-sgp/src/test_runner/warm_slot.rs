@@ -110,11 +110,8 @@ fn is_mirrored_code_file(adapter: Option<&dyn LanguageAdapter>, rel: &str) -> bo
     if super::exec::is_non_code_path(rel) {
         return false;
     }
-    let Some(adapter) = adapter else {
+    let Some(lang) = adapter.and_then(|a| a.language_for_path(rel)) else {
         return true;
-    };
-    let Some(lang) = classified_language(adapter, rel) else {
-        return false;
     };
     !matches!(
         lang.as_str(),
