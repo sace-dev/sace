@@ -8,9 +8,12 @@ use sace_engine::slice::{GitChanges, container_meta_eq, parse_name_status_z, sam
 use sace_engine::{ExportProvenance, LanguageAdapter, ObjectStore, StoreError, apply_overlay};
 use sace_model::{Commit, CommitId, Container, ContainerId, Snapshot, SymbolId, SymbolVersion};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+mod relink;
+
+use relink::{Importers, link_without_deleted};
 
 pub fn git_changed_files(
     repo: &Path,
@@ -187,13 +190,10 @@ fn commit_rewrite(
         }
         provisional.compute_id();
     }
-    let provisional_commit = Commit::new(
-        parents,
-        provisional.snapshot_id.clone(),
-        agent,
-        next_seq,
-        written,
-    );
+    // Only the id is still needed: free the provisional copy before building the final one.
+    let provisional_id = std::mem::take(&mut provisional.snapshot_id);
+    drop(provisional);
+    let provisional_commit = Commit::new(parents, provisional_id, agent, next_seq, written);
     let mut final_snap = apply_overlay(
         &base,
         writes,
@@ -293,6 +293,161 @@ fn clobber_guard(
     )))
 }
 
+/// Where to read `to` file contents from: the repo itself when it already sits at `to` with a
+/// clean tree under the import root (or sources come from a slice index), else a temporary
+/// detached worktree.
+fn import_source(
+    repo: &Path,
+    to_sha: Option<&str>,
+    has_index: bool,
+) -> Result<(PathBuf, Option<TempWorktree>), GitBridgeError> {
+    let Some(sha) = to_sha.filter(|_| !has_index) else {
+        return Ok((repo.to_path_buf(), None));
+    };
+    let head = rev_parse_str(repo, "HEAD").ok();
+    if head.as_deref() == Some(sha) && git_ok(repo, &["diff", "--quiet", "HEAD", "--", "."]) {
+        return Ok((repo.to_path_buf(), None));
+    }
+    let prefix = pr::git_line(repo, &["rev-parse", "--show-prefix"])?;
+    // Match the registered checkout's conversion, including worktree-local config.
+    let worktree = TempWorktree::add(
+        repo,
+        "sync",
+        &["--detach", sha],
+        &pr::line_ending_config(repo),
+    )?;
+    Ok((worktree.dir.join(prefix), Some(worktree)))
+}
+
+/// The SACE head to sync onto, forking `target_ref` from `parent_ref` when it does not exist.
+/// Its snapshot must exist (checked in O(1)) but is only loaded once the sync is known to touch
+/// something.
+fn sync_head(
+    store: &mut dyn ObjectStore,
+    target_ref: &str,
+    parent_ref: Option<&str>,
+) -> Result<Commit, GitBridgeError> {
+    let expected = if let Ok(cid) = store.get_ref(target_ref) {
+        store.get_commit(&cid)?
+    } else {
+        let parent = parent_ref.ok_or_else(|| {
+            GitBridgeError::Invalid(format!(
+                "SACE ref `{target_ref}` does not exist; pass parent_ref to fork it"
+            ))
+        })?;
+        let pc = store.get_commit(&store.get_ref(parent)?)?;
+        if !store.has_snapshot(&pc.snapshot_id) {
+            return Err(StoreError::SnapshotNotFound(pc.snapshot_id).into());
+        }
+        store.cas_ref(target_ref, None, pc.commit_id.clone())?;
+        pc
+    };
+    if !store.has_snapshot(&expected.snapshot_id) {
+        return Err(StoreError::SnapshotNotFound(expected.snapshot_id).into());
+    }
+    Ok(expected)
+}
+
+/// Refuse an imported container whose id already belongs to a different, surviving path.
+fn check_container_owners(
+    head: &Snapshot,
+    partial: &Snapshot,
+    changes: &GitChanges,
+) -> Result<(), GitBridgeError> {
+    for container in partial.containers.values() {
+        if let Some(previous) = head.containers.get(&container.container_id)
+            && previous.path_meta != container.path_meta
+            && changes.deleted.binary_search(&previous.path_meta).is_err()
+        {
+            return Err(GitBridgeError::Invalid(format!(
+                "imported container `{}` for `{}` already belongs to `{}`",
+                container.container_id, container.path_meta, previous.path_meta
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `(head containers this sync replaces or retires, those it retires)`. A modified file may be
+/// absent from a sparse checkout or unsupported by its adapter: only a Git deletion or a
+/// successfully imported replacement retires the old container.
+fn replaced_containers(
+    head: &Snapshot,
+    partial: &Snapshot,
+    changes: &GitChanges,
+) -> (BTreeSet<ContainerId>, BTreeSet<ContainerId>) {
+    let path_to_ctr: BTreeMap<&str, &ContainerId> = head
+        .containers
+        .values()
+        .map(|c| (c.path_meta.as_str(), &c.container_id))
+        .collect();
+    let replaced: BTreeSet<ContainerId> = changes
+        .deleted
+        .iter()
+        .map(String::as_str)
+        .chain(partial.containers.values().map(|c| c.path_meta.as_str()))
+        .filter_map(|path| path_to_ctr.get(path).map(|id| (*id).clone()))
+        .collect();
+    let removed = replaced
+        .iter()
+        .filter(|id| !partial.containers.contains_key(*id))
+        .cloned()
+        .collect();
+    (replaced, removed)
+}
+
+/// Live members of the replaced containers that the re-import no longer produces.
+fn retired_symbols(
+    head: &Snapshot,
+    replaced: &BTreeSet<ContainerId>,
+    partial: &Snapshot,
+) -> BTreeSet<SymbolId> {
+    replaced
+        .iter()
+        .filter_map(|id| head.containers.get(id))
+        .flat_map(|container| &container.members)
+        .filter_map(|id| head.symbols.get(id))
+        .filter(|symbol| symbol.alive && !partial.symbols.contains_key(&symbol.symbol_id))
+        .map(|symbol| symbol.symbol_id.clone())
+        .collect()
+}
+
+/// The records the sync rewrites: a tombstone per retired symbol, plus every re-imported symbol
+/// and container that differs from `head`.
+fn changed_records(
+    head: &Snapshot,
+    partial: &Snapshot,
+    retired: &BTreeSet<SymbolId>,
+) -> (
+    BTreeMap<SymbolId, SymbolVersion>,
+    BTreeMap<ContainerId, Container>,
+) {
+    let mut writes: BTreeMap<SymbolId, SymbolVersion> = retired
+        .iter()
+        .filter_map(|id| head.symbols.get(id))
+        .map(|symbol| (symbol.symbol_id.clone(), symbol.deleted()))
+        .collect();
+    for (sid, sv) in &partial.symbols {
+        match head.symbols.get(sid) {
+            Some(existing) if same_record(existing, sv) => {}
+            _ => {
+                writes.insert(sid.clone(), sv.clone());
+            }
+        }
+    }
+    let containers = partial
+        .containers
+        .iter()
+        .filter(|(cid, c)| {
+            head.containers
+                .get(*cid)
+                .is_none_or(|h| h.members != c.members || !container_meta_eq(h, c))
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    (writes, containers)
+}
+
 /// [`sync_from_git`] with explicit [`SyncOptions`].
 ///
 /// The full HEAD snapshot is loaded only once the sync is known to touch something: a diff that
@@ -338,6 +493,17 @@ pub(crate) fn sync_git_sources(
     parent_ref: Option<&str>,
     options: SyncOptions,
 ) -> Result<SyncReport, GitBridgeError> {
+    // @sace-calls import_source
+    // @sace-calls sync_head
+    // @sace-calls check_container_owners
+    // @sace-calls replaced_containers
+    // @sace-calls retired_symbols
+    // @sace-calls changed_records
+    // @sace-calls find
+    // @sace-calls lend
+    // @sace-calls is_empty
+    // @sace-calls reclaim
+    // @sace-calls link_without_deleted
     let repo = sace_host::canonical_plain(repo)?;
     // #234: both revisions are validated before they reach `git` (never an option like `--all`).
     let from = GitRev::new(from)?;
@@ -352,53 +518,8 @@ pub(crate) fn sync_git_sources(
     }
     let changes = git_changed_files(&repo, &from_sha, to_sha.as_deref())?;
 
-    // Where to read `to` file contents from: the repo itself when it already sits at `to` with a
-    // clean tree under the import root, else a temporary detached worktree.
-    let mut worktree_guard: Option<TempWorktree> = None;
-    let import_root: PathBuf = match &to_sha {
-        None => repo.clone(),
-        Some(_) if index.is_some() => repo.clone(),
-        Some(sha) => {
-            let head = rev_parse_str(&repo, "HEAD").ok();
-            let clean = git_ok(&repo, &["diff", "--quiet", "HEAD", "--", "."]);
-            if head.as_deref() == Some(sha.as_str()) && clean {
-                repo.clone()
-            } else {
-                let prefix = pr::git_line(&repo, &["rev-parse", "--show-prefix"])?;
-                // Match the registered checkout's conversion, including worktree-local config.
-                let wt = TempWorktree::add(
-                    &repo,
-                    "sync",
-                    &["--detach", sha],
-                    &pr::line_ending_config(&repo),
-                )?;
-                let root = wt.dir.join(prefix);
-                worktree_guard = Some(wt);
-                root
-            }
-        }
-    };
-
-    // Resolve the SACE head we sync onto. Its snapshot must exist (checked in O(1)), but is only
-    // loaded below once the sync is known to touch something.
-    let expected = if let Ok(cid) = store.get_ref(target_ref) {
-        store.get_commit(&cid)?
-    } else {
-        let parent = parent_ref.ok_or_else(|| {
-            GitBridgeError::Invalid(format!(
-                "SACE ref `{target_ref}` does not exist; pass parent_ref to fork it"
-            ))
-        })?;
-        let pc = store.get_commit(&store.get_ref(parent)?)?;
-        if !store.has_snapshot(&pc.snapshot_id) {
-            return Err(StoreError::SnapshotNotFound(pc.snapshot_id).into());
-        }
-        store.cas_ref(target_ref, None, pc.commit_id.clone())?;
-        pc
-    };
-    if !store.has_snapshot(&expected.snapshot_id) {
-        return Err(StoreError::SnapshotNotFound(expected.snapshot_id).into());
-    }
+    let (import_root, worktree_guard) = import_source(&repo, to_sha.as_deref(), index.is_some())?;
+    let expected = sync_head(store, target_ref, parent_ref)?;
 
     let mut reimport: Vec<String> = changes
         .added
@@ -433,90 +554,26 @@ pub(crate) fn sync_git_sources(
             snapshot_id: expected.snapshot_id,
         });
     }
-    let head_snap = store.get_snapshot(&expected.snapshot_id)?;
-    if !reimport.is_empty() {
-        for container in partial.containers.values() {
-            if let Some(previous) = head_snap.containers.get(&container.container_id)
-                && previous.path_meta != container.path_meta
-                && changes.deleted.binary_search(&previous.path_meta).is_err()
-            {
-                return Err(GitBridgeError::Invalid(format!(
-                    "imported container `{}` for `{}` already belongs to `{}`",
-                    container.container_id, container.path_meta, previous.path_meta
-                )));
-            }
-        }
-        // Deletions and moves must be reflected in the resolver view before linking.
-        let mut context = Cow::Borrowed(&head_snap);
-        if !changes.deleted.is_empty() {
-            let deleted: BTreeSet<&str> = changes.deleted.iter().map(String::as_str).collect();
-            let context = context.to_mut();
-            context
-                .containers
-                .retain(|_, container| !deleted.contains(container.path_meta.as_str()));
-            context
-                .symbols
-                .retain(|_, symbol| context.containers.contains_key(&symbol.container_id));
-        }
-        adapter
-            .link_partial_import_at(&context, &mut partial, Some(&import_root))
-            .map_err(GitBridgeError::Adapter)?;
+    let mut head_snap = store.get_snapshot(&expected.snapshot_id)?;
+    check_container_owners(&head_snap, &partial, &changes)?;
+    let (old_ctrs, removed_containers) = replaced_containers(&head_snap, &partial, &changes);
+    let retired = retired_symbols(&head_snap, &old_ctrs, &partial);
+    // Unchanged files still pointing at a retired symbol are re-linked with the changed ones.
+    let importers = Importers::find(&head_snap, &old_ctrs, &retired);
+    importers.lend(&head_snap, &mut partial);
+    if !reimport.is_empty() || !importers.is_empty() {
+        link_without_deleted(
+            adapter,
+            &mut head_snap,
+            &changes.deleted,
+            &mut partial,
+            &import_root,
+        )?;
     }
     drop(worktree_guard);
+    let relinked = importers.reclaim(&head_snap, &mut partial, &retired);
 
-    let path_to_ctr: BTreeMap<&str, &ContainerId> = head_snap
-        .containers
-        .values()
-        .map(|c| (c.path_meta.as_str(), &c.container_id))
-        .collect();
-    // A modified file may be absent from a sparse checkout or unsupported by its adapter.
-    // Only a Git deletion or a successfully imported replacement retires the old container.
-    let replaced_paths: BTreeSet<&str> = changes
-        .deleted
-        .iter()
-        .map(String::as_str)
-        .chain(partial.containers.values().map(|c| c.path_meta.as_str()))
-        .collect();
-    let imported_ctrs: BTreeSet<&ContainerId> = partial.containers.keys().collect();
-    let mut removed_containers: BTreeSet<ContainerId> = BTreeSet::new();
-    let mut old_ctrs: BTreeSet<ContainerId> = BTreeSet::new();
-    for p in &replaced_paths {
-        if let Some(cid) = path_to_ctr.get(p) {
-            old_ctrs.insert((*cid).clone());
-            if !imported_ctrs.contains(cid) {
-                removed_containers.insert((*cid).clone());
-            }
-        }
-    }
-
-    // Tombstone symbols the re-import no longer produces by visiting the affected containers.
-    let mut writes: BTreeMap<SymbolId, SymbolVersion> = old_ctrs
-        .iter()
-        .filter_map(|id| head_snap.containers.get(id))
-        .flat_map(|container| &container.members)
-        .filter_map(|id| head_snap.symbols.get(id))
-        .filter(|symbol| symbol.alive && !partial.symbols.contains_key(&symbol.symbol_id))
-        .map(|symbol| (symbol.symbol_id.clone(), symbol.deleted()))
-        .collect();
-    for (sid, sv) in &partial.symbols {
-        match head_snap.symbols.get(sid) {
-            Some(existing) if same_record(existing, sv) => {}
-            _ => {
-                writes.insert(sid.clone(), sv.clone());
-            }
-        }
-    }
-    let containers: BTreeMap<ContainerId, Container> = partial
-        .containers
-        .iter()
-        .filter(|(cid, c)| {
-            head_snap
-                .containers
-                .get(*cid)
-                .is_none_or(|h| h.members != c.members || !container_meta_eq(h, c))
-        })
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+    let (mut writes, containers) = changed_records(&head_snap, &partial, &retired);
 
     let mut report = SyncReport {
         git_from: from_sha.clone(),
@@ -531,10 +588,15 @@ pub(crate) fn sync_git_sources(
         commit: None,
         snapshot_id: head_snap.snapshot_id.clone(),
     };
+    // Edges are not part of a snapshot id, so re-linked edges only land with a real change.
     if writes.is_empty() && containers.is_empty() && removed_containers.is_empty() {
         return Ok(report);
     }
+    // Restore provenance BEFORE adding re-linked symbols: their canonical version still matches
+    // an old export receipt, which would let the stale edge win the next merge.
     let restored = restorable_provenance(store, &writes)?;
+    writes.extend(relinked);
+    report.symbols_written = writes.keys().cloned().collect();
     let agent = format!("git-sync:{}", report.git_to);
     let commit = commit_rewrite(
         store,

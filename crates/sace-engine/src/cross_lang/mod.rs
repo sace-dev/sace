@@ -51,6 +51,7 @@ mod assets;
 pub(crate) mod comment_scan;
 pub mod http;
 mod inline_template;
+mod linker;
 mod schema;
 
 #[cfg(test)]
@@ -59,6 +60,7 @@ mod directive_scanner_tests;
 #[cfg(test)]
 mod http_tests;
 
+pub(crate) use linker::ContractLinker;
 pub use schema::extract_schema;
 use schema::{blank_comments, find_word, is_ident_char};
 
@@ -343,31 +345,42 @@ pub fn link_all_contract_edges(snapshot: &mut Snapshot) {
 /// Every live symbol whose cross-language validity depends on `target`: holders of a
 /// `CrossLangContract` edge to it, plus every other member of a contract `target` is bound to.
 pub fn contract_impacted(snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
-    let mut out: BTreeSet<SymbolId> = snapshot
-        .live_symbols()
-        .filter(|(_, sv)| {
-            sv.refs
-                .iter()
-                .any(|e| e.kind == EdgeKind::CrossLangContract && &e.to == target)
-        })
-        .map(|(sid, _)| sid.clone())
-        .collect();
-    if let Some(t) = snapshot.symbols.get(target) {
-        let names: BTreeSet<String> = contract_bindings(t).into_iter().map(|b| b.name).collect();
-        if !names.is_empty() {
-            for (sid, sv) in snapshot.live_symbols() {
-                if (sv.body.contains(DIRECTIVE) || sv.doc.contains(DIRECTIVE))
-                    && contract_bindings(sv)
-                        .iter()
-                        .any(|b| names.contains(&b.name))
-                {
-                    out.insert(sid.clone());
-                }
-            }
+    contract_impacted_many(snapshot, &BTreeSet::from([target.clone()]))
+}
+
+/// The union of [`contract_impacted`] over `targets` in one pass over `snapshot`.
+pub fn contract_impacted_many(
+    snapshot: &Snapshot,
+    targets: &BTreeSet<SymbolId>,
+) -> BTreeSet<SymbolId> {
+    let mut bound: BTreeMap<String, BTreeSet<&SymbolId>> = BTreeMap::new();
+    for target in targets {
+        for binding in snapshot
+            .symbols
+            .get(target)
+            .iter()
+            .flat_map(|t| contract_bindings(t))
+        {
+            bound.entry(binding.name).or_default().insert(target);
         }
     }
-    out.remove(target);
-    out
+    snapshot
+        .live_symbols()
+        .filter(|(sid, sv)| {
+            let linked = sv.refs.iter().any(|e| {
+                e.kind == EdgeKind::CrossLangContract && e.to != **sid && targets.contains(&e.to)
+            });
+            linked
+                || (!bound.is_empty()
+                    && (sv.body.contains(DIRECTIVE) || sv.doc.contains(DIRECTIVE))
+                    && contract_bindings(sv).iter().any(|b| {
+                        bound
+                            .get(&b.name)
+                            .is_some_and(|owners| owners.iter().any(|owner| owner != sid))
+                    }))
+        })
+        .map(|(sid, _)| sid.clone())
+        .collect()
 }
 
 // ─── Schema-carrying contracts ───────────────────────────────────────────────────────────

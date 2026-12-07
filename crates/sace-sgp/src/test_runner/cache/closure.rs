@@ -1,6 +1,7 @@
 //! Proven `effective_closure` computation for SACE's content-addressed test result cache
 //! (`models/test_cache.qnt`, `proofs/SACE/TestCache.lean`).
 
+use super::modules::{ModuleGraph, Walk, is_js_module_path};
 use super::{
     ContainerDigest, DISK_ROOT_CANDIDATES, ExecContext, TestRunSpec, ToolchainVersionCache,
 };
@@ -21,7 +22,7 @@ const GLOBAL_ROOT_FILES: &str = "\
     lakefile.lean lakefile.toml lean-toolchain Makefile justfile Justfile";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PathScopeKind {
+pub(super) enum PathScopeKind {
     Pytest,
     Python,
     Vitest,
@@ -40,6 +41,10 @@ impl PathScopeKind {
         }
     }
 }
+
+/// A scoped closure's resolved targets, and the unindexed disk files (with their hashes) it
+/// also depends on.
+type ScopedInputs = (Vec<String>, Vec<(String, String)>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ScopedPathSpec {
@@ -154,6 +159,8 @@ impl ClosureDigest {
     // @sace-calls parse_scoped_path_spec
     // @sace-calls graph_closure_outcome
     // @sace-calls expand_graph_closure
+    // @sace-calls collect_scoped_closure
+    // @sace-calls insert_global_roots
     // @sace-calls match_containers_for_target
     // @sace-calls expand_container_companions
     // @sace-calls enqueue_container_symbols
@@ -416,9 +423,41 @@ impl ClosureDigest {
         git_head: Option<&str>,
     ) -> Result<(Self, Vec<String>), String> {
         let mut closure_containers = BTreeSet::new();
+        let (resolved_targets, mut extra_disk_files) =
+            Self::collect_scoped_closure(snapshot, scoped, repo_root, &mut closure_containers)?;
+        extra_disk_files.sort();
+        extra_disk_files.dedup();
+        let extra_disk_paths = extra_disk_files
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect();
+        let disk_roots_digest = Self::hash_untracked_disk_roots_with_extras(
+            snapshot,
+            repo_root,
+            git_head,
+            &extra_disk_files,
+        );
+        Ok((
+            Self::Scoped {
+                scope_kind: "graph",
+                targets: resolved_targets,
+                containers: Self::build_container_digests(snapshot, &closure_containers),
+                disk_roots_digest,
+            },
+            extra_disk_paths,
+        ))
+    }
+
+    /// Fill `closure_containers` for `scoped`. On error the set holds everything reached so
+    /// far.
+    fn collect_scoped_closure(
+        snapshot: &Snapshot,
+        scoped: &ScopedPathSpec,
+        repo_root: Option<&Path>,
+        closure_containers: &mut BTreeSet<ContainerId>,
+    ) -> Result<ScopedInputs, String> {
         let mut pending_containers = VecDeque::new();
         let mut extra_disk_files: Vec<(String, String)> = Vec::new();
-        let mut extra_disk_paths: Vec<String> = Vec::new();
 
         if !scoped.config_paths.is_empty() {
             let (cfg_containers, cfg_disk_files) =
@@ -428,10 +467,7 @@ impl ClosureDigest {
                     pending_containers.push_back(cid);
                 }
             }
-            for (path, hash) in cfg_disk_files {
-                extra_disk_paths.push(path.clone());
-                extra_disk_files.push((path, hash));
-            }
+            extra_disk_files.extend(cfg_disk_files);
         }
 
         let mut resolved_targets = Vec::with_capacity(scoped.targets.len());
@@ -464,43 +500,65 @@ impl ClosureDigest {
             }
         }
 
-        Self::expand_graph_closure(
+        let walk = Self::expand_graph_closure(
             snapshot,
             scoped.kind,
-            &mut closure_containers,
+            repo_root,
+            closure_containers,
             &mut pending_containers,
-        )?;
+        );
+        Self::insert_global_roots(snapshot, closure_containers);
+        if let Some(reason) = walk.unproven {
+            return Err(reason);
+        }
+        extra_disk_files.extend(walk.disk_imports.into_iter().map(|path| {
+            let hash = repo_root
+                .and_then(|root| std::fs::read(root.join(&path)).ok())
+                .map_or_else(|| "<missing>".to_string(), |b| sace_model::sha256_hex(&b));
+            (path, hash)
+        }));
+        Ok((resolved_targets, extra_disk_files))
+    }
+
+    pub(super) fn insert_global_roots(
+        snapshot: &Snapshot,
+        closure_containers: &mut BTreeSet<ContainerId>,
+    ) {
         for container in snapshot.containers.values() {
             if Self::is_global_root(&container.path_meta) {
                 closure_containers.insert(container.container_id.clone());
             }
         }
-        extra_disk_files.sort();
-        extra_disk_paths.sort();
-        extra_disk_paths.dedup();
-        let disk_roots_digest = Self::hash_untracked_disk_roots_with_extras(
-            snapshot,
-            repo_root,
-            git_head,
-            &extra_disk_files,
-        );
-        Ok((
-            Self::Scoped {
-                scope_kind: "graph",
-                targets: resolved_targets,
-                containers: Self::build_container_digests(snapshot, &closure_containers),
-                disk_roots_digest,
-            },
-            extra_disk_paths,
-        ))
     }
 
-    fn expand_graph_closure(
+    /// The containers a scoped Vitest command's closure reaches, even when the closure cannot
+    /// be proven complete; `None` for any other command.
+    pub(crate) fn scoped_vitest_members(
+        snapshot: &Snapshot,
+        repo_root: Option<&Path>,
+        command: &str,
+        args: &[String],
+    ) -> Option<BTreeSet<ContainerId>> {
+        let scoped = Self::parse_scoped_path_spec(command, args)
+            .ok()
+            .flatten()
+            .filter(|scoped| scoped.kind == PathScopeKind::Vitest)?;
+        let mut closure = BTreeSet::new();
+        // An incomplete closure still names what to load; the digest reports why.
+        let _ = Self::collect_scoped_closure(snapshot, &scoped, repo_root, &mut closure);
+        Some(closure)
+    }
+
+    /// Walk reference edges (and, for Vitest, module imports) to a fixed point. The walk
+    /// finishes even after an unprovable dependency, and reports the first one.
+    // @sace-calls imports_of
+    pub(super) fn expand_graph_closure(
         snapshot: &Snapshot,
         kind: PathScopeKind,
+        repo_root: Option<&Path>,
         closure_containers: &mut BTreeSet<ContainerId>,
         pending_containers: &mut VecDeque<ContainerId>,
-    ) -> Result<(), String> {
+    ) -> Walk {
         let mut by_dir: BTreeMap<&str, Vec<&Container>> = BTreeMap::new();
         let mut testdata_by_dir: BTreeMap<&str, Vec<&Container>> = BTreeMap::new();
         for ctr in snapshot.containers.values() {
@@ -517,6 +575,11 @@ impl ClosureDigest {
                 .or_default()
                 .push(sv);
         }
+        let modules =
+            (kind == PathScopeKind::Vitest).then(|| ModuleGraph::new(snapshot, repo_root));
+        let mut disk_imports = BTreeSet::new();
+        let mut unproven: Option<String> = None;
+        let mut unproven_import: Option<String> = None;
         let mut visited_symbols = BTreeSet::new();
         let mut worklist = VecDeque::new();
         while !pending_containers.is_empty() || !worklist.is_empty() {
@@ -527,34 +590,63 @@ impl ClosureDigest {
                     &mut visited_symbols,
                     &mut worklist,
                 );
-                if let Some(ctr) = snapshot.containers.get(&cid) {
-                    Self::expand_container_companions(
-                        ctr,
-                        kind,
-                        &by_dir,
-                        &testdata_by_dir,
-                        closure_containers,
-                        pending_containers,
-                    );
+                let Some(ctr) = snapshot.containers.get(&cid) else {
+                    continue;
+                };
+                Self::expand_container_companions(
+                    ctr,
+                    kind,
+                    &by_dir,
+                    &testdata_by_dir,
+                    closure_containers,
+                    pending_containers,
+                );
+                let Some(modules) = &modules else {
+                    continue;
+                };
+                let bodies = container_symbols.get(cid.as_str()).into_iter().flatten();
+                let imports = modules.imports_of(&ctr.path_meta, bodies.map(|s| s.body.as_str()));
+                for target in imports.containers {
+                    if closure_containers.insert(target.clone()) {
+                        pending_containers.push_back(target);
+                    }
                 }
+                disk_imports.extend(imports.disk_files);
+                unproven_import = unproven_import.or_else(|| imports.error.clone());
+                unproven = unproven.or(imports.error);
             }
             let Some(sym_id) = worklist.pop_front() else {
                 continue;
             };
             let Some(sv) = snapshot.symbols.get(&sym_id) else {
-                return Err(format!("unresolved_edge:missing_symbol:{sym_id}"));
+                unproven.get_or_insert_with(|| format!("unresolved_edge:missing_symbol:{sym_id}"));
+                continue;
             };
+            // A member call on an unknown receiver loads no module: the receiver's code is
+            // already in the module closure.
+            let imports_followed = modules.is_some()
+                && snapshot
+                    .containers
+                    .get(&sv.container_id)
+                    .is_some_and(|c| is_js_module_path(&c.path_meta));
             for edge in &sv.refs {
                 // Only executable code edges belong to the test's dependency closure;
                 // documentation links (EdgeKind::DocLink) never force fallback or pull docs in.
-                if !edge.kind.is_code_edge() {
+                if !edge.kind.is_code_edge()
+                    || (imports_followed && edge.kind.is_unresolved_member_call())
+                {
                     continue;
                 }
-                if !edge.kind.is_resolved() {
-                    return Err(format!("unresolved_edge:{}->{}", sv.symbol_id, edge.to));
-                }
-                let Some(target_sv) = snapshot.symbols.get(&edge.to) else {
-                    return Err(format!("unresolved_edge:{}->{}", sv.symbol_id, edge.to));
+                let target = edge
+                    .kind
+                    .is_resolved()
+                    .then(|| snapshot.symbols.get(&edge.to))
+                    .flatten();
+                let Some(target_sv) = target else {
+                    unproven.get_or_insert_with(|| {
+                        format!("unresolved_edge:{}->{}", sv.symbol_id, edge.to)
+                    });
+                    continue;
                 };
                 if !target_sv.alive {
                     continue;
@@ -567,7 +659,11 @@ impl ClosureDigest {
                 }
             }
         }
-        Ok(())
+        Walk {
+            disk_imports,
+            unproven,
+            unproven_import,
+        }
     }
 
     fn expand_container_companions(

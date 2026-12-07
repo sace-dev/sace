@@ -49,8 +49,8 @@ use diagnostics::health_diagnostics;
 use handlers::import_unsupported;
 pub(crate) use handlers::{authorize, commits};
 use handlers::{
-    blocking, canonical_repo_root, commit_diff, ensure_unique_repo_id, import_running, ok_json,
-    parse_body, path_error, query_error, validate_repo_id,
+    blocking, blocking_heavy, canonical_repo_root, commit_diff, ensure_unique_repo_id,
+    import_running, ok_json, parse_body, path_error, query_error, validate_repo_id,
 };
 use tx_handlers::delete_diff_branch;
 use types::RestResult;

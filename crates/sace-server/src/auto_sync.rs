@@ -51,8 +51,12 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
             let repo = entry.repo_id.clone();
             let state = state.clone();
             let cancel = stop.clone();
-            let worker =
-                tokio::task::spawn_blocking(move || sync_and_record(&state, &entry, &cancel));
+            let worker = tokio::spawn(async move {
+                let job = move || sync_and_record(&state, &entry, &cancel);
+                if let Err(error) = crate::heavy_lane::blocking(true, job).await {
+                    eprintln!("sace-server: auto-sync task failed: {error}");
+                }
+            });
             schedule.insert(
                 repo,
                 (now.saturating_add(seconds.saturating_mul(1_000)), worker),

@@ -345,3 +345,120 @@ fn head_mismatch_evicts_read_only_sessions_and_missing_definition_is_noop() {
     assert!(locs.is_empty());
     assert!(written.lock().unwrap().is_empty());
 }
+
+/// A `Write` sink that keeps every byte the client sends.
+#[derive(Clone, Default)]
+struct Recorded(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Recorded {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn lsp_client_references_excludes_declarations_and_parses_locations() {
+    let sent = Recorded::default();
+    let (tx, rx) = mpsc::channel();
+    tx.send(json!({"jsonrpc": "2.0", "id": 1, "result": [
+        {"uri": "file:///repo/src/a.ts", "range": {"start": {"line": 3, "character": 9}}},
+        {"uri": "file:///repo/src/b%20c.ts", "range": {"start": {"line": 0, "character": 1}}},
+    ]}))
+    .unwrap();
+    tx.send(json!({"jsonrpc": "2.0", "id": 2, "result": null}))
+        .unwrap();
+    let mut client = LspClient::for_test(Box::new(sent.clone()), rx);
+    let locations = client
+        .references("file:///repo/src/deps.ts", 4, 11)
+        .unwrap()
+        .expect("the server offers references");
+    assert_eq!(
+        locations,
+        [
+            LspLocation {
+                path: PathBuf::from("/repo/src/a.ts"),
+                line: 3,
+                character: 9,
+            },
+            LspLocation {
+                path: PathBuf::from("/repo/src/b c.ts"),
+                line: 0,
+                character: 1,
+            },
+        ]
+    );
+    assert_eq!(
+        client.references("file:///repo/src/deps.ts", 0, 0).unwrap(),
+        Some(Vec::new()),
+        "a null result is an empty answer, not a missing provider"
+    );
+    let request = read_frame(&mut Cursor::new(sent.0.lock().unwrap().clone()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(request["method"], "textDocument/references");
+    assert_eq!(request["params"]["position"]["line"], 4);
+    assert_eq!(request["params"]["position"]["character"], 11);
+    assert_eq!(request["params"]["context"]["includeDeclaration"], false);
+}
+
+#[test]
+fn missing_references_provider_answers_none_without_a_request() {
+    let sent = Recorded::default();
+    let (_tx, rx) = mpsc::channel();
+    let mut client = LspClient::for_test(Box::new(sent.clone()), rx);
+    client.supports_references = false;
+    assert_eq!(client.references("file:///repo/a.ts", 1, 2), Ok(None));
+    assert!(sent.0.lock().unwrap().is_empty());
+    for (capabilities, offered) in [
+        (json!({"capabilities": {"referencesProvider": true}}), true),
+        (json!({"capabilities": {"referencesProvider": {}}}), true),
+        (
+            json!({"capabilities": {"referencesProvider": false}}),
+            false,
+        ),
+        (json!({"capabilities": {}}), false),
+    ] {
+        assert_eq!(
+            super::advertises(&capabilities, "referencesProvider"),
+            offered,
+            "{capabilities}"
+        );
+    }
+}
+
+#[test]
+fn reference_locations_outside_the_repository_are_dropped() {
+    let repo = sace_host::ScratchDir::new("sace-lsp-confine").unwrap();
+    let root = sace_host::canonical_plain(repo.path()).unwrap();
+    let at = |path: PathBuf, line| LspLocation {
+        path,
+        line,
+        character: 0,
+    };
+    let locations = vec![
+        at(root.join("src/in.ts"), 6),
+        at(root.join("../outside.ts"), 1),
+        at(PathBuf::from("/etc/passwd"), 1),
+    ];
+    assert_eq!(
+        crate::repo_relative_lines(locations, &root),
+        [("src/in.ts".to_owned(), 7)]
+    );
+}
+
+#[test]
+fn resolve_references_on_main_rejects_traversal_and_missing_roots() {
+    let repo = sace_host::ScratchDir::new("sace-lsp-refs-confine").unwrap();
+    let adapter = crate::TsAdapter::with_repo_root(repo.path().to_path_buf());
+    for path in ["../outside.ts", "/etc/passwd", "src/missing.ts"] {
+        assert_eq!(adapter.resolve_ts_references_on_main(path, 1, 0), None);
+    }
+    assert_eq!(
+        crate::TsAdapter::default().resolve_ts_references_on_main("src/a.ts", 1, 0),
+        None
+    );
+}

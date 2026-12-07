@@ -1,6 +1,6 @@
 use crate::runner_impact::{ImpactedTest, find_impacted_tests, is_fallback_path};
 use crate::{SgpServer, export_pr_reply, to_json};
-use sace_engine::slice::{changed_symbols, container_meta_eq, text_changed_containers};
+use sace_engine::slice::{changed_symbols, changed_text_containers, container_meta_eq};
 use sace_engine::{LanguageAdapter, ObjectStore};
 use sace_git::GitBridgeError;
 use serde::Serialize;
@@ -37,7 +37,7 @@ fn compute(
 ) -> AffectedTestsManifest {
     let (base, head) = (range.base, range.head);
     let symbols = changed_symbols(base, head);
-    let containers = text_changed_containers(base, head);
+    let containers = changed_text_containers(base, head);
     let paths: BTreeSet<_> = containers
         .iter()
         .flat_map(|id| [base.containers.get(id), head.containers.get(id)])
@@ -364,18 +364,39 @@ impl SgpServer {
         }
         let request: sace_git::pr::ExportPrRequest = serde_json::from_value(Value::Object(params))
             .map_err(|error| format!("invalid export_pr arguments: {error}"))?;
+        let export = (root, &request, target, exporter);
+        let artifact = (artifact.as_deref(), include_in_body);
+        if request.dry_run {
+            // One scratch for the export and the reply: the reply reads the imported base.
+            let mut isolated = sace_git::pr::DryRunHost::new(host);
+            Self::export_and_reply(&mut isolated, adapter, export, artifact)
+        } else {
+            Self::export_and_reply(host, adapter, export, artifact)
+        }
+    }
+
+    fn export_and_reply(
+        host: &mut impl sace_git::pr::PrExportHost,
+        adapter: &dyn LanguageAdapter,
+        (root, request, target, exporter): (
+            &Path,
+            &sace_git::pr::ExportPrRequest,
+            &sace_git::pr::GitTarget,
+            Option<&str>,
+        ),
+        (artifact, include_in_body): (Option<&Path>, Option<bool>),
+    ) -> Result<Value, String> {
         // @sace-calls export_pr_checked
         let (report, manifest) = Self::export_pr_checked(
             host,
             adapter,
             root,
-            &request,
+            request,
             target,
             exporter,
             |store, range| {
                 let manifest = compute(store, adapter, &range);
-                write_manifest(root, artifact.as_deref(), &manifest)
-                    .map_err(GitBridgeError::Invalid)?;
+                write_manifest(root, artifact, &manifest).map_err(GitBridgeError::Invalid)?;
                 let include = include_in_body
                     .unwrap_or(!manifest.tests.is_empty() || manifest.fallback_to_full_suite);
                 let section = include.then(|| markdown(&manifest));

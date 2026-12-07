@@ -30,7 +30,11 @@ from urllib.parse import unquote, urlparse
 root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 if "--lsp" not in sys.argv:
     open(os.path.join(root, ".cli-invocations.log"), "a").write(f"cli:{os.getpid()}\n")
-    sys.exit(0)
+    # Report the planted probe error, as a checker that ran its semantic pass does.
+    with open(sys.argv[sys.argv.index("--project") + 1], encoding="utf-8") as config:
+        probe = next(f for f in json.load(config)["files"] if f.endswith(".probe.ts"))
+    print(f"{probe}(1,14): error TS2322: probe")
+    sys.exit(2)
 
 open(os.path.join(root, ".lsp-spawns.log"), "a").write(f"{os.getpid()}\n")
 events_path = os.path.join(root, ".lsp-events.log")

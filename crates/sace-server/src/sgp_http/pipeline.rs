@@ -6,6 +6,7 @@ use super::{
     sgp_error_response, tool_response,
 };
 use crate::auth::{AgentClaims, Role};
+use crate::heavy_lane::blocking;
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -266,6 +267,24 @@ fn tx_access<E>(ctx: &SgpCallCtx<E>, tx_id: u64) -> TxAccess {
         },
         _ => TxAccess::Refused,
     }
+}
+
+/// Whether an SGP pipeline has a step that builds whole-repository snapshots.
+fn is_heavy_pipeline(pipeline: &Value) -> bool {
+    pipeline["steps"].as_array().is_some_and(|steps| {
+        steps
+            .iter()
+            .any(|step| matches!(step["op"].as_str(), Some("pr" | "export_git")))
+    })
+}
+
+/// [`execute_sgp_pipeline`] off the async workers: on the heavy-work thread when it exports.
+pub(super) async fn spawn_sgp_pipeline<E: SgpEnv>(
+    ctx: SgpCallCtx<E>,
+    pipeline: Value,
+) -> Result<sace_sgp::ToolResponse, String> {
+    let heavy = is_heavy_pipeline(&pipeline);
+    blocking(heavy, move || execute_sgp_pipeline(&ctx, &pipeline)).await
 }
 
 pub(super) fn execute_sgp_pipeline<E: SgpEnv>(

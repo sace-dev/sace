@@ -1,6 +1,6 @@
 use super::three_way::{
-    ContainerFix, agreed_base_rank, merge_container_all_bases, merge_rank, repair_layout,
-    same_semantics, three_way_all_bases,
+    ContainerFix, agreed_base_rank, inherited_layout, merge_container_all_bases, merge_rank,
+    repair_layout, same_semantics, three_way_all_bases,
 };
 use super::{MergeConflict, MergeEngine, MergeOutcome, MergeResolution};
 use crate::adapter::LanguageAdapter;
@@ -21,6 +21,12 @@ pub(super) struct Synthesized {
     /// Also stamped `body_commit`: bodies written by the merge itself (`diff3` line merges).
     pub(super) bodies: BTreeSet<SymbolId>,
     pub(super) checked_set: BTreeSet<SymbolId>,
+    /// A parent the caller knows is valid: the adapter checks the merge against it alone
+    /// ([`MergeEngine::merge_onto_valid_base`]).
+    pub(super) valid_base: Option<CommitId>,
+    /// Skip the adapter check: the caller runs it on `checked_set` itself
+    /// ([`MergeEngine::merge_onto_valid_base_deferred`]).
+    pub(super) check_later: bool,
 }
 
 /// The single element of `set`, or `None` when it has zero or several.
@@ -30,6 +36,42 @@ fn sole<'a>(set: &BTreeSet<&'a String>) -> Option<&'a String> {
     } else {
         None
     }
+}
+
+/// The record of `sid` when every side holding it holds the same one: it merges to itself,
+/// with no copies and no ancestry walk.
+fn same_on_every_side<'a>(
+    snaps: &'a BTreeMap<CommitId, Snapshot>,
+    sid: &SymbolId,
+) -> Option<&'a SymbolVersion> {
+    let mut sides = snaps.values().filter_map(|snap| snap.symbols.get(sid));
+    let first = sides.next()?;
+    sides.all(|other| other == first).then_some(first)
+}
+
+/// Fail closed on a symbol resolution that matched no symbol conflict of this merge (container
+/// resolutions are checked against the container conflicts in Step 2).
+fn extraneous_resolutions(
+    resolutions: &BTreeMap<SymbolId, MergeResolution>,
+    used: &BTreeSet<SymbolId>,
+) -> Vec<Diagnostic> {
+    resolutions
+        .iter()
+        .filter(|(sid, r)| {
+            !used.contains(*sid)
+                && !matches!(r, MergeResolution::Container { .. })
+        })
+        .map(|(sid, _)| Diagnostic {
+            symbol_id: sid.clone(),
+            line: 1,
+            message: format!(
+                "manual resolution for `{sid}` matches no symbol conflict of this merge (not conflicting, or unknown); it was not applied"
+            ),
+            suggestion: Some(
+                "resolve only symbols reported as SymbolConflict by this merge".into(),
+            ),
+        })
+        .collect()
 }
 
 /// Whether live symbols `a` and `b` already share scope key `key` in EVERY parent of the merge
@@ -148,7 +190,7 @@ impl MergeEngine {
         parents: &[&Snapshot],
     ) -> BTreeSet<SymbolId> {
         let mut to_check: BTreeSet<SymbolId> = BTreeSet::new();
-        let mut face_changed: Vec<&SymbolId> = Vec::new();
+        let mut face_changed: BTreeSet<SymbolId> = BTreeSet::new();
         // Step 1 merged every symbol id of every parent, so `merged.symbols` covers them all.
         for (sid, sv) in &merged.symbols {
             let mut changed = false;
@@ -164,12 +206,10 @@ impl MergeEngine {
                 to_check.insert(sid.clone());
             }
             if face {
-                face_changed.push(sid);
+                face_changed.insert(sid.clone());
             }
         }
-        for sid in face_changed {
-            to_check.extend(adapter.impacted(merged, sid));
-        }
+        to_check.extend(adapter.impacted_many(merged, &face_changed));
         for (cid, ctr) in &merged.containers {
             let touched = parents.iter().any(|p| {
                 p.containers.get(cid).is_none_or(|old| {
@@ -236,6 +276,157 @@ impl MergeEngine {
         commit_ids: &[CommitId],
     ) -> Result<MergeOutcome, StoreError> {
         Self::merge_commits_with_resolutions(store, adapter, commit_ids, &BTreeMap::new())
+    }
+
+    /// `diags` that checking the same set on the valid `base` does not already report: the same
+    /// symbol, line and message, each excusing at most one. What the checker says about upstream
+    /// code that builds (generated types or packages this checkout lacks) is not evidence against
+    /// the change; anything the change adds still fails the merge.
+    pub fn introduced_diagnostics(
+        adapter: &dyn LanguageAdapter,
+        base: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+        diags: Vec<Diagnostic>,
+    ) -> Vec<Diagnostic> {
+        // A check that did not run or finish says nothing about the code it never reached: an
+        // unchecked target keeps every finding, and an unchecked base excuses none.
+        if diags.iter().any(Diagnostic::is_not_run) {
+            return diags;
+        }
+        let in_base = to_check
+            .iter()
+            .filter(|id| base.symbols.contains_key(*id))
+            .cloned()
+            .collect();
+        let mut had = adapter
+            .validate_scoped(base, &in_base)
+            .err()
+            .unwrap_or_default();
+        if had.iter().any(Diagnostic::is_not_run) {
+            had.retain(Diagnostic::is_not_run);
+            had.retain(|old| !diags.contains(old));
+            return diags.into_iter().chain(had).collect();
+        }
+        diags
+            .into_iter()
+            .filter(|diag| {
+                let same = had.iter().position(|old| {
+                    (&old.symbol_id, old.line, &old.message)
+                        == (&diag.symbol_id, diag.line, &diag.message)
+                });
+                same.map(|index| had.swap_remove(index)).is_none()
+            })
+            .collect()
+    }
+
+    /// Re-extract refs, contract and doc of the merged bodies in `ids` against `merged`.
+    fn reextract(
+        adapter: &dyn LanguageAdapter,
+        merged: &mut Snapshot,
+        ids: &BTreeSet<&SymbolId>,
+    ) -> Result<(), Vec<Diagnostic>> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut diags: Vec<Diagnostic> = Vec::new();
+        let mut analysed: Vec<SymbolVersion> = Vec::new();
+        for sid in ids {
+            let Some(sv) = merged.symbols.get(*sid).filter(|sv| sv.alive) else {
+                continue;
+            };
+            match adapter.analyze_symbol_with_doc(merged, sv) {
+                Ok(analysis) => {
+                    let mut next = sv.clone();
+                    next.refs = analysis.refs;
+                    next.contract = analysis.contract;
+                    if let Some(doc) = analysis.doc {
+                        next.doc = doc;
+                    }
+                    next.rehash();
+                    analysed.push(next);
+                }
+                Err(message) => diags.push(Diagnostic {
+                    symbol_id: (*sid).clone(),
+                    line: 1,
+                    message: format!(
+                        "adapter could not re-extract refs/contract of the merged `{sid}`: {message}"
+                    ),
+                    suggestion: None,
+                }),
+            }
+        }
+        if !diags.is_empty() {
+            return Err(diags);
+        }
+        for next in analysed {
+            merged.symbols.insert(next.symbol_id.clone(), next);
+        }
+        merged.compute_id();
+        Ok(())
+    }
+
+    /// The adapter's verdict on `merged`; onto a `valid_base`, only what it adds to the base's.
+    fn validate_merged(
+        adapter: &dyn LanguageAdapter,
+        merged: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+        valid_base: Option<&Snapshot>,
+    ) -> Result<(), Vec<Diagnostic>> {
+        let Err(mut diags) = adapter.validate_scoped(merged, to_check) else {
+            return Ok(());
+        };
+        if let Some(base) = valid_base {
+            diags = Self::introduced_diagnostics(adapter, base, to_check, diags);
+        }
+        if diags.is_empty() { Ok(()) } else { Err(diags) }
+    }
+
+    /// [`Self::merge_commits`] of `head` onto `base`, a commit the caller knows is valid (e.g.
+    /// the upstream branch a PR export targets). Same merged snapshot and same core checks, but
+    /// the adapter checks the Phase-1 set of the merge against `base` ONLY: what `head` brings,
+    /// never everything `base` gained since the two diverged. That is the one-parent case of
+    /// [`Self::scoped_check_set`]'s soundness argument (`proofs/SACE/PrDryRun.lean`).
+    pub fn merge_onto_valid_base(
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        base: &CommitId,
+        head: &CommitId,
+    ) -> Result<MergeOutcome, StoreError> {
+        Self::merge_with_synthesized(
+            store,
+            adapter,
+            &[base.clone(), head.clone()],
+            &BTreeMap::new(),
+            &mut Synthesized {
+                valid_base: Some(base.clone()),
+                ..Synthesized::default()
+            },
+        )
+    }
+
+    /// [`Self::merge_onto_valid_base`] with the adapter check left to the caller, so one that
+    /// validates the merged snapshot anyway checks it once. Also returns the set the caller MUST
+    /// check on that snapshot, excusing only what `base` reports
+    /// ([`Self::introduced_diagnostics`]). The core checks still run here.
+    pub fn merge_onto_valid_base_deferred(
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        base: &CommitId,
+        head: &CommitId,
+    ) -> Result<(MergeOutcome, BTreeSet<SymbolId>), StoreError> {
+        let mut synthesized = Synthesized {
+            valid_base: Some(base.clone()),
+            check_later: true,
+            ..Synthesized::default()
+        };
+        let outcome = Self::merge_with_synthesized(
+            store,
+            adapter,
+            &[base.clone(), head.clone()],
+            &BTreeMap::new(),
+            &mut synthesized,
+        )?;
+        Ok((outcome, synthesized.checked_set))
     }
 
     /// [`Self::merge_commits`] with manual conflict resolutions (issues #57, #280):
@@ -360,6 +551,10 @@ impl MergeEngine {
 
         // Step 1: Per-symbol causal dominance + orthogonal body/metadata merge
         for sid in &all_syms {
+            if let Some(record) = same_on_every_side(&snaps, sid) {
+                merged_syms.insert(sid.clone(), record.clone());
+                continue;
+            }
             let mut present: Vec<SymbolVersion> = Vec::new();
             for snap in snaps.values() {
                 if let Some(sv) = snap.symbols.get(sid) {
@@ -493,25 +688,7 @@ impl MergeEngine {
             }
         }
 
-        // Fail closed on a symbol resolution that matched no symbol conflict of this merge
-        // (container resolutions are checked against the container conflicts in Step 2).
-        let extraneous: Vec<Diagnostic> = resolutions
-            .iter()
-            .filter(|(sid, r)| {
-                !used_resolutions.contains(*sid)
-                    && !matches!(r, MergeResolution::Container { .. })
-            })
-            .map(|(sid, _)| Diagnostic {
-                symbol_id: sid.clone(),
-                line: 1,
-                message: format!(
-                    "manual resolution for `{sid}` matches no symbol conflict of this merge (not conflicting, or unknown); it was not applied"
-                ),
-                suggestion: Some(
-                    "resolve only symbols reported as SymbolConflict by this merge".into(),
-                ),
-            })
-            .collect();
+        let extraneous = extraneous_resolutions(resolutions, &used_resolutions);
         if !extraneous.is_empty() {
             conflicts.push(MergeConflict::SemanticConflict(extraneous));
         }
@@ -548,6 +725,7 @@ impl MergeEngine {
             }
         }
         let no_live: Vec<(&SymbolId, u64)> = Vec::new();
+        let valid_base = synthesized.valid_base.as_ref().and_then(|c| snaps.get(c));
         let mut ctr_diags: Vec<Diagnostic> = Vec::new();
         let mut merged_ctrs: BTreeMap<ContainerId, Container> = BTreeMap::new();
         let mut used_ctr_resolutions: BTreeSet<&ContainerId> = BTreeSet::new();
@@ -610,6 +788,10 @@ impl MergeEngine {
                     members.sort();
                     ctr.members = members.into_iter().map(|(_, sid)| sid).collect();
                     ctr.order_ver = ctr.order_ver.max(order_ver);
+                    // Onto a valid base, an unchanged layout stays exactly as the base has it.
+                    if let Some(layout) = valid_base.and_then(|b| inherited_layout(b, &ctr, live)) {
+                        ctr.members.clone_from(layout);
+                    }
                     ctr.rehash();
                     merged_ctrs.insert(ctr_id.clone(), ctr);
                 }
@@ -672,43 +854,10 @@ impl MergeEngine {
         // closed), exactly as a staged body edit is re-extracted on commit. A deletion keeps
         // its tombstone as is.
         let to_analyse: BTreeSet<&SymbolId> = used_resolutions.iter().chain(&reanalyze).collect();
-        if !to_analyse.is_empty() {
-            let mut analysis_diags: Vec<Diagnostic> = Vec::new();
-            let mut analysed: Vec<SymbolVersion> = Vec::new();
-            for sid in &to_analyse {
-                let Some(sv) = merged_snap.symbols.get(*sid).filter(|sv| sv.alive) else {
-                    continue;
-                };
-                match adapter.analyze_symbol_with_doc(&merged_snap, sv) {
-                    Ok(analysis) => {
-                        let mut next = sv.clone();
-                        next.refs = analysis.refs;
-                        next.contract = analysis.contract;
-                        if let Some(doc) = analysis.doc {
-                            next.doc = doc;
-                        }
-                        next.rehash();
-                        analysed.push(next);
-                    }
-                    Err(message) => analysis_diags.push(Diagnostic {
-                        symbol_id: (*sid).clone(),
-                        line: 1,
-                        message: format!(
-                            "adapter could not re-extract refs/contract of the merged `{sid}`: {message}"
-                        ),
-                        suggestion: None,
-                    }),
-                }
-            }
-            if !analysis_diags.is_empty() {
-                return Ok(MergeOutcome::Conflicts(vec![
-                    MergeConflict::SemanticConflict(analysis_diags),
-                ]));
-            }
-            for next in analysed {
-                merged_snap.symbols.insert(next.symbol_id.clone(), next);
-            }
-            merged_snap.compute_id();
+        if let Err(diags) = Self::reextract(adapter, &mut merged_snap, &to_analyse) {
+            return Ok(MergeOutcome::Conflicts(vec![
+                MergeConflict::SemanticConflict(diags),
+            ]));
         }
 
         // Step 3: cross-branch semantic validation. The core checks (live refs + scope
@@ -721,15 +870,20 @@ impl MergeEngine {
                 MergeConflict::SemanticConflict(diags),
             ]));
         }
-        let mut to_check =
-            Self::scoped_check_set(adapter, &merged_snap, &snaps.values().collect::<Vec<_>>());
+        let parents: Vec<&Snapshot> = match valid_base {
+            Some(base) => vec![base],
+            None => snaps.values().collect(),
+        };
+        let mut to_check = Self::scoped_check_set(adapter, &merged_snap, &parents);
         // A resolved or line-merged body is new in the merge: always check it and every
         // dependent of its face.
-        for sid in to_analyse {
-            to_check.insert(sid.clone());
-            to_check.extend(adapter.impacted(&merged_snap, sid));
-        }
-        if let Err(adapter_diags) = adapter.validate_scoped(&merged_snap, &to_check) {
+        let analysed: BTreeSet<SymbolId> = to_analyse.into_iter().cloned().collect();
+        to_check.extend(adapter.impacted_many(&merged_snap, &analysed));
+        to_check.extend(analysed);
+        if !synthesized.check_later
+            && let Err(adapter_diags) =
+                Self::validate_merged(adapter, &merged_snap, &to_check, valid_base)
+        {
             return Ok(MergeOutcome::Conflicts(vec![
                 MergeConflict::SemanticConflict(adapter_diags),
             ]));

@@ -9,7 +9,7 @@ use crate::{
 };
 use sace_engine::merge::{MergeEngine, MergeOutcome};
 use sace_engine::slice::{
-    SliceOptions, SlicePlan, changed_symbols, plan_single_pr_with_hints, plan_slices_with_options,
+    ExportPlan, SlicePlan, changed_symbols, plan_export_slices, plan_single_pr_with_hints,
     pr_commit_edits, pr_commits,
 };
 use sace_engine::{
@@ -98,21 +98,84 @@ pub(super) fn pr_target(
     target_commit: &str,
     base: &Snapshot,
 ) -> Result<Snapshot, GitBridgeError> {
-    if store.ancestors(base_commit)?.contains(target_commit) {
-        return Ok(base.clone());
+    if let Some(snapshot) = unmerged_pr_target(store, base_commit, target_commit, base)? {
+        return Ok(snapshot);
     }
-    if store.ancestors(target_commit)?.contains(base_commit) {
-        return Ok(store.get_snapshot(&store.get_commit(target_commit)?.snapshot_id)?);
-    }
-    match MergeEngine::merge_commits(
+    // The base is the freshly fetched upstream branch: only what the target brings to it needs
+    // checking, however far the two have diverged.
+    merged_pr_target(MergeEngine::merge_onto_valid_base(
         store,
         adapter,
-        &[base_commit.to_owned(), target_commit.to_owned()],
-    )? {
+        &base_commit.to_owned(),
+        &target_commit.to_owned(),
+    )?)
+}
+
+/// [`pr_target`] for a stack, whose final slice validates the same snapshot: a merge leaves its
+/// adapter check to that slice and returns the symbols it must include.
+pub(super) fn stack_target(
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    base_commit: &str,
+    target_commit: &str,
+    base: &Snapshot,
+) -> Result<(Snapshot, BTreeSet<SymbolId>), GitBridgeError> {
+    if let Some(snapshot) = unmerged_pr_target(store, base_commit, target_commit, base)? {
+        return Ok((snapshot, BTreeSet::new()));
+    }
+    let (outcome, unchecked) = MergeEngine::merge_onto_valid_base_deferred(
+        store,
+        adapter,
+        &base_commit.to_owned(),
+        &target_commit.to_owned(),
+    )?;
+    let snapshot = merged_pr_target(outcome)?;
+    // Without a changed symbol the stack has no slice to carry the check: merge checked.
+    if !unchecked.is_empty() && changed_symbols(base, &snapshot).is_empty() {
+        let checked = pr_target(store, adapter, base_commit, target_commit, base)?;
+        return Ok((checked, BTreeSet::new()));
+    }
+    Ok((snapshot, unchecked))
+}
+
+/// The target when one side already contains the other.
+fn unmerged_pr_target(
+    store: &dyn ObjectStore,
+    base_commit: &str,
+    target_commit: &str,
+    base: &Snapshot,
+) -> Result<Option<Snapshot>, GitBridgeError> {
+    if store.ancestors(base_commit)?.contains(target_commit) {
+        return Ok(Some(base.clone()));
+    }
+    if store.ancestors(target_commit)?.contains(base_commit) {
+        let snapshot_id = store.get_commit(target_commit)?.snapshot_id;
+        return Ok(Some(store.get_snapshot(&snapshot_id)?));
+    }
+    Ok(None)
+}
+
+fn merged_pr_target(outcome: MergeOutcome) -> Result<Snapshot, GitBridgeError> {
+    match outcome {
         MergeOutcome::Merged(snapshot) => Ok(snapshot),
         MergeOutcome::Conflicts(conflicts) => Err(GitBridgeError::Invalid(format!(
             "cannot combine PR target with the current base branch: {conflicts:?}"
         ))),
+    }
+}
+
+/// A slice whose only findings are ones the base branch itself yields is valid
+/// ([`MergeEngine::introduced_diagnostics`]).
+pub(super) fn excuse_inherited(
+    adapter: &dyn LanguageAdapter,
+    base: &Snapshot,
+    plan: &mut SlicePlan,
+) {
+    for slice in plan.slices.iter_mut().filter(|slice| !slice.valid) {
+        let found = std::mem::take(&mut slice.diagnostics);
+        slice.diagnostics =
+            MergeEngine::introduced_diagnostics(adapter, base, &slice.checked, found);
+        slice.valid = slice.diagnostics.is_empty();
     }
 }
 
@@ -123,17 +186,14 @@ pub(super) fn stack_plan(
     base: &Snapshot,
     target: &Snapshot,
     groups: Option<&[Vec<String>]>,
-    hints: &ValidationHints,
+    (hints, export): (&ValidationHints, ExportPlan<'_>),
 ) -> Result<SlicePlan, GitBridgeError> {
-    let options = SliceOptions {
-        compute_snapshot_ids: false,
-    };
     let Some(groups) = groups else {
         if changed_symbols(base, target).is_empty() {
             return Ok(plan_single_pr_with_hints(adapter, base, target, hints));
         }
-        return Ok(plan_slices_with_options(
-            adapter, base, target, None, hints, options,
+        return Ok(plan_export_slices(
+            adapter, base, target, None, hints, export,
         )?);
     };
     let ahead = pr_commits(store, commits.0, commits.1)?;
@@ -156,13 +216,13 @@ pub(super) fn stack_plan(
     if edits.is_empty() && expanded.is_empty() {
         return Ok(plan_single_pr_with_hints(adapter, base, target, hints));
     }
-    Ok(plan_slices_with_options(
+    Ok(plan_export_slices(
         adapter,
         base,
         target,
         Some(&expanded),
         hints,
-        options,
+        export,
     )?)
 }
 

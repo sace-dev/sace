@@ -926,46 +926,30 @@ pub(crate) fn resolves_to_other_method(
     def_path: &str,
     def_line: usize,
 ) -> Result<bool, String> {
-    let Some((ctr, members)) =
-        lookup_container_and_members(ctx.store, ctx.snap_id, None, def_path)?
-    else {
+    // @sace-calls declaration_on_line
+    let Some(member) = crate::callers_trace::declaration_on_line(ctx, def_path, def_line)? else {
         return Ok(false);
     };
-    let refs: Vec<&SymbolVersion> = members.iter().collect();
-    let locs = SgpServer::hit_locations(ctx.store, ctx.adapter, ctx.snap_id, &refs)?;
-    for member in &members {
-        let Some(start) = locs.get(&member.symbol_id).and_then(|l| l.1).map(|p| p.1) else {
-            continue;
-        };
-        let end = start + member.body.lines().count().max(1) - 1;
-        if def_line >= start && def_line <= end {
-            if member.symbol_id == ctx.target.symbol_id {
-                return Ok(false);
-            }
-            if member.kind != "method" && member.kind != "function" {
-                return Ok(false);
-            }
-            if ctx.target.refs.iter().any(|e| e.to == member.symbol_id) {
-                return Ok(false);
-            }
-            if let Some(pid) = &ctx.target.parent_id
-                && let Some(parent) = ctx
-                    .store
-                    .get_symbol_in_snapshot(ctx.snap_id, pid)
-                    .map_err(|e| e.to_string())?
-                && (parent.refs.iter().any(|e| e.to == member.symbol_id)
-                    || member
-                        .parent_id
-                        .as_ref()
-                        .is_some_and(|mp| parent.refs.iter().any(|e| &e.to == mp)))
-            {
-                return Ok(false);
-            }
-            let _ = &ctr;
-            return Ok(true);
-        }
+    if member.symbol_id == ctx.target.symbol_id
+        || !matches!(member.kind.as_str(), "method" | "function")
+        || ctx.target.refs.iter().any(|e| e.to == member.symbol_id)
+    {
+        return Ok(false);
     }
-    Ok(false)
+    if let Some(pid) = &ctx.target.parent_id
+        && let Some(parent) = ctx
+            .store
+            .get_symbol_in_snapshot(ctx.snap_id, pid)
+            .map_err(|e| e.to_string())?
+        && (parent.refs.iter().any(|e| e.to == member.symbol_id)
+            || member
+                .parent_id
+                .as_ref()
+                .is_some_and(|mp| parent.refs.iter().any(|e| &e.to == mp)))
+    {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// When TS 7 LSP on `main` is available, promote confirmed candidates into `callers` and

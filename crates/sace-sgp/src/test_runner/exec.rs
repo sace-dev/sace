@@ -321,32 +321,59 @@ pub(super) fn is_non_code_path(rel: &str) -> bool {
     )
 }
 
-/// Nearest ancestor directory of `rel` (relative to `root`) holding a package manifest.
+/// Config files that mark a JS project below the repository root (Nx projects often have no
+/// `package.json` of their own).
+const PROJECT_MARKERS: &[&str] = &[
+    "project.json",
+    "vitest.config.ts",
+    "vitest.config.mts",
+    "vitest.config.js",
+    "vitest.config.mjs",
+    "vite.config.ts",
+    "vite.config.mts",
+    "vite.config.js",
+    "vite.config.mjs",
+    "jest.config.ts",
+    "jest.config.js",
+    "jest.config.cjs",
+];
+
+/// Nearest ancestor directory of `rel` (relative to `root`) that bounds a package or project:
+/// below the repository root a directory with a package manifest or a project config
+/// (`PROJECT_MARKERS`), failing both the nearest one with a `tsconfig.json`.
 ///
-/// Returns `Some("libs/...")` for a nested package, `Some("")` ONLY when `root` itself contains a
-/// package manifest and `rel` is an importable code file (not a loose doc/config/asset), or
-/// `None` when no ancestor directory (including `root`) contains a package manifest.
+/// Project boundaries hide nothing only when what the command loads is known
+/// ([`super::LoadSet`]); otherwise use [`manifest_root`].
 pub(super) fn package_root(root: &Path, rel: &str) -> Option<String> {
+    nearest_package(root, rel, true)
+}
+
+/// Nearest ancestor directory of `rel` holding a package manifest.
+pub(super) fn manifest_root(root: &Path, rel: &str) -> Option<String> {
+    nearest_package(root, rel, false)
+}
+
+/// `Some("libs/...")` for a package below `root`, `Some("")` ONLY when none exists below it,
+/// `root` itself contains a package manifest and `rel` is an importable code file (not a loose
+/// doc/config/asset), or `None` otherwise.
+fn nearest_package(root: &Path, rel: &str, projects: bool) -> Option<String> {
+    let holds = |dir: &Path, names: &[&str]| names.iter().any(|name| dir.join(name).is_file());
+    let mut typescript = None;
     let mut dir = Path::new(rel).parent();
-    while let Some(d) = dir {
-        let is_repo_root = d.as_os_str().is_empty();
-        if is_repo_root && is_non_code_path(rel) {
-            return None;
-        }
-        let candidate = if is_repo_root {
-            root.to_path_buf()
-        } else {
-            root.join(d)
-        };
-        if PACKAGE_MANIFESTS
-            .iter()
-            .any(|m| candidate.join(m).is_file())
+    while let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) {
+        let candidate = root.join(d);
+        let name = || d.to_string_lossy().replace('\\', "/");
+        if holds(&candidate, PACKAGE_MANIFESTS) || (projects && holds(&candidate, PROJECT_MARKERS))
         {
-            return Some(d.to_string_lossy().replace('\\', "/"));
+            return Some(name());
+        }
+        if projects && typescript.is_none() && holds(&candidate, &["tsconfig.json"]) {
+            typescript = Some(name());
         }
         dir = d.parent();
     }
-    None
+    typescript
+        .or_else(|| (!is_non_code_path(rel) && holds(root, PACKAGE_MANIFESTS)).then(String::new))
 }
 
 pub(super) fn elapsed_ms(started: Instant) -> u64 {

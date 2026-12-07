@@ -249,6 +249,8 @@ pub struct RuleError {
 mod matcher;
 mod rules;
 
+pub(crate) use matcher::BoundaryIndex;
+
 pub use matcher::{
     consumer_edges, facts, link_all, rule_facts, seed_patterns, sql_tables_in_text,
     sql_tables_of_statement, string_literals,

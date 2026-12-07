@@ -358,7 +358,7 @@ mod tests;
 pub use session::SgpSessionTable;
 
 use pipeline::{
-    SgpCallCtx, classify_sgp_response, execute_sgp_pipeline, prepare_sgp_request, session_seen,
+    SgpCallCtx, classify_sgp_response, prepare_sgp_request, session_seen, spawn_sgp_pipeline,
 };
 use session::idempotency_fingerprint;
 #[cfg(test)]
@@ -760,9 +760,7 @@ async fn handle_sgp<E: SgpEnv>(
     let outcome = tokio::spawn(async move {
         let exec_ctx = run_ctx.clone();
         let exec_pipeline = pipeline.clone();
-        let response =
-            tokio::task::spawn_blocking(move || execute_sgp_pipeline(&exec_ctx, &exec_pipeline))
-                .await;
+        let response = spawn_sgp_pipeline(exec_ctx, exec_pipeline).await;
 
         let (status, body_val, retry_after_secs, tool_error, is_transient) = match response {
             Ok(resp) => classify_sgp_response(&run_ctx, &pipeline, &resp),

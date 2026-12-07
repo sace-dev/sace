@@ -206,15 +206,19 @@ pub(super) fn run_hook(
         Err(e) => HookOutcome::Unavailable(format!("could not create a scratch directory: {e}")),
     };
     match outcome {
-        HookOutcome::Ran(diags) => diags,
-        HookOutcome::Unavailable(why) if hook.required => vec![diag(
-            fallback,
+        // `validate` stops at the first configuration it cannot load, so any error may hide
+        // others.
+        HookOutcome::Ran(diags) => diags.into_iter().map(Diagnostic::incomplete).collect(),
+        HookOutcome::Unavailable(why) if hook.required => vec![Diagnostic::not_run(
+            fallback.clone(),
             1,
             format!(
                 "external validation of module `{}` is required ({VALIDATE_ENV}) but could not run: {why}",
                 module_name(dir)
             ),
-            "install `tofu` / `terraform` (or fix `init`), or relax the hook to SACE_HCL_VALIDATE=auto",
+            Some(
+                "install `tofu` / `terraform` (or fix `init`), or relax the hook to SACE_HCL_VALIDATE=auto",
+            ),
         )],
         HookOutcome::Unavailable(_) => Vec::new(),
     }

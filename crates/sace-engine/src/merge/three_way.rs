@@ -314,6 +314,29 @@ pub(super) fn repair_layout(
     }
 }
 
+/// `base`'s member order for the merged `ctr`, when the merge changed nothing about its layout:
+/// the same live members, each at its rank in `base`, and the same `order_ver`. An imported
+/// container lists members in source order, which `(order_rank, symbol_id)` need not reproduce,
+/// so re-deriving it would rewrite (and re-check) files the other side never touched.
+pub(super) fn inherited_layout<'a>(
+    base: &'a Snapshot,
+    ctr: &Container,
+    live: &[(&SymbolId, u64)],
+) -> Option<&'a Vec<SymbolId>> {
+    let old = base.containers.get(&ctr.container_id)?;
+    if old.order_ver != ctr.order_ver || old.members.len() != live.len() {
+        return None;
+    }
+    let ranks: BTreeMap<&SymbolId, u64> = live.iter().copied().collect();
+    old.members
+        .iter()
+        .all(|id| {
+            let was = base.symbols.get(id).map(|symbol| symbol.order_rank);
+            was.is_some() && ranks.get(id).copied() == was
+        })
+        .then_some(&old.members)
+}
+
 /// The fields of a [`MergeResolution::Container`](super::MergeResolution::Container).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ContainerFix<'a> {

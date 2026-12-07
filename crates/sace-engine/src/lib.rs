@@ -18,7 +18,8 @@ pub use adapter::{
     Clock, CompatClass, ContainerMoveRequest, ContainerRename, DynamicStringWarning,
     ExternalFileEdit, FileRewrite, InMemoryParseError, LanguageAdapter, LocalAnalysis, MovePlan,
     ParsedSymbol, RuntimePersistenceWarning, SimClock, SoundnessMode, SplicePolicy, SymbolAnalysis,
-    SymbolRewrite, SyntaxError, ValidationHints, count_markers, visibility_is_one_of,
+    SymbolRewrite, SyntaxError, ValidationHints, count_markers, reverse_dependents,
+    visibility_is_one_of,
 };
 pub use bloat_guard::{
     BloatCounts, BloatPolicyOptions, BloatReport, BloatSeverity, BloatSignal, BloatSignalKind,
@@ -61,11 +62,11 @@ pub use split_suggest::{SplitBoundarySymbol, SplitCluster, SplitSuggestion, sugg
 pub use store::{
     CachedTestResult, CommitPins, DEFAULT_TEST_CACHE_MAX_BYTES, DEFAULT_TEST_CACHE_TTL_MS,
     DeltaCommit, EPOCH_MS_THRESHOLD, ExportProvenance, GitSyncLanding, MAX_AUTO_TEST_CACHE_BYTES,
-    MAX_TEST_CACHE_ENTRIES, MIN_AUTO_TEST_CACHE_BYTES, MemoryStore, ObjectStore, StoreError,
-    TEST_CACHE_ROW_OVERHEAD_BYTES, TEST_CACHE_TOUCH_DEBOUNCE_MS, TestCacheConfig,
-    TestCacheExportEntry, TestCachePruneOptions, TestCachePruneReport, TestCacheStats,
-    TestCacheStore, cached_test_raw_bytes, check_cacheable_test_result, is_cache_entry_expired,
-    normalized_git_sha, parse_byte_size, parse_duration_ms,
+    MAX_TEST_CACHE_ENTRIES, MIN_AUTO_TEST_CACHE_BYTES, MemoryStore, ObjectStore, Scratch,
+    ScratchStore, StoreError, TEST_CACHE_ROW_OVERHEAD_BYTES, TEST_CACHE_TOUCH_DEBOUNCE_MS,
+    TestCacheConfig, TestCacheExportEntry, TestCachePruneOptions, TestCachePruneReport,
+    TestCacheStats, TestCacheStore, cached_test_raw_bytes, check_cacheable_test_result,
+    is_cache_entry_expired, normalized_git_sha, parse_byte_size, parse_duration_ms,
 };
 pub use warnings::{StaleItem, WarningCursor, WarningDelivery};
 

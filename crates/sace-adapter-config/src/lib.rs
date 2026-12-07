@@ -717,6 +717,17 @@ impl LanguageAdapter for ConfigAdapter {
         }
     }
 
+    fn impacted_in_language(
+        &self,
+        snapshot: &Snapshot,
+        language: &str,
+        targets: &BTreeSet<SymbolId>,
+    ) -> Option<BTreeSet<SymbolId>> {
+        Some(sace_engine::reverse_dependents(
+            snapshot, language, targets, false,
+        ))
+    }
+
     /// Live symbols with a resolved edge to `target`: workflow jobs that `need` it or whose
     /// `run:` steps call scripts of its `package.json`.
     fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {

@@ -25,6 +25,9 @@ mod three_way;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod valid_base_tests;
+
 use crate::dag::CommitGraph;
 use crate::store::ObjectStore;
 use sace_model::{

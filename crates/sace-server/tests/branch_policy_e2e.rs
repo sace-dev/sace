@@ -6,11 +6,13 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt as _;
+use sace_engine::{GitSyncLanding, ObjectStore as _};
 use sace_server::auth::{ALL_REPOS, Role, TokenStore};
 use sace_server::metrics::ServerMetrics;
 use sace_server::registry::{RegistryConfig, RepoRegistry};
 use sace_server::{AppState, ServerConfig, build_router};
 use sace_sgp::SystemClock;
+use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tower::ServiceExt as _;
@@ -274,4 +276,64 @@ allowed_reasons = ["experiment", "quarantine"]
     assert_eq!(status, StatusCode::CREATED, "{ok_admin}");
     assert_eq!(ok_admin["result"]["reason"], "quarantine");
     assert_eq!(ok_admin["result"]["created_by"], "rest:admin-2");
+}
+
+/// REST `DELETE .../branches/{name}` refuses the same Git anchors as the SGP tool.
+#[tokio::test]
+async fn rest_delete_refuses_tracking_and_cursor_refs() {
+    let srv = BranchPolicyServer::boot(Some(
+        "[bridges.git]\nremote = \"upstream\"\ntracking_ref = \"vendor-base\"\n",
+    ));
+    let admin = srv.token("admin-1", Role::Admin);
+    for name in ["upstream-main", "vendor-base", "topic"] {
+        let (status, body) = srv
+            .call(
+                Method::POST,
+                "/v1/repos/fixture/branches",
+                &admin,
+                Some(json!({ "name": name })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let database = srv
+        .state
+        .registry
+        .db_path_for("fixture")
+        .expect("database path");
+    let mut store = SqliteStore::open(database, 64).expect("open repo store");
+    let head = store.get_ref("main").expect("main head");
+    store
+        .commit_git_sync(
+            GitSyncLanding::Ref {
+                ref_name: "imported",
+                expected: None,
+                commit_id: &head,
+            },
+            "0123456789abcdef0123456789abcdef01234567",
+        )
+        .expect("record a sync cursor");
+
+    for name in ["upstream-main", "vendor-base", "imported"] {
+        let (status, body) = srv
+            .call(
+                Method::DELETE,
+                &format!("/v1/repos/fixture/branches/{name}"),
+                &admin,
+                None,
+            )
+            .await;
+        assert_ne!(status, StatusCode::OK, "deleted {name}: {body}");
+        assert!(body.to_string().contains("protected ref"), "{body}");
+        assert!(store.get_ref(name).is_ok(), "{name} is gone");
+    }
+    let (status, body) = srv
+        .call(
+            Method::DELETE,
+            "/v1/repos/fixture/branches/topic",
+            &admin,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

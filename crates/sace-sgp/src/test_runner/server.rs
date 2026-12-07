@@ -1,7 +1,9 @@
 //! SGP tool entry points (`prepare_run_tests`, `begin_run_tests`, `RunTestsCall`) and
 //! `commands` batch parsing for `run_tests`.
 
-use super::cache::{ClosureDigest, ExecContext, TestCacheCodec};
+use super::cache::{
+    ClosureDigest, ExecContext, TestCacheCodec, container_ids_at, is_fully_loaded, vitest_slice,
+};
 use super::{
     CommandBatch, FULL_PROJECTION_MAX_CONTAINERS, PreparedTestRun, ProjectionMode, RunTarget,
     TestRunSpec, WarmSlot, prepare_tests, wall_clock_now,
@@ -251,6 +253,7 @@ impl SgpServer {
     /// Phase A of the `run_tests` tool: parse `params`, apply `impacted_only`, resolve the open
     /// tx (`tx_id`) or the committed `ref` / commit id (default `main`) and plan the workspace.
     // @sace-calls build_initial_test_spec
+    // @sace-calls plan_staged_load
     // @sace-calls lookup_test_cache
     // @sace-calls with_js_bin_path
     // @sace-calls with_cache_miss_reason
@@ -308,7 +311,7 @@ impl SgpServer {
         let target = match tx_id {
             Some(tx_id) => RunTarget::Staged {
                 tx_id,
-                plan: self.plan_staged_run(store, tx_id, mode)?,
+                plan: self.plan_staged_load(store, tx_id, mode, &spec)?,
             },
             None => RunTarget::Committed {
                 commit: Self::resolve_commit(store, ref_name)?,
@@ -329,7 +332,7 @@ impl SgpServer {
     /// Returns `CacheLookupOutcome::Hit` on cache hit, or `CacheLookupOutcome::Miss` with an
     /// optional cache key (for storing on pass) and an explicit `miss_reason`.
     // @sace-calls verified_checkout_head_with_reason
-    // @sace-calls compute_with_head_outcome
+    // @sace-calls cache_closure
     // @sace-calls record_invocation_closure
     #[expect(
         clippy::too_many_arguments,
@@ -392,52 +395,14 @@ impl SgpServer {
             Ok(head) => head,
             Err(reason) => return miss_uncacheable(reason),
         };
-        let count = store
-            .container_count_in_snapshot(&base_snap_id)
-            .map_err(|e| e.to_string())?;
-        let (effective_snapshot_id, closure, fallback_reason) =
-            if count <= FULL_PROJECTION_MAX_CONTAINERS {
-                let snapshot = match tx_id {
-                    Some(id) => self
-                        .commit_engine()
-                        .tx_overlay_snapshot(store, id)
-                        .map_err(|e| e.to_string())?,
-                    None => store
-                        .get_snapshot(&base_snap_id)
-                        .map_err(|e| e.to_string())?,
-                };
-                let has_runtime_edges = store.runtime_edge_count().unwrap_or(0) != 0;
-                let outcome = self.closure_cache.compute_with_head_outcome(
-                    &snapshot,
-                    has_runtime_edges,
-                    self.repo_root(),
-                    checkout_head.as_deref(),
-                    spec,
-                    batch.is_some(),
-                );
-                (
-                    snapshot.snapshot_id,
-                    outcome.digest,
-                    outcome.fallback_reason,
-                )
-            } else {
-                let eff_id = match tx_id {
-                    Some(id) => {
-                        let tx = self
-                            .commit_engine()
-                            .active_tx(id)
-                            .ok_or_else(|| format!("tx not found: {id}"))?;
-                        sace_model::content_hash(&(&base_snap_id, sace_model::content_hash(tx)))
-                    }
-                    None => base_snap_id,
-                };
-                let closure = ClosureDigest::full_snapshot_with_head(
-                    eff_id.clone(),
-                    self.repo_root(),
-                    checkout_head.as_deref(),
-                );
-                (eff_id, closure, None)
-            };
+        let (effective_snapshot_id, closure, fallback_reason) = self.cache_closure(
+            store,
+            tx_id,
+            base_snap_id,
+            checkout_head.as_deref(),
+            spec,
+            batch.is_some(),
+        )?;
         let suite_name = suite.map(|s| s.name.clone());
         let closure_hash = sace_model::content_hash(&closure);
         let invocation_miss = self.closure_cache.record_invocation_closure(
@@ -465,6 +430,131 @@ impl SgpServer {
             cache_key: Some(key),
             miss_reason: fallback_reason.unwrap_or(invocation_miss),
         })
+    }
+
+    /// The dependency closure the cache key of a run covers: the snapshot id it reports, the
+    /// digest, and why the digest fell back to the whole snapshot (if it did).
+    // @sace-calls large_vitest_closure
+    fn cache_closure(
+        &self,
+        store: &dyn ObjectStore,
+        tx_id: Option<u64>,
+        base_snap_id: String,
+        checkout_head: Option<&str>,
+        spec: &TestRunSpec,
+        is_batch: bool,
+    ) -> Result<(String, ClosureDigest, Option<String>), String> {
+        let count = store
+            .container_count_in_snapshot(&base_snap_id)
+            .map_err(|e| e.to_string())?;
+        if count <= FULL_PROJECTION_MAX_CONTAINERS {
+            let snapshot = match tx_id {
+                Some(id) => self
+                    .commit_engine()
+                    .tx_overlay_snapshot(store, id)
+                    .map_err(|e| e.to_string())?,
+                None => store
+                    .get_snapshot(&base_snap_id)
+                    .map_err(|e| e.to_string())?,
+            };
+            let has_runtime_edges = store.runtime_edge_count().unwrap_or(0) != 0;
+            let outcome = self.closure_cache.compute_with_head_outcome(
+                &snapshot,
+                has_runtime_edges,
+                self.repo_root(),
+                checkout_head,
+                spec,
+                is_batch,
+            );
+            return Ok((
+                snapshot.snapshot_id,
+                outcome.digest,
+                outcome.fallback_reason,
+            ));
+        }
+        if tx_id.is_none()
+            && !is_batch
+            && let Some(scoped) =
+                self.large_vitest_closure(store, &base_snap_id, checkout_head, spec)?
+        {
+            return Ok(scoped);
+        }
+        let eff_id = if let Some(id) = tx_id {
+            let tx = self
+                .commit_engine()
+                .active_tx(id)
+                .ok_or_else(|| format!("tx not found: {id}"))?;
+            sace_model::content_hash(&(&base_snap_id, sace_model::content_hash(tx)))
+        } else {
+            base_snap_id
+        };
+        let closure =
+            ClosureDigest::full_snapshot_with_head(eff_id.clone(), self.repo_root(), checkout_head);
+        Ok((eff_id, closure, None))
+    }
+
+    /// The scoped closure of a Vitest run on a committed snapshot too large to load whole;
+    /// `None` when the run has to be keyed on the whole snapshot.
+    // @sace-calls vitest_slice
+    // @sace-calls is_fully_loaded
+    fn large_vitest_closure(
+        &self,
+        store: &dyn ObjectStore,
+        snapshot_id: &str,
+        checkout_head: Option<&str>,
+        spec: &TestRunSpec,
+    ) -> Result<Option<(String, ClosureDigest, Option<String>)>, String> {
+        if !matches!(store.runtime_edge_count(), Ok(0)) {
+            return Ok(None);
+        }
+        let Some(slice) = vitest_slice(
+            store,
+            snapshot_id,
+            self.repo_root(),
+            &spec.command,
+            &spec.args,
+        )?
+        else {
+            return Ok(None);
+        };
+        let outcome = self.closure_cache.compute_with_head_outcome(
+            &slice,
+            false,
+            self.repo_root(),
+            checkout_head,
+            spec,
+            false,
+        );
+        Ok(is_fully_loaded(&outcome.digest).then_some((
+            slice.snapshot_id,
+            outcome.digest,
+            outcome.fallback_reason,
+        )))
+    }
+
+    /// [`SgpServer::plan_staged_run`], plus what the command loads from the tx's view.
+    // @sace-calls plan_load_set
+    fn plan_staged_load(
+        &self,
+        store: &dyn ObjectStore,
+        tx_id: u64,
+        mode: ProjectionMode,
+        spec: &TestRunSpec,
+    ) -> Result<super::Materialization, String> {
+        let mut plan = self.plan_staged_run(store, tx_id, mode)?;
+        let base = self
+            .commit_engine()
+            .active_tx(tx_id)
+            .ok_or_else(|| format!("tx not found: {tx_id}"))?
+            .base_snapshot_id
+            .clone();
+        super::realize::plan_load_set(&mut plan, self.repo_root(), spec, &|paths| {
+            let ids = container_ids_at(store, &base, paths)?;
+            self.commit_engine()
+                .tx_overlay_closure(store, tx_id, &ids)
+                .map_err(|e| e.to_string())
+        })?;
+        Ok(plan)
     }
 
     /// `run_tests(suite: name)` (#142): the `[tests.<name>]` suite of the `sace.toml` the run

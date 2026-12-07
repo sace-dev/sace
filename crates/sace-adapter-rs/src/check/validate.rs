@@ -94,7 +94,7 @@ pub(super) fn validate_inner(
 ) -> Vec<Diagnostic> {
     let pre = syntactic_checks(snap, to_check);
     if !pre.is_empty() {
-        return pre;
+        return pre.into_iter().map(Diagnostic::incomplete).collect();
     }
     let checked_ctrs: BTreeSet<&str> = to_check
         .iter()
@@ -147,7 +147,7 @@ pub(super) fn validate_inner(
         }
     }
     if !out.is_empty() {
-        return out;
+        return out.into_iter().map(Diagnostic::incomplete).collect();
     }
     let projected_ctrs: BTreeSet<&String> = ctr_of_path.values().collect();
     for sid in to_check {
@@ -165,7 +165,7 @@ pub(super) fn validate_inner(
         }
     }
     if !out.is_empty() {
-        return out;
+        return out.into_iter().map(Diagnostic::incomplete).collect();
     }
     for c in snap.containers.values() {
         let path = compiler_path(&c.path_meta);
@@ -195,11 +195,11 @@ pub(super) fn validate_inner(
     }
     let graph_manifests = projections.keys().any(|p| is_cargo_manifest(p));
     let Some(original_root) = pick_root(&state.meta.roots, snap) else {
-        return vec![diag(
-            ADAPTER_SYM,
+        return vec![Diagnostic::not_run(
+            ADAPTER_SYM.into(),
             1,
             "cannot locate the Cargo manifest for this snapshot: no known import root contains its files (fail-closed)".into(),
-            Some("import the repo through this adapter process or set SACE_REPO_ROOT".into()),
+            Some("import the repo through this adapter process or set SACE_REPO_ROOT"),
         )];
     };
     let override_all = all_targets_override();
@@ -305,8 +305,8 @@ pub(super) fn validate_inner(
         let manifest = match manifest_for_file(&mut state.meta, legacy.as_deref(), &file) {
             Ok(m) => m,
             Err(e) => {
-                return vec![diag(
-                    sid,
+                return vec![Diagnostic::not_run(
+                    sid.clone(),
                     1,
                     format!("cannot locate the Cargo manifest of {path_meta}: {e} (fail-closed)"),
                     None,

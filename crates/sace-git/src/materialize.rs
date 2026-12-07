@@ -3,8 +3,9 @@
 use crate::{GitBridgeError, GitRefName, export_surgical, plumbing, pr, rev_parse_str};
 use sace_engine::LanguageAdapter;
 use sace_engine::slice::SlicePlan;
-use sace_model::Snapshot;
+use sace_model::{Diagnostic, Snapshot};
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
@@ -30,7 +31,14 @@ pub(crate) fn ensure_plan_valid(plan: &SlicePlan) -> Result<(), GitBridgeError> 
         .slices
         .iter()
         .filter(|s| !s.valid)
-        .map(|s| format!("slice {} ({})", s.index + 1, s.symbol_names.join(", ")))
+        .map(|s| {
+            let names = s.symbol_names.join(", ");
+            format!(
+                "slice {} ({names}){}",
+                s.index + 1,
+                findings(&s.diagnostics)
+            )
+        })
         .collect();
     if bad.is_empty() {
         Ok(())
@@ -40,6 +48,21 @@ pub(crate) fn ensure_plan_valid(plan: &SlicePlan) -> Result<(), GitBridgeError> 
             bad.join("; ")
         )))
     }
+}
+
+/// Why a slice was refused. A check that did not run comes first, so its reason (and any
+/// retry advice a host classifies by) survives the cut.
+fn findings(diagnostics: &[Diagnostic]) -> String {
+    const SHOWN: usize = 20;
+    let (not_run, found): (Vec<_>, Vec<_>) = diagnostics.iter().partition(|d| d.is_not_run());
+    let mut out = String::new();
+    for d in not_run.into_iter().chain(found).take(SHOWN) {
+        let _ = write!(out, "\n  {} line {}: {}", d.symbol_id, d.line, d.message);
+    }
+    if diagnostics.len() > SHOWN {
+        let _ = write!(out, "\n  (+{} more)", diagnostics.len() - SHOWN);
+    }
+    out
 }
 
 /// Materialize a slice plan as a stack of real Git branches `<prefix>/<n>`: branch 1 starts at

@@ -101,6 +101,31 @@ impl LanguageAdapter for PyAdapter {
         compat::compatible(old, new, LANGUAGE)
     }
 
+    fn impacted_in_language(
+        &self,
+        snapshot: &Snapshot,
+        language: &str,
+        targets: &BTreeSet<SymbolId>,
+    ) -> Option<BTreeSet<SymbolId>> {
+        let mut dependents = sace_engine::reverse_dependents(snapshot, language, targets, true);
+        // A changed member also impacts the class that owns it.
+        for target in targets {
+            let owner = snapshot
+                .symbols
+                .get(target)
+                .and_then(|symbol| symbol.parent_id.as_ref())
+                .filter(|owner| *owner != target)
+                .and_then(|owner| snapshot.symbols.get_key_value(owner));
+            if let Some((owner, symbol)) = owner
+                && symbol.alive
+                && symbol.language == language
+            {
+                dependents.insert(owner.clone());
+            }
+        }
+        Some(dependents)
+    }
+
     fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
         resolve::impacted(snapshot, target)
     }

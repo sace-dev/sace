@@ -1,5 +1,5 @@
 use super::{CommitEngine, CommitError, ContainerOps, TxHandle};
-use crate::adapter::LanguageAdapter;
+use crate::adapter::{LanguageAdapter, SymbolAnalysis};
 use crate::graph_audit::check_unresolved_ratchet;
 use crate::store::{ObjectStore, StoreError};
 use sace_model::{ContainerId, Contract, Snapshot, SymbolId, SymbolVersion};
@@ -220,12 +220,36 @@ pub(super) fn analyze_one(
     sv: &SymbolVersion,
     contract_override: Option<&Contract>,
 ) -> Result<SymbolVersion, CommitError> {
-    let analysis = adapter
-        .analyze_symbol_with_doc(overlay, sv)
-        .map_err(|message| CommitError::AnalysisFailed {
-            symbol_id: sv.symbol_id.clone(),
-            message,
-        })?;
+    let analysis = adapter.analyze_symbol_with_doc(overlay, sv);
+    apply_analysis(adapter, sv, analysis, contract_override)
+}
+
+/// The adapter's one-pass analysis of `symbols` against one `overlay`, or `None` when it analyses
+/// one symbol at a time. A reply of the wrong length is discarded, never zipped short.
+pub(super) fn analyze_batch(
+    adapter: &dyn LanguageAdapter,
+    overlay: &Snapshot,
+    symbols: &[&SymbolVersion],
+) -> Option<Vec<Result<SymbolAnalysis, String>>> {
+    if symbols.len() < 2 {
+        return None;
+    }
+    adapter
+        .analyze_symbols_with_doc(overlay, symbols)
+        .filter(|out| out.len() == symbols.len())
+}
+
+/// `sv` carrying an adapter's `analysis` of it (see [`analyze_one`]).
+pub(super) fn apply_analysis(
+    adapter: &dyn LanguageAdapter,
+    sv: &SymbolVersion,
+    analysis: Result<SymbolAnalysis, String>,
+    contract_override: Option<&Contract>,
+) -> Result<SymbolVersion, CommitError> {
+    let analysis = analysis.map_err(|message| CommitError::AnalysisFailed {
+        symbol_id: sv.symbol_id.clone(),
+        message,
+    })?;
     let mut next = sv.clone();
     next.refs = analysis.refs;
     if let Some(doc) = analysis.doc {
@@ -272,14 +296,23 @@ pub(super) fn reanalyze_writes(
         .collect();
     let overlay =
         CommitEngine::overlay(base, &probes, &BTreeMap::new(), ops, order_touched, 0, None);
+    let pending: Vec<&SymbolId> = writes
+        .iter()
+        .filter(|(sid, sv)| needs_analysis(sv, base.symbols.get(*sid)))
+        .map(|(sid, _)| sid)
+        .collect();
+    let symbols: Vec<&SymbolVersion> = pending.iter().map(|sid| &probes[*sid]).collect();
+    let mut batch = analyze_batch(adapter, &overlay, &symbols).map(Vec::into_iter);
     let mut out = writes.clone();
-    for (sid, sv) in writes {
-        if needs_analysis(sv, base.symbols.get(sid)) {
-            out.insert(
-                sid.clone(),
-                analyze_one(adapter, &overlay, &probes[sid], overrides.get(sid))?,
-            );
-        }
+    for (sid, probe) in pending.into_iter().zip(symbols) {
+        let analysis = batch
+            .as_mut()
+            .and_then(Iterator::next)
+            .unwrap_or_else(|| adapter.analyze_symbol_with_doc(&overlay, probe));
+        out.insert(
+            sid.clone(),
+            apply_analysis(adapter, probe, analysis, overrides.get(sid))?,
+        );
     }
     Ok(out)
 }

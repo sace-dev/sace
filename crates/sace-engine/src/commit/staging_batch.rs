@@ -1,4 +1,7 @@
-use super::analysis::{analysis_probe, analyze_one, load_slice_with_drift, needs_analysis};
+use super::analysis::{
+    analysis_probe, analyze_batch, analyze_one, apply_analysis, load_slice_with_drift,
+    needs_analysis,
+};
 use super::overlay::{SnapView, StoreView, import_line_names, import_target_seeds};
 use super::staging::record_db_closure_load;
 use super::{CommitEngine, CommitError, TxHandle, TxId};
@@ -379,6 +382,21 @@ pub(super) fn analyze_batch_writes(
     let mut analyzed = Vec::with_capacity(writes.len());
     let mut analyzed_ids = BTreeSet::new();
     let mut any_contract_changed = false;
+    // One pass over the probe overlay (`snap` holds every probe) when the adapter offers it;
+    // a repeated symbol must see its own earlier write, so duplicates go one at a time.
+    let mut batch = (!has_duplicates)
+        .then(|| {
+            let probes: Vec<SymbolVersion> = writes
+                .iter()
+                .filter_map(|(sv, _, _)| {
+                    let base = base_syms.get(&sv.symbol_id).and_then(Option::as_ref);
+                    needs_analysis(sv, base).then(|| analysis_probe(sv, base))
+                })
+                .collect();
+            analyze_batch(adapter, snap, &probes.iter().collect::<Vec<_>>())
+        })
+        .flatten()
+        .map(Vec::into_iter);
     for (mut symbol, touched, contract_override) in writes {
         let sym_id = symbol.symbol_id.clone();
         let base_sym = base_syms.get(&sym_id).and_then(Option::as_ref);
@@ -391,7 +409,12 @@ pub(super) fn analyze_batch_writes(
                 snap.symbols.insert(sym_id.clone(), in_snap);
             }
             let prev_contract = symbol.contract.clone();
-            symbol = analyze_one(adapter, snap, &probe_sym, contract_override.as_ref())?;
+            symbol = match batch.as_mut().and_then(Iterator::next) {
+                Some(done) => {
+                    apply_analysis(adapter, &probe_sym, done, contract_override.as_ref())?
+                }
+                None => analyze_one(adapter, snap, &probe_sym, contract_override.as_ref())?,
+            };
             if symbol.contract != prev_contract {
                 any_contract_changed = true;
             }
@@ -441,14 +464,17 @@ pub(super) fn reanalyse_container_members(
         .collect();
     let mut out_writes = Vec::new();
     let mut out_ids = Vec::new();
+    let mut batch =
+        analyze_batch(adapter, snap, &candidates.iter().collect::<Vec<_>>()).map(Vec::into_iter);
     for sv in candidates {
-        let (refs, contract) =
-            adapter
-                .analyze_symbol(snap, &sv)
-                .map_err(|message| CommitError::AnalysisFailed {
-                    symbol_id: sv.symbol_id.clone(),
-                    message,
-                })?;
+        let (refs, contract) = match batch.as_mut().and_then(Iterator::next) {
+            Some(done) => done.map(|a| (a.refs, a.contract)),
+            None => adapter.analyze_symbol(snap, &sv),
+        }
+        .map_err(|message| CommitError::AnalysisFailed {
+            symbol_id: sv.symbol_id.clone(),
+            message,
+        })?;
         if refs == sv.refs && contract == sv.contract {
             continue;
         }
@@ -658,5 +684,121 @@ mod batch_stage_tests {
         assert_eq!(CommitEngine::stage_db_closure_loads(), 1);
         assert_eq!(CommitEngine::stage_derived_write_passes(), 1);
         assert_eq!(engine.active_tx(tx_id).expect("tx").writes.len(), 50);
+    }
+}
+
+#[cfg(test)]
+mod batch_analysis_tests {
+    use super::CommitEngine;
+    use crate::adapter::SymbolAnalysis;
+    use crate::adapter::test_support::{VocabAdapter, symbol};
+    use crate::store::MemoryStore;
+    use sace_model::{Container, Contract, DependencyEdge, Snapshot, SymbolVersion};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Counts the analysis calls the engine makes, with or without offering the batch.
+    struct BatchSpy {
+        inner: VocabAdapter,
+        offers_batch: bool,
+        batches: AtomicUsize,
+        singles: AtomicUsize,
+    }
+
+    crate::delegate_language_adapter! {
+        impl LanguageAdapter for BatchSpy => |this| this.inner;
+        fn analyze_symbol(
+            &self,
+            overlay: &Snapshot,
+            symbol: &SymbolVersion,
+        ) -> Result<(BTreeSet<DependencyEdge>, Contract), String> {
+            self.singles.fetch_add(1, Ordering::Relaxed);
+            self.inner.analyze_symbol(overlay, symbol)
+        }
+        fn analyze_symbol_with_doc(
+            &self,
+            overlay: &Snapshot,
+            symbol: &SymbolVersion,
+        ) -> Result<SymbolAnalysis, String> {
+            self.singles.fetch_add(1, Ordering::Relaxed);
+            self.inner.analyze_symbol_with_doc(overlay, symbol)
+        }
+        fn analyze_symbols_with_doc(
+            &self,
+            overlay: &Snapshot,
+            symbols: &[&SymbolVersion],
+        ) -> Option<Vec<Result<SymbolAnalysis, String>>> {
+            self.offers_batch.then(|| {
+                self.batches.fetch_add(1, Ordering::Relaxed);
+                symbols
+                    .iter()
+                    .map(|symbol| self.inner.analyze_symbol_with_doc(overlay, symbol))
+                    .collect()
+            })
+        }
+    }
+
+    /// Every analysis ran once per rewritten symbol, each paying an `O(overlay)` adapter setup
+    /// (a 86-write file move in a 156k-symbol closure spent 20 s there).
+    #[test]
+    fn a_bulk_move_analyses_writes_and_reanalysed_members_in_one_batch_each() {
+        let (mut syms, mut ctrs) = (BTreeMap::new(), BTreeMap::new());
+        for name in ["moved", "importer"] {
+            let mut ctr = Container::new(name, "toy", "module", format!("src/{name}.toy"), false);
+            for rank in 1_u64..=3 {
+                let mut sv = symbol("pub", &format!("fn {name}_{rank}() {{}}"));
+                sv.symbol_id = format!("{name}_{rank}");
+                sv.display_name = sv.symbol_id.clone();
+                sv.container_id = name.into();
+                sv.order_rank = rank;
+                sv.rehash();
+                ctr.members.push(sv.symbol_id.clone());
+                syms.insert(sv.symbol_id.clone(), sv);
+            }
+            ctr.rehash();
+            ctrs.insert(name.to_string(), ctr);
+        }
+        let staged = |offers_batch: bool| {
+            let snapshot = Snapshot::from_maps(syms.clone(), ctrs.clone());
+            let (mut mem, _) = MemoryStore::init_with_root(snapshot, "main");
+            let adapter = BatchSpy {
+                inner: VocabAdapter::default(),
+                offers_batch,
+                batches: AtomicUsize::new(0),
+                singles: AtomicUsize::new(0),
+            };
+            let mut engine = CommitEngine::with_limits(3, 128);
+            let tx_id = engine.begin_tx(&mut mem, "agent", "main").expect("tx");
+            let writes = (1..=3)
+                .map(|rank| {
+                    let mut sv = syms[&format!("moved_{rank}")].clone();
+                    sv.body = format!("{} // rewritten", sv.body);
+                    sv.rehash();
+                    (sv, BTreeSet::from(["moved".to_string()]))
+                })
+                .collect();
+            let importers = BTreeSet::from(["importer".to_string()]);
+            engine
+                .stage_move_batch(&mem, &adapter, tx_id, writes, vec![], vec![], &importers)
+                .expect("stage");
+            let tx = engine.active_tx(tx_id).expect("tx").writes.clone();
+            let stage_calls = (
+                adapter.batches.swap(0, Ordering::Relaxed),
+                adapter.singles.swap(0, Ordering::Relaxed),
+            );
+            engine.commit(&mut mem, &adapter, tx_id).expect("commit");
+            let commit_calls = (
+                adapter.batches.load(Ordering::Relaxed),
+                adapter.singles.load(Ordering::Relaxed),
+            );
+            (tx, stage_calls, commit_calls)
+        };
+        let (batched, stage_calls, commit_calls) = staged(true);
+        assert_eq!(stage_calls, (2, 0), "one batch for writes, one for members");
+        assert_eq!(commit_calls, (1, 0), "commit re-analyses in one batch");
+        let (one_at_a_time, stage_calls, commit_calls) = staged(false);
+        assert_eq!(stage_calls, (0, 6));
+        assert_eq!(commit_calls, (0, 3));
+        assert_eq!(batched, one_at_a_time);
     }
 }

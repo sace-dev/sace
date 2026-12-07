@@ -1,3 +1,4 @@
+mod dry_run;
 mod local_export;
 mod publish;
 mod pull;
@@ -12,6 +13,7 @@ mod tests;
 pub(crate) mod transport;
 
 pub use crate::names::is_plain_git_name;
+pub use dry_run::DryRunHost;
 pub use local_export::{LocalPrManifest, LocalPrManifestSlice, validate_export_rel_path};
 pub use pull::{
     apply_fetched_branch, fetch_branch, import_merge_base, pull_with_host, with_import_baseline,
@@ -28,13 +30,15 @@ use crate::{
     GitBridgeError, GitRefName, GitRemote, checkout_matches_commit, ensure_plan_valid, git_ok,
 };
 use publish::{BridgeRunner, ForgeRoute, PrText, publish_prs, route_entry, same_repository};
-use sace_engine::slice::{PrSelection, SlicePlan, plan_single_pr_with_hints, select_pr_snapshot};
+use sace_engine::slice::{
+    ExportPlan, PrSelection, SlicePlan, plan_single_pr_with_hints, select_pr_snapshot,
+};
 use sace_engine::{LanguageAdapter, ObjectStore, ValidationHints};
 use sace_model::{Snapshot, SymbolId};
 use serde::{Deserialize, Serialize};
 use stack::{
-    export_identity, pr_target, push_pr_stack, refresh_pr_base, retain_pr_stack, stack_plan,
-    write_pr_stack,
+    excuse_inherited, export_identity, pr_target, push_pr_stack, refresh_pr_base, retain_pr_stack,
+    stack_plan, stack_target, write_pr_stack,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -178,6 +182,11 @@ pub trait PrExportHost {
     fn configure_git(&self, _url: &str, _command: &mut Command) -> Result<(), GitBridgeError> {
         Ok(())
     }
+
+    /// Whether writes through [`Self::with_store`] are already discarded ([`DryRunHost`]).
+    fn is_isolated(&self) -> bool {
+        false
+    }
 }
 
 impl PrExportHost for &mut (dyn ObjectStore + '_) {
@@ -188,8 +197,8 @@ impl PrExportHost for &mut (dyn ObjectStore + '_) {
 
 /// Fetch and sync `git_target`'s base branch, validate the selected work, and materialize an
 /// isolated PR export. Without push, branches are transferred to the
-/// source Git repository without a checkout. A dry run refreshes the SACE tracking ref but leaves
-/// Git refs and receipts untouched.
+/// source Git repository without a checkout. A dry run changes nothing: the base it imports stays
+/// in memory ([`DryRunHost`]), so refs, cursors, Git branches and receipts are untouched.
 pub fn export_pr(
     store: &mut dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
@@ -263,6 +272,32 @@ pub fn export_pr_with_host<T>(
         PrExportRange<'_>,
     ) -> Result<(T, Option<String>), GitBridgeError>,
 ) -> Result<(ExportPrReport, T), GitBridgeError> {
+    if request.dry_run && !host.is_isolated() {
+        return export_pr_phases(
+            &mut DryRunHost::new(host),
+            adapter,
+            (repo, request, git_target, exporter),
+            prepare_metadata,
+        );
+    }
+    export_pr_phases(
+        host,
+        adapter,
+        (repo, request, git_target, exporter),
+        prepare_metadata,
+    )
+}
+
+fn export_pr_phases<T>(
+    host: &mut impl PrExportHost,
+    adapter: &dyn LanguageAdapter,
+    (repo, request, git_target, exporter): (&Path, &ExportPrRequest, &GitTarget, Option<&str>),
+    prepare_metadata: impl FnOnce(
+        &dyn ObjectStore,
+        PrExportRange<'_>,
+    ) -> Result<(T, Option<String>), GitBridgeError>,
+) -> Result<(ExportPrReport, T), GitBridgeError> {
+    // @sace-calls check
     if request.export_dir.is_some() {
         let repo_opt = (!repo.as_os_str().is_empty()).then_some(repo);
         // @sace-calls export_pr_to_dir
@@ -545,11 +580,20 @@ fn load_and_plan_pr(
     } else {
         None
     };
+    // A merge of the whole target into a stack leaves its adapter check to the final slice.
+    let mut unchecked = BTreeSet::new();
     let (mut base, mut target, used_scoped) = if let Some((scoped_base, scoped_target)) = scoped {
         (scoped_base, scoped_target, true)
     } else {
         let base = store.get_snapshot(&base_snap_id)?;
-        let target = pr_target(store, adapter, &base_commit_id, target_commit_id, &base)?;
+        let target = if request.stack && selection.is_none() {
+            let (target, left) =
+                stack_target(store, adapter, &base_commit_id, target_commit_id, &base)?;
+            unchecked = left;
+            target
+        } else {
+            pr_target(store, adapter, &base_commit_id, target_commit_id, &base)?
+        };
         let target = match selection {
             Some(selection) => select_pr_snapshot(
                 store,
@@ -580,7 +624,13 @@ fn load_and_plan_pr(
                 base,
                 target,
                 request.groups.as_deref(),
-                &hints,
+                (
+                    &hints,
+                    ExportPlan {
+                        final_checks: Some(&unchecked),
+                        projection_only: true,
+                    },
+                ),
             )
         } else {
             Ok(plan_single_pr_with_hints(adapter, base, target, &hints))
@@ -604,6 +654,7 @@ fn load_and_plan_pr(
         base = full_base;
         target = full_target;
     }
+    excuse_inherited(adapter, &base, &mut plan);
     ensure_plan_valid(&plan)?;
     phase("plan", start);
     Ok((base_commit_id, base, target, plan))

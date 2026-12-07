@@ -1,5 +1,10 @@
-use super::{ValidationOverlay, ValidationSource, ValidationWorkspace};
+use super::{
+    ValidationOverlay, ValidationSource, ValidationWorkspace, is_declaration_file, is_source,
+};
+use crate::move_containers::{module_resolver, resolve_relative_target};
+use oxc_resolver::Resolver;
 use sace_engine::adapter::matches_validation_auxiliary_file;
+use sace_model::Snapshot;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -78,6 +83,154 @@ pub(super) fn load_checkout_configs(
             }
         }
     }
+    Ok(())
+}
+
+/// Largest checkout file copied into the scratch tree (the adapter's own import limit).
+const MAX_BACKFILL_BYTES: u64 = 8 * 1024 * 1024;
+
+struct Backfill<'a> {
+    root: PathBuf,
+    resolver: Resolver,
+    snapshot: &'a Snapshot,
+    overlay: &'a ValidationOverlay,
+    projected: BTreeSet<&'a str>,
+    untracked: BTreeSet<String>,
+}
+
+impl Backfill<'_> {
+    fn resolve(&self, importer: &str, specifier: &str) -> Option<String> {
+        let relative = matches!(specifier, "." | "..")
+            || specifier.starts_with("./")
+            || specifier.starts_with("../");
+        let mut from = self.root.join(importer);
+        if relative {
+            if let Some((found, _)) =
+                resolve_relative_target(importer, specifier, &self.projected, false)
+            {
+                return Some(found.to_owned());
+            }
+        } else {
+            // A moved or created file's directory may not exist in the checkout.
+            let directory = from.ancestors().skip(1).find(|dir| dir.is_dir())?;
+            from = directory.join(from.file_name()?);
+        }
+        let resolved = self.resolver.resolve_file(&from, specifier).ok()?;
+        let path = resolved.path().strip_prefix(&self.root).ok()?;
+        let path = path.to_str()?.replace('\\', "/");
+        safe_relative_path(Path::new(&path)).then_some(path)
+    }
+
+    /// Repository-relative files the imports of `importer` resolve to.
+    fn imports(&self, importer: &str, text: &str) -> Vec<String> {
+        crate::extract::module_requests(text)
+            .iter()
+            .filter_map(|specifier| self.resolve(importer, specifier))
+            .collect()
+    }
+
+    /// The checkout copy of `path`, unless the overlay already decides what is at `path`.
+    fn unchanged_copy(&self, path: &str) -> Option<(String, ValidationSource)> {
+        let json = Path::new(path)
+            .extension()
+            .is_some_and(|extension| extension == "json");
+        if self.overlay.sources.contains_key(path)
+            || self.overlay.deleted.contains(path)
+            || !(is_source(path) || json)
+            || (self.untracked.contains(path) && !is_declaration_file(path))
+        {
+            return None;
+        }
+        let file = self.root.join(path);
+        let metadata = fs::metadata(&file).ok()?;
+        if !metadata.is_file() || metadata.len() > MAX_BACKFILL_BYTES {
+            return None;
+        }
+        let text = fs::read_to_string(file).ok()?;
+        if let Some(source_type) = crate::project::source_type(path) {
+            let (_, symbols) = crate::project::build_file(path, &text, source_type);
+            if symbols
+                .iter()
+                .any(|symbol| self.snapshot.symbols.contains_key(&symbol.symbol_id))
+            {
+                return None;
+            }
+        }
+        let copy = ValidationSource {
+            text,
+            checkout: true,
+            ..ValidationSource::default()
+        };
+        Some((path.to_owned(), copy))
+    }
+
+    /// Breadth-first walk of the import graph from `targets`, one parallel level at a time.
+    fn reachable(&self, targets: &[&str]) -> Result<BTreeMap<String, ValidationSource>, String> {
+        let mut found = BTreeMap::<String, ValidationSource>::new();
+        let mut seen: BTreeSet<String> = targets.iter().map(|path| (*path).to_owned()).collect();
+        let mut frontier: Vec<String> = seen.iter().cloned().collect();
+        while !frontier.is_empty() {
+            let level: Vec<(&str, &str)> = frontier
+                .iter()
+                .filter(|path| is_source(path))
+                .filter_map(|path| {
+                    let file = self.overlay.sources.get(path).or_else(|| found.get(path))?;
+                    Some((path.as_str(), file.text.as_str()))
+                })
+                .collect();
+            let imports = sace_host::parallel_try_map(&level, |&(path, text)| {
+                Ok::<_, String>(self.imports(path, text))
+            })?;
+            let next: Vec<String> = imports
+                .into_iter()
+                .flatten()
+                .filter(|path| seen.insert(path.clone()))
+                .collect();
+            let copies = sace_host::parallel_try_map(&next, |path| {
+                Ok::<_, String>(self.unchanged_copy(path))
+            })?;
+            found.extend(copies.into_iter().flatten());
+            frontier = next;
+        }
+        Ok(found)
+    }
+}
+
+/// Add to `overlay` every unchanged checkout file that `targets` reach through their imports.
+///
+/// The validation snapshot is a dependency closure, so modules reached through `tsconfig`
+/// `paths` or package names are usually not in it. The in-place language server reads them from
+/// the checkout; the scratch tree (used whenever a move or delete cannot be shown to the
+/// server) must too, or each such import is a false TS2307. A checkout file whose declarations
+/// the snapshot holds elsewhere was moved or deleted by the transaction and is never copied,
+/// so a stale import of it still fails. Untracked sources stay out of the tree (#137).
+pub(super) fn backfill_checkout_sources(
+    workspace: &ValidationWorkspace<'_>,
+    snapshot: &Snapshot,
+    overlay: &mut ValidationOverlay,
+    targets: &[&str],
+) -> io::Result<()> {
+    let Some(root) = workspace.repo_root.filter(|root| root.is_dir()) else {
+        return Ok(());
+    };
+    let root = sace_host::canonical_plain(root)?;
+    let untracked = sace_host::git_ls_files(
+        &root,
+        &["--others", "--exclude-standard"],
+        sace_host::DEFAULT_GIT_TIMEOUT,
+    )
+    .map(|listed| listed.paths.into_iter().collect())
+    .unwrap_or_default();
+    let backfill = Backfill {
+        resolver: module_resolver(&root, workspace.project),
+        root,
+        snapshot,
+        projected: overlay.sources.keys().map(String::as_str).collect(),
+        overlay,
+        untracked,
+    };
+    let found = Backfill::reachable(&backfill, targets).map_err(io::Error::other)?;
+    overlay.sources.extend(found);
     Ok(())
 }
 

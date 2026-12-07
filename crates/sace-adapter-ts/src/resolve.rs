@@ -612,31 +612,66 @@ fn apply_import_edges(
     }
 }
 
-/// Reanalyze one staged symbol with its whole module and the same live export graph as import.
+/// Reanalyze staged symbols with their whole modules and the same live export graph as import:
+/// ONE graph index for all of them, ONE type hierarchy per container. Results are in input order.
 pub(crate) fn symbol_edges(
     snapshot: &Snapshot,
-    symbol: &SymbolVersion,
+    symbols: &[&SymbolVersion],
     repo_root: Option<&Path>,
     configured_project: Option<&Path>,
     project: &Projection<'_>,
-) -> Result<BTreeSet<DependencyEdge>, String> {
-    let container = snapshot
-        .containers
-        .get(&symbol.container_id)
-        .ok_or_else(|| format!("TypeScript container {} is missing", symbol.container_id))?;
-    let mut index = Index::new(snapshot, repo_root, configured_project, project)?;
-    let path = index.root.join(&container.path_meta);
-    let Some(module) = index.module(&path)? else {
-        return Ok(BTreeSet::new());
+) -> Vec<Result<BTreeSet<DependencyEdge>, String>> {
+    let mut index = match Index::new(snapshot, repo_root, configured_project, project) {
+        Ok(index) => index,
+        Err(error) => return symbols.iter().map(|_| Err(error.clone())).collect(),
     };
-    if module.fatal_parse_error {
-        return Err(format!(
-            "Cannot analyze TypeScript module {}",
-            container.path_meta
-        ));
+    // @sace-calls enter_container
+    let mut order: Vec<usize> = (0..symbols.len()).collect();
+    order.sort_by_key(|&at| &symbols[at].container_id);
+    let mut out: Vec<Result<BTreeSet<DependencyEdge>, String>> =
+        symbols.iter().map(|_| Ok(BTreeSet::new())).collect();
+    for group in order.chunk_by(|&a, &b| symbols[a].container_id == symbols[b].container_id) {
+        let Some(&first) = group.first() else {
+            continue;
+        };
+        let path = index.enter_container(&symbols[first].container_id);
+        for &at in group {
+            let edges = match &path {
+                Ok(Some(path)) => index.edges(path, &symbols[at].symbol_id),
+                Ok(None) => Ok(BTreeSet::new()),
+                Err(error) => Err(error.clone()),
+            };
+            if let Some(slot) = out.get_mut(at) {
+                *slot = edges;
+            }
+        }
     }
-    let containers = BTreeSet::from([symbol.container_id.as_str()]);
-    index.hierarchy = {
+    out
+}
+
+impl Index<'_> {
+    /// Point `hierarchy` at one container of the graph and return its path (`None` when the
+    /// graph holds no TypeScript module there, so its symbols have no edges).
+    fn enter_container(&mut self, container_id: &ContainerId) -> Result<Option<PathBuf>, String> {
+        // @sace-calls module
+        // @sace-calls module_path
+        // @sace-calls targets
+        let container = self
+            .snapshot
+            .containers
+            .get(container_id)
+            .ok_or_else(|| format!("TypeScript container {container_id} is missing"))?;
+        let path = self.root.join(&container.path_meta);
+        let Some(module) = self.module(&path)? else {
+            return Ok(None);
+        };
+        if module.fatal_parse_error {
+            return Err(format!(
+                "Cannot analyze TypeScript module {}",
+                container.path_meta
+            ));
+        }
+        let containers = BTreeSet::from([container_id.as_str()]);
         let resolve_target = |from: &Path, target: &Target, is_type: bool| {
             let mut out = BTreeSet::new();
             match target {
@@ -644,7 +679,7 @@ pub(crate) fn symbol_edges(
                     out.insert(symbol.clone());
                 }
                 Target::Import(Request { specifier, names }) => {
-                    if let ResolvedModule::Graph(next) = index.module_path(from, specifier, is_type)
+                    if let ResolvedModule::Graph(next) = self.module_path(from, specifier, is_type)
                     {
                         let usage = Usage {
                             members: Vec::new(),
@@ -660,21 +695,22 @@ pub(crate) fn symbol_edges(
                                 EdgeKind::References
                             },
                         };
-                        let (resolved, _) = index.targets(None, next, names.clone(), &usage)?;
+                        let (resolved, _) = self.targets(None, next, names.clone(), &usage)?;
                         out.extend(resolved.into_iter().map(|(id, _)| id));
                     }
                 }
             }
             Ok(out)
         };
-        interfaces::build_hierarchy(
-            index.snapshot,
+        let hierarchy = interfaces::build_hierarchy(
+            self.snapshot,
             Some(&containers),
             &[(path.as_path(), module.as_ref())],
             &resolve_target,
-        )?
-    };
-    index.edges(&path, &symbol.symbol_id)
+        )?;
+        self.hierarchy = hierarchy;
+        Ok(Some(path))
+    }
 }
 
 /// Match the sidecar's conservative contract comparison until TS assignability is available.

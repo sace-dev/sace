@@ -137,12 +137,12 @@ struct RemoteEndpoint {
 
 /// The fail-closed verdict: one [`VALIDATOR_UNAVAILABLE_SYMBOL_ID`] diagnostic.
 fn unavailable(reason: &str) -> Vec<Diagnostic> {
-    vec![Diagnostic {
-        symbol_id: VALIDATOR_UNAVAILABLE_SYMBOL_ID.into(),
-        line: 0,
-        message: format!("remote compiler worker unavailable: {reason}"),
-        suggestion: Some("retry once a remote worker is healthy".into()),
-    }]
+    vec![Diagnostic::not_run(
+        VALIDATOR_UNAVAILABLE_SYMBOL_ID.into(),
+        0,
+        format!("remote compiler worker unavailable: {reason}"),
+        Some("retry once a remote worker is healthy"),
+    )]
 }
 
 /// Constant-time token comparison (no early exit on the first differing byte).
@@ -565,6 +565,21 @@ impl LanguageAdapter for RemoteCompilerAdapter {
     }
     fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
         self.local.impacted(snapshot, target)
+    }
+    fn impacted_many(
+        &self,
+        snapshot: &Snapshot,
+        targets: &BTreeSet<SymbolId>,
+    ) -> BTreeSet<SymbolId> {
+        self.local.impacted_many(snapshot, targets)
+    }
+    fn impacted_in_language(
+        &self,
+        snapshot: &Snapshot,
+        language: &str,
+        targets: &BTreeSet<SymbolId>,
+    ) -> Option<BTreeSet<SymbolId>> {
+        self.local.impacted_in_language(snapshot, language, targets)
     }
     fn validation_auxiliary_files(&self) -> Vec<String> {
         self.local.validation_auxiliary_files()

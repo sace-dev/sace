@@ -1,5 +1,6 @@
 // -*- mode: Bluespec; -*-
 // Model 41: Main-first branch creation policy, typed reasons, and audit trail (Issue #367).
+// Which refs `delete_branch` may remove is modeled in `branch_delete.qnt`.
 module branch_policy {
   const BUG_COMMIT_BYPASS_ALLOW_AGENT: bool  const BUG_COMMIT_ALLOW_NONE_REASON: bool
   const BUG_READ_CAN_CREATE: bool            const BUG_ADMIN_SKIP_REQUIRED_REASON: bool
