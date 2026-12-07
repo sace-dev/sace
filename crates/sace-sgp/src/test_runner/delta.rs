@@ -1,6 +1,6 @@
 //! Projection mode and delta-materialization planner for `run_tests`.
 
-use super::FULL_PROJECTION_MAX_CONTAINERS;
+use super::{FULL_PROJECTION_MAX_CONTAINERS, LoadSet};
 use sace_engine::ObjectStore;
 use sace_engine::slice::text_changed_containers;
 use sace_model::{ContainerId, Snapshot};
@@ -43,6 +43,8 @@ pub struct Materialization {
     /// Every source file path of the snapshot: their directories are mirrored (never symlinked)
     /// and their untouched files hard-linked.
     pub source_paths: BTreeSet<String>,
+    /// What the command loads, which a delta workspace holds as real files too.
+    pub load: LoadSet,
     pub delta: bool,
     /// Why the planner picked this mode when it differs from the request (e.g. `delta`
     /// requested but the imported root snapshot was garbage-collected).
@@ -62,6 +64,7 @@ impl Materialization {
             source_paths: live,
             snapshot,
             project: None,
+            load: LoadSet::default(),
             delta: false,
             note: None,
         }
@@ -161,6 +164,7 @@ pub fn plan_delta(
         project: Some(project),
         deleted_paths,
         source_paths,
+        load: LoadSet::default(),
         delta: true,
         note: None,
     }))

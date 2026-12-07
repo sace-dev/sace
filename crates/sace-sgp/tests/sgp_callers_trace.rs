@@ -9,6 +9,9 @@
               clippy.toml's allow-*-in-tests only covers #[test]/#[cfg(test)] items"
 )]
 
+#[path = "sgp_callers_trace/refs.rs"]
+mod refs;
+
 use sace_adapter_ts::TsAdapter;
 use sace_engine::{CompatClass, LanguageAdapter, MemoryStore, SoundnessMode};
 use sace_model::{

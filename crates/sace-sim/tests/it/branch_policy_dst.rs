@@ -2,9 +2,14 @@
 //! `proofs/SACE/BranchPolicy.lean`, issue #367): main-first branch creation policy,
 //! typed branch reasons, role authorization, and audit completeness.
 
+use sace_adapter_text::TextAdapter;
 use sace_engine::policy::{MAIN_FIRST_RULE_ID, evaluate_branch_create};
-use sace_engine::{CommitEngine, CommitError, MemoryStore, ObjectStore};
+use sace_engine::{
+    CommitEngine, CommitError, GitSyncLanding, LanguageAdapter, MemoryStore, ObjectStore,
+    RouterAdapter,
+};
 use sace_model::{BranchPolicy, BranchReason, CallerPolicyScope, Container, RepoPolicy, Snapshot};
+use sace_sgp::{SgpServer, ToolRequest};
 use sace_sim::{MockBody, SplitMix64, make_symbol};
 use sace_store_sqlite::SqliteStore;
 use std::collections::{BTreeMap, BTreeSet};
@@ -355,4 +360,98 @@ fn dst_default_policy_blocks_all_agent_branches_across_seeds() {
     }
     assert_ne!(cov.denied_agent_default, 0);
     assert_ne!(cov.admin_default_none, 0);
+}
+
+const ANCHOR_POOL: [&str; 7] = [
+    MAIN,
+    "origin-main",
+    "upstream-main",
+    "vendor-base",
+    "develop",
+    "exp/a",
+    "synced",
+];
+
+/// A `[bridges.git]` setting and the ref it makes Git depend on beyond `main` and `origin-*`;
+/// `None` for a setting that cannot be read.
+const BRIDGES: [(&str, Option<&str>); 5] = [
+    ("", Some(MAIN)),
+    ("remote = \"upstream\"", Some("upstream-main")),
+    ("tracking_ref = \"vendor-base\"", Some("vendor-base")),
+    ("branch = \"develop\"", Some("develop")),
+    ("remote = 7", None),
+];
+
+fn bridged_store(adapter: &RouterAdapter, setting: &str) -> MemoryStore {
+    let config = format!("[bridges.git]\n{setting}\n");
+    let parsed = adapter.parse_in_memory("sace.toml", &config).unwrap();
+    MemoryStore::init_with_root(Snapshot::from_maps(parsed.symbols, parsed.containers), MAIN).0
+}
+
+/// `delete_branch` (`models/branch_delete.qnt`, `proofs/SACE/BranchDelete.lean`): over seeded ref
+/// creations, Git syncs and deletes, a ref is deleted exactly when Git does not depend on it,
+/// and nothing is deleted while the bridge setting cannot be read.
+#[test]
+fn dst_delete_keeps_every_ref_git_depends_on() {
+    let adapter =
+        RouterAdapter::new().with_fallback("text", Box::new(TextAdapter::from_spec("**").unwrap()));
+    let (mut kept_tracking, mut kept_cursor, mut kept_unreadable, mut deleted) = (0, 0, 0, 0);
+    for seed in 1u64..=60 {
+        let mut rng = SplitMix64::new(seed ^ 0xB4_DE1E7E);
+        let (setting, tracked) = BRIDGES[rng.gen_range(BRIDGES.len())];
+        let mut store = bridged_store(&adapter, setting);
+        let mut server = SgpServer::new(3, 64);
+        server.set_caller_policy_scope(CallerPolicyScope::unrestricted_admin());
+        let mut cursors = BTreeSet::new();
+        for step in 0..80 {
+            let ctx = format!("seed={seed} step={step} {setting}");
+            let name = ANCHOR_POOL[rng.gen_range(ANCHOR_POOL.len())];
+            let head = store.get_ref(MAIN).unwrap();
+            let exists = store.get_ref(name).is_ok();
+            match rng.gen_range(10) {
+                0..=3 if !exists => store.cas_ref(name, None, head).unwrap(),
+                4 if name != MAIN => {
+                    let landing = GitSyncLanding::Ref {
+                        ref_name: name,
+                        expected: exists.then_some(head.as_str()),
+                        commit_id: &head,
+                    };
+                    let sha = format!("{step:040x}");
+                    store.commit_git_sync(landing, &sha).unwrap();
+                    cursors.insert(name);
+                }
+                5..=9 if exists => {
+                    let reply = server.handle(
+                        &mut store,
+                        &adapter,
+                        &ToolRequest {
+                            session_id: "admin".into(),
+                            tool: "delete_branch".into(),
+                            params: serde_json::json!({ "name": name }),
+                        },
+                    );
+                    let git_named =
+                        name == MAIN || name.starts_with("origin-") || tracked == Some(name);
+                    let anchored = git_named || cursors.contains(name);
+                    assert_eq!(
+                        reply.ok,
+                        !anchored && tracked.is_some(),
+                        "{ctx} delete {name}: {}",
+                        reply.result
+                    );
+                    assert_eq!(store.get_ref(name).is_ok(), !reply.ok, "{ctx}");
+                    deleted += usize::from(reply.ok);
+                    kept_tracking +=
+                        usize::from(!reply.ok && tracked == Some(name) && name != MAIN);
+                    kept_cursor += usize::from(!reply.ok && !git_named && cursors.contains(name));
+                    kept_unreadable += usize::from(!reply.ok && !anchored);
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        kept_tracking > 0 && kept_cursor > 0 && kept_unreadable > 0 && deleted > 0,
+        "{kept_tracking} {kept_cursor} {kept_unreadable} {deleted}"
+    );
 }

@@ -146,12 +146,12 @@ sace_engine::delegate_language_adapter! {
             .as_ref()
             .map(|scheduler| {
                 scheduler.try_admit_compile().map_err(|refused| {
-                    vec![Diagnostic {
-                        symbol_id: to_check.first().cloned().unwrap_or_default(),
-                        line: 0,
-                        message: refused.to_string(),
-                        suggestion: None,
-                    }]
+                    vec![Diagnostic::not_run(
+                        to_check.first().cloned().unwrap_or_default(),
+                        0,
+                        refused.to_string(),
+                        Some("retry once memory is available"),
+                    )]
                 })
             })
             .transpose()?;

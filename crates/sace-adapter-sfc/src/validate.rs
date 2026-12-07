@@ -409,9 +409,13 @@ fn external_diagnostics(
     stage_project(&root, &project, files)?;
 
     let mut diagnostics = Vec::new();
+    let mut stopped = None;
     for ((checker, workdir), executable) in checkers {
         let (status, output) =
             run_checker(checker, &executable, &project.join(workdir), scratch.path())?;
+        if stopped_early(checker, status, &output) {
+            stopped = Some(checker.label());
+        }
         let mut parsed = false;
         for issue in output.lines().filter_map(|line| checker.parse(line)) {
             parsed = true;
@@ -441,7 +445,50 @@ fn external_diagnostics(
             )));
         }
     }
+    if let (Some(label), Some(anchor)) = (stopped, to_check.first()) {
+        diagnostics = diagnostics
+            .into_iter()
+            .map(Diagnostic::incomplete)
+            .collect();
+        diagnostics.push(Diagnostic::not_run(
+            anchor.clone(),
+            1,
+            format!("{label} stopped before type-checking everything"),
+            None,
+        ));
+    }
     Ok(diagnostics)
+}
+
+/// Whether `checker` left code unchecked although it printed findings: it died, or
+/// (`vue-tsc` runs `tsc`, which skips type checking after one) it reported a global,
+/// configuration or syntax error.
+fn stopped_early(checker: Checker, status: ExitStatus, output: &str) -> bool {
+    if !status.success() && !matches!(status.code(), Some(1 | 2)) {
+        return true;
+    }
+    checker == Checker::Vue
+        && output.lines().any(|line| {
+            let line = strip_ansi(line);
+            let line = line.trim();
+            line.starts_with("error TS")
+                || parse_vue(line).is_some_and(|(file, _, _, message)| {
+                    Path::new(&file)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                        || is_syntax_code(&message)
+                })
+        })
+}
+
+/// `TS1000`..`TS1999`: the TypeScript parser's codes (and a few checks beside them).
+fn is_syntax_code(message: &str) -> bool {
+    message
+        .strip_prefix("TS1")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(digits, _)| {
+            digits.len() == 3 && digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
 }
 
 fn checker_path(project: &Path, workdir: &Path, path: &str) -> Option<String> {
@@ -660,11 +707,9 @@ pub(crate) fn scoped(
     let Some(anchor) = to_check.first() else {
         return Ok(());
     };
-    let report = |symbol_id: &SymbolId, message: String| Diagnostic {
-        symbol_id: symbol_id.clone(),
-        line: 1,
-        message,
-        suggestion: None,
+    // Every use reports a check that could not be carried out, never a finding about the code.
+    let report = |symbol_id: &SymbolId, message: String| {
+        Diagnostic::not_run(symbol_id.clone(), 1, message, None)
     };
     let checked: BTreeMap<_, _> = to_check
         .iter()
@@ -695,8 +740,12 @@ pub(crate) fn scoped(
         paths.insert(path);
         files.insert(path.to_owned(), file);
     }
+    // A block that does not parse leaves the type check unrun.
     if !diagnostics.is_empty() {
-        return Err(diagnostics);
+        return Err(diagnostics
+            .into_iter()
+            .map(Diagnostic::incomplete)
+            .collect());
     }
     let Some(root) = repo_root.filter(|_| external_enabled()) else {
         return Ok(());

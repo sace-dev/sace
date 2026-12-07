@@ -462,49 +462,155 @@ pub fn consumer_edges(snapshot: &Snapshot, symbol: &SymbolVersion) -> BTreeSet<D
     if u.calls.is_empty() && u.keys.is_empty() {
         return u.origins.iter().map(edge).collect();
     }
-    let lasts: BTreeSet<&str> = u
-        .calls
-        .iter()
-        .filter_map(|c| c.path.rsplit('/').find(|s| !s.is_empty() && *s != "*"))
-        .collect();
+    // @sace-calls hit
+    // @sace-calls collect
+    let probe = Probe::new(&symbol.symbol_id, &u);
     let mut routes = if u.calls.is_empty() {
         Vec::new()
     } else {
         http::provider_index(snapshot)
     };
     let mut providers: BTreeMap<String, BTreeSet<SymbolId>> = BTreeMap::new();
-    let needles: Vec<(String, bool)> = u.keys.iter().filter_map(|k| needle(k)).collect();
     for (sid, sv) in snapshot.live_symbols() {
-        if sid == &symbol.symbol_id {
-            continue;
+        if let Some(route_hit) = probe.hit(sid, sv) {
+            probe.collect(
+                sid,
+                route_hit,
+                provided_facts(sv, &rules),
+                &mut routes,
+                &mut providers,
+            );
         }
-        let route_hit = lasts.iter().any(|l| sv.body.contains(l));
-        let key_hit = needles.iter().any(|(n, ci)| {
+    }
+    usage_edges(&symbol.symbol_id, &u, &routes, &providers)
+}
+
+/// The provider facts of one snapshot, extracted once (on the first consumer that needs them) so
+/// that linking many consumers never rescans it. [`BoundaryIndex::edges`] answers exactly like
+/// [`consumer_edges`].
+pub(crate) struct BoundaryIndex<'a> {
+    snapshot: &'a Snapshot,
+    rules: Vec<Rule>,
+    scanned: Option<Providers<'a>>,
+}
+
+struct Providers<'a> {
+    routes: Vec<(SymbolId, Endpoint)>,
+    facts: Vec<(&'a SymbolId, &'a SymbolVersion, Vec<Fact>)>,
+}
+
+impl<'a> BoundaryIndex<'a> {
+    pub(crate) fn new(snapshot: &'a Snapshot) -> Self {
+        Self {
+            snapshot,
+            rules: active_rules(snapshot),
+            scanned: None,
+        }
+    }
+
+    pub(crate) fn edges(&mut self, symbol: &SymbolVersion) -> BTreeSet<DependencyEdge> {
+        if !symbol.alive {
+            return BTreeSet::new();
+        }
+        let u = usage(symbol, &self.rules);
+        if u.calls.is_empty() && u.keys.is_empty() {
+            return u.origins.iter().map(edge).collect();
+        }
+        let (snapshot, rules) = (self.snapshot, &self.rules);
+        let scanned = self.scanned.get_or_insert_with(|| Providers {
+            routes: http::provider_index(snapshot),
+            facts: snapshot
+                .live_symbols()
+                .filter_map(|(sid, sv)| {
+                    let facts = provided_facts(sv, rules);
+                    (!facts.is_empty()).then_some((sid, sv, facts))
+                })
+                .collect(),
+        });
+        let probe = Probe::new(&symbol.symbol_id, &u);
+        let mut routes = if u.calls.is_empty() {
+            Vec::new()
+        } else {
+            scanned.routes.clone()
+        };
+        let mut providers: BTreeMap<String, BTreeSet<SymbolId>> = BTreeMap::new();
+        for (sid, sv, facts) in &scanned.facts {
+            if let Some(route_hit) = probe.hit(sid, sv) {
+                probe.collect(sid, route_hit, facts.clone(), &mut routes, &mut providers);
+            }
+        }
+        usage_edges(&symbol.symbol_id, &u, &routes, &providers)
+    }
+}
+
+/// The facts `sv` provides: its surface lines (HTTP lines are already in the route tables) and
+/// the rule matches of its body.
+fn provided_facts(sv: &SymbolVersion, rules: &[Rule]) -> Vec<Fact> {
+    surface_facts(&sv.contract.surface)
+        .into_iter()
+        .filter(|f| !f.key.starts_with("http:"))
+        .chain(body_facts(sv, rules).0)
+        .filter(|f| f.role == Role::Provides)
+        .collect()
+}
+
+/// The substrings that select which providers one consumer is matched against.
+struct Probe<'u> {
+    consumer: &'u SymbolId,
+    usage: &'u Usage,
+    lasts: BTreeSet<&'u str>,
+    needles: Vec<(String, bool)>,
+}
+
+impl<'u> Probe<'u> {
+    fn new(consumer: &'u SymbolId, usage: &'u Usage) -> Self {
+        Self {
+            consumer,
+            usage,
+            lasts: usage
+                .calls
+                .iter()
+                .filter_map(|c| c.path.rsplit('/').find(|s| !s.is_empty() && *s != "*"))
+                .collect(),
+            needles: usage.keys.iter().filter_map(|k| needle(k)).collect(),
+        }
+    }
+
+    /// `Some(route_hit)` when `sv` may provide something the consumer uses.
+    fn hit(&self, sid: &SymbolId, sv: &SymbolVersion) -> Option<bool> {
+        if sid == self.consumer {
+            return None;
+        }
+        let route_hit = self.lasts.iter().any(|l| sv.body.contains(l));
+        let key_hit = self.needles.iter().any(|(n, ci)| {
             if *ci {
                 contains_ci(&sv.body, n)
             } else {
                 sv.body.contains(n.as_str())
             }
-        }) || (!u.keys.is_empty() && sv.contract.surface.contains("provides "));
-        if !route_hit && !key_hit {
-            continue;
-        }
-        let provided = surface_facts(&sv.contract.surface)
-            .into_iter()
-            .filter(|f| !f.key.starts_with("http:"))
-            .chain(body_facts(sv, &rules).0)
-            .filter(|f| f.role == Role::Provides);
-        for f in provided {
+        }) || (!self.usage.keys.is_empty()
+            && sv.contract.surface.contains("provides "));
+        (route_hit || key_hit).then_some(route_hit)
+    }
+
+    fn collect(
+        &self,
+        sid: &SymbolId,
+        route_hit: bool,
+        facts: Vec<Fact>,
+        routes: &mut Vec<(SymbolId, Endpoint)>,
+        providers: &mut BTreeMap<String, BTreeSet<SymbolId>>,
+    ) {
+        for f in facts {
             match endpoint_of(&f.key) {
                 Some(ep) if route_hit => routes.push((sid.clone(), ep)),
-                None if u.keys.contains(&f.key) => {
+                None if self.usage.keys.contains(&f.key) => {
                     providers.entry(f.key).or_default().insert(sid.clone());
                 }
                 _ => {}
             }
         }
     }
-    usage_edges(&symbol.symbol_id, &u, &routes, &providers)
 }
 
 /// Body substrings locating the providers of every key `sv` consumes under its contract surface

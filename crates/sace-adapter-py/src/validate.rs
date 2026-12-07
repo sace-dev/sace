@@ -84,6 +84,14 @@ struct FileProjection {
     roots: BTreeSet<SymbolId>,
 }
 
+/// A source that does not parse leaves the type check unrun.
+fn unparsed(diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    diagnostics
+        .into_iter()
+        .map(Diagnostic::incomplete)
+        .collect()
+}
+
 pub(crate) fn validate_scoped(
     adapter: &impl LanguageAdapter,
     repo_root: Option<&Path>,
@@ -115,7 +123,7 @@ pub(crate) fn validate_scoped(
         return Ok(());
     };
     let check_all = checked_config.is_some();
-    let on_error = |message| vec![diagnostic(anchor, 1, message)];
+    let on_error = |message| vec![Diagnostic::not_run(anchor.into(), 1, message, None)];
     let overlay = validation_containers(snapshot, adapter.language(), &auxiliary);
     let is_target =
         |entry: &OverlayContainer<'_>| check_all || checked_by_ctr.contains_key(entry.id.as_str());
@@ -152,7 +160,7 @@ pub(crate) fn validate_scoped(
         }
     }
     if !diagnostics.is_empty() {
-        return Err(diagnostics);
+        return Err(unparsed(diagnostics));
     }
     let root = repo_root
         .map(Path::to_path_buf)

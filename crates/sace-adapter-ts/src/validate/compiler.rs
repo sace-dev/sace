@@ -1,6 +1,6 @@
 use super::{
-    CheckContext, ValidationOverlay, ValidationSource, compiler_byte, diagnostic,
-    map_compiler_diagnostic, map_diagnostic,
+    CheckContext, ValidationSource, compiler_byte, diagnostic, map_compiler_diagnostic,
+    map_diagnostic,
 };
 use crate::Checker;
 use crate::lsp::LspPool;
@@ -16,6 +16,23 @@ use std::time::Duration;
 
 /// File name of the synthetic validation config, written beside the project's config.
 pub(super) const WRAPPER_CONFIG: &str = ".sace-validate.tsconfig.json";
+
+/// A source added to every checked project with one deliberate type error. `tsc` skips type
+/// checking altogether after a configuration, global or syntax error (a missing `types`
+/// package is TS2688), so only a run that reports the probe's TS2322 checked the code.
+pub(super) const PROBE_SOURCE: &str = ".sace-validate.probe.ts";
+
+pub(super) const PROBE_TEXT: &str = "export const __saceSemanticProbe__: number = \"\";\n";
+const PROBE_CODE: &str = "2322";
+
+/// Where the probe sits: beside `path`, one of the checked sources, so it is inside the
+/// project's `rootDir` whenever they are.
+pub(super) fn probe_path(path: &str) -> String {
+    path.rsplit_once('/').map_or_else(
+        || PROBE_SOURCE.to_owned(),
+        |(directory, _)| format!("{directory}/{PROBE_SOURCE}"),
+    )
+}
 
 /// The validation config for `paths` and its repository-relative location: in the
 /// directory of `project` (the scratch root without one), extending it by file name, so
@@ -295,13 +312,13 @@ fn diagnostic_path(raw: &str, root: &Path) -> Option<String> {
     Some(normalized.trim_start_matches("./").to_owned())
 }
 
+/// Map the checker's output onto symbols. Unless it reports the error planted in `probe`, its
+/// semantic pass did not run and every finding is marked as unchecked.
 pub(super) fn collect_compiler_diagnostics(
     output: &ToolOutput,
     root: &Path,
-    overlay: &ValidationOverlay,
-    to_check: &BTreeSet<SymbolId>,
-    fallback: &SymbolId,
-    check_all: bool,
+    context: &CheckContext<'_>,
+    probe: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<(), String> {
     if !matches!(output.status.code(), Some(0..=2)) {
@@ -328,6 +345,10 @@ pub(super) fn collect_compiler_diagnostics(
     if records.is_empty() && !output.status.success() {
         return Err(tool_failure("TypeScript checker", output));
     }
+    let CheckContext {
+        overlay, fallback, ..
+    } = *context;
+    let (first, mut type_checked) = (diagnostics.len(), false);
     for record in records {
         let message = format!("TS{}: {}", record.code, record.message);
         let Some((path, line, column)) = record.location else {
@@ -335,17 +356,13 @@ pub(super) fn collect_compiler_diagnostics(
             continue;
         };
         let relative = diagnostic_path(path, root);
-        if let Some(file) = relative.as_ref().and_then(|path| overlay.sources.get(path)) {
+        if relative.as_deref() == Some(probe) {
+            type_checked |= record.code == PROBE_CODE;
+        } else if let Some(file) = relative.as_ref().and_then(|path| overlay.sources.get(path)) {
             let byte = compiler_byte(&file.text, line, column).ok_or_else(|| {
                 format!("invalid TypeScript checker location {path}({line},{column})")
             })?;
-            let context = CheckContext {
-                overlay,
-                to_check,
-                fallback,
-                check_all,
-            };
-            diagnostics.extend(map_compiler_diagnostic(file, byte, message, &context));
+            diagnostics.extend(map_compiler_diagnostic(file, byte, message, context));
         } else if relative.as_ref().is_some_and(|path| {
             overlay.configs.contains_key(path) || path.rsplit('/').next() == Some(WRAPPER_CONFIG)
         }) {
@@ -356,7 +373,26 @@ pub(super) fn collect_compiler_diagnostics(
             ));
         }
     }
+    if !type_checked {
+        mark_unchecked(diagnostics, first, fallback);
+    }
     Ok(())
+}
+
+/// The run that produced `diagnostics[first..]` never type-checked: none of it may be excused
+/// as inherited, and it fails even when no finding maps onto a checked symbol.
+fn mark_unchecked(diagnostics: &mut Vec<Diagnostic>, first: usize, fallback: &SymbolId) {
+    for found in diagnostics.iter_mut().skip(first) {
+        *found = found.clone().incomplete();
+    }
+    diagnostics.push(Diagnostic::not_run(
+        fallback.clone(),
+        1,
+        "TypeScript checker skipped type checking: a configuration, global or syntax error \
+         stopped it first"
+            .into(),
+        Some("fix that error, e.g. install the missing `types` package"),
+    ));
 }
 
 pub(super) fn collect_lint_diagnostics(

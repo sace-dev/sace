@@ -8,10 +8,13 @@
 //! (1..=5) walks callers of callers breadth-first, cycle-safe, each caller carrying its `hop`
 //! and `call_path`; every expanded hop's language and unresolved-name matches count too.
 
+mod refs;
+
+use self::refs::{FileView, append_reference_callers, blank_non_code, ident_offsets};
 use crate::SgpServer;
 use crate::graph_audit::{
     CandidateCaller, LspConfirmContext, PackageScope, confirm_candidates_with_lsp,
-    find_unresolved_member_callers, target_member_signature,
+    find_unresolved_member_callers, first_member_call_position, target_member_signature,
 };
 use sace_engine::{LanguageAdapter, ObjectStore, SoundnessMode};
 use sace_model::EdgeKind;
@@ -98,31 +101,38 @@ where
     Ok((out, false))
 }
 
-/// The first line of `caller`'s body naming `callee_name` (`{line, file_line, text}`, `line`
-/// 1-based in the body, `file_line` from the caller's `source_line`), or `null`.
+/// The first line of `caller`'s code (else of its comments) naming `callee_name`
+/// (`{line, file_line, text}`, `line` 1-based in the body), or `null`. `source_line` is the
+/// caller's reported location: the declaration line of an untouched import, which sits below
+/// the body's leading doc comment, else the line where the body starts.
 pub(crate) fn call_site(
     caller: &SymbolVersion,
     callee_name: &str,
     source_line: Option<usize>,
 ) -> Value {
-    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    caller
-        .body
-        .lines()
-        .enumerate()
-        .find(|(_, line)| {
-            // `callee_name` as a whole identifier (not inside a longer `_` / `$` / alnum run).
-            !callee_name.is_empty()
-                && line.match_indices(callee_name).any(|(at, _)| {
-                    let before = line[..at].chars().next_back();
-                    let after = line[at + callee_name.len()..].chars().next();
-                    !before.is_some_and(ident) && !after.is_some_and(ident)
-                })
-        })
+    // @sace-calls blank_non_code
+    // @sace-calls ident_offsets
+    let code = blank_non_code(&caller.body, char::len_utf8);
+    let named = |text: &str| {
+        text.lines()
+            .position(|line| ident_offsets(line, callee_name).next().is_some())
+    };
+    let declared = caller.source_line.and_then(|l| usize::try_from(l).ok());
+    let body_start = source_line.map(|line| {
+        if caller.sym_ver == 0 && declared == Some(line) {
+            let lead = code.lines().take_while(|l| l.trim().is_empty()).count();
+            line.saturating_sub(lead)
+        } else {
+            line
+        }
+    });
+    named(&code)
+        .or_else(|| named(&caller.body))
+        .and_then(|i| Some((i, caller.body.lines().nth(i)?)))
         .map_or(Value::Null, |(i, line)| {
             json!({
                 "line": i + 1,
-                "file_line": source_line.map(|s| s + i),
+                "file_line": body_start.map(|s| s + i),
                 "text": line.trim(),
             })
         })
@@ -430,9 +440,22 @@ fn append_ref_member_candidates(
     let t_locs = SgpServer::hit_locations(store, adapter, snap_id, &[target])?;
     let t_loc = t_locs.get(&target.symbol_id);
     let target_path = t_loc.map(|l| l.0.as_str());
-    let target_range = t_loc
-        .and_then(|l| l.1)
-        .map(|(_, start)| (start, start + target.body.lines().count().max(1) - 1));
+    // @sace-calls append_reference_callers
+    // @sace-calls lines_of
+    // @sace-calls load
+    let mut ctx = LspConfirmContext {
+        store,
+        adapter,
+        snap_id,
+        repo_root,
+        target,
+        target_path,
+        target_range: None,
+    };
+    let mut confirmed_ids = confirmed_ids.clone();
+    if on_main {
+        confirmed_ids.extend(append_reference_callers(&ctx, reads, list)?);
+    }
     let mut pkg_scope = PackageScope::default();
     let raw_candidates = find_unresolved_member_callers(
         store,
@@ -441,21 +464,18 @@ fn append_ref_member_candidates(
         None,
         target,
         target_path,
-        confirmed_ids,
+        &confirmed_ids,
         &mut pkg_scope,
     )?;
     let cand_refs: Vec<&SymbolVersion> = raw_candidates.iter().map(|c| &c.sv).collect();
     let cand_locs = SgpServer::hit_locations(store, adapter, snap_id, &cand_refs)?;
     let split = if on_main {
-        let ctx = LspConfirmContext {
-            store,
-            adapter,
-            snap_id,
-            repo_root,
-            target,
-            target_path,
-            target_range,
-        };
+        if !raw_candidates.is_empty()
+            && let Some(path) = target_path
+        {
+            ctx.target_range = FileView::load(store, adapter, snap_id, path)?
+                .and_then(|view| view.lines_of(&target.symbol_id));
+        }
         confirm_candidates_with_lsp(&ctx, raw_candidates, &cand_locs)?
     } else {
         crate::graph_audit::LspConfirmedSplit {
@@ -497,6 +517,17 @@ fn append_ref_member_candidates(
     Ok(candidate_list)
 }
 
+/// The declaration at 1-based `line` of the file the snapshot projects at `path`.
+pub(crate) fn declaration_on_line(
+    ctx: &LspConfirmContext<'_>,
+    path: &str,
+    line: usize,
+) -> Result<Option<SymbolVersion>, String> {
+    // @sace-calls symbol_on_line
+    Ok(FileView::load(ctx.store, ctx.adapter, ctx.snap_id, path)?
+        .and_then(|view| view.symbol_on_line(line).cloned()))
+}
+
 /// Confirm or discard `UnresolvedMemberCall` candidates using on-disk `main` LSP,
 /// verifying disk-vs-snapshot byte parity whenever `ctx.repo_root` is attached.
 #[expect(
@@ -530,10 +561,7 @@ pub(crate) fn confirm_candidates_with_lsp_checked(
             split.candidates.push(cand);
             continue;
         }
-        let loc = cand_locs.get(&cand.sv.symbol_id);
-        let cand_path = loc.map(|l| l.0.as_str());
-        let cand_line = loc.and_then(|l| l.1).map(|p| p.1);
-        let (Some(path), Some(start)) = (cand_path, cand_line) else {
+        let Some(path) = cand_locs.get(&cand.sv.symbol_id).map(|l| l.0.as_str()) else {
             split.candidates.push(cand);
             continue;
         };
@@ -541,7 +569,15 @@ pub(crate) fn confirm_candidates_with_lsp_checked(
             split.candidates.push(cand);
             continue;
         }
-        let sites = crate::graph_audit::first_member_call_position(&cand.sv.body, start, method);
+        // @sace-calls segments
+        // Positions come from the file itself: a body starts at its doc comment, above the
+        // declaration line, and its first line lacks the file's indentation.
+        let sites: Vec<(usize, usize)> = FileView::load(ctx.store, ctx.adapter, ctx.snap_id, path)?
+            .map(|view| view.segments(&cand.sv.symbol_id))
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|(line, code)| first_member_call_position(code, *line, method))
+            .collect();
         if sites.is_empty() {
             split.candidates.push(cand);
             continue;

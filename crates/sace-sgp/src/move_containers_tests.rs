@@ -4,16 +4,21 @@ use sace_engine::{
     MemoryStore, MovePlan, RouterAdapter, SoundnessMode, StoreError, SymbolRewrite,
 };
 use sace_model::{
-    Container, ContainerId, Contract, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
-    SymbolVersion,
+    Container, ContainerId, Contract, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer,
+    Snapshot, SymbolId, SymbolVersion,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct SpyStore<'a> {
     inner: &'a MemoryStore,
     closure_loads: AtomicUsize,
+    /// The most containers any one `get_container_slice` materialized.
+    widest_slice: AtomicUsize,
+    /// How many times one container's symbols were read.
+    member_reads: AtomicUsize,
 }
 
 fn refuse_write(m: &str) -> StoreError {
@@ -25,6 +30,12 @@ sace_engine::delegate_object_store! {
     refuse_writes => refuse_write;
     fn get_closure_snapshot(&self, id: &str, seeds: &BTreeSet<String>) -> Result<Snapshot, StoreError> {
         self.closure_loads.fetch_add(1, Ordering::Relaxed); self.inner.get_closure_snapshot(id, seeds)
+    }
+    fn get_container_slice(&self, id: &str, ids: &BTreeSet<String>) -> Result<Snapshot, StoreError> {
+        self.widest_slice.fetch_max(ids.len(), Ordering::Relaxed); self.inner.get_container_slice(id, ids)
+    }
+    fn container_members_in_snapshot(&self, id: &str, cid: &str) -> Result<Vec<SymbolVersion>, StoreError> {
+        self.member_reads.fetch_add(1, Ordering::Relaxed); self.inner.container_members_in_snapshot(id, cid)
     }
     fn unpin(&mut self, _pin: &str) {} fn gc_sweep(&mut self) -> usize { 0 }
 }
@@ -192,6 +203,8 @@ fn gate2_50_rewrite_move_across_20_files_meets_complexity_bounds() {
         let spy = SpyStore {
             inner: &mem,
             closure_loads: AtomicUsize::new(0),
+            widest_slice: AtomicUsize::new(0),
+            member_reads: AtomicUsize::new(0),
         };
         CommitEngine::reset_stage_metrics();
         router.reset_derived_write_passes();
@@ -218,4 +231,160 @@ fn gate2_50_rewrite_move_across_20_files_meets_complexity_bounds() {
         );
         assert!(commit.ok, "commit failed: {}", commit.result);
     }
+}
+
+/// Records which symbols the move planner was handed, and rewrites the two importers.
+struct PlanSpy(Mutex<(usize, BTreeSet<SymbolId>)>);
+
+impl LanguageAdapter for PlanSpy {
+    fn language(&self) -> &'static str {
+        "alpha"
+    }
+    fn soundness_mode(&self) -> SoundnessMode {
+        SoundnessMode::StaticSound
+    }
+    fn compute_derived_writes(
+        &self,
+        _: &Snapshot,
+        _: &BTreeMap<SymbolId, SymbolVersion>,
+    ) -> BTreeMap<SymbolId, SymbolVersion> {
+        BTreeMap::new()
+    }
+    fn classify_compat(&self, _: &Contract, _: &Contract) -> CompatClass {
+        CompatClass::Identical
+    }
+    fn impacted(&self, _: &Snapshot, _: &SymbolId) -> BTreeSet<SymbolId> {
+        BTreeSet::new()
+    }
+    fn validate_scoped(&self, _: &Snapshot, _: &BTreeSet<SymbolId>) -> Result<(), Vec<Diagnostic>> {
+        Ok(())
+    }
+    fn project_container(
+        &self,
+        _: &Snapshot,
+        _: &ContainerId,
+    ) -> Result<ProjectedContainer, String> {
+        Err(String::new())
+    }
+    fn plan_move_containers(
+        &self,
+        snapshot: &Snapshot,
+        moves: &[ContainerMoveRequest],
+    ) -> Result<MovePlan, String> {
+        *self.0.lock().map_err(|e| e.to_string())? = (
+            snapshot.containers.len(),
+            snapshot.symbols.keys().cloned().collect(),
+        );
+        let file_rewrites =
+            [("src/graph.alpha", "s_graph"), ("src/text.alpha", "s_text")].map(|(path, id)| {
+                FileRewrite {
+                    path: path.into(),
+                    external_imports: None,
+                    symbol_rewrites: vec![SymbolRewrite {
+                        symbol_id: id.into(),
+                        body: format!("rewritten {id}"),
+                    }],
+                }
+            });
+        Ok(MovePlan {
+            container_renames: vec![ContainerRename {
+                from_path: moves[0].from_path.clone(),
+                to_path: moves[0].to_path.clone(),
+                ..ContainerRename::default()
+            }],
+            file_rewrites: file_rewrites.into(),
+            ..MovePlan::default()
+        })
+    }
+}
+
+/// A move in a repository of thousands of files loaded every symbol of the language (496k
+/// symbols, 1.5 GB). It must load only the moved file, its graph importers and the files that
+/// name it, while the planner still sees every path.
+#[test]
+fn a_large_repository_move_loads_only_the_moved_file_and_its_importers() {
+    const UNRELATED: usize = 1_500;
+    let (mut syms, mut ctrs) = (BTreeMap::new(), BTreeMap::new());
+    let mut add = |name: &str, body: &str, uses: Option<&str>| {
+        let (cid, id) = (format!("ctr_{name}"), format!("s_{name}"));
+        let mut symbol = sym(&id, "alpha", &cid, 1);
+        symbol.body = body.into();
+        symbol.refs.extend(uses.map(|to| DependencyEdge {
+            to: to.into(),
+            kind: EdgeKind::Calls,
+        }));
+        symbol.rehash();
+        let path = format!("src/{name}.alpha");
+        let mut container = Container::new(cid.clone(), "alpha", "module", path, false);
+        container.members.push(id.clone());
+        container.rehash();
+        syms.insert(id, symbol);
+        ctrs.insert(cid, container);
+    };
+    add("target", "fn target() {}", None);
+    add("graph", "calls it through an alias", Some("s_target"));
+    add("text", "require('./target')", None);
+    for n in 0..UNRELATED {
+        add(&format!("unrelated_{n}"), "fn other() {}", None);
+    }
+    let (mut mem, _) = MemoryStore::init_with_root(Snapshot::from_maps(syms, ctrs), "main");
+    let adapter = PlanSpy(Mutex::default());
+    let mut server = SgpServer::new(3, 128);
+    let begin = ToolRequest {
+        session_id: "a".into(),
+        tool: "begin_tx".into(),
+        params: json!({}),
+    };
+    let tx = server.handle(&mut mem, &adapter, &begin).result["tx_id"].clone();
+    let spy = SpyStore {
+        inner: &mem,
+        closure_loads: AtomicUsize::new(0),
+        widest_slice: AtomicUsize::new(0),
+        member_reads: AtomicUsize::new(0),
+    };
+    let params = json!({ "tx_id": tx, "moves": [{ "from_path": "src/target.alpha", "to_path": "src/moved/target.alpha" }] });
+    let res = server
+        .move_containers(&spy, &adapter, &params, false, &mut None)
+        .expect("move_containers");
+
+    assert_eq!(res["staged"], json!(true));
+    let (containers, symbols) = adapter.0.lock().expect("plan input").clone();
+    assert_eq!(containers, UNRELATED + 3, "the planner sees every path");
+    assert_eq!(
+        symbols,
+        ["s_graph", "s_target", "s_text"]
+            .map(String::from)
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+    );
+    assert!(spy.widest_slice.load(Ordering::Relaxed) <= 3);
+
+    // A directory move names many modules: one pass, one container at a time, finds their
+    // importers without a repository grep per name.
+    spy.member_reads.store(0, Ordering::Relaxed);
+    let (head, snapshot) = mem.head_snapshot("main").expect("head");
+    let slice = snapshot.containers.iter().collect();
+    let names = BTreeSet::from(["target", "absent_a", "absent_b", "absent_c", "absent_d"]);
+    let found = super::text_importers(&spy, &head.snapshot_id, &slice, &names).expect("scan");
+    assert_eq!(
+        found,
+        BTreeSet::from(["ctr_target".to_owned(), "ctr_text".to_owned()])
+    );
+    assert_eq!(spy.member_reads.load(Ordering::Relaxed), UNRELATED + 3);
+    assert!(spy.widest_slice.load(Ordering::Relaxed) <= 3);
+}
+
+/// An importer of a directory entry names the directory (or only `.` / `..`), not the file.
+#[test]
+fn directory_entry_files_are_referenced_by_their_directory() {
+    assert_eq!(
+        super::referenced_as("src/shared/index.ts"),
+        (Some("shared"), Some("src/shared"))
+    );
+    assert_eq!(
+        super::referenced_as("src/a/list.query.ts"),
+        (Some("list.query"), None)
+    );
+    assert_eq!(super::referenced_as("types.d.ts"), (Some("types"), None));
+    assert_eq!(super::referenced_as("index.ts"), (None, Some("")));
 }

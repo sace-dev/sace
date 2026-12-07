@@ -206,12 +206,12 @@ impl LanguageAdapter for StdioAdapter {
             // Fail closed: an adapter error, a crashed / OOM-killed worker or a broken pipe is
             // NEVER read as "no diagnostics". The supervisor has already respawned the slot at
             // `generation + 1`, so a retried commit runs on a fresh, clean worker.
-            Err(msg) => Err(vec![Diagnostic {
-                symbol_id: "__adapter__".into(),
-                line: 1,
-                message: format!("validate_scoped failed closed: {msg}"),
-                suggestion: Some("retry: the adapter worker was restarted".into()),
-            }]),
+            Err(msg) => Err(vec![Diagnostic::not_run(
+                "__adapter__".into(),
+                1,
+                format!("validate_scoped failed closed: {msg}"),
+                Some("retry: the adapter worker was restarted"),
+            )]),
         }
     }
 

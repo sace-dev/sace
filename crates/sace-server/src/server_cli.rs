@@ -37,7 +37,7 @@ fn serve_main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(async {
+    run_then_stop(runtime, RUNTIME_STOP_TIMEOUT, async {
         let raw: Vec<String> = std::env::args().skip(1).collect();
         let raw = if raw.first().is_some_and(|arg| arg == "server") {
             &raw[1..]
@@ -732,10 +732,8 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
     stop_scratch.send_replace(true);
     stop_reaper.send_replace(true);
     // A panicked reaper must not mask the server result; it has nothing left to flush.
-    let _reaper_done = reaper.await;
-    let _pressure_done = pressure_loop.await;
-    let _sync_done = auto_sync.await;
-    let _sharing_done = sharing.await;
+    // @sace-calls join_background
+    join_background([reaper, pressure_loop, auto_sync, sharing]).await;
     if let Err(error) = scratch_task.await {
         eprintln!("sace-server: scratch maintenance task failed: {error}");
     }
@@ -852,6 +850,9 @@ fn open_registry(data_dir: &Path) -> Result<RepoRegistry, CliError> {
 }
 
 mod commands;
+mod shutdown;
+
+use shutdown::{RUNTIME_STOP_TIMEOUT, join_background, run_then_stop};
 
 #[cfg(test)]
 use commands::{GIT_PULL_OPTS, GIT_STATUS_OPTS, git_pull_args, git_status_args};

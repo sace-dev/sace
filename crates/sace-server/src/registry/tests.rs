@@ -179,7 +179,7 @@ fn the_typescript_checker_of_sace_toml_selects_the_compiler() {
         let path = bin.join(tool);
         fs::write(
             &path,
-            format!("#!/bin/sh\necho 'fixture.ts(2,5): error TS{code}: project {tool}'\nexit 2\n"),
+            format!("#!/bin/sh\nprobe=$(grep -o '[^\"]*\\.sace-validate\\.probe\\.ts' \"$5\" | head -n 1)\necho \"$probe(1,14): error TS2322: probe\"\necho 'fixture.ts(2,5): error TS{code}: project {tool}'\nexit 2\n"),
         )
         .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();

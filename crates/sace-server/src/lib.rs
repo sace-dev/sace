@@ -13,6 +13,7 @@ pub mod git_client;
 pub mod git_clone;
 pub(crate) mod git_resolve;
 pub mod group_commit;
+pub mod heavy_lane;
 pub(crate) mod history_api;
 pub mod hot_swap;
 pub mod http_client;

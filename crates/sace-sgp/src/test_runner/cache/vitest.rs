@@ -30,7 +30,7 @@ pub(crate) fn with_js_bin_path(mut spec: TestRunSpec, repo_root: Option<&Path>) 
     spec
 }
 
-fn is_js_ts_command(command: &str) -> bool {
+pub(crate) fn is_js_ts_command(command: &str) -> bool {
     let name = ToolchainVersionCache::program_basename(command);
     if matches!(
         name.as_str(),
@@ -383,7 +383,7 @@ pub(super) fn resolve_config_chain(
     Ok((config_containers, disk_files))
 }
 
-fn resolve_relative_config_ref(
+pub(super) fn resolve_relative_config_ref(
     base_dir: &str,
     spec: &str,
     by_path: &BTreeMap<&str, &Container>,
@@ -408,8 +408,20 @@ fn resolve_relative_config_ref(
         return None;
     }
     let mut candidates = vec![base.clone()];
+    // TypeScript's ESM convention: `./x.js` names the source `./x.ts`.
+    for (written, sources) in [
+        (".js", &[".ts", ".tsx"][..]),
+        (".mjs", &[".mts"]),
+        (".jsx", &[".tsx"]),
+    ] {
+        if let Some(stem) = base.strip_suffix(written) {
+            candidates.extend(sources.iter().map(|ext| format!("{stem}{ext}")));
+        }
+    }
     for suffix in [
         ".ts",
+        ".tsx",
+        ".jsx",
         ".mts",
         ".cts",
         ".js",
@@ -417,6 +429,7 @@ fn resolve_relative_config_ref(
         ".cjs",
         ".json",
         "/index.ts",
+        "/index.tsx",
         "/index.mts",
         "/index.js",
         "/index.mjs",
@@ -498,7 +511,7 @@ fn extract_relative_config_refs(text: &str) -> Vec<String> {
     out
 }
 
-fn strip_js_comments_preserving_strings(text: &str) -> String {
+pub(super) fn strip_js_comments_preserving_strings(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.char_indices().peekable();
     while let Some((idx, ch)) = chars.next() {
@@ -517,6 +530,13 @@ fn strip_js_comments_preserving_strings(text: &str) -> String {
         if ch == '/'
             && let Some(&(_, next_ch)) = chars.peek()
         {
+            if !matches!(next_ch, '/' | '*')
+                && let Some(len) = regex_literal_len(&out, &text[idx..])
+            {
+                out.push_str(&text[idx..idx + len]);
+                while chars.next_if(|&(next, _)| next < idx + len).is_some() {}
+                continue;
+            }
             if next_ch == '/' {
                 chars.next();
                 for (_, c) in chars.by_ref() {
@@ -544,7 +564,7 @@ fn strip_js_comments_preserving_strings(text: &str) -> String {
     out
 }
 
-fn quoted_literal_byte_len(s: &str) -> usize {
+pub(super) fn quoted_literal_byte_len(s: &str) -> usize {
     let mut chars = s.char_indices();
     let Some((_, quote)) = chars.next() else {
         return 0;
@@ -559,12 +579,64 @@ fn quoted_literal_byte_len(s: &str) -> usize {
             escaped = true;
         } else if ch == quote {
             return idx + ch.len_utf8();
+        } else if ch == '\n' && quote != '`' {
+            // Not a string (JSX text such as `don't`): nothing after it is swallowed.
+            return quote.len_utf8();
         }
     }
     s.len()
 }
 
-fn word_at(s: &str, idx: usize, word: &str) -> bool {
+/// Length of the regular-expression literal `rest` starts with, after `before`; `None` when
+/// its `/` divides or nothing closes it on the line. Its quotes open no string.
+pub(super) fn regex_literal_len(before: &str, rest: &str) -> Option<usize> {
+    if rest.starts_with("//") || rest.starts_with("/*") || !regex_may_follow(before.trim_end()) {
+        return None;
+    }
+    let (mut escaped, mut class) = (false, false);
+    for (index, ch) in rest.char_indices().skip(1) {
+        match ch {
+            '\n' => return None,
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '[' => class = true,
+            ']' => class = false,
+            '/' if !class => {
+                // Only flags may touch a literal: in `x! / 2; load('./y')` the `/` of the
+                // path does not close one.
+                let after = rest[index + 1..].trim_start_matches(|c| "dgimsuvy".contains(c));
+                let touches = |c: char| c.is_ascii_alphanumeric() || "_$'\"`".contains(c);
+                return (!after.starts_with(touches)).then_some(index + 1);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a `/` after `before` starts a regular expression: after an operator, an opening
+/// bracket or a keyword, never after a value. `<` and `}` are left out: JSX closes tags there.
+fn regex_may_follow(before: &str) -> bool {
+    let name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    let Some(last) = before.chars().next_back() else {
+        return true;
+    };
+    match last {
+        // `i++ / 2` and the TypeScript `value! / 2` divide.
+        '+' | '-' => !before.ends_with("++") && !before.ends_with("--"),
+        '!' => !before[..before.len() - 1].ends_with(|c| name(c) || c == ')' || c == ']'),
+        '>' => before.ends_with("=>"),
+        '(' | ',' | '=' | ':' | '[' | '&' | '|' | '?' | '{' | ';' | '*' | '%' | '~' | '^' => true,
+        _ => {
+            let word = before.rsplit(|c: char| !name(c) && c != '.').next();
+            "return typeof case delete void throw new in of else do yield await instanceof"
+                .split(' ')
+                .any(|keyword| word == Some(keyword))
+        }
+    }
+}
+
+pub(super) fn word_at(s: &str, idx: usize, word: &str) -> bool {
     if !s[idx..].starts_with(word) {
         return false;
     }
@@ -582,7 +654,7 @@ fn word_at(s: &str, idx: usize, word: &str) -> bool {
     before_ok && after_ok
 }
 
-fn scan_quoted_after_ws(s: &str) -> Option<(&str, usize)> {
+pub(super) fn scan_quoted_after_ws(s: &str) -> Option<(&str, usize)> {
     let trimmed = s.trim_start();
     let ws = s.len() - trimmed.len();
     let quote = trimmed.chars().next()?;

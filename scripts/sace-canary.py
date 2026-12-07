@@ -27,6 +27,12 @@ import uuid
 class CanaryFailure(RuntimeError):
     """Raised when an SGP call or canary assertion fails."""
 
+    def __init__(self, message: str, diagnostics: list[str] | None = None) -> None:
+        self.diagnostics = (diagnostics or [])[:5]
+        if self.diagnostics:
+            message = f"{message}: {'; '.join(self.diagnostics)}"
+        super().__init__(message)
+
 
 @dataclass
 class CheckResult:
@@ -152,6 +158,7 @@ class CanarySgpClient:
 
     def pipeline(self, steps: list[dict], tx: dict) -> dict:
         # @sace-calls CanarySgpClient._http_json
+        # @sace-calls _diagnostic_messages
         if not steps:
             raise CanaryFailure("SGP pipeline steps must not be empty")
 
@@ -212,7 +219,7 @@ class CanarySgpClient:
                 time.sleep(min(retry_ms / 1000.0, 10.0))
                 continue
             err = _format_sgp_error(reply, status)
-            raise CanaryFailure(err)
+            raise CanaryFailure(err, _diagnostic_messages(reply))
         raise CanaryFailure("SGP pipeline exhausted retries")
 
 
@@ -280,20 +287,30 @@ class CanarySgpClient:
         self.created_branches.append(name)
 
     def delete_branch(self, name: str) -> None:
+        """Delete a canary branch, raising `CanaryFailure` rather than ever leaking it."""
         # @sace-calls CanarySgpClient._http_json
-        if self.transport == "sgp":
-            return
-        quoted = urllib.parse.quote(name, safe="/")
-        try:
-            status, reply = self._http_json("DELETE", f"{self.rest_root}/branches/{quoted}", None)
-        except ssl.SSLError:
-            if self.transport == "auto":
+        # @sace-calls CanarySgpClient.pipeline
+        if self.transport != "sgp":
+            quoted = urllib.parse.quote(name, safe="/")
+            try:
+                status, reply = self._http_json("DELETE", f"{self.rest_root}/branches/{quoted}", None)
+            except ssl.SSLError:
+                if self.transport != "auto":
+                    raise
                 self.transport = "sgp"
+            else:
+                if status not in {200, 204, 404}:
+                    raise CanaryFailure(f"delete_branch {name} HTTP {status}: {reply}")
+                return
+        try:
+            res = self.pipeline([{"op": "branch", "action": "delete", "name": name}], {"ref": "main"})
+        except CanaryFailure as exc:
+            if f"branch not found: {name}" in str(exc):
                 return
             raise
-        if status not in {200, 204, 404}:
-            raise CanaryFailure(f"delete_branch {name} HTTP {status}: {reply}")
-
+        out = res["steps"][0]["result"]
+        if out.get("deleted") != name:
+            raise CanaryFailure(f"delete_branch {name} was not confirmed: {out}")
 
     def cleanup(self) -> list[str]:
         # @sace-calls CanarySgpClient.abort_tx
@@ -335,6 +352,26 @@ def _format_sgp_error(reply: dict, status: int) -> str:
         reason = err.get("reason") or err.get("message") or json.dumps(err)
         return f"SGP error ({code}): {reason}"
     return f"SGP HTTP {status}: {err}"
+
+
+def _diagnostic_messages(reply: object) -> list[str]:
+    """The first five diagnostics found anywhere in an SGP error reply."""
+    found: dict[str, None] = {}
+    pending = [reply]
+    while pending and len(found) < 5:
+        cur = pending.pop()
+        if isinstance(cur, list):
+            pending.extend(reversed(cur))
+        elif isinstance(cur, dict):
+            for key, value in cur.items():
+                if not (key.endswith("diagnostics") and isinstance(value, list)):
+                    pending.append(value)
+                    continue
+                for item in value:
+                    if isinstance(item, dict) and item.get("message"):
+                        owner = item.get("symbol_id")
+                        found[f"{owner}: {item['message']}" if owner else str(item["message"])] = None
+    return list(found)[:5]
 
 
 def git_status_porcelain(checkout: str) -> str:
@@ -624,11 +661,11 @@ def check_5_two_file_move(client: CanarySgpClient, branch: str, args: argparse.N
     rss_after = read_rss_kb(args.server_pid) if args.server_pid else None
     stage_errs = has_error_diagnostics(stage_res)
     if stage_errs:
-        raise CanaryFailure(f"move stage diagnostics: {stage_errs[:3]}")
+        raise CanaryFailure("move stage diagnostics", stage_errs)
     commit_res = client.step("commit", {"message": "canary: two-file mutually importing TS move"}, tx_id=tx_id)
     cmt_errs = has_error_diagnostics(commit_res)
     if cmt_errs:
-        raise CanaryFailure(f"move commit diagnostics: {cmt_errs[:3]}")
+        raise CanaryFailure("move commit diagnostics", cmt_errs)
     if stage_s >= args.move_max_stage_s:
         raise CanaryFailure(f"move stage took {stage_s:.2f}s >= {args.move_max_stage_s:.2f}s")
     rss_delta_mb = round((rss_after - rss_before) / 1024.0, 2) if rss_before is not None and rss_after is not None else None
@@ -644,7 +681,15 @@ def check_5_two_file_move(client: CanarySgpClient, branch: str, args: argparse.N
 def check_6_callers(client: CanarySgpClient, _branch: str, args: argparse.Namespace) -> CheckResult:
     t0 = time.perf_counter()
     targets = [t.strip() for t in args.caller_targets.split(",") if t.strip()]
+    must_confirm = {t.strip() for t in args.confirmed_caller_targets.split(",") if t.strip()}
     per_target: dict[str, dict] = {}
+    # `tsc --lsp` boots on the first query: cap that one separately, then hold every target to the warm SLA.
+    first = find_symbol(client, targets[0], "main")
+    t_cold = time.perf_counter()
+    client.step("callers", {"symbol_id": first["symbol_id"]}, ref="main")
+    cold_boot_ms = round((time.perf_counter() - t_cold) * 1000.0, 2)
+    if cold_boot_ms >= args.callers_cold_max_ms:
+        raise CanaryFailure(f"callers cold boot took {cold_boot_ms:.1f}ms >= {args.callers_cold_max_ms:.1f}ms")
     for target in targets:
         sym = find_symbol(client, target, "main")
         t_call = time.perf_counter()
@@ -658,20 +703,26 @@ def check_6_callers(client: CanarySgpClient, _branch: str, args: argparse.Namesp
             "confirmed": confirmed,
             "candidates": candidates,
             "total": total,
+            "confirmed_required": target in must_confirm,
             "coverage": (res.get("coverage") or {}).get("status"),
         }
         if total == 0:
             raise CanaryFailure(f"{target} returned 0 callers (false orphan)")
+        if target in must_confirm and confirmed == 0:
+            raise CanaryFailure(f"{target} has 0 confirmed callers (candidates={candidates})")
         if ms >= args.callers_max_ms:
             raise CanaryFailure(f"{target} callers took {ms:.1f}ms >= {args.callers_max_ms:.1f}ms")
-    summary = ", ".join(f"{k}={v['total']}@{v['latency_ms']}ms" for k, v in per_target.items())
+    summary = ", ".join(
+        f"{k}={v['confirmed']} confirmed+{v['candidates']} candidates@{v['latency_ms']}ms"
+        for k, v in per_target.items()
+    )
     return CheckResult(
         id=6,
         name="Callers & false orphans",
         status="PASS",
         duration_s=time.perf_counter() - t0,
-        metrics=per_target,
-        detail=summary,
+        metrics={"cold_boot_ms": cold_boot_ms, **per_target},
+        detail=f"cold_boot={cold_boot_ms}ms; warm: {summary}",
     )
 
 
@@ -798,7 +849,8 @@ def format_markdown_table(results: list[CheckResult]) -> str:
         "| - | ----- | ------ | -------- | ----------- |",
     ]
     for r in sorted(results, key=lambda x: x.id):
-        lines.append(f"| {r.id} | {r.name} | **{r.status}** | {r.duration_s:.2f}s | {r.detail} |")
+        detail = " ".join(r.detail.split()).replace("|", "\\|")
+        lines.append(f"| {r.id} | {r.name} | **{r.status}** | {r.duration_s:.2f}s | {detail} |")
     return "\n".join(lines)
 
 
@@ -826,7 +878,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--move-subdir", default="__canary_moved__")
     p.add_argument("--move-max-stage-s", type=float, default=5.0)
     p.add_argument("--caller-targets", default="MeshSession.isOpen,MeshSession.speaks")
+    p.add_argument(
+        "--confirmed-caller-targets",
+        default="MeshSession.isOpen",
+        help="Caller targets that need at least one confirmed (not just candidate) caller",
+    )
     p.add_argument("--callers-max-ms", type=float, default=300.0)
+    p.add_argument("--callers-cold-max-ms", type=float, default=15000.0)
     p.add_argument("--orders-prefix", default="")
     p.add_argument("--pr-targets")
     p.add_argument("--pr-max-s", type=float, default=5.0)
@@ -838,7 +896,15 @@ def run_check(cid: int, name: str, fn, *fn_args) -> CheckResult:
     try:
         return fn(*fn_args)
     except Exception as exc:
-        return CheckResult(id=cid, name=name, status="FAIL", duration_s=time.perf_counter() - t0, detail=str(exc))
+        diagnostics = getattr(exc, "diagnostics", None)
+        return CheckResult(
+            id=cid,
+            name=name,
+            status="FAIL",
+            duration_s=time.perf_counter() - t0,
+            metrics={"diagnostics": diagnostics} if diagnostics else {},
+            detail=str(exc),
+        )
 
 
 def main(argv: list[str] | None = None) -> int:

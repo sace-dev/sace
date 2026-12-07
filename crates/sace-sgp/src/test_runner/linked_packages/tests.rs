@@ -111,6 +111,7 @@ fn h1_node_modules_workspace_symlinks_point_into_sandbox() {
             "packages/core/index.js".to_owned(),
             "packages/app/index.js".to_owned(),
         ]),
+        load: crate::test_runner::LoadSet::default(),
         delta: false,
         note: None,
     };
@@ -231,6 +232,7 @@ fn h1_python_venv_editable_pth_and_shebang_point_into_sandbox() {
         project: None,
         deleted_paths: BTreeSet::new(),
         source_paths: BTreeSet::from(["src/mypkg/__init__.py".to_owned()]),
+        load: crate::test_runner::LoadSet::default(),
         delta: false,
         note: None,
     };
@@ -350,6 +352,7 @@ fn l3_test_tsconfig_does_not_split_package_root() {
             "pkg/src/mod.ts".to_owned(),
             "pkg/test/mod.test.ts".to_owned(),
         ]),
+        load: crate::test_runner::LoadSet::default(),
         delta: false,
         note: None,
     };
@@ -414,6 +417,7 @@ isolate = ["var/cache", ".svelte-kit"]
             "packages/a/src/index.ts".to_owned(),
             "packages/b/src/index.ts".to_owned(),
         ]),
+        load: crate::test_runner::LoadSet::default(),
         delta: false,
         note: None,
     };
@@ -502,6 +506,7 @@ fn h2_deps_workspace_overrides_repo_root_node_modules_and_venv() {
         project: None,
         deleted_paths: BTreeSet::new(),
         source_paths: BTreeSet::from(["packages/core/index.js".to_owned()]),
+        load: crate::test_runner::LoadSet::default(),
         delta: false,
         note: None,
     };

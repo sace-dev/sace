@@ -15,6 +15,20 @@ use sace_model::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The symbols of `ids` whose public face differs between `before` and `after`.
+fn face_changed(
+    before: &Snapshot,
+    after: &Snapshot,
+    ids: &BTreeSet<SymbolId>,
+) -> BTreeSet<SymbolId> {
+    let face =
+        |snapshot: &Snapshot, id: &SymbolId| snapshot.symbols.get(id).map(SymbolVersion::face);
+    ids.iter()
+        .filter(|id| face(before, id) != face(after, id))
+        .cloned()
+        .collect()
+}
+
 impl CommitEngine {
     /// Guard 1 refinement: a symbol this tx CREATES (absent at its base) that another agent
     /// concurrently created on `HEAD` with the same id and the same live scope is reported as
@@ -96,13 +110,8 @@ impl CommitEngine {
             .collect();
 
         // 2. Every impacted dependent of any symbol whose public face changed
-        for sym_id in writes.keys().chain(derived_writes.keys()) {
-            let old_face = check_snapshot.symbols.get(sym_id).map(SymbolVersion::face);
-            let new_face = overlay.symbols.get(sym_id).map(SymbolVersion::face);
-            if old_face != new_face {
-                checked_set.extend(adapter.impacted(&overlay, sym_id));
-            }
-        }
+        let faces = face_changed(check_snapshot, &overlay, &checked_set);
+        checked_set.extend(adapter.impacted_many(&overlay, &faces));
 
         // 3. Every live symbol residing in an `order_touched` container, or in a container whose
         //    metadata this tx rewrites (`update_container_imports` re-validates all its members)

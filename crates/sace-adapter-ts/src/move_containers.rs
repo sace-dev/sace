@@ -36,7 +36,7 @@ const ALL_TS_EXTS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SpecifierStyle {
+pub(crate) enum SpecifierStyle {
     ExactExt,
     MappedExt(&'static str),
     Extensionless,
@@ -227,7 +227,7 @@ fn extension_aliases(ext: &str, is_type: bool) -> Option<(&'static str, &'static
     }
 }
 
-fn resolve_relative_target<'a>(
+pub(crate) fn resolve_relative_target<'a>(
     from_path: &str,
     spec_path: &str,
     ts_paths: &BTreeSet<&'a str>,
@@ -325,22 +325,8 @@ fn format_literal(original_raw: &str, new_value: &str) -> String {
     }
 }
 
-struct AliasResolver {
-    root: PathBuf,
-    resolver: Resolver,
-    known_paths: BTreeMap<PathBuf, String>,
-}
-
-fn build_alias_resolver(
-    ts_paths: &BTreeSet<&str>,
-    repo_root: Option<&Path>,
-    configured_project: Option<&Path>,
-) -> Option<AliasResolver> {
-    let root = repo_root.and_then(|r| std::path::absolute(r).ok())?;
-    let known_paths = ts_paths
-        .iter()
-        .map(|&p| (root.join(p), p.to_string()))
-        .collect();
+/// A resolver that follows `tsconfig` `paths`, package `exports` and extension aliases.
+pub(crate) fn module_resolver(root: &Path, configured_project: Option<&Path>) -> Resolver {
     let discovery = configured_project.map_or(TsconfigDiscovery::Auto, |cfg| {
         TsconfigDiscovery::Manual(oxc_resolver::TsconfigOptions {
             config_file: root.join(cfg),
@@ -364,12 +350,37 @@ fn build_alias_resolver(
             )
         })
         .collect(),
+        condition_names: ["types", "import", "require", "node"]
+            .map(str::to_owned)
+            .to_vec(),
+        main_fields: ["types", "typings", "module", "main"]
+            .map(str::to_owned)
+            .to_vec(),
         node_path: false,
         ..ResolveOptions::default()
     };
+    Resolver::new(options)
+}
+
+struct AliasResolver {
+    root: PathBuf,
+    resolver: Resolver,
+    known_paths: BTreeMap<PathBuf, String>,
+}
+
+fn build_alias_resolver(
+    ts_paths: &BTreeSet<&str>,
+    repo_root: Option<&Path>,
+    configured_project: Option<&Path>,
+) -> Option<AliasResolver> {
+    let root = repo_root.and_then(|r| std::path::absolute(r).ok())?;
+    let known_paths = ts_paths
+        .iter()
+        .map(|&p| (root.join(p), p.to_string()))
+        .collect();
     Some(AliasResolver {
+        resolver: module_resolver(&root, configured_project),
         root,
-        resolver: Resolver::new(options),
         known_paths,
     })
 }

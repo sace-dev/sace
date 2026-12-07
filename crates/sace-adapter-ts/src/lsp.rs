@@ -96,6 +96,19 @@ struct SessionKey {
     read_only: bool,
 }
 
+impl SessionKey {
+    /// The key of the dedicated read-only `main` session.
+    fn read_only(executable: &Path, root: &Path, project: Option<&Path>) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            project: project.map(Path::to_path_buf),
+            executable: executable.to_path_buf(),
+            baseline: None,
+            read_only: true,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Slots<K, V> {
     capacity: usize,
@@ -292,16 +305,35 @@ impl LspPool {
         character: usize,
     ) -> Result<Vec<LspLocation>, String> {
         // @sace-calls definition
-        let key = SessionKey {
-            root: root.to_path_buf(),
-            project: project.map(Path::to_path_buf),
-            executable: executable.to_path_buf(),
-            baseline: None,
-            read_only: true,
-        };
+        // @sace-calls read_only
+        // @sace-calls fingerprint_checkout
+        let key = SessionKey::read_only(executable, root, project);
         let uri = file_uri(file);
-        self.with_session(&key, BTreeMap::new(), |running| {
+        self.with_session(&key, fingerprint_checkout(root), |running| {
             running.definition(&uri, line, character)
+        })
+    }
+
+    /// Resolve `textDocument/references` via the same dedicated read-only `main` session.
+    /// `Ok(None)`: the server offers no `referencesProvider`. The file is deliberately not
+    /// opened: an open document narrows `tsgo`'s search to that file's default project, hiding
+    /// references from sibling projects such as the tests'.
+    pub(crate) fn references_on_main(
+        &self,
+        executable: &Path,
+        root: &Path,
+        project: Option<&Path>,
+        file: &Path,
+        line: usize,
+        character: usize,
+    ) -> Result<Option<Vec<LspLocation>>, String> {
+        // @sace-calls references
+        // @sace-calls read_only
+        // @sace-calls fingerprint_checkout
+        let key = SessionKey::read_only(executable, root, project);
+        let uri = file_uri(file);
+        self.with_session(&key, fingerprint_checkout(root), |running| {
+            running.references(&uri, line, character)
         })
     }
 
@@ -419,6 +451,8 @@ pub(crate) struct Session {
     dirty_uris: BTreeSet<String>,
     /// Whether the server advertised `definitionProvider` during `initialize`.
     supports_definition: bool,
+    /// Whether the server advertised `referencesProvider` during `initialize`.
+    supports_references: bool,
 }
 
 impl Session {
@@ -491,6 +525,7 @@ impl Session {
             used: false,
             dirty_uris: BTreeSet::new(),
             supports_definition: false,
+            supports_references: false,
         };
         let uri = file_uri(root);
         let params = json!({
@@ -501,6 +536,7 @@ impl Session {
                 "synchronization": {"dynamicRegistration": false},
                 "diagnostic": {"dynamicRegistration": false},
                 "definition": {"dynamicRegistration": false, "linkSupport": true},
+                "references": {"dynamicRegistration": false},
             }},
         });
         let initialized = session
@@ -519,9 +555,9 @@ impl Session {
                 executable.display()
             )));
         }
-        session.supports_definition = !initialized
-            .pointer("/capabilities/definitionProvider")
-            .is_none_or(Value::is_null);
+        // @sace-calls advertises
+        session.supports_definition = advertises(&initialized, "definitionProvider");
+        session.supports_references = advertises(&initialized, "referencesProvider");
         session
             .notify("initialized", &json!({}))
             .map_err(Failure::Failed)?;
@@ -686,6 +722,27 @@ impl Session {
         Ok(parse_definition_locations(&response))
     }
 
+    /// Query `textDocument/references` (declarations excluded) at 0-indexed `(line, character)`
+    /// of `uri`; `None` when the server offers no `referencesProvider`.
+    pub(crate) fn references(
+        &mut self,
+        uri: &str,
+        line: usize,
+        character: usize,
+    ) -> Result<Option<Vec<LspLocation>>, String> {
+        if !self.supports_references {
+            return Ok(None);
+        }
+        let params = json!({
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": character},
+            "context": {"includeDeclaration": false},
+        });
+        let response = self.request("textDocument/references", &params, self.timeout)?;
+        // A reference answer is `Location[] | null`, a subset of the definition shapes.
+        Ok(Some(parse_definition_locations(&response)))
+    }
+
     /// Build an in-memory LSP client session over arbitrary writer/receiver streams for tests.
     #[cfg(test)]
     pub(crate) fn for_test(stdin: Box<dyn Write + Send>, messages: Receiver<Value>) -> Self {
@@ -701,6 +758,7 @@ impl Session {
             used: false,
             dirty_uris: BTreeSet::new(),
             supports_definition: true,
+            supports_references: true,
         }
     }
 }
@@ -797,6 +855,19 @@ fn fingerprint_modules(modules: &[PathBuf]) -> BTreeMap<PathBuf, Option<SystemTi
             (path.clone(), modified.ok())
         })
         .collect()
+}
+
+/// Modification times of the checkout's Git `HEAD` and index. The read-only `main` session has
+/// no file watcher, so a pull or checkout must restart it rather than answer from stale files.
+fn fingerprint_checkout(root: &Path) -> BTreeMap<PathBuf, Option<SystemTime>> {
+    fingerprint_modules(&[root.join(".git/HEAD"), root.join(".git/index")])
+}
+
+fn advertises(initialized: &Value, provider: &str) -> bool {
+    !matches!(
+        initialized.pointer(&format!("/capabilities/{provider}")),
+        None | Some(Value::Null | Value::Bool(false))
+    )
 }
 
 #[expect(

@@ -111,5 +111,8 @@ pub(crate) fn bench_timer() -> std::time::Instant {
 mod branch_policy_dst;
 mod divergent_disk_validation_e2e;
 mod git_export_safety_dst;
+mod heavy_lane_dst;
+mod impacted_batch_equivalence;
+mod pr_dry_run_dst;
 mod pr_stack_fast_path_e2e;
 mod rebase_tx_rank_shift_dst;

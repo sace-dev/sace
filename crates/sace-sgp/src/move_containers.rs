@@ -5,10 +5,21 @@
 use crate::{SgpServer, str_param, tx_param};
 use sace_engine::{
     CommitEngine, ContainerMoveRequest, LanguageAdapter, MemberIndex, MovePlan, ObjectStore,
+    StoreError, TxHandle,
 };
-use sace_model::{Container, Snapshot};
+use sace_model::{Container, ContainerId, Snapshot};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// A language with at most this many containers is planned over all of its symbols.
+const WHOLE_SLICE_CONTAINERS: usize = 1024;
+
+/// Threads of the importer scan: the store's default read-connection count.
+const SCAN_WORKERS: usize = 4;
+
+/// File stems that other files may import by naming only their directory.
+const DIRECTORY_ENTRY_STEMS: [&str; 3] = ["index", "mod", "__init__"];
 
 /// `moves: [{from_path, to_path}, ...]` (non-empty, every path non-empty).
 pub(crate) fn parse_moves(params: &Value) -> Result<Vec<ContainerMoveRequest>, String> {
@@ -33,6 +44,151 @@ pub(crate) fn parse_moves(params: &Value) -> Result<Vec<ContainerMoveRequest>, S
             })
         })
         .collect()
+}
+
+/// The module name other files write to reach `path`, and for a directory entry file the
+/// directory whose files can also reach it as `.` / `..`.
+fn referenced_as(path: &str) -> (Option<&str>, Option<&str>) {
+    let (directory, file) = path.rsplit_once('/').unwrap_or(("", path));
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    let stem = stem.strip_suffix(".d").unwrap_or(stem);
+    if !DIRECTORY_ENTRY_STEMS.contains(&stem) {
+        return (Some(stem).filter(|s| !s.is_empty()), None);
+    }
+    let name = directory.rsplit('/').next().filter(|s| !s.is_empty());
+    (name, Some(directory))
+}
+
+/// Containers with a symbol body naming any of `names`: ONE pass over the slice, whatever the
+/// number of names. A large repository has no body index, so a grep per name would decode every
+/// symbol once per name; these workers decode each once and hold one container at a time.
+fn text_importers(
+    store: &dyn ObjectStore,
+    base: &str,
+    slice: &BTreeMap<&ContainerId, &Container>,
+    names: &BTreeSet<&str>,
+) -> Result<BTreeSet<ContainerId>, StoreError> {
+    if names.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let ids: Vec<&ContainerId> = slice.keys().copied().collect();
+    let next = AtomicUsize::new(0);
+    let scan = || -> Result<BTreeSet<ContainerId>, StoreError> {
+        let mut out = BTreeSet::new();
+        while let Some(&id) = ids.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let members = store.container_members_in_snapshot(base, id)?;
+            let mentions = |body: &str| names.iter().any(|name| body.contains(name));
+            if members.iter().any(|sv| mentions(&sv.body)) {
+                out.insert(id.clone());
+            }
+        }
+        Ok(out)
+    };
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (1..SCAN_WORKERS.min(ids.len()))
+            .map(|_| scope.spawn(scan))
+            .collect();
+        let mut out = scan()?;
+        for worker in workers {
+            out.extend(
+                worker
+                    .join()
+                    .map_err(|_| StoreError::Backend("importer scan panicked".into()))??,
+            );
+        }
+        Ok(out)
+    })
+}
+
+/// The containers a move can rewrite: the moved ones, everything the tx has staged (absent from
+/// the base indexes), every graph importer of a moved symbol, and every container whose text
+/// names a moved module (imports the graph has no edge for, e.g. `require`).
+fn move_candidates(
+    store: &dyn ObjectStore,
+    tx: &TxHandle,
+    slice: &BTreeMap<&ContainerId, &Container>,
+    moves: &[ContainerMoveRequest],
+) -> Result<BTreeSet<ContainerId>, StoreError> {
+    let base = &tx.base_snapshot_id;
+    let (mut selected, mut names, mut directories) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let mut callers = BTreeSet::new();
+    for (id, container) in slice {
+        let path = container.path_meta.as_str();
+        let is_moved = moves.iter().any(|m| {
+            let from = m.from_path.trim_end_matches('/');
+            path.strip_prefix(from)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        });
+        if !is_moved {
+            continue;
+        }
+        selected.insert((*id).clone());
+        let (name, directory) = referenced_as(path);
+        names.extend(name);
+        directories.extend(directory);
+        for member in store.container_members_in_snapshot(base, id)? {
+            callers.extend(store.reverse_callers_in_snapshot(base, &member.symbol_id)?);
+        }
+    }
+    let importers = store.get_symbols_in_snapshot(base, &callers)?;
+    selected.extend(importers.into_values().map(|sv| sv.container_id));
+    selected.extend(tx.writes.values().map(|sv| sv.container_id.clone()));
+    selected.extend(tx.container_writes.keys().cloned());
+    for (id, container) in slice {
+        let beside_entry = directories.iter().any(|directory: &&str| {
+            directory.is_empty()
+                || container
+                    .path_meta
+                    .strip_prefix(*directory)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        });
+        let in_header = container
+            .external_imports
+            .iter()
+            .any(|line| names.iter().any(|name| line.contains(name)));
+        if beside_entry || in_header {
+            selected.insert((*id).clone());
+        }
+    }
+    selected.extend(text_importers(store, base, slice, &names)?);
+    Ok(selected)
+}
+
+/// The staged view the adapter plans over. Every `language` container is present, so paths
+/// resolve and collide as they will after the move, but in a large repository only the
+/// containers the move can rewrite carry their symbols: `O(touched + importers)`, never the
+/// whole language slice.
+fn move_overlay(
+    store: &dyn ObjectStore,
+    tx: &TxHandle,
+    containers: &BTreeMap<ContainerId, Container>,
+    language: &str,
+    moves: &[ContainerMoveRequest],
+) -> Result<Snapshot, String> {
+    let slice: BTreeMap<&ContainerId, &Container> = containers
+        .iter()
+        .filter(|(_, c)| c.language == language)
+        .collect();
+    let whole = slice.len() <= WHOLE_SLICE_CONTAINERS;
+    let selected: BTreeSet<ContainerId> = if whole {
+        slice.keys().map(|id| (*id).clone()).collect()
+    } else {
+        let mut found = move_candidates(store, tx, &slice, moves)
+            .map_err(|e| format!("find importers: {e}"))?;
+        found.retain(|id| slice.contains_key(id));
+        found
+    };
+    let mut overlay =
+        CommitEngine::tx_overlay_containers(store, tx, &selected).map_err(|e| e.to_string())?;
+    for (id, container) in slice {
+        if !selected.contains(id) {
+            let mut stub = container.clone();
+            stub.members.clear();
+            overlay.containers.insert(id.clone(), stub);
+        }
+    }
+    Ok(overlay)
 }
 
 /// Enrich an adapter's unsupported `plan_move_containers` error with the owning language name and
@@ -120,13 +276,7 @@ impl SgpServer {
         containers.extend(tx.container_writes.clone());
         containers.retain(|cid, _| !tx.deleted_containers.contains(cid));
         let language = sace_engine::router::move_language(containers.values(), &moves)?;
-        let ids = containers
-            .values()
-            .filter(|c| c.language == language)
-            .map(|c| c.container_id.clone())
-            .collect();
-        let overlay =
-            CommitEngine::tx_overlay_containers(store, tx, &ids).map_err(|e| e.to_string())?;
+        let overlay = move_overlay(store, tx, &containers, &language, &moves)?;
         let plan = adapter
             .plan_move_containers(&overlay, &moves)
             .map_err(|err| format_plan_move_error(&language, err, failure_detail))?;

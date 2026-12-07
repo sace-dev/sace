@@ -161,12 +161,14 @@ impl ExportProvenance {
 }
 
 mod delta;
+mod scratch;
 mod test_cache;
 mod trait_def;
 
 pub use delta::{
     SnapshotDelta, commit_snapshot_onto, commit_snapshot_onto_recording_git, snapshot_delta,
 };
+pub use scratch::{Scratch, ScratchStore};
 pub use test_cache::{
     DEFAULT_TEST_CACHE_MAX_BYTES, DEFAULT_TEST_CACHE_TTL_MS, EPOCH_MS_THRESHOLD,
     MAX_AUTO_TEST_CACHE_BYTES, MIN_AUTO_TEST_CACHE_BYTES, TEST_CACHE_ROW_OVERHEAD_BYTES,

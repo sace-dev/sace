@@ -241,8 +241,8 @@ use std::sync::Mutex;
 /// the body's first line, a body containing `TYPE_ERROR` fails `validate_scoped`, and
 /// `impacted` is the live direct callers. Records every scoped check set it validates.
 #[derive(Debug, Default)]
-struct BodyAdapter {
-    checked: Mutex<Vec<BTreeSet<SymbolId>>>,
+pub(super) struct BodyAdapter {
+    pub(super) checked: Mutex<Vec<BTreeSet<SymbolId>>>,
 }
 
 impl LanguageAdapter for BodyAdapter {
@@ -315,7 +315,7 @@ impl LanguageAdapter for BodyAdapter {
 }
 
 /// Root `main` with container `m1` holding `f`, `g` and `h`; `h` calls `f`.
-fn resolution_repo() -> (MemoryStore, CommitId) {
+pub(super) fn resolution_repo() -> (MemoryStore, CommitId) {
     let mut h = sym("h", "h", "m1");
     h.body = "fn h() { call:f }".into();
     h.refs.insert(DependencyEdge {
@@ -338,7 +338,7 @@ fn resolution_repo() -> (MemoryStore, CommitId) {
 
 /// A branch commit on `parent` replacing the bodies of `edits` (`(symbol_id, body)`), every
 /// edit stamped with the provenance `tag` (distinct per branch, so edits are concurrent).
-fn branch(
+pub(super) fn branch(
     store: &mut MemoryStore,
     parent: &CommitId,
     tag: &str,
@@ -380,7 +380,7 @@ fn symbol_conflicts(conflicts: &[MergeConflict]) -> Vec<SymbolId> {
         .collect()
 }
 
-fn semantic_diags(conflicts: &[MergeConflict]) -> Vec<Diagnostic> {
+pub(super) fn semantic_diags(conflicts: &[MergeConflict]) -> Vec<Diagnostic> {
     conflicts
         .iter()
         .filter_map(|c| match c {
@@ -643,7 +643,7 @@ fn invalid_resolutions_fail_closed_without_moving_the_target() {
 
 /// A commit on `parents` (first parent's snapshot) with real provenance: `edit` returns the
 /// written symbols, which are stamped with the new commit's id (as the engine does).
-fn dag_commit(
+pub(super) fn dag_commit(
     store: &mut MemoryStore,
     parents: &[&CommitId],
     tag: &str,

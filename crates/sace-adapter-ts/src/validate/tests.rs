@@ -80,6 +80,7 @@ fn maps_utf16_columns_to_the_exact_body_and_line() {
         ],
         checked: Some(checked.clone()),
         roots: BTreeSet::new(),
+        checkout: false,
     };
     let ids = BTreeSet::from([checked.clone()]);
     assert!(compiler_byte(text, 3, 14).is_none());
@@ -122,6 +123,7 @@ fn findings_in_unchecked_imports_belong_to_the_file_and_siblings_stay_ignored() 
         ],
         checked: Some(checked.clone()),
         roots: BTreeSet::from(["__import_0".to_owned()]),
+        checkout: false,
     };
     let overlay = ValidationOverlay::default();
     let to_check = BTreeSet::from([checked.clone()]);
@@ -189,6 +191,7 @@ fn the_syntax_gate_rejects_unterminated_tsx_and_hostile_projection_paths() {
         }],
         checked: Some(symbol.clone()),
         roots: BTreeSet::new(),
+        checkout: false,
     };
     let mut diagnostics = Vec::new();
     syntax_diagnostics(
@@ -412,10 +415,13 @@ fn checker_selection_falls_back_only_when_tsgo_is_missing() {
         collect_compiler_diagnostics(
             &crashed,
             Path::new("."),
-            &ValidationOverlay::default(),
-            &BTreeSet::new(),
-            &"checked".to_owned(),
-            false,
+            &CheckContext {
+                overlay: &ValidationOverlay::default(),
+                to_check: &BTreeSet::new(),
+                fallback: &"checked".to_owned(),
+                check_all: false,
+            },
+            "probe.ts",
             &mut Vec::new(),
         )
         .unwrap_err()
@@ -451,6 +457,7 @@ fn oxlint_uses_its_byte_span_for_symbol_mapping() {
             }],
             checked: Some(symbol.clone()),
             roots: BTreeSet::new(),
+            checkout: false,
         },
     );
     let output = ToolOutput {
@@ -503,6 +510,7 @@ fn dependency_import_and_unattributed_diagnostics_surface_on_fallback() {
         ],
         checked: None,
         roots: BTreeSet::from(["__import_0".to_owned()]),
+        checkout: false,
     };
     let fallback = String::from("caller");
     let overlay = ValidationOverlay::default();
@@ -534,6 +542,7 @@ fn dependency_import_and_unattributed_diagnostics_surface_on_fallback() {
         }],
         checked: None,
         roots: BTreeSet::new(),
+        checkout: false,
     };
     let gap_diag = map_compiler_diagnostic(
         &gap_file,
@@ -909,4 +918,62 @@ fn resolve_ts_definition_on_main_rejects_traversal_abs_and_symlink_escape() {
             .resolve_ts_definition_on_main("src/escape.ts", 1, 0)
             .is_none()
     );
+}
+
+/// A moved file leaves the in-place check for the scratch tree. Modules reached only through
+/// `tsconfig` `paths` are not in the dependency-closure snapshot, so the tree must take them
+/// from the checkout (109 false TS2307 on a two-file move), while the moved-from file and
+/// untracked sources stay out of it.
+#[cfg(unix)]
+#[test]
+fn a_moved_file_resolves_path_aliases_without_resurrecting_its_old_copy() {
+    use sace_engine::LanguageAdapter;
+    use std::os::unix::fs::PermissionsExt;
+    let checkout = Checkout(std::env::temp_dir().join(format!(
+        "sace-ts-backfill-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    )));
+    let root = &checkout.0;
+    let _ = std::fs::remove_dir_all(root);
+    let main = "import { id } from '@lib/ids';\nimport { old } from '@app/main';\nimport { scratch } from '@lib/scratch';\nexport function run() {\n    return [id, old, scratch];\n}\n";
+    for (path, text) in [
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions":{"paths":{"@lib/*":["./libs/*"],"@app/*":["./app/src/*"]}}}"#,
+        ),
+        ("libs/ids.ts", "export { id } from './brand';\n"),
+        ("libs/brand.ts", "export const id = 1;\n"),
+        ("app/src/main.ts", main),
+        (".gitignore", "node_modules\n"),
+    ] {
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    for args in [&["init", "-q"][..], &["add", "-A"][..]] {
+        let git = sace_host::command("git")
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(git.success());
+    }
+    std::fs::write(root.join("libs/scratch.ts"), "export const scratch = 1;\n").unwrap();
+    // A stand-in `tsc` that reports which modules the scratch tree can resolve.
+    let tsc = root.join("node_modules/.bin/tsc");
+    std::fs::create_dir_all(tsc.parent().unwrap()).unwrap();
+    let script = "#!/bin/sh\nfail=0\nfor file in libs/ids.ts libs/brand.ts; do\n  [ -f $file ] || { echo \"error TS2307: missing $file\"; fail=2; }\ndone\nfor file in app/src/main.ts libs/scratch.ts; do\n  [ ! -f $file ] || { echo \"error TS9999: leaked $file\"; fail=2; }\ndone\nprobe=$(grep -o '[^\"]*\\.sace-validate\\.probe\\.ts' \"$5\" | head -n 1)\necho \"$probe(1,14): error TS2322: probe\"\n[ $fail = 0 ] || exit $fail\nexit 2\n";
+    std::fs::write(&tsc, script).unwrap();
+    std::fs::set_permissions(&tsc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = crate::TsAdapter::with_repo_root(root.clone()).with_checker(Checker::Tsc);
+    let mut snapshot = adapter
+        .import_files(root.to_str().unwrap(), &["app/src/main.ts".to_owned()])
+        .unwrap();
+    for container in snapshot.containers.values_mut() {
+        container.path_meta = "app/src/moved/main.ts".to_owned();
+    }
+    let to_check: BTreeSet<_> = snapshot.symbols.keys().cloned().collect();
+    assert_eq!(adapter.validate_scoped(&snapshot, &to_check), Ok(()));
 }

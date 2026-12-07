@@ -660,26 +660,46 @@ impl LanguageAdapter for MarkdownAdapter {
         }
     }
 
+    fn impacted_in_language(
+        &self,
+        snapshot: &Snapshot,
+        language: &str,
+        targets: &BTreeSet<SymbolId>,
+    ) -> Option<BTreeSet<SymbolId>> {
+        Some(sace_engine::reverse_dependents(
+            snapshot, language, targets, false,
+        ))
+    }
+
     /// Markdown sections linking to a Markdown `target`. Code targets impact nothing here: doc
     /// mentions of code are soft (a deleted code symbol is handled by `compute_derived_writes`),
     /// so a code-only tx is never rejected for a doc nobody edited.
     fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
-        if snapshot
-            .symbols
-            .get(target)
-            .is_some_and(|t| t.language != LANGUAGE)
-        {
+        self.impacted_many(snapshot, &BTreeSet::from([target.clone()]))
+    }
+
+    fn impacted_many(
+        &self,
+        snapshot: &Snapshot,
+        targets: &BTreeSet<SymbolId>,
+    ) -> BTreeSet<SymbolId> {
+        let sections: BTreeSet<&SymbolId> = targets
+            .iter()
+            .filter(|target| {
+                let symbol = snapshot.symbols.get(*target);
+                symbol.is_none_or(|t| t.language == LANGUAGE)
+            })
+            .collect();
+        if sections.is_empty() {
             return BTreeSet::new();
         }
         snapshot
             .live_symbols()
             .filter(|(sid, sv)| {
-                *sid != target
-                    && sv.language == LANGUAGE
-                    && sv
-                        .refs
-                        .iter()
-                        .any(|e| &e.to == target && e.kind != EdgeKind::Unresolved)
+                sv.language == LANGUAGE
+                    && sv.refs.iter().any(|e| {
+                        e.kind != EdgeKind::Unresolved && e.to != **sid && sections.contains(&e.to)
+                    })
             })
             .map(|(sid, _)| sid.clone())
             .collect()

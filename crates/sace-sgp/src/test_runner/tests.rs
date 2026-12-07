@@ -424,12 +424,9 @@ mod isolation_tests {
         };
         for delta in [false, true] {
             let plan = Materialization {
-                snapshot: Snapshot::default(),
-                project: None,
-                deleted_paths: BTreeSet::new(),
                 source_paths: sources.clone(),
                 delta,
-                note: None,
+                ..Materialization::full(Snapshot::default(), &BTreeSet::new())
             };
             let scratch = ScratchDir::create().unwrap();
             materialize(

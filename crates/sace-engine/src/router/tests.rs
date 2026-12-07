@@ -268,7 +268,7 @@ fn greedy(lang: &'static str, exts: &'static [&'static str]) -> Box<dyn Language
     })
 }
 
-fn symbol(sid: &str, lang: &str, cid: &str) -> SymbolVersion {
+pub(super) fn symbol(sid: &str, lang: &str, cid: &str) -> SymbolVersion {
     let mut sv = SymbolVersion {
         symbol_id: sid.into(),
         alive: true,

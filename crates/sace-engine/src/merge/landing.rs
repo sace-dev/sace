@@ -463,9 +463,10 @@ fn reapply_undone(
     );
     next.compute_id();
     let mut to_check = BTreeSet::new();
+    let reapplied: BTreeSet<SymbolId> = reapply.keys().cloned().collect();
+    to_check.extend(adapter.impacted_many(&next, &reapplied));
     for sid in reapply.keys() {
         to_check.insert(sid.clone());
-        to_check.extend(adapter.impacted(&next, sid));
         if next.symbols.get(sid).is_some_and(|sv| !sv.alive) {
             // A deleted symbol must not leave a live caller dangling.
             for (caller, sv) in next.live_symbols() {

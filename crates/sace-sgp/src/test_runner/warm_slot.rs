@@ -19,8 +19,8 @@ pub(super) use manifest::{FileStamp, SlotManifest, SlotRecorder, SlotWant, appli
 use super::overlay::{GhostCandidate, WalkScope, walk_overlay};
 use super::{
     BUILD_OUTPUT_DIRS, COPY_MAX_BYTES, Materialization, Overlay, PACKAGE_MANIFESTS, SKIP_DIRS,
-    SLOT_STAGING_PREFIX, ScaffoldCaps, ScratchDir, SlotSync, WarmSlot, package_root, path_error,
-    target_dir_outside_repo,
+    SLOT_STAGING_PREFIX, ScaffoldCaps, ScratchDir, SlotSync, WarmSlot, manifest_root, package_root,
+    path_error, target_dir_outside_repo,
 };
 use sace_engine::LanguageAdapter;
 use std::collections::{BTreeMap, BTreeSet};
@@ -229,15 +229,29 @@ pub(super) fn materialize_with_adapter(
     if let Some(root) = repo_root {
         // Package roots of every projected / deleted file: their source dirs are mirrored so a
         // realpath-resolving module loader never escapes into repo_root.
-        let roots: BTreeSet<String> = files
+        // Narrower project boundaries are safe only when what the command loads is known.
+        let bound = if plan.load.anchors.is_empty() || plan.load.unproven.is_some() {
+            manifest_root
+        } else {
+            package_root
+        };
+        let mut roots: BTreeSet<String> = files
             .keys()
             .map(String::as_str)
             .chain(deleted.iter().copied())
             .filter(|rel| is_mirrored_code_file(adapter, rel))
-            .filter_map(|rel| package_root(root, rel))
+            .filter_map(|rel| bound(root, rel))
             .collect();
-        // @sace-calls mirrored_sources
-        let mirrored = mirrored_sources(root, adapter, &plan.source_paths, &roots);
+        // The packages the command names, and every module they import, are real files too.
+        roots.extend(
+            plan.load
+                .anchors
+                .iter()
+                .filter_map(|rel| package_root(root, rel))
+                .filter(|package| !package.is_empty()),
+        );
+        // @sace-calls real_sources
+        let mirrored = real_sources(root, adapter, plan, &roots, bound);
         let mut touched: BTreeSet<String> = keep_real.clone();
         touched.insert(String::new());
         for rel in files
@@ -632,6 +646,30 @@ pub(super) struct OverlayOpts<'a> {
     pub(super) adapter: Option<&'a dyn LanguageAdapter>,
 }
 
+/// The sources the workspace holds as real files: those of the mirrored package `roots` and of
+/// the load set. An incomplete load set may reach any module, and one run from a linked
+/// directory imports the checkout's copy of an edited file, so then every code source is real.
+// @sace-calls mirrored_sources
+fn real_sources<'a>(
+    root: &Path,
+    adapter: Option<&dyn LanguageAdapter>,
+    plan: &'a Materialization,
+    roots: &BTreeSet<String>,
+    bound: fn(&Path, &str) -> Option<String>,
+) -> BTreeSet<&'a str> {
+    let mut real = mirrored_sources(root, adapter, &plan.source_paths, roots, bound);
+    real.extend(plan.load.files.iter().map(String::as_str));
+    if plan.load.unproven.is_some() {
+        real.extend(
+            plan.source_paths
+                .iter()
+                .map(String::as_str)
+                .filter(|rel| is_mirrored_code_file(adapter, rel)),
+        );
+    }
+    real
+}
+
 /// Source paths beneath each touched package root that must be mirrored as real files.
 /// When the repository root itself is a package (`""`), only root-owned code files are
 /// mirrored so nested subpackages (`libs/*`, `apps/*`, ...) remain symlinked.
@@ -640,6 +678,7 @@ fn mirrored_sources<'a>(
     adapter: Option<&dyn LanguageAdapter>,
     source_paths: &'a BTreeSet<String>,
     roots: &BTreeSet<String>,
+    bound: fn(&Path, &str) -> Option<String>,
 ) -> BTreeSet<&'a str> {
     let has_root_pkg = roots.contains("");
     let mut dir_pkg_roots: BTreeMap<&str, Option<String>> = BTreeMap::new();
@@ -655,7 +694,7 @@ fn mirrored_sources<'a>(
                 let parent = p.rsplit_once('/').map_or("", |(dir, _)| dir);
                 dir_pkg_roots
                     .entry(parent)
-                    .or_insert_with(|| package_root(root, p))
+                    .or_insert_with(|| bound(root, p))
                     .as_deref()
                     == Some("")
             })

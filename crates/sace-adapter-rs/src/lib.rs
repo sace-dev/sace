@@ -460,6 +460,17 @@ impl LanguageAdapter for RustAdapter {
         classify_compat(old, new)
     }
 
+    fn impacted_in_language(
+        &self,
+        snapshot: &Snapshot,
+        language: &str,
+        targets: &BTreeSet<SymbolId>,
+    ) -> Option<BTreeSet<SymbolId>> {
+        Some(sace_engine::reverse_dependents(
+            snapshot, language, targets, true,
+        ))
+    }
+
     fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
         if snapshot.containers.len() > SLICE_THRESHOLD {
             // Direct reverse refs and structural children, in one linear scan.
@@ -517,12 +528,12 @@ impl LanguageAdapter for RustAdapter {
         let engine = match check::Engine::select(None) {
             Ok(engine) => engine,
             Err(message) => {
-                return Err(vec![Diagnostic {
-                    symbol_id: "__adapter__".into(),
-                    line: 1,
-                    message: format!("validate_scoped failed closed: {message}"),
-                    suggestion: Some("fix SACE_RS_ENGINE".into()),
-                }]);
+                return Err(vec![Diagnostic::not_run(
+                    "__adapter__".into(),
+                    1,
+                    format!("validate_scoped failed closed: {message}"),
+                    Some("fix SACE_RS_ENGINE"),
+                )]);
             }
         };
         let baseline = hints.baseline_paths.map(|paths| check::BaselineScope {

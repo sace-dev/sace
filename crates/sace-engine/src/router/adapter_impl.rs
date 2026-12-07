@@ -1,4 +1,4 @@
-use super::{Routed, RouterAdapter, router_diag, strip_contract_edges};
+use super::{Routed, RouterAdapter, router_diag, router_not_run, strip_contract_edges};
 use crate::adapter::{
     CompatClass, ContainerMoveRequest, InMemoryParseError, LanguageAdapter, MovePlan, ParsedSymbol,
     SoundnessMode, SplicePolicy,
@@ -9,6 +9,41 @@ use sace_model::{
     SymbolId, SymbolVersion,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+/// The router's half of an analysis: replace the child's cross-language edges with ones resolved
+/// against the full overlay and re-attach the schema its contract must carry.
+fn link_cross_language(
+    overlay_snapshot: &Snapshot,
+    symbol: &SymbolVersion,
+    mut analysis: crate::adapter::SymbolAnalysis,
+) -> crate::adapter::SymbolAnalysis {
+    // Cross-language directives and boundary lines are scanned on the symbol as it will be
+    // stored: with the doc and the contract the child just re-extracted from the body (a
+    // stale doc or contract must never decide a binding).
+    let stale_doc = analysis.doc.as_ref().filter(|d| **d != symbol.doc);
+    let fresh: std::borrow::Cow<'_, SymbolVersion> =
+        if stale_doc.is_some() || analysis.contract != symbol.contract {
+            let mut s = symbol.clone();
+            if let Some(doc) = stale_doc {
+                s.doc.clone_from(doc);
+            }
+            s.contract.clone_from(&analysis.contract);
+            std::borrow::Cow::Owned(s)
+        } else {
+            std::borrow::Cow::Borrowed(symbol)
+        };
+    analysis
+        .refs
+        .retain(|e| e.kind != EdgeKind::CrossLangContract);
+    analysis
+        .refs
+        .extend(cross_lang::extract_contract_edges(overlay_snapshot, &fresh));
+    // Angular templates: from the child's FRESH refs (never the stored, pre-edit ones).
+    let angular = cross_lang::angular::template_edges(overlay_snapshot, &analysis.refs);
+    analysis.refs.extend(angular);
+    analysis.contract = cross_lang::contract_with_schema(&fresh, &analysis.contract);
+    analysis
+}
 
 impl LanguageAdapter for RouterAdapter {
     fn is_wildcard_import_line(&self, language: &str, line: &str) -> bool {
@@ -99,27 +134,49 @@ impl LanguageAdapter for RouterAdapter {
     }
 
     fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
-        let mut out = cross_lang::contract_impacted(snapshot, target);
-        let child = snapshot
-            .symbols
-            .get(target)
-            .and_then(|t| self.adapter_for(&t.language).map(|c| (c, &t.language)));
-        if let Some((child, lang)) = child {
-            out.extend(child.impacted(&Self::language_view(snapshot, lang), target));
-        } else {
+        self.impacted_many(snapshot, &BTreeSet::from([target.clone()]))
+    }
+
+    /// One pass for the cross-language peers, then each child once with all its targets: in place
+    /// when it can ([`LanguageAdapter::impacted_in_language`]), else on ONE view of its language.
+    fn impacted_many(
+        &self,
+        snapshot: &Snapshot,
+        targets: &BTreeSet<SymbolId>,
+    ) -> BTreeSet<SymbolId> {
+        let mut out = cross_lang::contract_impacted_many(snapshot, targets);
+        let mut by_language: BTreeMap<&str, BTreeSet<SymbolId>> = BTreeMap::new();
+        let mut unknown = BTreeSet::new();
+        for target in targets {
+            match snapshot.symbols.get(target) {
+                Some(symbol) if self.adapter_for(&symbol.language).is_some() => by_language
+                    .entry(symbol.language.as_str())
+                    .or_default()
+                    .insert(target.clone()),
+                _ => unknown.insert(target.clone()),
+            };
+        }
+        for (language, group) in by_language {
+            let Some(child) = self.adapter_for(language) else {
+                continue;
+            };
+            if let Some(dependents) = child.impacted_in_language(snapshot, language, &group) {
+                out.extend(dependents);
+            } else {
+                out.extend(child.impacted_many(&Self::language_view(snapshot, language), &group));
+            }
+        }
+        if !unknown.is_empty() {
             // Unknown language: conservative reverse-edge + structural-child scan.
             for (sid, sv) in snapshot.live_symbols() {
-                if sv.parent_id.as_ref() == Some(target)
-                    || sv
-                        .refs
-                        .iter()
-                        .any(|e| &e.to == target && e.kind.is_resolved())
+                let hit = |to: &SymbolId| to != sid && unknown.contains(to);
+                if sv.parent_id.as_ref().is_some_and(hit)
+                    || sv.refs.iter().any(|e| e.kind.is_resolved() && hit(&e.to))
                 {
                     out.insert(sid.clone());
                 }
             }
         }
-        out.remove(target);
         out
     }
 
@@ -216,7 +273,7 @@ impl LanguageAdapter for RouterAdapter {
                 continue;
             };
             if !self.routes.contains_key(&sv.language) {
-                diags.push(router_diag(
+                diags.push(router_not_run(
                     sid,
                     format!(
                         "symbol language `{}` has no registered adapter (registered: {}); refusing to approve it unchecked",
@@ -328,7 +385,7 @@ impl LanguageAdapter for RouterAdapter {
                 for (symbol, handle) in handles {
                     match handle.join() {
                         Ok(more) => diags.extend(more),
-                        Err(_) => diags.push(router_diag(
+                        Err(_) => diags.push(router_not_run(
                             &symbol.unwrap_or_default(),
                             "language validator stopped unexpectedly".to_string(),
                         )),
@@ -378,33 +435,35 @@ impl LanguageAdapter for RouterAdapter {
     ) -> Result<crate::adapter::SymbolAnalysis, String> {
         let child = self.route(&symbol.language)?;
         let slice = Self::language_view(overlay_snapshot, &symbol.language);
-        let mut analysis = child.analyze_symbol_with_doc(&slice, &strip_contract_edges(symbol))?;
-        // Cross-language directives and boundary lines are scanned on the symbol as it will be
-        // stored: with the doc and the contract the child just re-extracted from the body (a
-        // stale doc or contract must never decide a binding).
-        let stale_doc = analysis.doc.as_ref().filter(|d| **d != symbol.doc);
-        let fresh: std::borrow::Cow<'_, SymbolVersion> =
-            if stale_doc.is_some() || analysis.contract != symbol.contract {
-                let mut s = symbol.clone();
-                if let Some(doc) = stale_doc {
-                    s.doc.clone_from(doc);
-                }
-                s.contract.clone_from(&analysis.contract);
-                std::borrow::Cow::Owned(s)
-            } else {
-                std::borrow::Cow::Borrowed(symbol)
-            };
-        analysis
-            .refs
-            .retain(|e| e.kind != EdgeKind::CrossLangContract);
-        analysis
-            .refs
-            .extend(cross_lang::extract_contract_edges(overlay_snapshot, &fresh));
-        // Angular templates: from the child's FRESH refs (never the stored, pre-edit ones).
-        let angular = cross_lang::angular::template_edges(overlay_snapshot, &analysis.refs);
-        analysis.refs.extend(angular);
-        analysis.contract = cross_lang::contract_with_schema(&fresh, &analysis.contract);
-        Ok(analysis)
+        let analysis = child.analyze_symbol_with_doc(&slice, &strip_contract_edges(symbol))?;
+        Ok(link_cross_language(overlay_snapshot, symbol, analysis))
+    }
+
+    fn analyze_symbols_with_doc(
+        &self,
+        overlay_snapshot: &Snapshot,
+        symbols: &[&SymbolVersion],
+    ) -> Option<Vec<Result<crate::adapter::SymbolAnalysis, String>>> {
+        // One language view for the whole batch: the per-call copy is what a bulk move paid
+        // per symbol. A mixed-language batch is analysed one symbol at a time.
+        let language = &symbols.first()?.language;
+        if symbols.iter().any(|symbol| symbol.language != *language) {
+            return None;
+        }
+        let child = self.adapter_for(language)?;
+        let slice = Self::language_view(overlay_snapshot, language);
+        let stripped: Vec<SymbolVersion> =
+            symbols.iter().map(|sv| strip_contract_edges(sv)).collect();
+        let done = child.analyze_symbols_with_doc(&slice, &stripped.iter().collect::<Vec<_>>())?;
+        Some(
+            symbols
+                .iter()
+                .zip(done)
+                .map(|(symbol, analysis)| {
+                    analysis.map(|a| link_cross_language(overlay_snapshot, symbol, a))
+                })
+                .collect(),
+        )
     }
 
     fn parse_symbol(&self, body: &str) -> Result<ParsedSymbol, String> {
@@ -618,7 +677,6 @@ impl LanguageAdapter for RouterAdapter {
     ) -> Result<(), String> {
         // Resolve contract edges of the re-imported symbols against `context + partial` (the
         // partial wins), so a consumer whose producer was not re-imported keeps its edge.
-        let mut view = context.clone();
         let paths: BTreeSet<&str> = partial
             .containers
             .values()
@@ -626,12 +684,15 @@ impl LanguageAdapter for RouterAdapter {
             .collect();
         // Hide old containers before taking language views. A file can change its route
         // between imports, so the replacement can belong to a different language.
-        view.containers.retain(|id, container| {
-            !partial.containers.contains_key(id) && !paths.contains(container.path_meta.as_str())
-        });
-        view.symbols.retain(|id, symbol| {
-            view.containers.contains_key(&symbol.container_id) && !partial.symbols.contains_key(id)
-        });
+        let replaced: BTreeSet<ContainerId> = context
+            .containers
+            .iter()
+            .filter(|(id, container)| {
+                partial.containers.contains_key(*id) || paths.contains(container.path_meta.as_str())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        drop(paths);
 
         let mut linked_parts = Vec::new();
         for (language, route) in &self.routes {
@@ -639,9 +700,10 @@ impl LanguageAdapter for RouterAdapter {
             if part.containers.is_empty() && part.symbols.is_empty() {
                 continue;
             }
+            let native = Self::retained_context(context, &replaced, partial, Some(language));
             route
                 .adapter
-                .link_partial_import_at(&Self::language_view(&view, language), &mut part, repo_root)
+                .link_partial_import_at(&native, &mut part, repo_root)
                 .map_err(|error| format!("`{language}` link_partial_import failed: {error}"))?;
             linked_parts.push(part);
         }
@@ -649,11 +711,14 @@ impl LanguageAdapter for RouterAdapter {
             partial.containers.extend(part.containers);
             partial.symbols.extend(part.symbols);
         }
+        let mut view = Self::retained_context(context, &replaced, partial, None);
         view.containers.extend(partial.containers.clone());
         view.symbols.extend(partial.symbols.clone());
+        // One linker for the whole partial: a large sync must not rescan `view` per symbol.
+        // @sace-calls edges
+        let mut linker = cross_lang::ContractLinker::new(&view);
         for sv in partial.symbols.values_mut() {
-            let mut edges = cross_lang::extract_contract_edges(&view, sv);
-            edges.extend(cross_lang::angular::template_edges(&view, &sv.refs));
+            let edges = linker.edges(sv);
             let mut touched = cross_lang::set_contract_edges(sv, edges);
             let contract = cross_lang::contract_with_schema(sv, &sv.contract);
             if contract != sv.contract {
@@ -751,6 +816,20 @@ impl LanguageAdapter for RouterAdapter {
         character_0_based: usize,
     ) -> Option<(String, usize)> {
         self.adapter_for(language)?.resolve_definition_on_main(
+            language,
+            container_path,
+            line_1_based,
+            character_0_based,
+        )
+    }
+    fn resolve_references_on_main(
+        &self,
+        language: &str,
+        container_path: &str,
+        line_1_based: usize,
+        character_0_based: usize,
+    ) -> Option<Vec<(String, usize)>> {
+        self.adapter_for(language)?.resolve_references_on_main(
             language,
             container_path,
             line_1_based,

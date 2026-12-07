@@ -108,13 +108,16 @@ impl MarkdownOverlay {
             .is_some_and(|sv| sv.language == LANGUAGE)
     }
 
+    /// A Markdown symbol the inner (code) adapter must not see.
+    fn hidden_from_code(sv: &SymbolVersion) -> bool {
+        sv.language == LANGUAGE && (sv.body.contains(DIRECTIVE) || sv.doc.contains(DIRECTIVE))
+    }
+
     /// `snapshot` as the inner (code) adapter must see it: without the Markdown symbols whose text
     /// mentions `@sace-contract` (README examples would otherwise bind as real producers /
     /// consumers in the router's cross-language contract index). Borrowed when there are none.
     fn code_view(snapshot: &Snapshot) -> Cow<'_, Snapshot> {
-        let hide = |sv: &SymbolVersion| {
-            sv.language == LANGUAGE && (sv.body.contains(DIRECTIVE) || sv.doc.contains(DIRECTIVE))
-        };
+        let hide = Self::hidden_from_code;
         if !snapshot.symbols.values().any(hide) {
             return Cow::Borrowed(snapshot);
         }
@@ -204,13 +207,32 @@ impl LanguageAdapter for MarkdownOverlay {
     }
 
     fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
-        let mut out = self.md.impacted(snapshot, target);
-        if !Self::is_md_symbol(snapshot, target)
+        self.impacted_many(snapshot, &BTreeSet::from([target.clone()]))
+    }
+
+    fn impacted_many(
+        &self,
+        snapshot: &Snapshot,
+        targets: &BTreeSet<SymbolId>,
+    ) -> BTreeSet<SymbolId> {
+        let mut out = self.md.impacted_many(snapshot, targets);
+        let code: BTreeSet<SymbolId> = targets
+            .iter()
+            .filter(|target| !Self::is_md_symbol(snapshot, target))
+            .cloned()
+            .collect();
+        if !code.is_empty()
             && let Some(inner) = self.inner.as_deref()
         {
-            out.extend(inner.impacted(&Self::code_view(snapshot), target));
+            // The same answer as asking over `code_view`, without copying the snapshot: the
+            // symbols that view hides can only appear in the result.
+            out.extend(
+                inner
+                    .impacted_many(snapshot, &code)
+                    .into_iter()
+                    .filter(|id| !snapshot.symbols.get(id).is_some_and(Self::hidden_from_code)),
+            );
         }
-        out.remove(target);
         out
     }
 
@@ -424,6 +446,20 @@ impl LanguageAdapter for MarkdownOverlay {
         }
     }
 
+    fn analyze_symbols_with_doc(
+        &self,
+        overlay_snapshot: &Snapshot,
+        symbols: &[&SymbolVersion],
+    ) -> Option<Vec<Result<SymbolAnalysis, String>>> {
+        // A mixed batch has two owners: analyse it one symbol at a time.
+        if symbols.iter().any(|symbol| symbol.language == LANGUAGE) {
+            return None;
+        }
+        self.inner
+            .as_deref()?
+            .analyze_symbols_with_doc(&Self::code_view(overlay_snapshot), symbols)
+    }
+
     fn plan_move_containers(
         &self,
         snapshot: &Snapshot,
@@ -632,6 +668,23 @@ impl LanguageAdapter for MarkdownOverlay {
     ) -> Option<(String, usize)> {
         match self.inner.as_deref() {
             Some(inner) if language != LANGUAGE => inner.resolve_definition_on_main(
+                language,
+                container_path,
+                line_1_based,
+                character_0_based,
+            ),
+            _ => None,
+        }
+    }
+    fn resolve_references_on_main(
+        &self,
+        language: &str,
+        container_path: &str,
+        line_1_based: usize,
+        character_0_based: usize,
+    ) -> Option<Vec<(String, usize)>> {
+        match self.inner.as_deref() {
+            Some(inner) if language != LANGUAGE => inner.resolve_references_on_main(
                 language,
                 container_path,
                 line_1_based,

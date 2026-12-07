@@ -7,13 +7,16 @@
 //! 2. **Exact `effective_closure` (`ClosureDigest` in `closure.rs`):** always includes
 //!    `GLOBAL_ROOTS`, computes transitive Cargo crate closure or SACE dependency-graph closure,
 //!    and fails closed to `FullSnapshot` on unknown crates/deps, `EdgeKind::Unresolved`, or
-//!    unscoped/shell/batch commands.
+//!    unscoped/shell/batch commands. A Vitest closure also follows every module specifier
+//!    (`modules.rs`), which is what lets it ignore member calls on unknown receivers.
 //! 3. **Cacheability gates (`failed_dirty_or_nocache_never_cached_or_hit`):**
 //!    `no_cache`, `suite.cacheable == false`, dirty/non-Git checkout, or failed/timed-out runs
 //!    bypass lookup and/or store.
 
 mod cargo_closure;
 mod closure;
+mod modules;
+mod sparse;
 mod vitest;
 
 #[cfg(test)]
@@ -23,7 +26,11 @@ mod tests;
 mod vitest_tests;
 
 pub use closure::{ClosureDigest, ClosureOutcome};
-pub(crate) use vitest::with_js_bin_path;
+pub(crate) use modules::{is_unindexed_module, join_repo_path};
+pub(crate) use sparse::{
+    container_ids_at, is_fully_loaded, is_unloaded, load_closure_slice, load_paths, vitest_slice,
+};
+pub(crate) use vitest::{is_js_ts_command, with_js_bin_path};
 
 use super::exec::secret_env_to_scrub;
 use super::{TestRunReport, TestRunSpec, child_path_var, wall_clock_now};
@@ -35,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-const CACHE_KEY_SCHEMA_VERSION: u32 = 1;
+const CACHE_KEY_SCHEMA_VERSION: u32 = 2;
 
 /// Short bounded TTL for cached toolchain probes so proxy binaries (e.g. `rustup`) pick up
 /// out-of-band toolchain updates without re-spawning on every rapid test call.

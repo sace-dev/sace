@@ -4,11 +4,12 @@ pub(crate) mod compiler;
 pub(crate) mod workspace;
 
 use self::compiler::{
-    collect_compiler_diagnostics, collect_lint_diagnostics, compiler_config, discover_ts7_lsp,
-    run_oxlint, run_type_checker,
+    PROBE_TEXT, collect_compiler_diagnostics, collect_lint_diagnostics, compiler_config,
+    discover_ts7_lsp, probe_path, run_oxlint, run_type_checker,
 };
 use self::workspace::{
-    group_targets, load_checkout_configs, materialize_overlay, safe_relative_path,
+    backfill_checkout_sources, group_targets, load_checkout_configs, materialize_overlay,
+    safe_relative_path,
 };
 use crate::Checker;
 use crate::lsp::{self, LspPool};
@@ -58,6 +59,9 @@ struct ValidationSource {
     /// The file's module-level import declarations (`__import_N`): every symbol of the file
     /// resolves through them, so a finding inside one belongs to the file as a whole.
     roots: BTreeSet<SymbolId>,
+    /// An unchanged checkout file copied only so the scratch tree can resolve imports of it:
+    /// its own findings are not the transaction's.
+    checkout: bool,
 }
 
 #[derive(Debug, Default)]
@@ -71,6 +75,93 @@ struct ValidationOverlay {
     unchanged_sources: BTreeSet<String>,
     /// Caller already proved no untracked checkout sources collide with this snapshot.
     untracked_verified: bool,
+}
+
+fn load_overlay_configs(
+    workspace: &ValidationWorkspace<'_>,
+    overlay: &mut ValidationOverlay,
+    auxiliary: &[String],
+) -> std::io::Result<()> {
+    load_checkout_configs(
+        workspace,
+        &overlay.sources,
+        &mut overlay.configs,
+        &overlay.known_configs,
+        auxiliary,
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScratchTools {
+    type_check: bool,
+    lint: bool,
+}
+
+/// Run the CLI tools over a materialized copy of the overlay.
+fn check_in_scratch(
+    workspace: &ValidationWorkspace<'_>,
+    context: &CheckContext<'_>,
+    targets: &[&str],
+    tools: ScratchTools,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(), String> {
+    let &CheckContext {
+        overlay,
+        to_check,
+        fallback,
+        check_all,
+    } = context;
+    let scratch = sace_host::ScratchDir::new("sace-ts")
+        .map_err(|error| format!("cannot create TypeScript validation workspace: {error}"))?;
+    let root = scratch.path().join("sources");
+    materialize_overlay(workspace, &root, overlay)
+        .map_err(|error| format!("cannot materialize TypeScript validation workspace: {error}"))?;
+    let projects = if tools.type_check {
+        group_targets(workspace, &overlay.configs, targets)?
+    } else {
+        BTreeMap::new()
+    };
+    for (project, mut paths) in projects {
+        let probe = probe_path(paths.first().copied().unwrap_or_default());
+        paths.push(&probe);
+        let (wrapper, config) = compiler_config(project.as_deref(), &paths);
+        if overlay.configs.contains_key(&wrapper) || overlay.sources.contains_key(&probe) {
+            return Err(format!(
+                "TypeScript validation file {wrapper:?} or {probe:?} collides with a project file"
+            ));
+        }
+        fs::write(root.join(&probe), PROBE_TEXT)
+            .map_err(|error| format!("cannot write TypeScript validation probe: {error}"))?;
+        // The wrapper sits in the project's own directory (#247), so `types`, automatic
+        // `@types` and relative paths resolve from where the project's `tsc` / `tsgo` would.
+        let config_path = root.join(&wrapper);
+        fs::write(&config_path, config.to_string())
+            .map_err(|error| format!("cannot write TypeScript validation config: {error}"))?;
+        let project_dir = config_path
+            .parent()
+            .map_or_else(|| root.clone(), Path::to_path_buf);
+        let output = run_type_checker(
+            workspace.checker,
+            &root,
+            &project_dir,
+            scratch.path(),
+            &config_path,
+        )?;
+        collect_compiler_diagnostics(&output, &root, context, &probe, diagnostics)?;
+    }
+    if tools.lint {
+        let output = run_oxlint(&root, scratch.path(), targets)?;
+        collect_lint_diagnostics(
+            &output,
+            &root,
+            &overlay.sources,
+            to_check,
+            fallback,
+            check_all,
+            diagnostics,
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn validate(
@@ -100,7 +191,7 @@ pub(crate) fn validate(
     let Some(fallback) = checked.values().next().copied().or(checked_config) else {
         return Ok(());
     };
-    let fail = |message| vec![diagnostic(fallback, 1, message)];
+    let fail = |message| vec![Diagnostic::not_run(fallback.clone(), 1, message, None)];
     let check_all = checked_config.is_some();
     let lint = std::env::var_os("SACE_TS_OXLINT").is_some_and(|value| value == "1");
     let delta = hints
@@ -134,8 +225,12 @@ pub(crate) fn validate(
         let file = &overlay.sources[*path];
         syntax_diagnostics(path, file, to_check, fallback, check_all, &mut diagnostics);
     }
+    // A source that does not parse leaves the rest unchecked.
     if !diagnostics.is_empty() {
-        return Err(diagnostics);
+        return Err(diagnostics
+            .into_iter()
+            .map(Diagnostic::incomplete)
+            .collect());
     }
     // The compiler needs dependencies even for scoped checks. Delay projecting them
     // until the targeted syntax check succeeds.
@@ -155,91 +250,41 @@ pub(crate) fn validate(
     overlay
         .deleted
         .retain(|path| !overlay.sources.contains_key(path));
-    load_checkout_configs(
-        workspace,
-        &overlay.sources,
-        &mut overlay.configs,
-        &overlay.known_configs,
-        &auxiliary,
-    )
-    .map_err(|error| fail(format!("cannot load TypeScript configuration: {error}")))?;
+    let config_error = |error| fail(format!("cannot load TypeScript configuration: {error}"));
+    load_overlay_configs(workspace, &mut overlay, &auxiliary).map_err(config_error)?;
+    let in_place = !hints.base_matches_checkout && {
+        let context = CheckContext {
+            overlay: &overlay,
+            to_check,
+            fallback,
+            check_all,
+        };
+        check_in_place(lsp, workspace, &context, &targets, None, &mut diagnostics)
+    };
+    if in_place && !lint {
+        return finish(diagnostics);
+    }
+    if !in_place {
+        backfill_checkout_sources(workspace, snapshot, &mut overlay, &targets).map_err(
+            |error| {
+                fail(format!(
+                    "cannot read unchanged TypeScript dependencies: {error}"
+                ))
+            },
+        )?;
+        load_overlay_configs(workspace, &mut overlay, &auxiliary).map_err(config_error)?;
+    }
     let context = CheckContext {
         overlay: &overlay,
         to_check,
         fallback,
         check_all,
     };
-    let in_place = !hints.base_matches_checkout
-        && check_in_place(lsp, workspace, &context, &targets, None, &mut diagnostics);
-    if in_place && !lint {
-        return finish(diagnostics);
-    }
-    let scratch = sace_host::ScratchDir::new("sace-ts").map_err(|error| {
-        fail(format!(
-            "cannot create TypeScript validation workspace: {error}"
-        ))
-    })?;
-    let root = scratch.path().join("sources");
-    materialize_overlay(workspace, &root, &overlay).map_err(|error| {
-        fail(format!(
-            "cannot materialize TypeScript validation workspace: {error}"
-        ))
-    })?;
-    let projects = if in_place {
-        BTreeMap::new()
-    } else {
-        group_targets(workspace, &overlay.configs, &targets).map_err(fail)?
+    let tools = ScratchTools {
+        type_check: !in_place,
+        lint,
     };
-    for (project, paths) in projects {
-        let (wrapper, config) = compiler_config(project.as_deref(), &paths);
-        if overlay.configs.contains_key(&wrapper) {
-            return Err(fail(format!(
-                "TypeScript validation config {wrapper:?} collides with a project file"
-            )));
-        }
-        // The wrapper sits in the project's own directory (#247), so `types`, automatic
-        // `@types` and relative paths resolve from where the project's `tsc` / `tsgo` would.
-        let config_path = root.join(&wrapper);
-        fs::write(&config_path, config.to_string()).map_err(|error| {
-            fail(format!(
-                "cannot write TypeScript validation config: {error}"
-            ))
-        })?;
-        let project_dir = config_path
-            .parent()
-            .map_or_else(|| root.clone(), Path::to_path_buf);
-        let output = run_type_checker(
-            workspace.checker,
-            &root,
-            &project_dir,
-            scratch.path(),
-            &config_path,
-        )
-        .map_err(fail)?;
-        collect_compiler_diagnostics(
-            &output,
-            &root,
-            &overlay,
-            to_check,
-            fallback,
-            check_all,
-            &mut diagnostics,
-        )
-        .map_err(fail)?;
-    }
-    if lint {
-        let output = run_oxlint(&root, scratch.path(), &targets).map_err(fail)?;
-        collect_lint_diagnostics(
-            &output,
-            &root,
-            &overlay.sources,
-            to_check,
-            fallback,
-            check_all,
-            &mut diagnostics,
-        )
-        .map_err(fail)?;
-    }
+    check_in_scratch(workspace, &context, &targets, tools, &mut diagnostics).map_err(fail)?;
     finish(diagnostics)
 }
 
@@ -299,7 +344,10 @@ fn validate_delta(
         );
     }
     if !diagnostics.is_empty() {
-        return Some(Err(diagnostics));
+        return Some(Err(diagnostics
+            .into_iter()
+            .map(Diagnostic::incomplete)
+            .collect()));
     }
     // Identify omitted sources for the untracked-file guard without
     // collecting their symbols or reading their contents.
@@ -476,6 +524,7 @@ fn project_overlay_sources<'a>(
                 map,
                 checked: fallback.clone(),
                 roots: roots.clone(),
+                checkout: false,
             };
             if overlay.sources.insert(path.clone(), file).is_some() {
                 return Err(format!("duplicate TypeScript projection {path:?}"));
@@ -739,6 +788,9 @@ fn map_compiler_diagnostic(
     message: String,
     context: &CheckContext<'_>,
 ) -> Option<Diagnostic> {
+    if file.checkout {
+        return None;
+    }
     let entry_symbol = entry_at(file, byte).and_then(|entry| entry.symbol_id.as_ref());
     let in_root = entry_symbol.is_some_and(|symbol| file.roots.contains(symbol));
     let unattributed = entry_symbol.is_none();

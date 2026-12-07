@@ -7,7 +7,7 @@
 )]
 
 use sace_adapter_text::TextAdapter;
-use sace_engine::{LanguageAdapter, MemoryStore, RouterAdapter};
+use sace_engine::{GitSyncLanding, LanguageAdapter, MemoryStore, ObjectStore, RouterAdapter};
 use sace_model::CallerPolicyScope;
 use sace_sgp::{SgpServer, ToolRequest, ToolResponse};
 use serde_json::{Value, json};
@@ -231,4 +231,63 @@ allowed_reasons = ["release"]
     assert!(ok.ok, "{}", ok.result);
     assert_eq!(ok.result["reason"], "release");
     assert_eq!(ok.result["created_by"], "admin-1");
+}
+
+/// Create `name` from `main` as an administrator, then try to delete it.
+fn create_then_delete(fx: &mut BranchPolicyFixture, name: &str) -> ToolResponse {
+    let created = fx.call(
+        "admin-1",
+        "create_branch",
+        json!({ "name": name, "from_ref": "main" }),
+    );
+    assert!(created.ok, "{}", created.result);
+    fx.call("admin-1", "delete_branch", json!({ "name": name }))
+}
+
+#[test]
+fn refs_the_git_bridge_depends_on_are_never_deleted() {
+    for (bridge, protected) in [
+        ("remote = \"upstream\"", "upstream-main"),
+        ("tracking_ref = \"vendor-base\"", "vendor-base"),
+        ("branch = \"develop\"", "develop"),
+    ] {
+        let config = format!("[bridges.git]\n{bridge}\n");
+        let mut fx = BranchPolicyFixture::new(Some(&config));
+        fx.as_admin();
+        let refused = create_then_delete(&mut fx, protected);
+        assert!(!refused.ok, "{bridge}: deleted {protected}");
+        assert!(
+            refused.result.to_string().contains("protected ref"),
+            "{}",
+            refused.result
+        );
+        assert!(fx.store.get_ref(protected).is_ok());
+        let ordinary = create_then_delete(&mut fx, "topic");
+        assert!(ordinary.ok, "{}", ordinary.result);
+    }
+}
+
+#[test]
+fn a_ref_holding_a_git_sync_cursor_is_never_deleted() {
+    let mut fx = BranchPolicyFixture::new(None);
+    fx.as_admin();
+    let head = fx.store.get_ref("main").unwrap();
+    fx.store
+        .commit_git_sync(
+            GitSyncLanding::Ref {
+                ref_name: "imported",
+                expected: None,
+                commit_id: &head,
+            },
+            "0123456789abcdef0123456789abcdef01234567",
+        )
+        .unwrap();
+    let refused = fx.call("admin-1", "delete_branch", json!({ "name": "imported" }));
+    assert!(!refused.ok, "deleted a ref with a sync cursor");
+    assert!(
+        refused.result.to_string().contains("Git sync cursor"),
+        "{}",
+        refused.result
+    );
+    assert!(fx.store.get_ref("imported").is_ok());
 }

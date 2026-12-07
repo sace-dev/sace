@@ -85,10 +85,17 @@ mod delta;
 mod exec;
 mod linked_packages;
 mod overlay;
+mod realize;
 pub mod remote_cache;
 mod server;
 mod slot_sync;
 pub mod split;
+
+#[cfg(test)]
+mod nx_scope_tests;
+
+#[cfg(all(test, unix))]
+mod nx_slot_tests;
 
 #[cfg(test)]
 mod tests;
@@ -119,6 +126,7 @@ pub(super) use config::{child_path_var, program_resolves};
 pub use delta::{
     DELTA_FALLBACK_NOTE, Materialization, ProjectionMode, plan_delta, root_snapshot_of, use_delta,
 };
+pub use realize::LoadSet;
 pub use server::RunTestsCall;
 pub use slot_sync::{SlotSync, WarmSlot};
 
@@ -132,7 +140,7 @@ use exec::{
     cargo_profile_debug_defaults, child_args, child_command, go_env_overrides, is_secret_env_key,
     rustc_wrapper_action, secret_env_to_scrub, spawn_and_wait,
 };
-use exec::{elapsed_ms, execute, package_root, write_new_file};
+use exec::{elapsed_ms, execute, manifest_root, package_root, write_new_file};
 #[cfg(all(test, windows))]
 use overlay::strip_verbatim_drive;
 use overlay::{Overlay, is_store_file};
@@ -927,6 +935,10 @@ pub fn prepare_tests(
                 }
                 plan
             };
+            let mut plan = plan;
+            realize::plan_load_set(&mut plan, repo_root, &spec, &|paths| {
+                cache::load_paths(st, &commit.snapshot_id, paths)
+            })?;
             // Every byte the run needs is now owned by `plan`: unpin before the command runs.
             drop(pin);
             (plan, None)

@@ -138,20 +138,23 @@ fn resolves_relative_calls_named_and_star_barrels_with_shadowing() -> Result<(),
     );
     fixture.assert_edges("shadow", &[]);
     fixture.assert_edges("local", &[("caller", EdgeKind::Calls)]);
-    let edges = symbol_edges(
-        &fixture.snapshot,
-        &fixture.snapshot.symbols["caller"],
-        None,
-        None,
-        &|_, id| {
-            fixture
-                .projected
-                .get(id)
-                .cloned()
-                .ok_or_else(|| format!("Missing fixture {id}"))
-        },
-    )?;
-    assert_eq!(edges, fixture.snapshot.symbols["caller"].refs);
+    // One batch over symbols of interleaved containers returns each symbol's own edges, in order.
+    let ids = ["caller", "shadow", "local", "origin", "caller"];
+    let symbols: Vec<_> = ids
+        .iter()
+        .map(|id| &fixture.snapshot.symbols[*id])
+        .collect();
+    let edges = symbol_edges(&fixture.snapshot, &symbols, None, None, &|_, id| {
+        fixture
+            .projected
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("Missing fixture {id}"))
+    });
+    assert_eq!(edges.len(), ids.len());
+    for (symbol, edges) in symbols.iter().zip(edges) {
+        assert_eq!(edges?, symbol.refs, "{}", symbol.symbol_id);
+    }
     Ok(())
 }
 

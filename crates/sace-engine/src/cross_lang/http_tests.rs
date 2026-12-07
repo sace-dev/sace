@@ -63,8 +63,10 @@ fn snapshot(syms: Vec<SymbolVersion>) -> Snapshot {
         symbols.insert(sv.symbol_id.clone(), sv);
     }
     let mut s = Snapshot::from_maps(symbols, containers);
+    super::linker::assert_matches_per_symbol(&s);
     link_all_contract_edges(&mut s);
     s.compute_id();
+    super::linker::assert_matches_per_symbol(&s);
     s
 }
 

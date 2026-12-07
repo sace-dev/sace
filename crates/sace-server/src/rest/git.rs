@@ -2,8 +2,8 @@
 //! `POST /v1/repos/{repo}/git/pull`, generic over [`RestBackend`] like the rest of the REST layer.
 
 use super::{
-    RestBackend, RestError, RestResult, authorize, blocking, ok_json, parse_body, path_error,
-    query_error,
+    RestBackend, RestError, RestResult, authorize, blocking, blocking_heavy, ok_json, parse_body,
+    path_error, query_error,
 };
 use crate::AppState;
 use crate::auth::AgentClaims;
@@ -287,7 +287,7 @@ pub(super) async fn git_status<B: RestBackend>(
 }
 
 /// `POST /v1/repos/{repo}/git/pull` (`Commit` / `Admin`), body [`GitPullRequest`]: runs
-/// `pull_from_git` as the caller's `agent_id` on the blocking pool (other repos keep serving).
+/// `pull_from_git` as the caller's `agent_id` on the heavy-work thread (other repos keep serving).
 /// Answers with [`pull_response`].
 pub(super) async fn git_pull<B: RestBackend>(
     State(backend): State<B>,
@@ -299,7 +299,7 @@ pub(super) async fn git_pull<B: RestBackend>(
     let claims = authorize(&backend, &headers, Role::Commit, Some(&repo_id))?;
     let request = parse_body::<GitPullRequest>(&body, true)?;
     let repo = repo_id.clone();
-    let report = blocking(backend, move |b| {
+    let report = blocking_heavy(backend, move |b| {
         let (bridge, repo_root) = b.git_defaults(&repo)?;
         let params = request.resolve_with_repo(&bridge, repo_root.as_deref())?;
         b.git_pull(&repo, &claims, &params)
@@ -328,7 +328,7 @@ pub(super) async fn git_pr<B: RestBackend>(
     }
     request.authenticated_exporter = Some(claims.agent_id);
     let repo = repo_id.clone();
-    let report = blocking(backend, move |b| b.git_pr(&repo, &request)).await?;
+    let report = blocking_heavy(backend, move |b| b.git_pr(&repo, &request)).await?;
     Ok(ok_json(
         StatusCode::OK,
         json!({ "ok": true, "repo": repo_id, "report": report }),

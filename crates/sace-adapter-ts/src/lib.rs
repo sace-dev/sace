@@ -121,6 +121,46 @@ impl TsAdapter {
         self.layout_project.as_deref()
     }
 
+    /// Contract and doc from each declaration, edges from one shared graph index.
+    fn analyze_all(
+        &self,
+        snapshot: &Snapshot,
+        symbols: &[&SymbolVersion],
+    ) -> Vec<Result<SymbolAnalysis, String>> {
+        // @sace-calls analyze_declaration
+        let mut out: Vec<Result<SymbolAnalysis, String>> = symbols
+            .iter()
+            .map(|symbol| Self::analyze_declaration(snapshot, symbol))
+            .collect();
+        let (slots, linked): (Vec<_>, Vec<&SymbolVersion>) = out
+            .iter_mut()
+            .zip(symbols)
+            .filter(|(analysis, symbol)| analysis.is_ok() && symbol.kind != "trivia")
+            .map(|(analysis, symbol)| (analysis, *symbol))
+            .unzip();
+        if linked.is_empty() {
+            return out;
+        }
+        let edges = resolve::symbol_edges(
+            snapshot,
+            &linked,
+            self.repo_root(),
+            self.layout_project(),
+            &project::project,
+        );
+        for (slot, edges) in slots.into_iter().zip(edges) {
+            match edges {
+                Ok(refs) => {
+                    if let Ok(analysis) = slot {
+                        analysis.refs = refs;
+                    }
+                }
+                Err(error) => *slot = Err(error),
+            }
+        }
+        out
+    }
+
     fn analyze_declaration(
         snapshot: &Snapshot,
         symbol: &SymbolVersion,
@@ -187,15 +227,9 @@ impl TsAdapter {
             doc: Some(declaration.doc.clone()),
         })
     }
-    /// Resolve the committed `main` definition `(container_path, 1_based_line)` for a call site
-    /// inside `container_path` using a read-only TS 7 LSP session, if available.
-    pub fn resolve_ts_definition_on_main(
-        &self,
-        container_path: &str,
-        line_1_based: usize,
-        character_0_based: usize,
-    ) -> Option<(String, usize)> {
-        // @sace-calls definition_on_main
+    /// The confined on-disk file and TS 7 `--lsp` compiler answering `main` queries about the
+    /// repo-relative `container_path`; `None` when disabled, escaping the root, or unavailable.
+    fn lsp_target_on_main(&self, container_path: &str) -> Option<MainLspTarget> {
         if self.checker == Checker::Tsc
             || std::env::var_os("SACE_TS_LSP").is_some_and(|value| value == "0")
         {
@@ -221,24 +255,90 @@ impl TsAdapter {
             root: &canon_root,
         };
         let executable = validate::compiler::discover_ts7_lsp(bins, &self.lsp)?;
+        Some(MainLspTarget {
+            executable,
+            root: canon_root,
+            file: canon_abs,
+        })
+    }
+
+    /// Resolve the committed `main` definition `(container_path, 1_based_line)` for a call site
+    /// inside `container_path` using a read-only TS 7 LSP session, if available.
+    pub fn resolve_ts_definition_on_main(
+        &self,
+        container_path: &str,
+        line_1_based: usize,
+        character_0_based: usize,
+    ) -> Option<(String, usize)> {
+        // @sace-calls definition_on_main
+        let target = self.lsp_target_on_main(container_path)?;
         let locations = self
             .lsp
             .definition_on_main(
-                &executable,
-                &canon_root,
+                &target.executable,
+                &target.root,
                 self.layout_project.as_deref(),
-                &canon_abs,
+                &target.file,
                 line_1_based.saturating_sub(1),
                 character_0_based,
             )
             .ok()?;
-        let first = locations.into_iter().next()?;
-        let rel = lsp::uri_to_relative_path(&lsp::file_uri(&first.path), &canon_root)?;
-        Some((
-            rel.to_string_lossy().replace('\\', "/"),
-            first.line.saturating_add(1),
-        ))
+        repo_relative_lines(locations, &target.root)
+            .into_iter()
+            .next()
     }
+
+    /// Committed `main` references `(container_path, 1_based_line)` to the identifier declared at
+    /// `(line, character)` of `container_path`, deduplicated and confined to the repository;
+    /// `None` when no read-only TS 7 LSP session can answer. Line 0 sends no query and only
+    /// answers whether one can.
+    pub fn resolve_ts_references_on_main(
+        &self,
+        container_path: &str,
+        line_1_based: usize,
+        character_0_based: usize,
+    ) -> Option<Vec<(String, usize)>> {
+        // @sace-calls references_on_main
+        let target = self.lsp_target_on_main(container_path)?;
+        if line_1_based == 0 {
+            return Some(Vec::new());
+        }
+        let locations = self
+            .lsp
+            .references_on_main(
+                &target.executable,
+                &target.root,
+                self.layout_project.as_deref(),
+                &target.file,
+                line_1_based.saturating_sub(1),
+                character_0_based,
+            )
+            .ok()??;
+        let mut seen = BTreeSet::new();
+        let mut references = repo_relative_lines(locations, &target.root);
+        references.retain(|reference| seen.insert(reference.clone()));
+        Some(references)
+    }
+}
+
+/// A confined `main` file with the repository root and TS 7 compiler that serve it.
+struct MainLspTarget {
+    executable: PathBuf,
+    root: PathBuf,
+    file: PathBuf,
+}
+
+/// `(repo-relative path, 1-based line)` of every location inside `root`; others are dropped.
+fn repo_relative_lines(locations: Vec<lsp::LspLocation>, root: &Path) -> Vec<(String, usize)> {
+    locations
+        .into_iter()
+        .filter_map(|location| {
+            let rel = lsp::uri_to_relative_path(&lsp::file_uri(&location.path), root)?;
+            let rel = rel.to_str()?.replace('\\', "/");
+            validate::workspace::safe_relative_path(Path::new(&rel))
+                .then(|| (rel, location.line.saturating_add(1)))
+        })
+        .collect()
 }
 
 impl TsAdapter {
@@ -305,6 +405,17 @@ impl LanguageAdapter for TsAdapter {
 
     fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
         resolve::impacted(snapshot, target)
+    }
+
+    fn impacted_in_language(
+        &self,
+        snapshot: &Snapshot,
+        language: &str,
+        targets: &BTreeSet<SymbolId>,
+    ) -> Option<BTreeSet<SymbolId>> {
+        Some(sace_engine::reverse_dependents(
+            snapshot, language, targets, true,
+        ))
     }
 
     fn validation_auxiliary_files(&self) -> Vec<String> {
@@ -404,17 +515,17 @@ impl LanguageAdapter for TsAdapter {
         snapshot: &Snapshot,
         symbol: &SymbolVersion,
     ) -> Result<SymbolAnalysis, String> {
-        let mut analysis = Self::analyze_declaration(snapshot, symbol)?;
-        if symbol.kind != "trivia" {
-            analysis.refs = resolve::symbol_edges(
-                snapshot,
-                symbol,
-                self.repo_root(),
-                self.layout_project(),
-                &project::project,
-            )?;
-        }
-        Ok(analysis)
+        self.analyze_all(snapshot, &[symbol])
+            .pop()
+            .unwrap_or_else(|| Err("TypeScript analysis returned no result".into()))
+    }
+
+    fn analyze_symbols_with_doc(
+        &self,
+        snapshot: &Snapshot,
+        symbols: &[&SymbolVersion],
+    ) -> Option<Vec<Result<SymbolAnalysis, String>>> {
+        Some(self.analyze_all(snapshot, symbols))
     }
 
     fn analyze_symbol(
@@ -514,6 +625,15 @@ impl LanguageAdapter for TsAdapter {
         character_0_based: usize,
     ) -> Option<(String, usize)> {
         self.resolve_ts_definition_on_main(container_path, line_1_based, character_0_based)
+    }
+    fn resolve_references_on_main(
+        &self,
+        _language: &str,
+        container_path: &str,
+        line_1_based: usize,
+        character_0_based: usize,
+    ) -> Option<Vec<(String, usize)>> {
+        self.resolve_ts_references_on_main(container_path, line_1_based, character_0_based)
     }
     fn unresolved_member_call_scope_compatible(
         &self,

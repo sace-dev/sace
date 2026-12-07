@@ -51,6 +51,9 @@ pub(super) fn in_crate_span<'a>(span: &'a Value, scratch: &Path) -> &'a Value {
     cur
 }
 
+/// The diagnostic of one `rustc` error. It is always [`Diagnostic::incomplete`]: cargo never
+/// checks the dependents of a failed crate, and an unresolved name stops `rustc` before type
+/// checking the rest of its own crate.
 pub(super) fn rustc_to_diag(
     msg: &Value,
     mirror: &Mirror,
@@ -94,7 +97,7 @@ pub(super) fn rustc_to_diag(
         .find(|s| s["is_primary"].as_bool() == Some(true))
         .or(spans.first())
     else {
-        return Some(diag(CRATE_SYM, 1, head, suggestion));
+        return Some(diag(CRATE_SYM, 1, head, suggestion).incomplete());
     };
     let span = in_crate_span(primary, mirror.local_root());
     let (file, line) = span_location(span);
@@ -113,14 +116,14 @@ pub(super) fn rustc_to_diag(
                 || locate(p, cid, line),
                 |n| crate::project::locate_byte(p, cid, line, n),
             );
-            Some(diag(&sid, l, message, suggestion))
+            Some(diag(&sid, l, message, suggestion).incomplete())
         }
-        _ => Some(diag(CRATE_SYM, line, message, suggestion)),
+        _ => Some(diag(CRATE_SYM, line, message, suggestion).incomplete()),
     }
 }
 
 pub(super) fn adapter_diag(message: String) -> Diagnostic {
-    diag(ADAPTER_SYM, 1, message, None)
+    Diagnostic::not_run(ADAPTER_SYM.into(), 1, message, None)
 }
 
 pub(super) fn millis_since(t: Instant) -> u128 {

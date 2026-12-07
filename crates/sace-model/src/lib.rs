@@ -581,6 +581,55 @@ pub struct Diagnostic {
     pub suggestion: Option<String>,
 }
 
+/// `suggestion` prefix of a [`Diagnostic`] reporting that the check itself did not run
+/// (admission refused, tool missing, crashed or timed out). It says nothing about the code,
+/// so it is never excused as inherited and never serves as the baseline that excuses others.
+pub const CHECK_NOT_RUN: &str = "check did not run";
+
+/// `suggestion` prefix of a [`Diagnostic`] from a check that stopped before covering its whole
+/// set (a parse, load or configuration error). The finding is real, but code the checker never
+/// reached may hold others, so it counts as [`CHECK_NOT_RUN`] does.
+pub const CHECK_INCOMPLETE: &str = "check did not finish";
+
+impl Diagnostic {
+    /// A [`CHECK_NOT_RUN`] diagnostic, with optional `advice` for retrying.
+    #[must_use]
+    pub fn not_run(symbol_id: SymbolId, line: u32, message: String, advice: Option<&str>) -> Self {
+        let suggestion = advice.map_or_else(
+            || CHECK_NOT_RUN.to_owned(),
+            |advice| format!("{CHECK_NOT_RUN}; {advice}"),
+        );
+        Self {
+            symbol_id,
+            line,
+            message,
+            suggestion: Some(suggestion),
+        }
+    }
+
+    /// This finding, marked as coming from a check that did not cover its whole set
+    /// ([`CHECK_INCOMPLETE`]). Keeps the existing suggestion as advice.
+    #[must_use]
+    pub fn incomplete(mut self) -> Self {
+        if !self.is_not_run() {
+            self.suggestion = Some(self.suggestion.map_or_else(
+                || CHECK_INCOMPLETE.to_owned(),
+                |advice| format!("{CHECK_INCOMPLETE}; {advice}"),
+            ));
+        }
+        self
+    }
+
+    /// Whether the check that reported this left code unchecked: it did not run
+    /// ([`CHECK_NOT_RUN`]) or did not finish ([`CHECK_INCOMPLETE`]).
+    #[must_use]
+    pub fn is_not_run(&self) -> bool {
+        self.suggestion
+            .as_deref()
+            .is_some_and(|s| s.starts_with(CHECK_NOT_RUN) || s.starts_with(CHECK_INCOMPLETE))
+    }
+}
+
 /// Non-fatal spec/lint advisory emitted by a language adapter and governed by
 /// `[[policy.adapter_rule]]` (#337). Hard syntax, type, and structural errors stay in
 /// `LanguageAdapter::validate_scoped` (`Result<(), Vec<Diagnostic>>`) so `enforcement = "off"`

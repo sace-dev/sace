@@ -24,6 +24,7 @@ use thiserror::Error;
 
 mod graph;
 mod plan;
+mod single;
 mod splice;
 
 /// Changed files between `from` and `to` (or the working tree incl. untracked files when `to` is
@@ -36,14 +37,18 @@ mod tests;
 #[cfg(test)]
 mod overload_splice_tests;
 
+#[cfg(test)]
+mod export_tests;
+
 pub use graph::{
     EditGraph, PrSelection, auto_groups, build_mixed_snapshot, dependency_closure, edit_graph,
     is_dependency_closed, pr_commit_edits, pr_commits, select_pr_snapshot,
 };
 pub use plan::{
-    PrSlice, SliceOptions, SlicePlan, plan_single_pr, plan_single_pr_with_hints, plan_slices,
+    ExportPlan, PrSlice, SliceOptions, SlicePlan, plan_export_slices, plan_slices,
     plan_slices_with_hints, plan_slices_with_options, slice_pr, slice_pr_with_hints,
 };
+pub use single::{changed_text_containers, plan_single_pr, plan_single_pr_with_hints};
 pub use splice::{ProjectedSegment, projected_segments, splice_projection, strip_banner};
 
 /// Marker line emitted by full projections; surgical/PR exports never write it.
@@ -216,6 +221,28 @@ pub fn projection_slice(
         snapshot_id: snap.snapshot_id.clone(),
         symbols,
         containers,
+    }
+}
+
+/// What projecting `containers` of `snap` reads: their symbols, the symbols those refer to and
+/// every container record; a [`projection_slice`] of each at once.
+fn projection_view(snap: &Snapshot, containers: &BTreeSet<ContainerId>) -> Snapshot {
+    let mut symbols = BTreeMap::new();
+    for (id, sv) in &snap.symbols {
+        if !containers.contains(&sv.container_id) {
+            continue;
+        }
+        symbols.insert(id.clone(), sv.clone());
+        for edge in &sv.refs {
+            if let Some((to, target)) = snap.symbols.get_key_value(&edge.to) {
+                symbols.entry(to.clone()).or_insert_with(|| target.clone());
+            }
+        }
+    }
+    Snapshot {
+        snapshot_id: snap.snapshot_id.clone(),
+        symbols,
+        containers: snap.containers.clone(),
     }
 }
 

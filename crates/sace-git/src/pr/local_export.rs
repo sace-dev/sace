@@ -5,12 +5,12 @@
 //! alongside a deterministic `sace-pr.json` manifest — with zero `git` CLI invocations and zero
 //! remote credentials.
 
-use super::stack::{PrReceipt, pr_target, stack_plan};
+use super::stack::{PrReceipt, excuse_inherited, pr_target, stack_plan};
 use super::{ExportPrReport, ExportPrRequest, ExportedPr, GitTarget, PrExportHost, PrExportRange};
 use crate::names::is_plain_git_name;
 use crate::{GitBridgeError, ensure_plan_valid, export_receipts};
 use sace_engine::slice::{
-    MemberIndex, PrSelection, SlicePlan, plan_single_pr_with_hints, select_pr_snapshot,
+    ExportPlan, MemberIndex, PrSelection, SlicePlan, plan_single_pr_with_hints, select_pr_snapshot,
     strip_banner,
 };
 use sace_engine::{LanguageAdapter, ObjectStore, StoreError, ValidationHints};
@@ -385,7 +385,7 @@ fn load_and_plan_offline(
         None => target,
     };
     let hints = ValidationHints::default();
-    let plan = if request.stack {
+    let mut plan = if request.stack {
         stack_plan(
             store,
             adapter,
@@ -393,11 +393,12 @@ fn load_and_plan_offline(
             &base,
             &target,
             request.groups.as_deref(),
-            &hints,
+            (&hints, ExportPlan::default()),
         )?
     } else {
         plan_single_pr_with_hints(adapter, &base, &target, &hints)
     };
+    excuse_inherited(adapter, &base, &mut plan);
     ensure_plan_valid(&plan)?;
     if plan.slices.is_empty() {
         return Err(GitBridgeError::Invalid("no changes to export".into()));

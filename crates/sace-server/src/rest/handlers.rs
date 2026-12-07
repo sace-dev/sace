@@ -174,6 +174,18 @@ where
         .map_err(|e| RestError::internal(format!("backend task failed: {e}")))?
 }
 
+/// [`blocking`] for calls that build whole-repository snapshots ([`crate::heavy_lane`]).
+pub(super) async fn blocking_heavy<B, T, F>(backend: B, call: F) -> Result<T, RestError>
+where
+    B: RestBackend,
+    T: Send + 'static,
+    F: FnOnce(&B) -> Result<T, RestError> + Send + 'static,
+{
+    crate::heavy_lane::blocking(true, move || call(&backend))
+        .await
+        .map_err(|e| RestError::internal(format!("backend task failed: {e}")))?
+}
+
 /// Run one read-only SGP tool for an already-authorized caller.
 pub(super) async fn run_read_tool<B: RestBackend>(
     backend: B,

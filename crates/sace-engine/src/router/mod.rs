@@ -407,6 +407,41 @@ impl RouterAdapter {
         }
     }
 
+    /// `context` without the `replaced` containers and the symbols `partial` supersedes: all of
+    /// it, or the native view of one `language`. Copies only what it keeps.
+    fn retained_context(
+        context: &Snapshot,
+        replaced: &BTreeSet<ContainerId>,
+        partial: &Snapshot,
+        language: Option<&str>,
+    ) -> Snapshot {
+        let containers = context
+            .containers
+            .iter()
+            .filter(|(id, c)| !replaced.contains(*id) && language.is_none_or(|l| c.language == l))
+            .map(|(id, c)| (id.clone(), c.clone()))
+            .collect();
+        let symbols = context
+            .symbols
+            .iter()
+            .filter(|(id, sv)| {
+                language.is_none_or(|l| sv.language == l)
+                    && !partial.symbols.contains_key(*id)
+                    && context.containers.contains_key(&sv.container_id)
+                    && !replaced.contains(&sv.container_id)
+            })
+            .map(|(id, sv)| match language {
+                Some(_) => (id.clone(), strip_contract_edges(sv)),
+                None => (id.clone(), sv.clone()),
+            })
+            .collect();
+        Snapshot {
+            snapshot_id: context.snapshot_id.clone(),
+            symbols,
+            containers,
+        }
+    }
+
     /// [`Self::language_slice`] without the copy when `snapshot` already IS that slice: every
     /// container and symbol is of `language` and no symbol carries a `CrossLangContract` edge or
     /// a schema suffix. A single-language closure slice (the common case) is then handed to the
@@ -619,11 +654,17 @@ fn router_diag(symbol_id: &str, message: String) -> Diagnostic {
         symbol_id: symbol_id.to_string(),
         line: 1,
         message,
-        suggestion: Some(
-            "register an adapter for this language (sace-sgp --adapter <lang>=<cmd>)".into(),
-        ),
+        suggestion: Some(REGISTER_ADAPTER.into()),
     }
 }
+
+/// A [`router_diag`] for code no validator looked at.
+fn router_not_run(symbol_id: &str, message: String) -> Diagnostic {
+    Diagnostic::not_run(symbol_id.into(), 1, message, Some(REGISTER_ADAPTER))
+}
+
+const REGISTER_ADAPTER: &str =
+    "register an adapter for this language (sace-sgp --adapter <lang>=<cmd>)";
 
 mod adapter_impl;
 
@@ -631,6 +672,12 @@ pub use adapter_impl::{DiscoverImportPaths, move_language};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod impacted_tests;
+
+#[cfg(test)]
+mod batch_forwarding_tests;
 
 fn collect_write_seed_containers(
     snapshot: &Snapshot,

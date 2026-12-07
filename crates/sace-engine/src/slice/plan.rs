@@ -5,8 +5,8 @@ use super::graph::{
     is_dependency_closed,
 };
 use super::{
-    SliceError, changed_symbols, container_meta_eq, projection_key, same_record,
-    text_changed_containers, text_changed_containers_among,
+    PROJECTION_SLICE_MIN_CONTAINERS, SliceError, container_meta_eq, projection_key,
+    projection_view, same_record, text_changed_containers,
 };
 use crate::adapter::{LanguageAdapter, ValidationHints};
 use crate::store::ObjectStore;
@@ -14,6 +14,7 @@ use sace_model::{
     Commit, CommitId, Container, ContainerId, Diagnostic, Snapshot, SymbolId, SymbolVersion,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,6 +35,17 @@ impl Default for SliceOptions {
             compute_snapshot_ids: true,
         }
     }
+}
+
+/// What a transient PR export asks of [`plan_export_slices`] beyond the stack itself.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ExportPlan<'a> {
+    /// Symbols of `target` the final slice also checks: whoever built `target` left their
+    /// check to this plan ([`crate::merge::MergeEngine::merge_onto_valid_base_deferred`]).
+    pub final_checks: Option<&'a BTreeSet<SymbolId>>,
+    /// Keep in each [`PrSlice::snapshot`] only what projecting the stack's changed containers
+    /// reads, instead of holding a whole repository per slice.
+    pub projection_only: bool,
 }
 
 /// One stacked PR slice.
@@ -72,21 +84,21 @@ impl SlicePlan {
 
 /// Precomputed endpoint diff between `base` and `target` (one sorted merge over symbols and one
 /// over containers) so per-slice steps stay `O(|edits|)` instead of rescanning the full repo.
-struct EndpointDiff {
+pub(super) struct EndpointDiff {
     /// Containers holding symbols where `same_record(b, t)` is true yet `b != t` (e.g. provenance
     /// or source-location metadata observed by projectors at the endpoint).
-    extra_sym_ctrs: BTreeSet<ContainerId>,
+    pub(super) extra_sym_ctrs: BTreeSet<ContainerId>,
     /// Containers where `base.containers.get(cid) != target.containers.get(cid)`.
-    changed_ctrs: BTreeSet<ContainerId>,
+    pub(super) changed_ctrs: BTreeSet<ContainerId>,
     /// Containers added, removed, or with `!container_meta_eq(b, t)`.
-    meta_changed_ctrs: BTreeSet<ContainerId>,
+    pub(super) meta_changed_ctrs: BTreeSet<ContainerId>,
     /// True if any `base` container was deleted or changed `path_meta` in `target`.
-    path_renamed_or_deleted: bool,
+    pub(super) path_renamed_or_deleted: bool,
     /// Containers whose `dep_order` mentions any container ID absent from `base` or `target`.
-    dep_order_watchers: BTreeSet<ContainerId>,
+    pub(super) dep_order_watchers: BTreeSet<ContainerId>,
 }
 
-fn compute_endpoint_diff(base: &Snapshot, target: &Snapshot) -> EndpointDiff {
+pub(super) fn compute_endpoint_diff(base: &Snapshot, target: &Snapshot) -> EndpointDiff {
     let mut extra_sym_ctrs = BTreeSet::new();
     let mut bs = base.symbols.iter().peekable();
     let mut ts = target.symbols.iter().peekable();
@@ -187,7 +199,7 @@ fn slice_dependencies(symbol: &SymbolVersion) -> impl Iterator<Item = &SymbolId>
 /// Index both endpoint records in ONE pass over `base.live_symbols()` plus ONLY `edits` in
 /// `target`. Any symbol outside `edits` has identical `alive`, `parent_id`, and `refs` in both
 /// endpoints.
-fn slice_reverse_refs<'a>(
+pub(super) fn slice_reverse_refs<'a>(
     base: &'a Snapshot,
     target: &'a Snapshot,
     edits: &BTreeSet<SymbolId>,
@@ -260,6 +272,8 @@ struct SliceContext<'a> {
     meta_changed_no_edits: BTreeSet<ContainerId>,
     reverse_refs: BTreeMap<SymbolId, Vec<&'a SymbolId>>,
     live_by_ctr: BTreeMap<ContainerId, BTreeSet<SymbolId>>,
+    /// Every container whose text or records any slice can change.
+    candidates: BTreeSet<ContainerId>,
 }
 
 fn new_slice_context<'a>(base: &'a Snapshot, target: &'a Snapshot) -> SliceContext<'a> {
@@ -308,6 +322,7 @@ fn new_slice_context<'a>(base: &'a Snapshot, target: &'a Snapshot) -> SliceConte
         meta_changed_no_edits,
         reverse_refs,
         live_by_ctr,
+        candidates: all_candidates,
     }
 }
 
@@ -541,7 +556,7 @@ fn resolve_group(
     Ok(out)
 }
 
-fn slice_validation_hints_for_updates(
+pub(super) fn slice_validation_hints_for_updates(
     hints: &ValidationHints,
     base: &Snapshot,
     snapshot: &Snapshot,
@@ -581,10 +596,10 @@ fn slice_validation_hints_for_updates(
     hints
 }
 
-fn validate_slice(
+pub(super) fn validate_slice(
     adapter: &dyn LanguageAdapter,
     snap: &Snapshot,
-    introduced: &BTreeSet<SymbolId>,
+    (introduced, also_check): (&BTreeSet<SymbolId>, Option<&BTreeSet<SymbolId>>),
     touched_ctrs: &BTreeSet<ContainerId>,
     reverse_refs: &BTreeMap<SymbolId, Vec<&SymbolId>>,
     live_by_ctr: Option<&BTreeMap<ContainerId, BTreeSet<SymbolId>>>,
@@ -594,9 +609,9 @@ fn validate_slice(
     for s in introduced {
         if snap.symbols.get(s).is_some_and(|sv| sv.alive) {
             to_check.insert(s.clone());
-            to_check.extend(adapter.impacted(snap, s));
         }
     }
+    to_check.extend(adapter.impacted_many(snap, &to_check));
     // Any live symbol still referencing an introduced symbol (incl. deleted ones) is checked too.
     for target in introduced {
         for id in reverse_refs.get(target).into_iter().flatten() {
@@ -624,6 +639,7 @@ fn validate_slice(
             }
         }
     }
+    to_check.extend(also_check.into_iter().flatten().cloned());
     to_check.retain(|s| snap.symbols.get(s).is_some_and(|sv| sv.alive));
     if to_check.is_empty() {
         return (to_check, Ok(()));
@@ -632,109 +648,47 @@ fn validate_slice(
     (to_check, res)
 }
 
-/// A whole or selectively projected PR, validated as one slice including metadata-only edits.
-pub fn plan_single_pr(
-    adapter: &dyn LanguageAdapter,
-    base: &Snapshot,
-    target: &Snapshot,
-) -> SlicePlan {
-    plan_single_pr_with_hints(adapter, base, target, &ValidationHints::default())
-}
-
-/// Plan one PR with optional checkout equivalence proved by the caller.
-/// The planner derives the container delta relative to `base`.
-pub fn plan_single_pr_with_hints(
-    adapter: &dyn LanguageAdapter,
-    base: &Snapshot,
-    target: &Snapshot,
-    hints: &ValidationHints,
-) -> SlicePlan {
-    let diff = compute_endpoint_diff(base, target);
-    let symbols = changed_symbols(base, target);
-    let mut slices = Vec::new();
-    if symbols.is_empty() && diff.meta_changed_ctrs.is_empty() {
-        return SlicePlan {
-            base_snapshot_id: base.snapshot_id.clone(),
-            target_snapshot_id: target.snapshot_id.clone(),
-            slices,
-        };
-    }
-    let reverse_refs = slice_reverse_refs(base, target, &symbols);
-    let containers = if diff.path_renamed_or_deleted {
-        text_changed_containers(base, target)
-    } else {
-        let mut candidates = diff.meta_changed_ctrs.clone();
-        for id in symbols
-            .iter()
-            .chain(reverse_refs.values().flatten().copied())
-        {
-            candidates.extend(
-                [base.symbols.get(id), target.symbols.get(id)]
-                    .into_iter()
-                    .flatten()
-                    .map(|r| r.container_id.clone()),
-            );
-        }
-        text_changed_containers_among(base, target, &candidates)
-    };
-    if !containers.is_empty() {
-        let mut changed = containers.clone();
-        if hints.base_matches_checkout {
-            for id in &symbols {
-                changed.extend(
-                    [base.symbols.get(id), target.symbols.get(id)]
-                        .into_iter()
-                        .flatten()
-                        .map(|r| r.container_id.clone()),
-                );
+/// The snapshot of the slice that applies `cum` on `prev`, and the containers whose records it
+/// updates. `carried` are the full symbols of `prev` when `prev` keeps only its projection view.
+fn slice_snapshot<'a>(
+    ctx: &SliceContext<'a>,
+    prev: &Snapshot,
+    carried: Option<BTreeMap<SymbolId, SymbolVersion>>,
+    (cum, introduced): (&BTreeSet<SymbolId>, &BTreeSet<SymbolId>),
+    (is_first, compute_id): (bool, bool),
+) -> (Cow<'a, Snapshot>, BTreeSet<ContainerId>) {
+    let (base, target) = (ctx.base, ctx.target);
+    if *cum == ctx.graph.edits {
+        let mut candidate_updates = ctx.diff.changed_ctrs.clone();
+        candidate_updates.extend(ctx.diff.dep_order_watchers.iter().cloned());
+        for s in introduced {
+            for rec in [base.symbols.get(s), target.symbols.get(s)]
+                .into_iter()
+                .flatten()
+            {
+                candidate_updates.insert(rec.container_id.clone());
             }
-            changed.extend(diff.extra_sym_ctrs.iter().cloned());
         }
-        let slice_hints =
-            slice_validation_hints_for_updates(hints, base, target, &diff.changed_ctrs, changed);
-        let (checked, validation) = validate_slice(
-            adapter,
-            target,
-            &symbols,
-            &containers,
-            &reverse_refs,
-            None,
-            slice_hints,
-        );
-        let symbol_names = symbols
-            .iter()
-            .filter_map(|id| target.symbols.get(id).or_else(|| base.symbols.get(id)))
-            .map(|sv| sv.display_name.clone())
+        let updates = candidate_updates
+            .into_iter()
+            .filter(|cid| target.containers.get(cid) != prev.containers.get(cid))
             .collect();
-        let paths = containers
-            .iter()
-            .filter_map(|id| {
-                target
-                    .containers
-                    .get(id)
-                    .or_else(|| base.containers.get(id))
-            })
-            .map(|container| container.path_meta.clone())
-            .collect();
-        slices.push(PrSlice {
-            index: 0,
+        return (Cow::Borrowed(target), updates);
+    }
+    let mut symbols = carried.unwrap_or_else(|| prev.symbols.clone());
+    apply_slice_symbols(&mut symbols, target, introduced);
+    let (containers, updates) =
+        build_incremental_containers(ctx, &prev.containers, cum, introduced, is_first);
+    let snap = if compute_id {
+        Snapshot::from_maps(symbols, containers)
+    } else {
+        Snapshot {
+            snapshot_id: String::new(),
             symbols,
-            symbol_names,
             containers,
-            paths,
-            snapshot: target.clone(),
-            checked,
-            valid: validation.is_ok(),
-            diagnostics: validation.err().unwrap_or_default(),
-            commit_id: None,
-            ref_name: None,
-        });
-    }
-    SlicePlan {
-        base_snapshot_id: base.snapshot_id.clone(),
-        target_snapshot_id: target.snapshot_id.clone(),
-        slices,
-    }
+        }
+    };
+    (Cow::Owned(snap), updates)
 }
 
 /// Pure slice planner: ordered, dependency-closed, validated stacked slices from `base` to
@@ -786,6 +740,33 @@ pub fn plan_slices_with_options(
     hints: &ValidationHints,
     options: SliceOptions,
 ) -> Result<SlicePlan, SliceError> {
+    let export = ExportPlan::default();
+    plan_stack(adapter, (base, target), groups, hints, options, export)
+}
+
+/// [`plan_slices_with_options`] for a transient PR export; see [`ExportPlan`].
+pub fn plan_export_slices(
+    adapter: &dyn LanguageAdapter,
+    base: &Snapshot,
+    target: &Snapshot,
+    groups: Option<&[Vec<String>]>,
+    hints: &ValidationHints,
+    export: ExportPlan<'_>,
+) -> Result<SlicePlan, SliceError> {
+    let options = SliceOptions {
+        compute_snapshot_ids: false,
+    };
+    plan_stack(adapter, (base, target), groups, hints, options, export)
+}
+
+fn plan_stack(
+    adapter: &dyn LanguageAdapter,
+    (base, target): (&Snapshot, &Snapshot),
+    groups: Option<&[Vec<String>]>,
+    hints: &ValidationHints,
+    options: SliceOptions,
+    export: ExportPlan<'_>,
+) -> Result<SlicePlan, SliceError> {
     let mut ctx = new_slice_context(base, target);
     let mut seeds: Vec<BTreeSet<SymbolId>> = match groups {
         Some(gs) => gs
@@ -804,6 +785,13 @@ pub fn plan_slices_with_options(
     let mut slices: Vec<PrSlice> = Vec::new();
     let mut cumulative_changes = BTreeSet::new();
     let mut cumulative_ctr_updates = BTreeSet::new();
+    // A view keeps what exporters read of a large snapshot; a rename or removal can reword any
+    // container, so those stacks keep everything.
+    let keep_views = export.projection_only
+        && !ctx.diff.path_renamed_or_deleted
+        && target.containers.len() > PROJECTION_SLICE_MIN_CONTAINERS
+        && ctx.candidates.len().saturating_mul(2) < target.containers.len();
+    let mut carried = None;
     for seed in seeds {
         let mut cum_seed = applied.clone();
         cum_seed.extend(seed);
@@ -818,38 +806,13 @@ pub fn plan_slices_with_options(
         let prev = slices.last().map_or(base, |slice| &slice.snapshot);
         let saved_prev_live = advance_live_members(&mut ctx, prev, &introduced);
 
-        let (snap, slice_ctr_updates) = if is_final {
-            let mut candidate_updates = ctx.diff.changed_ctrs.clone();
-            candidate_updates.extend(ctx.diff.dep_order_watchers.iter().cloned());
-            for s in &introduced {
-                for rec in [base.symbols.get(s), target.symbols.get(s)]
-                    .into_iter()
-                    .flatten()
-                {
-                    candidate_updates.insert(rec.container_id.clone());
-                }
-            }
-            let updates = candidate_updates
-                .into_iter()
-                .filter(|cid| target.containers.get(cid) != prev.containers.get(cid))
-                .collect();
-            (target.clone(), updates)
-        } else {
-            let mut symbols = prev.symbols.clone();
-            apply_slice_symbols(&mut symbols, target, &introduced);
-            let (containers, updates) =
-                build_incremental_containers(&ctx, &prev.containers, &cum, &introduced, is_first);
-            let snap = if options.compute_snapshot_ids {
-                Snapshot::from_maps(symbols, containers)
-            } else {
-                Snapshot {
-                    snapshot_id: String::new(),
-                    symbols,
-                    containers,
-                }
-            };
-            (snap, updates)
-        };
+        let (snap, slice_ctr_updates) = slice_snapshot(
+            &ctx,
+            prev,
+            carried.take(),
+            (&cum, &introduced),
+            (is_first, options.compute_snapshot_ids),
+        );
 
         let containers = slice_text_changed(
             &ctx,
@@ -889,7 +852,7 @@ pub fn plan_slices_with_options(
         let (checked, res) = validate_slice(
             adapter,
             &snap,
-            &introduced,
+            (&introduced, export.final_checks.filter(|_| is_final)),
             &containers,
             &ctx.reverse_refs,
             Some(&ctx.live_by_ctr),
@@ -900,13 +863,22 @@ pub fn plan_slices_with_options(
             .filter_map(|s| target.symbols.get(s).or_else(|| base.symbols.get(s)))
             .map(|sv| sv.display_name.clone())
             .collect();
+        let snapshot = if keep_views {
+            let view = projection_view(&snap, &ctx.candidates);
+            if let Cow::Owned(full) = snap {
+                carried = Some(full.symbols);
+            }
+            view
+        } else {
+            snap.into_owned()
+        };
         slices.push(PrSlice {
             index: slices.len(),
             symbols: introduced,
             symbol_names,
             containers,
             paths,
-            snapshot: snap,
+            snapshot,
             checked,
             valid: res.is_ok(),
             diagnostics: res.err().unwrap_or_default(),

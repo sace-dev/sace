@@ -4,9 +4,10 @@
 //! `[policy.branches]` via [`sace_engine::policy::evaluate_branch_create`] before forking with
 //! `cas_ref(name, None, commit)`, so non-admin (`Role::Commit`) callers are denied by default
 //! unless `[policy.branches] allow_agent_create = true` is configured and a typed `reason` is
-//! supplied. `delete_branch` refuses `main` and any ref an open transaction targets, then drops
-//! the ref so `gc_sweep` can reclaim snapshots only it reached (`refs ∪ gc_pins` roots,
-//! `proofs/SACE/GC.lean`).
+//! supplied. `delete_branch` refuses `main`, `origin-*` Git tracking refs, protected refs and
+//! any ref an open transaction targets, then drops the ref so `gc_sweep` can reclaim snapshots
+//! only it reached (`refs ∪ gc_pins` roots, `proofs/SACE/GC.lean`). REST
+//! `DELETE .../branches/{name}` and the SGP `branch` / `delete` step both run this one tool.
 
 use crate::SgpServer;
 use sace_engine::{CommitError, ObjectStore, StoreError};
@@ -29,6 +30,10 @@ pub const MAIN_REF: &str = sace_engine::PROTECTED_REF;
 
 /// Tools served by this module (`SgpServer::handle` routes them here).
 pub const BRANCH_TOOLS: [&str; 3] = ["create_branch", "list_branches", "delete_branch"];
+
+/// Git tracking refs (`origin-main`, ...) anchor sync cursors and PR export bases, so no caller
+/// deletes them. Refs named otherwise are covered by [`SgpServer::git_anchor`].
+const TRACKING_REF_PREFIX: &str = "origin-";
 
 /// Longest accepted branch name, in bytes.
 pub const MAX_BRANCH_NAME_LEN: usize = 200;
@@ -136,7 +141,7 @@ impl SgpServer {
             },
             {
                 "name": "delete_branch",
-                "description": "Delete branch `name`. Refuses main and any ref an open tx targets (commit or abort it first); snapshots only it reached become gc_sweep-able",
+                "description": "Delete branch `name`. Refuses main, `origin-*` Git tracking refs, refs protected from deletion and any ref an open tx targets (commit or abort it first); snapshots only it reached become gc_sweep-able",
                 "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": { "type": "string" } } }
             }
         ])
@@ -269,6 +274,40 @@ impl SgpServer {
         json!({ "branches": branches })
     }
 
+    /// Why deleting `name` would break the Git bridge: it is an `origin-*` ref, the configured
+    /// or detected tracking ref or default branch, or it holds a Git sync cursor. Fails closed
+    /// when the bridge configuration or the cursor cannot be read.
+    fn git_anchor(
+        &self,
+        store: &dyn ObjectStore,
+        name: &str,
+    ) -> Result<Option<&'static str>, String> {
+        if name.starts_with(TRACKING_REF_PREFIX) {
+            return Ok(Some("`origin-*` refs track Git"));
+        }
+        let unreadable =
+            |e| format!("refusing to delete `{name}`: cannot tell whether it tracks Git: {e}");
+        let bridge = self.git_bridge_strict(store).map_err(unreadable)?;
+        let mut targets = vec![bridge.export_target()];
+        if let Some(root) = self.repo_root.as_deref() {
+            targets.push(bridge.export_target_for_repo(root));
+        }
+        // A detected remote or branch keeps the configured tracking ref, so match both spellings.
+        if targets.iter().any(|t| {
+            t.tracking_ref == name
+                || t.branch == name
+                || format!("{}-{}", t.remote, t.branch) == name
+        }) {
+            return Ok(Some(
+                "it is the Git bridge's tracking ref or default branch",
+            ));
+        }
+        let cursor = store
+            .get_git_ref_cursor(name)
+            .map_err(|e| unreadable(e.to_string()))?;
+        Ok(cursor.map(|_| "it holds a Git sync cursor"))
+    }
+
     fn delete_branch_tool(
         &mut self,
         store: &mut dyn ObjectStore,
@@ -279,6 +318,9 @@ impl SgpServer {
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| "delete_branch: `name` is required".to_owned())?;
+        if let Some(why) = self.git_anchor(store, name)? {
+            return Err(format!("refusing to delete protected ref `{name}`: {why}"));
+        }
         let protections =
             Self::load_effective_branch_protections(store, name, self.repo_root.as_deref())?;
         if let Err(err) = sace_engine::review_packet::check_branch_protection(
@@ -312,5 +354,134 @@ impl SgpServer {
             "previous_commit_id": deleted,
             "previous_snapshot_id": previous_snapshot_id,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tool_registry::{ToolDescriptor, ToolRole};
+    use crate::{SgpServer, ToolRequest, ToolResponse};
+    use sace_adapter_text::TextAdapter;
+    use sace_engine::{MemoryStore, ObjectStore};
+    use sace_model::Snapshot;
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+
+    fn store_with(refs: &[&str]) -> MemoryStore {
+        let snapshot = Snapshot::from_maps(BTreeMap::new(), BTreeMap::new());
+        let (mut store, head) = MemoryStore::init_with_root(snapshot, "main");
+        for name in refs {
+            assert!(store.cas_ref(name, None, head.clone()).is_ok(), "{name}");
+        }
+        store
+    }
+
+    fn sgp(server: &mut SgpServer, store: &mut MemoryStore, steps: &Value) -> ToolResponse {
+        server.handle(
+            store,
+            &TextAdapter::new(),
+            &ToolRequest {
+                session_id: "branch-delete".into(),
+                tool: "sgp".into(),
+                params: json!({ "steps": steps }),
+            },
+        )
+    }
+
+    fn delete_step(name: &str) -> Value {
+        json!([{ "op": "branch", "action": "delete", "name": name }])
+    }
+
+    #[test]
+    fn sgp_branch_delete_removes_a_branch_and_leaves_the_session_on_main() {
+        let mut server = SgpServer::new(2, 10);
+        let mut store = store_with(&[]);
+        let created = sgp(
+            &mut server,
+            &mut store,
+            &json!([{
+                "op": "branch", "action": "create",
+                "name": "eval/canary/one", "from_ref": "main"
+            }]),
+        );
+        assert!(created.ok, "{}", created.result);
+
+        let deleted = sgp(&mut server, &mut store, &delete_step("eval/canary/one"));
+        assert!(deleted.ok, "{}", deleted.result);
+        assert_eq!(
+            deleted.result["steps"][0]["result"]["deleted"],
+            "eval/canary/one"
+        );
+        assert_eq!(deleted.result["tx_alive"], false);
+        assert!(store.get_ref("eval/canary/one").is_err());
+
+        // `create` made the branch the session's sticky ref; it must not survive the delete.
+        let head = sgp(&mut server, &mut store, &json!([{ "op": "head" }]));
+        assert!(head.ok, "{}", head.result);
+
+        let missing = sgp(&mut server, &mut store, &delete_step("eval/canary/one"));
+        assert!(!missing.ok, "{}", missing.result);
+    }
+
+    #[test]
+    fn sgp_branch_delete_refuses_main_and_git_tracking_refs() {
+        let mut server = SgpServer::new(2, 10);
+        let mut store = store_with(&["origin-main", "origin-release"]);
+        for name in ["main", "origin-main", "origin-release"] {
+            let reply = sgp(&mut server, &mut store, &delete_step(name));
+            assert!(!reply.ok, "{name}: {}", reply.result);
+            assert!(
+                reply.result.to_string().contains("protected ref"),
+                "{name}: {}",
+                reply.result
+            );
+            assert!(store.get_ref(name).is_ok(), "{name} was deleted");
+        }
+    }
+
+    #[test]
+    fn sgp_branch_delete_honors_delete_protection_rules() {
+        let root = std::env::temp_dir().join(format!("sace-branch-delete-{}", std::process::id()));
+        assert!(std::fs::create_dir_all(&root).is_ok());
+        let config =
+            "[[policy.branch_protection]]\nref_pattern = \"release/*\"\nforbid_delete = true\n";
+        assert!(std::fs::write(root.join("sace.toml"), config).is_ok());
+        let mut server = SgpServer::new(2, 10).with_repo_root(&root);
+        let mut store = store_with(&["release/v1"]);
+
+        let reply = sgp(&mut server, &mut store, &delete_step("release/v1"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!reply.ok, "{}", reply.result);
+        assert!(store.get_ref("release/v1").is_ok());
+    }
+
+    /// Hosts authorize each canonical call, so the step must reach them as `delete_branch`
+    /// (the tool, and role, behind REST `DELETE .../branches/{name}`) and stop on a refusal.
+    #[test]
+    fn sgp_branch_delete_is_authorized_as_delete_branch() {
+        assert_eq!(
+            ToolDescriptor::of("delete_branch").required_role,
+            ToolRole::Commit
+        );
+        let mut calls = Vec::new();
+        let reply = crate::sgp::run(
+            &json!({ "steps": delete_step("eval/canary/two") }),
+            |tool, params| {
+                calls.push((tool.to_owned(), params));
+                ToolResponse {
+                    ok: false,
+                    warnings: sace_engine::WarningDelivery::default(),
+                    result: json!({ "error": "forbidden", "error_code": "forbidden" }),
+                }
+            },
+        );
+        assert!(!reply.ok, "{}", reply.result);
+        assert_eq!(
+            calls,
+            [(
+                "delete_branch".to_owned(),
+                json!({ "name": "eval/canary/two" })
+            )]
+        );
     }
 }

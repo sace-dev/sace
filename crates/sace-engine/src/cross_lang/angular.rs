@@ -324,7 +324,7 @@ fn edge(id: &SymbolId) -> DependencyEdge {
     }
 }
 
-fn component_targets(
+pub(super) fn component_targets(
     sv: &SymbolVersion,
     meta: ComponentMeta,
     idx: &ComponentIndex,
@@ -360,14 +360,7 @@ pub(super) fn component_edges(
     snapshot: &Snapshot,
     symbol: &SymbolVersion,
 ) -> BTreeSet<DependencyEdge> {
-    if !script(symbol) || !symbol.body.contains("@Component") {
-        return BTreeSet::new();
-    }
-    let file = snapshot
-        .containers
-        .get(&symbol.container_id)
-        .map_or("", |c| c.path_meta.as_str());
-    component_meta(&symbol.body, file).map_or_else(BTreeSet::new, |meta| {
+    component_of(snapshot, symbol).map_or_else(BTreeSet::new, |meta| {
         component_targets(
             symbol,
             meta,
@@ -375,6 +368,18 @@ pub(super) fn component_edges(
             &Stylesheets::build(snapshot),
         )
     })
+}
+
+/// The decorator metadata of `symbol` when it is a script `@Component`.
+pub(super) fn component_of(snapshot: &Snapshot, symbol: &SymbolVersion) -> Option<ComponentMeta> {
+    if !script(symbol) || !symbol.body.contains("@Component") {
+        return None;
+    }
+    let file = snapshot
+        .containers
+        .get(&symbol.container_id)
+        .map_or("", |c| c.path_meta.as_str());
+    component_meta(&symbol.body, file)
 }
 
 /// The Angular `CrossLangContract` edges of a symbol whose (fresh) refs are `refs`, against
@@ -467,7 +472,7 @@ mod tests {
             }
         }
         s.compute_id();
-        s
+        crate::cross_lang::linker::checked_unlinked_and_linked(s)
     }
 
     const LIST_TS: &str = "@Component({\n  selector: 'app-asset-list, ss-assets',\n  standalone: true,\n  // selector: 'app-commented-out'\n  templateUrl: \"./asset-list.component.html\",\n  styleUrls: [`./asset-list.component.css`],\n})\nexport class AssetListComponent {\n  readonly assets = signal<Asset[]>([]);\n  onSave(e: Event): void {}\n}";

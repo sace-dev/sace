@@ -177,12 +177,16 @@ pub fn validate_with(
             continue;
         }
         if let Some(e) = parse(&sv.body).errors.first() {
-            out.push(diag(
-                sid,
-                line_of(&sv.body, e.at),
-                format!("HCL syntax error: {}", e.message),
-                e.suggestion,
-            ));
+            // The rest of the module goes unchecked.
+            out.push(
+                diag(
+                    sid,
+                    line_of(&sv.body, e.at),
+                    format!("HCL syntax error: {}", e.message),
+                    e.suggestion,
+                )
+                .incomplete(),
+            );
             if module {
                 broken.insert(module_dir(path));
             }
@@ -304,17 +308,21 @@ fn check_module(
             }
         }
     }
-    if out.is_empty() && hook.is_enabled() {
-        let fallback = files
-            .iter()
-            .flat_map(|(_, m)| m.iter())
-            .find(|sv| to_check.contains(&sv.symbol_id))
-            .or_else(|| files.iter().flat_map(|(_, m)| m.iter()).next());
-        if let Some(fallback) = fallback {
-            out.extend(run_hook(hook, &files, &fallback.symbol_id, dir));
-        }
+    if !hook.is_enabled() {
+        return out;
     }
-    out
+    if !out.is_empty() {
+        // The external validator is skipped once the built-in checks fail.
+        return out.into_iter().map(Diagnostic::incomplete).collect();
+    }
+    let fallback = files
+        .iter()
+        .flat_map(|(_, m)| m.iter())
+        .find(|sv| to_check.contains(&sv.symbol_id))
+        .or_else(|| files.iter().flat_map(|(_, m)| m.iter()).next());
+    fallback.map_or(out, |fallback| {
+        run_hook(hook, &files, &fallback.symbol_id, dir)
+    })
 }
 
 fn duplicate_diags(

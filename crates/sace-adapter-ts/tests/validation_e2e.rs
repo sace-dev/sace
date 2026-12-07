@@ -205,7 +205,7 @@ mod parity {
             fs::write(
                 &path,
                 format!(
-                    "#!/bin/sh\necho 'fixture.ts(2,5): error TS{code}: project {tool}'\nexit 2\n"
+                    "#!/bin/sh\nprobe=$(grep -o '[^\"]*\\.sace-validate\\.probe\\.ts' \"$5\" | head -n 1)\necho \"$probe(1,14): error TS2322: probe\"\necho 'fixture.ts(2,5): error TS{code}: project {tool}'\nexit 2\n"
                 ),
             )
             .unwrap();

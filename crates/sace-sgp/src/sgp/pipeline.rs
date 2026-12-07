@@ -141,7 +141,13 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
             }
         };
         let tx_id = self.tx.tx_id;
-        let tool = op.tool(container, &args, tx_id.is_some());
+        let deletes_branch =
+            op == Op::Branch && args.get("action").and_then(Value::as_str) == Some("delete");
+        let tool = if deletes_branch {
+            "delete_branch"
+        } else {
+            op.tool(container, &args, tx_id.is_some())
+        };
         if tool == "merge_branches"
             && crate::branches::validate_branch_name(&self.active_ref).is_ok()
         {
@@ -159,10 +165,14 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         }
         if op == Op::Branch {
             match args.remove("action").as_ref().and_then(Value::as_str) {
-                Some("list") => {}
+                Some("list" | "delete") => {}
                 Some("create") if args.contains_key("from_ref") => {}
                 Some("create") => return Err(Failure::input("branch create requires from_ref")),
-                _ => return Err(Failure::input("branch action must be list or create")),
+                _ => {
+                    return Err(Failure::input(
+                        "branch action must be list, create or delete",
+                    ));
+                }
             }
         }
         if args.contains_key("tx_id") || args.contains_key("ref") {
@@ -272,7 +282,7 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         let routed_id = routed
             .then(|| params["symbol_id"].as_str().map(str::to_owned))
             .flatten();
-        let branch = (tool == "create_branch")
+        let branch = matches!(tool, "create_branch" | "delete_branch")
             .then(|| params["name"].as_str().map(str::to_owned))
             .flatten();
         let write_path = (op == Op::WriteFile)
@@ -314,11 +324,8 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
             result["routed_symbol_id"] = json!(id);
         }
         if let Some(name) = branch {
-            self.session.set_active_ref(&name);
-            self.created_branch = true;
-            if self.tx.tx_id.is_none() {
-                self.active_ref = name;
-            }
+            // @sace-calls track_branch
+            self.track_branch(tool, name);
         }
         if matches!(op, Op::Commit | Op::Abort) {
             self.tx.tx_id = None;
@@ -361,6 +368,27 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
             }
         }
         Ok(result)
+    }
+
+    /// Follow a created branch; fall back to `main` when the followed branch was deleted.
+    fn track_branch(&mut self, tool: &str, name: String) {
+        if tool == "create_branch" {
+            self.session.set_active_ref(&name);
+            self.created_branch = true;
+            if self.tx.tx_id.is_none() {
+                self.active_ref = name;
+            }
+            return;
+        }
+        if self.tx.ref_name.as_deref() == Some(name.as_str()) {
+            self.tx.ref_name = None;
+        }
+        if self.session.active_ref() == Some(name.as_str()) {
+            self.session.set_active_ref(crate::branches::MAIN_REF);
+        }
+        if self.active_ref == name {
+            crate::branches::MAIN_REF.clone_into(&mut self.active_ref);
+        }
     }
 
     fn commit(&mut self, params: &Value) -> Result<Value, Failure> {

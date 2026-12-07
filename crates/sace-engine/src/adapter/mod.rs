@@ -117,6 +117,8 @@ pub struct SyntaxError {
 #[macro_export]
 macro_rules! __language_adapter_methods {
     ($callback:ident { $($args:tt)* }) => {
+        // @sace-calls unsupported_capability
+        // @sace-calls union_impacted
         $crate::$callback! {
             { $($args)* }
             required {
@@ -147,23 +149,22 @@ macro_rules! __language_adapter_methods {
                 fn project_container(&self, snapshot: &Snapshot, container_id: &ContainerId) -> Result<ProjectedContainer, String>;
             }
             provided {
+                /// [`Self::impacted`] over every target ([`union_impacted`]); routers answer it in one pass.
+                fn impacted_many(&self, snapshot: &Snapshot, targets: &BTreeSet<SymbolId>) -> BTreeSet<SymbolId> { $crate::adapter::union_impacted(self, snapshot, targets) }
+                /// [`Self::impacted_many`] answered in place on a polyglot `snapshot` ([`reverse_dependents`]).
+                fn impacted_in_language(&self, _snapshot: &Snapshot, _language: &str, _targets: &BTreeSet<SymbolId>) -> Option<BTreeSet<SymbolId>> { None }
+
                 /// Whether this language's import line may bind names it does not spell out.
                 /// The engine handles generic asterisk patterns separately.
-                fn is_wildcard_import_line(&self, _language: &str, _line: &str) -> bool {
-                    false
-                }
+                fn is_wildcard_import_line(&self, _language: &str, _line: &str) -> bool { false }
 
                 /// Repo-relative file names or path suffixes read as auxiliary validation inputs.
                 /// An empty list preserves the normal language-only validation view.
-                fn validation_auxiliary_files(&self) -> Vec<String> {
-                    Vec::new()
-                }
+                fn validation_auxiliary_files(&self) -> Vec<String> { Vec::new() }
 
                 /// Auxiliary inputs already known without negotiating with a sidecar. Routers use
                 /// this for languages that are not the direct targets of the operation.
-                fn known_validation_auxiliary_files(&self) -> Vec<String> {
-                    self.validation_auxiliary_files()
-                }
+                fn known_validation_auxiliary_files(&self) -> Vec<String> { self.validation_auxiliary_files() }
 
                 /// Repo-relative paths of files in OTHER languages that the symbols under validation (and
                 /// the rest of `snapshot` the validator compiles with them) read at compile time, e.g. Rust
@@ -254,14 +255,16 @@ macro_rules! __language_adapter_methods {
                     })
                 }
 
+                /// [`Self::analyze_symbol_with_doc`] for each of `symbols` against ONE overlay, in order, so
+                /// per-call `O(overlay)` setup is paid once. Entries MUST equal the single calls. `None`:
+                /// call it per symbol. Wrappers and routers forward it, or the batch is silently lost.
+                fn analyze_symbols_with_doc(&self, _overlay_snapshot: &Snapshot, _symbols: &[&SymbolVersion]) -> Option<Vec<Result<SymbolAnalysis, String>>> { None }
+
                 /// Parse ONE declaration's source text (`create_symbol`) into its kind, namespace, name,
                 /// visibility and contract, using the same extraction rules as `import_repo`. The default
                 /// reports the capability as unsupported; callers then require explicit metadata.
                 fn parse_symbol(&self, _body: &str) -> Result<ParsedSymbol, String> {
-                    Err(format!(
-                        "adapter `{}` does not support parse_symbol",
-                        self.language()
-                    ))
+                    $crate::adapter::unsupported_capability(self.language(), "parse_symbol")
                 }
 
                 /// [`Self::parse_symbol`] for a declaration destined for a container of `language`
@@ -277,10 +280,7 @@ macro_rules! __language_adapter_methods {
 
                 /// One-time import of a whole repository on disk. The default reports it as unsupported.
                 fn import_repo(&self, _repo_root: &str) -> Result<Snapshot, String> {
-                    Err(format!(
-                        "adapter `{}` does not support import_repo",
-                        self.language()
-                    ))
+                    $crate::adapter::unsupported_capability(self.language(), "import_repo")
                 }
 
                 /// Language of a new container at relative `path` (e.g. by file extension), when this adapter
@@ -351,10 +351,7 @@ macro_rules! __language_adapter_methods {
                 /// ids identical to a full import of the same root. Adapters without incremental import keep
                 /// this default and `sync_from_git` reports it as unsupported.
                 fn import_files(&self, _repo_root: &str, _rel_paths: &[String]) -> Result<Snapshot, String> {
-                    Err(format!(
-                        "adapter `{}` does not support incremental import_files",
-                        self.language()
-                    ))
+                    $crate::adapter::unsupported_capability(self.language(), "incremental import_files")
                 }
 
                 /// Plan a bulk move of containers (files) to new paths, `moves` applied together as ONE
@@ -368,10 +365,7 @@ macro_rules! __language_adapter_methods {
                     _snapshot: &Snapshot,
                     _moves: &[ContainerMoveRequest],
                 ) -> Result<MovePlan, String> {
-                    Err(format!(
-                        "adapter `{}` does not support plan_move_containers",
-                        self.language()
-                    ))
+                    $crate::adapter::unsupported_capability(self.language(), "plan_move_containers")
                 }
 
                 /// Language-aware identifier rename of `old_name` -> `new_name` inside one symbol body.
@@ -418,14 +412,39 @@ macro_rules! __language_adapter_methods {
                 fn has_skipped_test(&self, symbol: &SymbolVersion) -> bool { self.skipped_test_markers(symbol) > 0 }
                 /// Body substrings that every test symbol of this adapter's languages contains.
                 fn test_probe_markers(&self) -> Vec<String> { Vec::new() }
-                /// Resolve committed `main` definition `(container_path, 1_based_line)` at `(line, character)`.
+                /// Committed `main` definition / references (declarations excluded) at `(line, character)`; `None`: no oracle (references at line 0 only ask if one exists).
                 fn resolve_definition_on_main(&self, _language: &str, _container_path: &str, _line_1_based: usize, _character_0_based: usize) -> Option<(String, usize)> { None }
-                /// Package/workspace scope check for matching an `EdgeKind::UnresolvedMemberCall`
-                /// caller at `caller_path` to a target member at `target_path`.
+                fn resolve_references_on_main(&self, _language: &str, _container_path: &str, _line_1_based: usize, _character_0_based: usize) -> Option<Vec<(String, usize)>> { None }
+                /// Package scope check: may an `UnresolvedMemberCall` at `caller_path` target `target_path`?
                 fn unresolved_member_call_scope_compatible(&self, _language: &str, _target_path: &str, _caller_path: &str, _read_file: &mut dyn FnMut(&str) -> Option<String>) -> bool { true }
             }
         }
     };
+}
+
+/// The default `impacted_many`: the union of `impacted` over `targets`, each without itself.
+/// Callers with more than one target use `impacted_many`, which routers and wrappers answer from
+/// one view per language, never one snapshot copy per target.
+pub(crate) fn union_impacted<A: LanguageAdapter + ?Sized>(
+    adapter: &A,
+    snapshot: &Snapshot,
+    targets: &BTreeSet<SymbolId>,
+) -> BTreeSet<SymbolId> {
+    targets
+        .iter()
+        .flat_map(|target| {
+            let mut dependents = adapter.impacted(snapshot, target);
+            dependents.remove(target);
+            dependents
+        })
+        .collect()
+}
+
+/// The default of an optional adapter capability.
+pub(crate) fn unsupported_capability<T>(language: &str, capability: &str) -> Result<T, String> {
+    Err(format!(
+        "adapter `{language}` does not support {capability}"
+    ))
 }
 
 /// Emits the [`__language_adapter_methods!`] list verbatim as the trait's items.
@@ -616,7 +635,10 @@ pub fn count_markers(body: &str, markers: &[&str]) -> usize {
         .sum()
 }
 
+mod reverse;
 mod validation;
+
+pub use reverse::reverse_dependents;
 
 pub use validation::{
     ContainerMoveRequest, ContainerRename, DynamicStringWarning, ExternalFileEdit, FileRewrite,
