@@ -236,6 +236,7 @@ impl<'a> Index<'a> {
         owner: &SymbolId,
         path: &Path,
         usage: &Usage,
+        call_arities: Option<&BTreeSet<usize>>,
         edges: &mut BTreeSet<DependencyEdge>,
     ) -> Result<(), String> {
         // @sace-calls module_path
@@ -243,6 +244,7 @@ impl<'a> Index<'a> {
         // @sace-calls symbol_targets
         // @sace-calls direct_member_targets
         let mut targets = BTreeSet::new();
+        let mut is_external = false;
         match &usage.target {
             Target::Symbol(symbol) => {
                 self.symbol_targets(
@@ -264,6 +266,7 @@ impl<'a> Index<'a> {
                     ResolvedModule::External => return Ok(()),
                     ResolvedModule::Missing => (BTreeSet::new(), false),
                 };
+                is_external = has_external;
                 if resolved.is_empty()
                     && !has_external
                     && !names.is_empty()
@@ -278,7 +281,11 @@ impl<'a> Index<'a> {
                 targets = resolved;
             }
         }
+        let mut has_direct_target = false;
         for (to, direct) in targets {
+            if direct {
+                has_direct_target = true;
+            }
             if &to != owner {
                 let kind = if !direct && matches!(usage.kind, EdgeKind::Calls | EdgeKind::Extends) {
                     EdgeKind::References
@@ -288,16 +295,34 @@ impl<'a> Index<'a> {
                 edges.insert(DependencyEdge { to, kind });
             }
         }
+        if usage.kind == EdgeKind::Calls
+            && !has_direct_target
+            && !is_external
+            && let Some(method) = usage.members.last()
+            && let Some(arities) = call_arities
+        {
+            for &arity in arities {
+                edges.insert(DependencyEdge::unresolved_member_call(method, arity));
+            }
+        }
         Ok(())
     }
 
     fn edges(&self, path: &Path, owner: &SymbolId) -> Result<BTreeSet<DependencyEdge>, String> {
         let mut edges = BTreeSet::new();
-        if let Some(module) = self.module(path)?
-            && let Some(uses) = module.uses.get(owner)
-        {
-            for usage in uses {
-                self.use_edges(owner, path, usage, &mut edges)?;
+        if let Some(module) = self.module(path)? {
+            let arity_map = module.usage_call_arities.get(owner);
+            if let Some(uses) = module.uses.get(owner) {
+                for usage in uses {
+                    let arities = arity_map
+                        .and_then(|map| map.get(&(usage.target.clone(), usage.members.clone())));
+                    self.use_edges(owner, path, usage, arities, &mut edges)?;
+                }
+            }
+            if let Some(unresolved_calls) = module.unresolved_member_calls.get(owner) {
+                for (method, arity) in unresolved_calls {
+                    edges.insert(DependencyEdge::unresolved_member_call(method, *arity));
+                }
             }
         }
         let lookup = MemberLookup {
@@ -670,7 +695,7 @@ pub(crate) fn impacted(snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<Symbo
                 || symbol
                     .refs
                     .iter()
-                    .any(|edge| &edge.to == target && edge.kind != EdgeKind::Unresolved)
+                    .any(|edge| &edge.to == target && edge.kind.is_resolved())
         })
         .map(|(id, _)| id.clone())
         .collect()

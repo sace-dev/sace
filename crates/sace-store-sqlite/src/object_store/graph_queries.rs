@@ -667,9 +667,7 @@ impl SqliteStore {
                 }
                 for sv in members {
                     for edge in &sv.refs {
-                        if edge.kind == EdgeKind::Unresolved
-                            || !seen_edge_targets.insert(edge.to.clone())
-                        {
+                        if !edge.kind.is_resolved() || !seen_edge_targets.insert(edge.to.clone()) {
                             continue;
                         }
                         let sym_key = Self::row_key(&conn, &idx, MASK_SYM, &edge.to)?;
@@ -751,7 +749,7 @@ impl SqliteStore {
                         let sv = Self::load_sym_blob(&conn, &vh)?;
                         if sv.alive && sv.container_id == cid {
                             for edge in &sv.refs {
-                                if edge.kind == EdgeKind::Unresolved
+                                if !edge.kind.is_resolved()
                                     || !seen_edge_targets.insert(edge.to.clone())
                                 {
                                     continue;

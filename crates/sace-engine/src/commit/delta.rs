@@ -531,10 +531,98 @@ pub fn phase2_cas_delta_with_advisories(
     }
     let warnings = checked.check_adapter_advisories(&policy, adapter)?;
 
-    // O(k) Atomic Delta Commit! Build ONLY the `k` modified symbols & containers.
-    let next_seq = head_commit.seq + 1;
+    // O(k) Atomic Delta Commit! Load only containers touched by writes/derived/ops.
+    let mut ctr_ids: BTreeSet<ContainerId> = tx.order_touched.clone();
+    ctr_ids.extend(ops.writes.keys().cloned());
+    for (id, sv) in checked.derived_writes.iter().chain(tx.writes.iter()) {
+        ctr_ids.insert(sv.container_id.clone());
+        if let Some(prev) = head_written.get(id) {
+            ctr_ids.insert(prev.container_id.clone());
+        }
+    }
+    for cid in ops.deleted {
+        ctr_ids.remove(cid);
+    }
+    let head_ctrs = store.get_containers_in_snapshot(&head_snap_id, &ctr_ids)?;
+    let step = build_delta_step(
+        tx,
+        &checked.derived_writes,
+        meta,
+        &head_cid,
+        &head_snap_id,
+        head_commit.seq,
+        &head_written,
+        &head_ctrs,
+    );
+    store.commit_delta_full(step.as_delta_commit(pins))?;
+    Ok((
+        Phase2DeltaOutcome::Landed {
+            commit: step.commit,
+            fast_forward,
+        },
+        warnings,
+    ))
+}
+
+/// Owned inputs for one step in a linear delta commit chain ([`ObjectStore::commit_delta_chain_cas`]).
+#[derive(Debug, Clone)]
+pub struct OwnedDeltaStep {
+    pub ref_name: String,
+    pub expected_parent_commit: CommitId,
+    pub parent_snapshot_id: String,
+    pub new_snapshot_id: String,
+    pub commit: Commit,
+    pub delta_symbols: BTreeMap<SymbolId, SymbolVersion>,
+    pub delta_containers: BTreeMap<ContainerId, Container>,
+    pub deleted_containers: BTreeSet<ContainerId>,
+}
+
+impl OwnedDeltaStep {
+    /// Borrow this step as a [`DeltaCommit`] with caller-supplied GC `pins`.
+    #[must_use]
+    // @sace-calls as_delta_commit
+    pub fn as_delta_commit<'a>(&'a self, pins: CommitPins<'a>) -> DeltaCommit<'a> {
+        DeltaCommit {
+            ref_name: &self.ref_name,
+            expected_parent_commit: &self.expected_parent_commit,
+            parent_snapshot_id: &self.parent_snapshot_id,
+            new_snapshot_id: &self.new_snapshot_id,
+            commit: &self.commit,
+            delta_symbols: &self.delta_symbols,
+            delta_containers: &self.delta_containers,
+            deleted_containers: &self.deleted_containers,
+            pins,
+        }
+    }
+}
+
+/// Build one provenance-stamped delta commit step onto `(parent_cid, parent_snap_id, parent_seq)`
+/// using the exact snapshot-id and provenance encoding of [`phase2_cas_delta_with_advisories`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors phase2_cas_delta_with_advisories delta-step inputs directly"
+)]
+// @sace-calls build_delta_step
+pub fn build_delta_step(
+    tx: &TxHandle,
+    derived_writes: &BTreeMap<SymbolId, SymbolVersion>,
+    meta: &CommitMeta,
+    parent_cid: &CommitId,
+    parent_snap_id: &str,
+    parent_seq: u64,
+    prev_written: &BTreeMap<SymbolId, SymbolVersion>,
+    prev_ctrs: &BTreeMap<ContainerId, Container>,
+) -> OwnedDeltaStep {
+    let ops = tx.container_ops();
+    let all_written: BTreeSet<SymbolId> = tx
+        .writes
+        .keys()
+        .chain(derived_writes.keys())
+        .cloned()
+        .collect();
+    let next_seq = parent_seq + 1;
     let mut delta_syms: BTreeMap<SymbolId, SymbolVersion> = BTreeMap::new();
-    for (id, sv) in &checked.derived_writes {
+    for (id, sv) in derived_writes {
         let mut copy = sv.clone();
         copy.sym_ver = next_seq;
         copy.rehash();
@@ -546,22 +634,7 @@ pub fn phase2_cas_delta_with_advisories(
         copy.rehash();
         delta_syms.insert(id.clone(), copy);
     }
-
-    // Every container whose record may change: order-touched, container ops, and the old
-    // and new container of every written symbol (members reconciliation).
-    let mut ctr_ids: BTreeSet<ContainerId> = tx.order_touched.clone();
-    ctr_ids.extend(ops.writes.keys().cloned());
-    for (id, sv) in &delta_syms {
-        ctr_ids.insert(sv.container_id.clone());
-        if let Some(prev) = head_written.get(id) {
-            ctr_ids.insert(prev.container_id.clone());
-        }
-    }
-    for cid in ops.deleted {
-        ctr_ids.remove(cid);
-    }
-    let head_ctrs = store.get_containers_in_snapshot(&head_snap_id, &ctr_ids)?;
-    let mut next_ctrs = head_ctrs.clone();
+    let mut next_ctrs = prev_ctrs.clone();
     apply_container_writes(&mut next_ctrs, ops, &tx.order_touched, next_seq);
     for cid in &tx.order_touched {
         if let Some(ctr) = next_ctrs.get_mut(cid) {
@@ -569,25 +642,22 @@ pub fn phase2_cas_delta_with_advisories(
             ctr.rehash();
         }
     }
-    reconcile_members(&mut next_ctrs, &head_written, delta_syms.values());
+    reconcile_members(&mut next_ctrs, prev_written, delta_syms.values());
     let delta_ctrs: BTreeMap<ContainerId, Container> = next_ctrs
         .into_iter()
         .filter(|(cid, c)| {
             tx.order_touched.contains(cid)
-                || head_ctrs
+                || prev_ctrs
                     .get(cid)
                     .is_none_or(|h| h.container_hash != c.container_hash)
         })
         .collect();
     let deleted_vec: Vec<&ContainerId> = ops.deleted.iter().collect();
-
-    // Deterministic delta snapshot_id (depends ONLY on parent_snapshot_id + delta hashes;
-    // byte-identical to the pre-authoring encoding when no container is deleted).
     let delta_snap_id = |sym_roots: &[(&String, &String)], ctr_roots: &[(&String, &String)]| {
         if deleted_vec.is_empty() {
-            sace_model::content_hash(&("delta", &head_snap_id, sym_roots, ctr_roots))
+            sace_model::content_hash(&("delta", parent_snap_id, sym_roots, ctr_roots))
         } else {
-            sace_model::content_hash(&("delta", &head_snap_id, sym_roots, ctr_roots, &deleted_vec))
+            sace_model::content_hash(&("delta", parent_snap_id, sym_roots, ctr_roots, &deleted_vec))
         }
     };
     let sym_roots: Vec<(&String, &String)> = delta_syms
@@ -599,20 +669,16 @@ pub fn phase2_cas_delta_with_advisories(
         .map(|(id, c)| (id, &c.container_hash))
         .collect();
     let prov_snap_id = delta_snap_id(&sym_roots, &ctr_roots);
-
     let prov_commit = Commit::new(
-        vec![head_cid.clone()],
+        vec![parent_cid.clone()],
         prov_snap_id,
         tx.agent_id.clone(),
         next_seq,
         all_written,
     )
     .with_meta(meta.message.clone(), meta.timestamp_ms);
-
-    // Stamp causal provenance (`body_commit`, `meta_commit`, `last_commit`) on ONLY the `k` symbols
     for (id, copy) in &mut delta_syms {
-        let prev = head_written.get(id);
-        // Layout (`order_rank`) is not body content (issue #280, see `apply_overlay`).
+        let prev = prev_written.get(id);
         let body_changed =
             prev.is_none_or(|p| p.body_hash != copy.body_hash || p.contract != copy.contract);
         let meta_changed = prev.is_none_or(|p| {
@@ -632,34 +698,23 @@ pub fn phase2_cas_delta_with_advisories(
         copy.last_commit.clone_from(&prov_commit.commit_id);
         copy.rehash();
     }
-
     let final_sym_roots: Vec<(&String, &String)> = delta_syms
         .iter()
         .map(|(id, sv)| (id, &sv.version_hash))
         .collect();
     let final_snap_id = delta_snap_id(&final_sym_roots, &ctr_roots);
-
-    let final_commit = Commit {
+    let commit = Commit {
         snapshot_id: final_snap_id.clone(),
         ..prov_commit
     };
-
-    store.commit_delta_full(DeltaCommit {
-        ref_name: &tx.target_ref,
-        expected_parent_commit: &head_cid,
-        parent_snapshot_id: &head_snap_id,
-        new_snapshot_id: &final_snap_id,
-        commit: &final_commit,
-        delta_symbols: &delta_syms,
-        delta_containers: &delta_ctrs,
-        deleted_containers: ops.deleted,
-        pins,
-    })?;
-    Ok((
-        Phase2DeltaOutcome::Landed {
-            commit: final_commit,
-            fast_forward,
-        },
-        warnings,
-    ))
+    OwnedDeltaStep {
+        ref_name: tx.target_ref.clone(),
+        expected_parent_commit: parent_cid.clone(),
+        parent_snapshot_id: parent_snap_id.to_owned(),
+        new_snapshot_id: final_snap_id,
+        commit,
+        delta_symbols: delta_syms,
+        delta_containers: delta_ctrs,
+        deleted_containers: ops.deleted.clone(),
+    }
 }

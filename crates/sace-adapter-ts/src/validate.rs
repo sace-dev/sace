@@ -1,10 +1,10 @@
 //! Ephemeral TypeScript validation over the projected dependency closure.
 
-mod compiler;
-mod workspace;
+pub(crate) mod compiler;
+pub(crate) mod workspace;
 
 use self::compiler::{
-    collect_compiler_diagnostics, collect_lint_diagnostics, compiler_config, project_tool,
+    collect_compiler_diagnostics, collect_lint_diagnostics, compiler_config, discover_ts7_lsp,
     run_oxlint, run_type_checker,
 };
 use self::workspace::{
@@ -507,12 +507,12 @@ struct CheckContext<'a> {
 /// - a source the snapshot deletes that is still on disk: a language server reads every file
 ///   it does not have open from disk, so it cannot model the deletion, while the scratch tree
 ///   simply never contains the file;
-/// - checker `tsc` (`[adapters.typescript]`), or no `tsgo` (project-local or on `PATH`) at
-///   all, or one without pull diagnostics.
+/// - checker `tsc` (`[adapters.typescript]`), or no `tsgo` / `tsc-native` / TS 7 `tsc` at all,
+///   or one without pull diagnostics.
 ///
 /// Under the default checker `auto` a project-local `tsc` does not disable the in-place
-/// check: `tsgo` is preferred wherever it is installed; a project whose pinned compiler must
-/// win sets `checker = "tsc"` (#221).
+/// check unless neither `tsgo`, `tsc-native`, nor a TS 7 `--lsp` `tsc` is installed; a project
+/// whose pinned compiler must win sets `checker = "tsc"` (#221).
 fn check_in_place(
     lsp: &LspPool,
     workspace: &ValidationWorkspace<'_>,
@@ -524,7 +524,7 @@ fn check_in_place(
     if std::env::var_os("SACE_TS_LSP").is_some_and(|value| value == "0") {
         return false;
     }
-    let Some(mut request) = in_place_request(workspace, context.overlay, targets) else {
+    let Some(mut request) = in_place_request(lsp, workspace, context.overlay, targets) else {
         return false;
     };
     request.baseline = baseline.map(str::to_owned);
@@ -553,6 +553,7 @@ fn check_in_place(
 }
 
 fn in_place_request<'a>(
+    lsp: &LspPool,
     workspace: &ValidationWorkspace<'_>,
     overlay: &'a ValidationOverlay,
     targets: &[&str],
@@ -603,8 +604,7 @@ fn in_place_request<'a>(
         if workspace.checker == Checker::Tsc {
             return None;
         }
-        let tool =
-            project_tool("tsgo", bins).or_else(|| sace_host::resolve_program("tsgo", None))?;
+        let tool = discover_ts7_lsp(bins, lsp)?;
         if executable.get_or_insert_with(|| tool.clone()) != &tool {
             return None;
         }

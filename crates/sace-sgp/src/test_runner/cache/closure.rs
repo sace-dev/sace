@@ -4,8 +4,8 @@
 use super::{
     ContainerDigest, DISK_ROOT_CANDIDATES, ExecContext, TestRunSpec, ToolchainVersionCache,
 };
-use crate::cargo_manifest::{CargoManifest, CargoManifests};
-use sace_model::{Container, ContainerId, EdgeKind, Snapshot, SymbolId, SymbolVersion};
+use super::{cargo_closure, vitest};
+use sace_model::{Container, ContainerId, Snapshot, SymbolId, SymbolVersion};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -27,6 +27,34 @@ enum PathScopeKind {
     Vitest,
     Node,
     Go,
+}
+
+impl PathScopeKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pytest => "pytest",
+            Self::Python => "python",
+            Self::Vitest => "vitest",
+            Self::Node => "node",
+            Self::Go => "go",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScopedPathSpec {
+    kind: PathScopeKind,
+    targets: Vec<String>,
+    config_paths: Vec<String>,
+}
+
+/// Result of computing a [`ClosureDigest`], together with any fallback reason and extra
+/// untracked/config disk paths hashed into `disk_roots_digest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosureOutcome {
+    pub digest: ClosureDigest,
+    pub fallback_reason: Option<String>,
+    pub extra_disk_paths: Vec<String>,
 }
 
 /// Content-addressed closure digest (`SACE.TestCache.effectiveClosure`).
@@ -67,6 +95,7 @@ impl ClosureDigest {
                 || (path.starts_with("requirements") && ext_is("txt"))
                 || path.starts_with("rust-toolchain")
                 || path.starts_with("vitest.config.")
+                || path.starts_with("vitest.workspace.")
                 || path.starts_with("vite.config.")
                 || path.starts_with("jest.config.")
                 || path.starts_with("babel.config.");
@@ -95,19 +124,7 @@ impl ClosureDigest {
     }
 
     /// Compute the proven `effective_closure` digest using a pre-verified Git `HEAD` SHA.
-    // @sace-calls hash_untracked_disk_roots
-    // @sace-calls cargo_closure
-    // @sace-calls resolve_cargo_transitive_crates
-    // @sace-calls manifest_has_escaping_path
-    // @sace-calls parse_cargo_container
-    // @sace-calls parse_scoped_path_targets_with_kind
-    // @sace-calls graph_closure
-    // @sace-calls match_containers_for_target
-    // @sace-calls expand_container_companions
-    // @sace-calls enqueue_container_symbols
-    // @sace-calls build_container_digests
-    // @sace-calls split_closure_path
-    // @sace-calls testdata_owner_dir
+    // @sace-calls compute_with_head_outcome
     #[must_use]
     pub fn compute_with_head(
         snapshot: &Snapshot,
@@ -117,26 +134,98 @@ impl ClosureDigest {
         spec: &TestRunSpec,
         is_batch: bool,
     ) -> Self {
-        let disk_roots_digest = Self::hash_untracked_disk_roots(snapshot, repo_root, git_head);
-        let full = || Self::FullSnapshot {
-            snapshot_id: snapshot.snapshot_id.clone(),
-            disk_roots_digest: disk_roots_digest.clone(),
+        Self::compute_with_head_outcome(
+            snapshot,
+            has_runtime_edges,
+            repo_root,
+            git_head,
+            spec,
+            is_batch,
+        )
+        .digest
+    }
+
+    /// Compute the proven `effective_closure` digest plus any fallback reason and extra config
+    /// disk paths using a pre-verified Git `HEAD` SHA.
+    // @sace-calls hash_untracked_disk_roots_with_extras
+    // @sace-calls hash_disk_roots_from_root
+    // @sace-calls parse_scoped_cargo_packages_outcome
+    // @sace-calls cargo_closure
+    // @sace-calls parse_scoped_path_spec
+    // @sace-calls graph_closure_outcome
+    // @sace-calls expand_graph_closure
+    // @sace-calls match_containers_for_target
+    // @sace-calls expand_container_companions
+    // @sace-calls enqueue_container_symbols
+    // @sace-calls build_container_digests
+    // @sace-calls split_closure_path
+    // @sace-calls testdata_owner_dir
+    // @sace-calls extract_python_targets
+    // @sace-calls extract_node_targets
+    // @sace-calls scan_path_args
+    // @sace-calls normalize_target_paths_reason
+    // @sace-calls as_str
+    #[must_use]
+    pub fn compute_with_head_outcome(
+        snapshot: &Snapshot,
+        has_runtime_edges: bool,
+        repo_root: Option<&Path>,
+        git_head: Option<&str>,
+        spec: &TestRunSpec,
+        is_batch: bool,
+    ) -> ClosureOutcome {
+        let disk_roots_digest =
+            Self::hash_untracked_disk_roots_with_extras(snapshot, repo_root, git_head, &[]);
+        let full = |reason: &str| ClosureOutcome {
+            digest: Self::FullSnapshot {
+                snapshot_id: snapshot.snapshot_id.clone(),
+                disk_roots_digest: disk_roots_digest.clone(),
+            },
+            fallback_reason: Some(reason.to_string()),
+            extra_disk_paths: Vec::new(),
         };
-        if is_batch || spec.cwd.is_some() {
-            return full();
+        if is_batch {
+            return full("batch_run");
         }
-        if let Some(packages) = Self::parse_scoped_cargo_packages(&spec.command, &spec.args) {
-            return Self::cargo_closure(snapshot, &packages, disk_roots_digest.clone())
-                .unwrap_or_else(full);
+        if spec.cwd.is_some() {
+            return full("explicit_cwd");
         }
-        if !has_runtime_edges
-            && let Some((kind, targets)) =
-                Self::parse_scoped_path_targets_with_kind(&spec.command, &spec.args)
-        {
-            return Self::graph_closure(snapshot, kind, &targets, disk_roots_digest.clone())
-                .unwrap_or_else(full);
+        match cargo_closure::parse_scoped_cargo_packages_outcome(&spec.command, &spec.args) {
+            Ok(Some(packages)) => {
+                return match cargo_closure::cargo_closure(
+                    snapshot,
+                    &packages,
+                    disk_roots_digest.clone(),
+                    Self::build_container_digests,
+                ) {
+                    Some(digest) => ClosureOutcome {
+                        digest,
+                        fallback_reason: None,
+                        extra_disk_paths: Vec::new(),
+                    },
+                    None => full("cargo_closure_unavailable"),
+                };
+            }
+            Err(reason) => return full(&reason),
+            Ok(None) => {}
         }
-        full()
+        match Self::parse_scoped_path_spec(&spec.command, &spec.args) {
+            Ok(Some(scoped)) => {
+                if has_runtime_edges {
+                    return full("runtime_edges_present");
+                }
+                match Self::graph_closure_outcome(snapshot, &scoped, repo_root, git_head) {
+                    Ok((digest, extra_disk_paths)) => ClosureOutcome {
+                        digest,
+                        fallback_reason: None,
+                        extra_disk_paths,
+                    },
+                    Err(reason) => full(&reason),
+                }
+            }
+            Err(reason) => full(&reason),
+            Ok(None) => full("unscoped_command"),
+        }
     }
 
     /// Build a fail-closed `FullSnapshot` closure digest without loading all containers.
@@ -147,6 +236,7 @@ impl ClosureDigest {
     }
 
     /// Build a fail-closed `FullSnapshot` closure digest with a pre-verified Git `HEAD` SHA.
+    // @sace-calls hash_disk_roots_from_root
     #[must_use]
     pub fn full_snapshot_with_head(
         snapshot_id: String,
@@ -154,16 +244,7 @@ impl ClosureDigest {
         git_head: Option<&str>,
     ) -> Self {
         let disk_roots_digest = repo_root.map_or_else(String::new, |root| {
-            let mut extras = vec![("__git_head__", git_head.unwrap_or("<missing>").to_string())];
-            for &rel in DISK_ROOT_CANDIDATES {
-                let path = root.join(rel);
-                if path.is_file()
-                    && let Ok(bytes) = std::fs::read(&path)
-                {
-                    extras.push((rel, sace_model::sha256_hex(&bytes)));
-                }
-            }
-            sace_model::content_hash(&extras)
+            Self::hash_disk_roots_from_root(root, git_head, None, &[])
         });
         Self::FullSnapshot {
             snapshot_id,
@@ -172,70 +253,44 @@ impl ClosureDigest {
     }
 
     /// Extract target package names from `cargo test|clippy|check -p <crate>...`.
+    // @sace-calls parse_scoped_cargo_packages_outcome
     #[must_use]
     pub fn parse_scoped_cargo_packages(command: &str, args: &[String]) -> Option<Vec<String>> {
-        if ToolchainVersionCache::program_basename(command) != "cargo" {
-            return None;
-        }
-        let mut i = usize::from(args.first().is_some_and(|a| a.starts_with('+')));
-        match args.get(i)?.as_str() {
-            "test" | "clippy" | "check" => i += 1,
-            "nextest" if args.get(i + 1).map(String::as_str) == Some("run") => i += 2,
-            _ => return None,
-        }
-        let blocked = "--workspace --all --manifest-path --exclude --config -Z";
-        let blocked_pfx = "--manifest-path= --exclude= --config= -Z";
-        let mut packages = BTreeSet::new();
-        while i < args.len() {
-            let arg = args[i].as_str();
-            if arg == "--" {
-                break;
-            }
-            if blocked.split_ascii_whitespace().any(|f| f == arg)
-                || blocked_pfx
-                    .split_ascii_whitespace()
-                    .any(|p| arg.starts_with(p))
-            {
-                return None;
-            }
-            if arg == "-p" || arg == "--package" {
-                let pkg = args.get(i + 1)?;
-                if pkg.is_empty() || pkg.starts_with('-') {
-                    return None;
-                }
-                packages.insert(pkg.clone());
-                i += 2;
-                continue;
-            }
-            if let Some(pkg) = arg
-                .strip_prefix("--package=")
-                .or_else(|| arg.strip_prefix("-p="))
-            {
-                if pkg.is_empty() {
-                    return None;
-                }
-                packages.insert(pkg.to_string());
-            }
-            i += 1;
-        }
-        (!packages.is_empty()).then(|| packages.into_iter().collect())
+        cargo_closure::parse_scoped_cargo_packages_outcome(command, args)
+            .ok()
+            .flatten()
     }
 
     /// Extract explicit relative target paths for scoped file/path test runners.
-    // @sace-calls parse_scoped_path_targets_with_kind
-    // @sace-calls extract_python_targets
-    // @sace-calls extract_node_targets
-    // @sace-calls scan_path_args
-    // @sace-calls normalize_target_paths
+    // @sace-calls parse_scoped_path_spec
     #[must_use]
     pub fn parse_scoped_path_targets(command: &str, args: &[String]) -> Option<Vec<String>> {
-        Self::parse_scoped_path_targets_with_kind(command, args).map(|(_, targets)| targets)
+        Self::parse_scoped_path_spec(command, args)
+            .ok()
+            .flatten()
+            .map(|spec| spec.targets)
     }
 
-    fn parse_scoped_path_targets_with_kind(
+    /// Canonical `(runner, targets, config_paths)` key for `ClosureDigestCache`.
+    // @sace-calls parse_scoped_path_spec
+    // @sace-calls as_str
+    #[must_use]
+    pub(crate) fn parse_scoped_path_cache_key(
         command: &str,
         args: &[String],
-    ) -> Option<(PathScopeKind, Vec<String>)> {
+    ) -> Option<(&'static str, Vec<String>, Vec<String>)> {
+        Self::parse_scoped_path_spec(command, args)
+            .ok()
+            .flatten()
+            .map(|spec| (spec.kind.as_str(), spec.targets, spec.config_paths))
+    }
+
+    // @sace-calls extract_vitest_args
+    // @sace-calls parse_vitest_args
+    fn parse_scoped_path_spec(
+        command: &str,
+        args: &[String],
+    ) -> Result<Option<ScopedPathSpec>, String> {
         let name = ToolchainVersionCache::program_basename(command);
         if name == "pytest" {
             return Self::scan_path_args(
@@ -246,29 +301,39 @@ impl ClosureDigest {
                 true,
                 true,
             )
-            .map(|t| (PathScopeKind::Pytest, t));
+            .map(|targets| {
+                Some(ScopedPathSpec {
+                    kind: PathScopeKind::Pytest,
+                    targets,
+                    config_paths: Vec::new(),
+                })
+            });
         }
         if name == "python" || name == "python3" || name.starts_with("python3.") {
-            return Self::extract_python_targets(args).map(|t| (PathScopeKind::Python, t));
+            return Self::extract_python_targets(args).map(|targets| {
+                Some(ScopedPathSpec {
+                    kind: PathScopeKind::Python,
+                    targets,
+                    config_paths: Vec::new(),
+                })
+            });
         }
-        if name == "vitest"
-            || (matches!(name.as_str(), "npx" | "pnpm")
-                && args.first().map(String::as_str) == Some("vitest"))
-        {
-            let rest = if name == "vitest" { args } else { &args[1..] };
-            let start = usize::from(rest.first().map(String::as_str) == Some("run"));
-            return Self::scan_path_args(
-                &rest[start..],
-                "-t --testNamePattern --reporter --project --pool --maxWorkers --minWorkers --testTimeout --environment",
-                "-c --config -r --root --setupFiles --setup-files",
-                "-c -r --config= --root= --setupFiles= --setup-files=",
-                false,
-                false,
-            )
-            .map(|t| (PathScopeKind::Vitest, t));
+        if let Some(vitest_args) = vitest::extract_vitest_args(&name, args)? {
+            let (targets, config_paths) = vitest::parse_vitest_args(vitest_args)?;
+            return Ok(Some(ScopedPathSpec {
+                kind: PathScopeKind::Vitest,
+                targets,
+                config_paths,
+            }));
         }
         if name == "node" {
-            return Self::extract_node_targets(args).map(|t| (PathScopeKind::Node, t));
+            return Self::extract_node_targets(args).map(|targets| {
+                Some(ScopedPathSpec {
+                    kind: PathScopeKind::Node,
+                    targets,
+                    config_paths: Vec::new(),
+                })
+            });
         }
         if name == "go" && args.first().map(String::as_str) == Some("test") {
             return Self::scan_path_args(
@@ -279,189 +344,163 @@ impl ClosureDigest {
                 false,
                 false,
             )
-            .map(|t| (PathScopeKind::Go, t));
+            .map(|targets| {
+                Some(ScopedPathSpec {
+                    kind: PathScopeKind::Go,
+                    targets,
+                    config_paths: Vec::new(),
+                })
+            });
         }
-        None
+        Ok(None)
     }
 
-    fn hash_untracked_disk_roots(
+    // @sace-calls hash_disk_roots_from_root
+    fn hash_untracked_disk_roots_with_extras(
         snapshot: &Snapshot,
         repo_root: Option<&Path>,
         git_head: Option<&str>,
+        extra_disk_files: &[(String, String)],
     ) -> String {
         let Some(root) = repo_root else {
-            return String::new();
+            return if extra_disk_files.is_empty() {
+                String::new()
+            } else {
+                sace_model::content_hash(&[(
+                    "__config_chain__",
+                    sace_model::content_hash(extra_disk_files),
+                )])
+            };
         };
         let tracked: BTreeSet<&str> = snapshot
             .containers
             .values()
             .map(|c| c.path_meta.as_str())
             .collect();
+        Self::hash_disk_roots_from_root(root, git_head, Some(&tracked), extra_disk_files)
+    }
+
+    fn hash_disk_roots_from_root(
+        root: &Path,
+        git_head: Option<&str>,
+        tracked: Option<&BTreeSet<&str>>,
+        extra_disk_files: &[(String, String)],
+    ) -> String {
         let mut extras = vec![("__git_head__", git_head.unwrap_or("<missing>").to_string())];
         for &rel in DISK_ROOT_CANDIDATES {
-            if !tracked.contains(rel) {
-                let path = root.join(rel);
-                if path.is_file()
-                    && let Ok(bytes) = std::fs::read(&path)
-                {
-                    extras.push((rel, sace_model::sha256_hex(&bytes)));
-                }
+            if tracked.is_some_and(|set| set.contains(rel)) {
+                continue;
             }
+            let path = root.join(rel);
+            if path.is_file()
+                && let Ok(bytes) = std::fs::read(&path)
+            {
+                extras.push((rel, sace_model::sha256_hex(&bytes)));
+            }
+        }
+        if !extra_disk_files.is_empty() {
+            extras.push((
+                "__config_chain__",
+                sace_model::content_hash(extra_disk_files),
+            ));
         }
         sace_model::content_hash(&extras)
     }
 
-    fn cargo_closure(
+    // @sace-calls resolve_config_chain
+    // @sace-calls match_vitest_containers
+    fn graph_closure_outcome(
         snapshot: &Snapshot,
-        target_packages: &[String],
-        disk_roots_digest: String,
-    ) -> Option<Self> {
-        let mut parsed_manifests: BTreeMap<String, CargoManifest> = BTreeMap::new();
-        for container in snapshot.containers.values() {
-            let prefix = if container.path_meta == "Cargo.toml" {
-                ""
-            } else if let Some(p) = container.path_meta.strip_suffix("/Cargo.toml") {
-                p
-            } else {
-                continue;
-            };
-            parsed_manifests.insert(
-                prefix.to_string(),
-                Self::parse_cargo_container(snapshot, container)?,
-            );
-        }
-        if parsed_manifests.is_empty() {
-            return None;
-        }
-        let manifests = CargoManifests::new(parsed_manifests);
-        if manifests
-            .get("")
-            .is_some_and(|root| root.has_patch_or_replace)
-        {
-            return None;
-        }
-        let closure_prefixes = Self::resolve_cargo_transitive_crates(&manifests, target_packages)?;
-        let selected: BTreeSet<ContainerId> = snapshot
-            .containers
-            .values()
-            .filter(|c| {
-                Self::is_global_root(&c.path_meta)
-                    || manifests
-                        .package_of(&c.path_meta)
-                        .is_some_and(|p| closure_prefixes.contains(p))
-                    || closure_prefixes.iter().any(|p| {
-                        !p.is_empty()
-                            && (c.path_meta == *p || c.path_meta.starts_with(&format!("{p}/")))
-                    })
-            })
-            .map(|c| c.container_id.clone())
-            .collect();
-        if selected.is_empty() {
-            return None;
-        }
-        Some(Self::Scoped {
-            scope_kind: "cargo",
-            targets: target_packages.to_vec(),
-            containers: Self::build_container_digests(snapshot, &selected),
-            disk_roots_digest,
-        })
-    }
-
-    fn manifest_has_escaping_path(manifest: &CargoManifest) -> bool {
-        let escapes = |p: &str| {
-            let norm = p.replace('\\', "/");
-            norm.starts_with('/') || norm.get(1..2) == Some(":") || norm.contains("..")
-        };
-        manifest.lib_path.as_deref().is_some_and(escapes)
-            || manifest.build_script.as_deref().is_some_and(escapes)
-            || manifest.target_paths.iter().any(|p| escapes(p))
-    }
-
-    fn resolve_cargo_transitive_crates(
-        manifests: &CargoManifests,
-        target_packages: &[String],
-    ) -> Option<BTreeSet<String>> {
-        let mut by_name: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for (prefix, manifest) in manifests.packages() {
-            if let Some(name) = manifest.package.as_deref() {
-                by_name.entry(name).or_default().push(prefix);
-            }
-        }
-        let mut closure_prefixes = BTreeSet::new();
-        let mut queue = VecDeque::new();
-        for pkg in target_packages {
-            let matches = by_name.get(pkg.as_str())?;
-            if matches.len() != 1 {
-                return None;
-            }
-            let prefix = matches[0].to_string();
-            if closure_prefixes.insert(prefix.clone()) {
-                queue.push_back(prefix);
-            }
-        }
-        while let Some(own_dir) = queue.pop_front() {
-            let manifest = manifests.get(&own_dir)?;
-            if manifest.has_patch_or_replace || Self::manifest_has_escaping_path(manifest) {
-                return None;
-            }
-            let workspace = manifests.workspace_of(&own_dir);
-            for dep in &manifest.dependencies {
-                if dep.workspace && !workspace?.1.workspace_dependencies.contains_key(&dep.key) {
-                    return None;
-                }
-                let (resolved, path_dir) = dep.resolve(&own_dir, workspace);
-                if resolved.path.is_some() {
-                    let dep_prefix = path_dir?;
-                    manifests.get(&dep_prefix)?;
-                    if closure_prefixes.insert(dep_prefix.clone()) {
-                        queue.push_back(dep_prefix);
-                    }
-                }
-            }
-        }
-        Some(closure_prefixes)
-    }
-
-    fn parse_cargo_container(snapshot: &Snapshot, container: &Container) -> Option<CargoManifest> {
-        let mut members: Vec<&SymbolVersion> = Vec::with_capacity(container.members.len());
-        for id in &container.members {
-            let symbol = snapshot.symbols.get(id)?;
-            if symbol.alive && symbol.parent_id.is_none() {
-                members.push(symbol);
-            }
-        }
-        members.sort_by(|a, b| {
-            a.order_rank
-                .cmp(&b.order_rank)
-                .then_with(|| a.symbol_id.cmp(&b.symbol_id))
-        });
-        let mut text = String::new();
-        for symbol in members {
-            text.push_str(&symbol.body);
-            text.push('\n');
-        }
-        CargoManifest::parse(&text).ok()
-    }
-
-    fn graph_closure(
-        snapshot: &Snapshot,
-        kind: PathScopeKind,
-        targets: &[String],
-        disk_roots_digest: String,
-    ) -> Option<Self> {
+        scoped: &ScopedPathSpec,
+        repo_root: Option<&Path>,
+        git_head: Option<&str>,
+    ) -> Result<(Self, Vec<String>), String> {
         let mut closure_containers = BTreeSet::new();
         let mut pending_containers = VecDeque::new();
-        for target in targets {
-            let matched = Self::match_containers_for_target(snapshot, kind, target);
-            if matched.is_empty() {
-                return None;
-            }
-            for cid in matched {
+        let mut extra_disk_files: Vec<(String, String)> = Vec::new();
+        let mut extra_disk_paths: Vec<String> = Vec::new();
+
+        if !scoped.config_paths.is_empty() {
+            let (cfg_containers, cfg_disk_files) =
+                vitest::resolve_config_chain(snapshot, repo_root, &scoped.config_paths)?;
+            for cid in cfg_containers {
                 if closure_containers.insert(cid.clone()) {
                     pending_containers.push_back(cid);
                 }
             }
+            for (path, hash) in cfg_disk_files {
+                extra_disk_paths.push(path.clone());
+                extra_disk_files.push((path, hash));
+            }
         }
+
+        let mut resolved_targets = Vec::with_capacity(scoped.targets.len());
+        for target in &scoped.targets {
+            let matched = if scoped.kind == PathScopeKind::Vitest {
+                vitest::match_vitest_containers(snapshot, target, &scoped.config_paths)?
+            } else {
+                let ids = Self::match_containers_for_target(snapshot, scoped.kind, target);
+                if ids.is_empty() {
+                    return Err(format!("unindexed_target:{target}"));
+                }
+                ids
+            };
+            for cid in &matched {
+                if closure_containers.insert(cid.clone()) {
+                    pending_containers.push_back(cid.clone());
+                }
+            }
+            if matched.len() == 1
+                && let Some(ctr) = snapshot.containers.get(&matched[0])
+            {
+                resolved_targets.push(
+                    ctr.path_meta
+                        .strip_prefix("./")
+                        .unwrap_or(&ctr.path_meta)
+                        .to_string(),
+                );
+            } else {
+                resolved_targets.push(target.clone());
+            }
+        }
+
+        Self::expand_graph_closure(
+            snapshot,
+            scoped.kind,
+            &mut closure_containers,
+            &mut pending_containers,
+        )?;
+        for container in snapshot.containers.values() {
+            if Self::is_global_root(&container.path_meta) {
+                closure_containers.insert(container.container_id.clone());
+            }
+        }
+        extra_disk_files.sort();
+        extra_disk_paths.sort();
+        extra_disk_paths.dedup();
+        let disk_roots_digest = Self::hash_untracked_disk_roots_with_extras(
+            snapshot,
+            repo_root,
+            git_head,
+            &extra_disk_files,
+        );
+        Ok((
+            Self::Scoped {
+                scope_kind: "graph",
+                targets: resolved_targets,
+                containers: Self::build_container_digests(snapshot, &closure_containers),
+                disk_roots_digest,
+            },
+            extra_disk_paths,
+        ))
+    }
+
+    fn expand_graph_closure(
+        snapshot: &Snapshot,
+        kind: PathScopeKind,
+        closure_containers: &mut BTreeSet<ContainerId>,
+        pending_containers: &mut VecDeque<ContainerId>,
+    ) -> Result<(), String> {
         let mut by_dir: BTreeMap<&str, Vec<&Container>> = BTreeMap::new();
         let mut testdata_by_dir: BTreeMap<&str, Vec<&Container>> = BTreeMap::new();
         for ctr in snapshot.containers.values() {
@@ -494,20 +533,29 @@ impl ClosureDigest {
                         kind,
                         &by_dir,
                         &testdata_by_dir,
-                        &mut closure_containers,
-                        &mut pending_containers,
+                        closure_containers,
+                        pending_containers,
                     );
                 }
             }
             let Some(sym_id) = worklist.pop_front() else {
                 continue;
             };
-            let sv = snapshot.symbols.get(&sym_id)?;
+            let Some(sv) = snapshot.symbols.get(&sym_id) else {
+                return Err(format!("unresolved_edge:missing_symbol:{sym_id}"));
+            };
             for edge in &sv.refs {
-                if edge.kind == EdgeKind::Unresolved {
-                    return None;
+                // Only executable code edges belong to the test's dependency closure;
+                // documentation links (EdgeKind::DocLink) never force fallback or pull docs in.
+                if !edge.kind.is_code_edge() {
+                    continue;
                 }
-                let target_sv = snapshot.symbols.get(&edge.to)?;
+                if !edge.kind.is_resolved() {
+                    return Err(format!("unresolved_edge:{}->{}", sv.symbol_id, edge.to));
+                }
+                let Some(target_sv) = snapshot.symbols.get(&edge.to) else {
+                    return Err(format!("unresolved_edge:{}->{}", sv.symbol_id, edge.to));
+                };
                 if !target_sv.alive {
                     continue;
                 }
@@ -519,17 +567,7 @@ impl ClosureDigest {
                 }
             }
         }
-        for container in snapshot.containers.values() {
-            if Self::is_global_root(&container.path_meta) {
-                closure_containers.insert(container.container_id.clone());
-            }
-        }
-        Some(Self::Scoped {
-            scope_kind: "graph",
-            targets: targets.to_vec(),
-            containers: Self::build_container_digests(snapshot, &closure_containers),
-            disk_roots_digest,
-        })
+        Ok(())
     }
 
     fn expand_container_companions(
@@ -572,6 +610,7 @@ impl ClosureDigest {
                                 .extension()
                                 .is_some_and(|e| e.eq_ignore_ascii_case("json")))
                         || name.starts_with("vitest.config.")
+                        || name.starts_with("vitest.workspace.")
                         || name.starts_with("vite.config.");
                     if ((want_py && is_py_cfg) || (want_ts_js && is_ts_cfg))
                         && closure_containers.insert(sibling.container_id.clone())
@@ -618,24 +657,7 @@ impl ClosureDigest {
         fn norm(raw: &str) -> &str {
             raw.strip_prefix("./").unwrap_or(raw)
         }
-        if kind == PathScopeKind::Vitest {
-            let exact: Vec<ContainerId> = snapshot
-                .containers
-                .values()
-                .filter(|c| norm(&c.path_meta) == target)
-                .map(|c| c.container_id.clone())
-                .collect();
-            let needle = target.to_ascii_lowercase();
-            let ambiguous = snapshot.containers.values().any(|c| {
-                let p = norm(&c.path_meta);
-                p != target && p.to_ascii_lowercase().contains(&needle)
-            });
-            return if exact.is_empty() || ambiguous {
-                Vec::new()
-            } else {
-                exact
-            };
-        }
+        let _ = kind;
         if let Some(dir) = target.strip_suffix("/...") {
             let prefix = format!("{dir}/");
             return snapshot
@@ -707,7 +729,7 @@ impl ClosureDigest {
         blocked_pfx: &str,
         collect_after_double_dash: bool,
         strip_nodeid: bool,
-    ) -> Option<Vec<String>> {
+    ) -> Result<Vec<String>, String> {
         let mut targets = Vec::new();
         let mut i = 0usize;
         let to_target = |raw: &str| {
@@ -730,9 +752,12 @@ impl ClosureDigest {
                     .split_ascii_whitespace()
                     .any(|p| arg.starts_with(p))
             {
-                return None;
+                return Err(format!("blocked_flag:{arg}"));
             }
             if value_flags.split_ascii_whitespace().any(|f| f == arg) {
+                if i + 1 >= args.len() {
+                    return Err(format!("missing_flag_value:{arg}"));
+                }
                 i += 2;
             } else if arg.starts_with('-') {
                 i += 1;
@@ -741,18 +766,21 @@ impl ClosureDigest {
                 i += 1;
             }
         }
-        Self::normalize_target_paths(targets)
+        Self::normalize_target_paths_reason(targets)
     }
 
-    fn extract_python_targets(args: &[String]) -> Option<Vec<String>> {
+    fn extract_python_targets(args: &[String]) -> Result<Vec<String>, String> {
         let mut i = 0usize;
         while i < args.len() {
             let arg = args[i].as_str();
             if arg.starts_with("-c") || arg == "-" {
-                return None;
+                return Err(format!("blocked_flag:{arg}"));
             }
             let module_spec = if arg == "-m" {
-                Some((args.get(i + 1)?.as_str(), &args[i + 2..]))
+                let Some(m) = args.get(i + 1) else {
+                    return Err("missing_flag_value:-m".to_string());
+                };
+                Some((m.as_str(), &args[i + 2..]))
             } else {
                 arg.strip_prefix("-m")
                     .filter(|m| !m.is_empty())
@@ -769,21 +797,24 @@ impl ClosureDigest {
                         true,
                     ),
                     "unittest" => Self::scan_path_args(rest, "-k", "discover", "", false, false),
-                    _ => None,
+                    _ => Err(format!("blocked_flag:-m{module}")),
                 };
             }
             if matches!(arg, "-W" | "-X") {
+                if i + 1 >= args.len() {
+                    return Err(format!("missing_flag_value:{arg}"));
+                }
                 i += 2;
             } else if arg.starts_with('-') {
                 i += 1;
             } else {
-                return Self::normalize_target_paths(vec![arg.to_string()]);
+                return Self::normalize_target_paths_reason(vec![arg.to_string()]);
             }
         }
-        None
+        Err("no_scoped_target".to_string())
     }
 
-    fn extract_node_targets(args: &[String]) -> Option<Vec<String>> {
+    fn extract_node_targets(args: &[String]) -> Result<Vec<String>, String> {
         let value_flags = "--test-name-pattern --test-reporter --test-reporter-destination \
             --test-concurrency --test-shard --test-timeout --conditions -C";
         let blocked = "-e --eval -p --print -r --require --import --loader \
@@ -800,12 +831,15 @@ impl ClosureDigest {
                     .split_ascii_whitespace()
                     .any(|p| arg.starts_with(p))
             {
-                return None;
+                return Err(format!("blocked_flag:{arg}"));
             }
             if arg == "--test" {
                 is_test = true;
                 i += 1;
             } else if value_flags.split_ascii_whitespace().any(|f| f == arg) {
+                if i + 1 >= args.len() {
+                    return Err(format!("missing_flag_value:{arg}"));
+                }
                 i += 2;
             } else if arg.starts_with('-') {
                 i += 1;
@@ -817,25 +851,20 @@ impl ClosureDigest {
                 i += 1;
             }
         }
-        Self::normalize_target_paths(targets)
+        Self::normalize_target_paths_reason(targets)
     }
 
-    fn normalize_target_paths(raw_targets: Vec<String>) -> Option<Vec<String>> {
+    // @sace-calls normalize_relative_path
+    fn normalize_target_paths_reason(raw_targets: Vec<String>) -> Result<Vec<String>, String> {
         if raw_targets.is_empty() {
-            return None;
+            return Err("no_scoped_target".to_string());
         }
         let mut out = BTreeSet::new();
         for raw in raw_targets {
-            let trimmed = raw.strip_prefix("./").unwrap_or(&raw).trim_end_matches('/');
-            if trimmed.is_empty()
-                || trimmed.starts_with('/')
-                || trimmed.contains('\\')
-                || trimmed.split('/').any(|seg| seg == ".." || seg == ".")
-            {
-                return None;
-            }
-            out.insert(trimmed.to_string());
+            let norm = vitest::normalize_relative_path(&raw)
+                .map_err(|()| format!("invalid_target:{raw}"))?;
+            out.insert(norm);
         }
-        Some(out.into_iter().collect())
+        Ok(out.into_iter().collect())
     }
 }

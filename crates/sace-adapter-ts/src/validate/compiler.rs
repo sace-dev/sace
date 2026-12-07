@@ -3,6 +3,7 @@ use super::{
     map_compiler_diagnostic, map_diagnostic,
 };
 use crate::Checker;
+use crate::lsp::LspPool;
 use sace_model::{Diagnostic, SymbolId};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -105,9 +106,14 @@ pub(super) fn run_type_checker(
         root,
     };
     select_checker(checker.tools(), |tool| {
-        let executable = project_tool(tool, bins)
-            .or_else(|| sace_host::resolve_program(tool, None))
-            .ok_or(io::ErrorKind::NotFound)?;
+        let executable = if tool == "tsgo" {
+            project_tool(tool, bins)
+                .or_else(|| project_package_bin(bins, "node_modules/tsc-native/bin/tsc"))
+                .or_else(|| sace_host::resolve_program(tool, None))
+        } else {
+            project_tool(tool, bins).or_else(|| sace_host::resolve_program(tool, None))
+        }
+        .ok_or(io::ErrorKind::NotFound)?;
         run_tool(tool, Some(executable), &args, root, scratch)
     })
 }
@@ -413,4 +419,94 @@ fn tool_failure(program: &str, output: &ToolOutput) -> String {
         .take(400)
         .collect();
     format!("{program} failed ({}): {detail}", output.status)
+}
+
+/// Locate a workspace package binary at `rel` (e.g. `node_modules/tsc-native/bin/tsc`),
+/// walking upward from `bins.start` to `bins.root`.
+fn project_package_bin(bins: sace_host::ProjectBins<'_>, rel: &str) -> Option<PathBuf> {
+    project_package_bin_for_platform(bins, rel, cfg!(windows))
+}
+
+fn is_ts7_version_output(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.contains("tsgo") || trimmed.contains("tsc-native") {
+        return true;
+    }
+    trimmed.split_whitespace().any(|word| {
+        let candidate = word.strip_prefix('v').unwrap_or(word);
+        let Some((major, rest)) = candidate.split_once('.') else {
+            return false;
+        };
+        rest.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+            && major.parse::<u32>().is_ok_and(|num| num >= 7)
+    })
+}
+
+/// Probe whether `executable` speaks TypeScript 7 (which supports `--lsp --stdio`).
+pub(crate) fn probe_ts7_lsp_capability(executable: &Path) -> bool {
+    let Ok(scratch) = sace_host::ScratchDir::new("sace-ts-probe") else {
+        return false;
+    };
+    let root = sace_host::plain_path(scratch.path());
+    let args = [OsString::from("--version")];
+    let Ok(output) = run_tool("tsc", Some(executable.to_path_buf()), &args, &root, &root) else {
+        return false;
+    };
+    output.status.success() && is_ts7_version_output(&output.stdout)
+}
+
+/// Discover a TS 7 `--lsp` capable binary in preference order:
+/// 1. `node_modules/.bin/tsgo`
+/// 2. `node_modules/tsc-native/bin/tsc`
+/// 3. `tsgo` on `PATH`
+/// 4. `node_modules/.bin/tsc` (when `--version` probe confirms TS 7, cached per `(path, mtime)`)
+pub(crate) fn discover_ts7_lsp(bins: sace_host::ProjectBins<'_>, lsp: &LspPool) -> Option<PathBuf> {
+    // @sace-calls cached_capability
+    if let Some(tsgo) = project_tool("tsgo", bins) {
+        return Some(tsgo);
+    }
+    if let Some(tsc_native) = project_package_bin(bins, "node_modules/tsc-native/bin/tsc") {
+        return Some(tsc_native);
+    }
+    if let Some(tsgo) = sace_host::resolve_program("tsgo", None) {
+        return Some(tsgo);
+    }
+    if let Some(tsc) = project_tool("tsc", bins)
+        && lsp.cached_capability(&tsc, probe_ts7_lsp_capability)
+    {
+        return Some(tsc);
+    }
+    None
+}
+
+/// Locate a workspace package binary at `rel`, checking Windows extensions before bare shims
+/// and refusing to walk outside `bins.root`.
+pub(crate) fn project_package_bin_for_platform(
+    bins: sace_host::ProjectBins<'_>,
+    rel: &str,
+    windows: bool,
+) -> Option<PathBuf> {
+    let mut dir = Some(bins.start);
+    while let Some(current) = dir {
+        if !current.starts_with(bins.root) {
+            break;
+        }
+        let candidate = current.join(rel);
+        if windows {
+            for ext in ["cmd", "exe", "bat"] {
+                let with_ext = candidate.with_extension(ext);
+                if with_ext.is_file() {
+                    return Some(sace_host::plain_path(&with_ext));
+                }
+            }
+        }
+        if candidate.is_file() {
+            return Some(sace_host::plain_path(&candidate));
+        }
+        if current == bins.root {
+            break;
+        }
+        dir = current.parent();
+    }
+    None
 }

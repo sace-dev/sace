@@ -600,3 +600,61 @@ async fn cli_run_supports_help_and_dry_run_json() {
     assert!(bin_dir.join("sace").exists());
     assert!(data_dir.join("demo.sace.db").exists());
 }
+
+#[tokio::test]
+async fn cli_run_requires_purge_all_or_data_and_yes_before_wiping_data() {
+    let scratch = sace_host::ScratchDir::new("uninstall-purge-flags").expect("scratch");
+
+    let bin_default = scratch.path().join("bin-default");
+    let data_default = scratch.path().join("data-default");
+    populate_fake_instance(&bin_default, &data_default, "http://127.0.0.1:8442");
+    run(
+        &data_default,
+        &[
+            "--bin-dir".into(),
+            bin_default.display().to_string(),
+            "--data-dir".into(),
+            data_default.display().to_string(),
+        ],
+    )
+    .await
+    .expect("default uninstall succeeds");
+    assert!(data_default.join("demo.sace.db").exists());
+    assert!(!bin_default.join("sace").exists());
+
+    for flag in ["--purge-all", "--data"] {
+        let bin_dir = scratch.path().join(format!("bin-{flag}"));
+        let data_dir = scratch.path().join(format!("data-{flag}"));
+        populate_fake_instance(&bin_dir, &data_dir, "http://127.0.0.1:8442");
+        let err = run(
+            &data_dir,
+            &[
+                flag.into(),
+                "--bin-dir".into(),
+                bin_dir.display().to_string(),
+                "--data-dir".into(),
+                data_dir.display().to_string(),
+            ],
+        )
+        .await
+        .expect_err("must require --yes");
+        assert!(err.to_string().contains("--yes"), "{err}");
+        assert!(bin_dir.join("sace").exists());
+        assert!(data_dir.join("demo.sace.db").exists());
+
+        run(
+            &data_dir,
+            &[
+                flag.into(),
+                "--yes".into(),
+                "--bin-dir".into(),
+                bin_dir.display().to_string(),
+                "--data-dir".into(),
+                data_dir.display().to_string(),
+            ],
+        )
+        .await
+        .expect("wipe with --yes succeeds");
+        assert!(!data_dir.exists(), "{flag} --yes must wipe data_dir");
+    }
+}

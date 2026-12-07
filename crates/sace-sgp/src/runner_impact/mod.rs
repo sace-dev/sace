@@ -271,6 +271,51 @@ impl ImpactPolicy for SuitePolicy<'_> {
     ) -> Result<Option<String>, StoreError> {
         crate::rust_cross_crate::cross_crate_gap(store, snapshot, scopes, visited)
     }
+    fn unresolved_edge_compatible(
+        &self,
+        source_language: &str,
+        unresolved_to: &str,
+        target_languages: &BTreeSet<String>,
+    ) -> bool {
+        fn family(lang: &str) -> &str {
+            match lang {
+                "typescript" | "javascript" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs"
+                | "mts" | "cts" | "sfc" | "vue" | "svelte" | "astro" => "js",
+                "c" | "cpp" | "cc" | "cxx" | "objc" | "objcpp" => "c",
+                other => other,
+            }
+        }
+        fn is_non_code(lang: &str) -> bool {
+            matches!(
+                lang,
+                "markdown" | "html" | "css" | "hcl" | "config" | "text" | "toml" | "yaml" | "json"
+            )
+        }
+        let non_code_prefix = sace_engine::graph_audit::is_marker_key(unresolved_to)
+            || [
+                "md-broken:",
+                "md-broken-link:",
+                "md-off-snapshot:",
+                "md-offsnapshot-link:",
+                "hcl-unresolved:",
+                "html-",
+                "blade-",
+                "ng-",
+            ]
+            .iter()
+            .any(|prefix| unresolved_to.starts_with(prefix));
+        if non_code_prefix {
+            return false;
+        }
+        let source_family = family(source_language);
+        if is_non_code(source_family) {
+            return target_languages.contains(source_language);
+        }
+        target_languages.iter().any(|target| {
+            let target_family = family(target);
+            !is_non_code(target_family) && target_family == source_family
+        })
+    }
 }
 
 fn report(plan: impact::ImpactTestPlan, allow_file_selection: bool) -> ImpactTestPlan {

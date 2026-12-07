@@ -3,6 +3,7 @@ use super::{
     RejectReason, ScopeLimits, TestClass, cgroup_scope_enabled, classify_test_command,
     default_child_env, systemd_scope_argv,
 };
+use super::{CompileClass, classify_compile_paths, is_doc_only_tx_paths, max_heavy_compile_slots};
 use crate::pressure::PressureLevel;
 use std::ffi::OsStr;
 use std::sync::Arc;
@@ -300,4 +301,252 @@ fn scheduler_sandbox_env_caps_and_systemd_scope() {
     ));
     assert!(!cgroup_scope_enabled(Some("1"), None));
     assert_eq!(CGROUP_SCOPE_ENV, "SACE_RUN_TESTS_CGROUP_SCOPE");
+}
+
+/// Heavy compile cap (`max(1, slots / 3)`) keeps Express slots reserved and never starves Express.
+#[test]
+fn scheduler_heavy_compile_cap_reserves_express_slots() {
+    assert_eq!(max_heavy_compile_slots(1), 1);
+    assert_eq!(max_heavy_compile_slots(2), 1);
+    assert_eq!(max_heavy_compile_slots(3), 1);
+    assert_eq!(max_heavy_compile_slots(6), 2);
+
+    let s = Arc::new(LaneScheduler::new(100_000, 6));
+    let h1 = s.try_admit_compile_class(CompileClass::Heavy).unwrap();
+    let h2 = s.try_admit_compile_class(CompileClass::Heavy).unwrap();
+    assert_eq!(s.snapshot().heavy_compile_active, 2);
+    assert_eq!(s.snapshot().max_heavy_compile_slots, 2);
+
+    let capped = s.try_admit_compile_class(CompileClass::Heavy).unwrap_err();
+    assert_eq!(capped.reason, RejectReason::HeavyCompileCap);
+
+    let express: Vec<_> = (0..4)
+        .map(|_| s.try_admit_compile_class(CompileClass::Express).unwrap())
+        .collect();
+    assert_eq!(s.snapshot().free_compile_slots, 0);
+    assert_eq!(
+        s.try_admit_compile_class(CompileClass::Express)
+            .unwrap_err()
+            .reason,
+        RejectReason::NoFreeSlot
+    );
+
+    drop(h1);
+    let h3 = s.try_admit_compile_class(CompileClass::Heavy).unwrap();
+    drop((h2, h3, express));
+    assert!(s.snapshot().is_drained());
+}
+
+/// Even when RAM budget is tight (`2 * COMPILE_WEIGHT_MB` on 6 slots), Heavy leaves Express RAM.
+#[test]
+fn scheduler_heavy_express_ram_reserve_prevents_starvation() {
+    let s = Arc::new(LaneScheduler::new(2 * COMPILE_WEIGHT_MB, 6));
+    let h1 = s.try_admit_compile_class(CompileClass::Heavy).unwrap();
+    let refused = s.try_admit_compile_class(CompileClass::Heavy).unwrap_err();
+    assert_eq!(refused.reason, RejectReason::HeavyCompileCap);
+    let express = s.try_admit_compile_class(CompileClass::Express).unwrap();
+    assert_eq!(s.snapshot().used_mb, 2 * COMPILE_WEIGHT_MB);
+    drop((h1, express));
+    assert!(s.snapshot().is_drained());
+}
+
+#[test]
+fn scheduler_classifies_doc_only_and_heavy_manifest_paths() {
+    let aux = strings(&["build.custom"]);
+    assert!(is_doc_only_tx_paths(["README.md", "docs/notes.txt"], &aux));
+    assert!(is_doc_only_tx_paths(["NOTES.MD", "sub/INFO.TXT"], &aux));
+    assert!(!is_doc_only_tx_paths(["README.md", "src/lib.rs"], &aux));
+    assert!(!is_doc_only_tx_paths(["CMakeLists.txt"], &aux));
+    assert!(!is_doc_only_tx_paths(["requirements.txt"], &aux));
+    assert!(!is_doc_only_tx_paths(["constraints.txt"], &aux));
+    assert!(!is_doc_only_tx_paths(std::iter::empty::<&str>(), &aux));
+
+    for manifest in [
+        "Cargo.toml",
+        "crates/a/Cargo.lock",
+        ".cargo/config.toml",
+        "tsconfig.json",
+        "web/tsconfig.app.json",
+        "package.json",
+        "pyproject.toml",
+        "dir/build.custom",
+    ] {
+        assert_eq!(
+            classify_compile_paths([manifest], &aux),
+            CompileClass::Heavy,
+            "{manifest}"
+        );
+    }
+    assert_eq!(
+        classify_compile_paths(
+            [
+                "crates/a/src/lib.rs",
+                "crates/b/src/lib.rs",
+                "crates/c/src/lib.rs"
+            ],
+            &aux,
+        ),
+        CompileClass::Express
+    );
+    assert_eq!(
+        classify_compile_paths(
+            [
+                "crates/a/src/lib.rs",
+                "crates/b/src/lib.rs",
+                "crates/c/src/lib.rs",
+                "crates/d/src/lib.rs",
+            ],
+            &aux,
+        ),
+        CompileClass::Heavy
+    );
+}
+
+/// Regression (Blocker 3): `tx_touched_paths` must include prior base containers for moved
+/// symbols and renamed containers, and fail closed (`Err`) on missing containers, empty
+/// `path_meta`, or missing base snapshots.
+#[test]
+fn tx_touched_paths_fails_closed_and_includes_prior_containers() {
+    use sace_engine::{ObjectStore, TxHandle, UnresolvedRatchet};
+    use sace_model::{Container, Contract, Snapshot, SymbolVersion};
+    use sace_store_sqlite::SqliteStore;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let make_sym = |id: &str, cid: &str| {
+        let mut sv = SymbolVersion {
+            symbol_id: id.into(),
+            alive: true,
+            language: "rust".into(),
+            kind: "function".into(),
+            display_name: id.into(),
+            namespace: "value".into(),
+            container_id: cid.into(),
+            parent_id: None,
+            visibility: "pub".into(),
+            body: format!("fn {id}() {{}}"),
+            doc: String::new(),
+            contract: Contract::new("rust", format!("fn {id}();")),
+            refs: BTreeSet::new(),
+            order_rank: 0,
+            body_hash: String::new(),
+            version_hash: String::new(),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 0,
+            source_line: None,
+        };
+        sv.rehash();
+        sv
+    };
+    let mut c_code = Container::new("c_code", "rust", "module", "src/lib.rs", false);
+    c_code.members = vec!["s_code".into()];
+    c_code.rehash();
+    let mut c_doc = Container::new("c_doc", "text", "module", "notes.txt", false);
+    c_doc.members = vec!["s_doc".into()];
+    c_doc.rehash();
+    let mut c_cargo = Container::new("c_cargo", "toml", "module", "Cargo.toml", false);
+    c_cargo.rehash();
+    let mut store = SqliteStore::open_in_memory(4).unwrap();
+    let root = store
+        .ensure_root(
+            Snapshot::from_maps(
+                BTreeMap::from([
+                    ("s_code".into(), make_sym("s_code", "c_code")),
+                    ("s_doc".into(), make_sym("s_doc", "c_doc")),
+                ]),
+                BTreeMap::from([
+                    ("c_code".into(), c_code),
+                    ("c_doc".into(), c_doc),
+                    ("c_cargo".into(), c_cargo.clone()),
+                ]),
+            ),
+            "main",
+        )
+        .unwrap();
+    let base_snap = store.get_commit(&root).unwrap().snapshot_id;
+    let base_tx = || TxHandle {
+        tx_id: 1,
+        agent_id: "a".into(),
+        target_ref: "main".into(),
+        base_commit: root.clone(),
+        base_snapshot_id: base_snap.clone(),
+        writes: BTreeMap::new(),
+        order_touched: BTreeSet::new(),
+        contract_overrides: BTreeMap::new(),
+        container_writes: BTreeMap::new(),
+        deleted_containers: BTreeSet::new(),
+        container_bases: BTreeMap::new(),
+        unresolved_ratchet: UnresolvedRatchet::default(),
+    };
+
+    // 1. Symbol moved from `src/lib.rs` into `notes.txt` must include BOTH paths.
+    let mut moved_tx = base_tx();
+    moved_tx
+        .writes
+        .insert("s_code".into(), make_sym("s_code", "c_doc"));
+    let moved_paths = super::tx_touched_paths(&store, &moved_tx).unwrap();
+    assert!(
+        moved_paths.iter().any(|p| p == "src/lib.rs"),
+        "{moved_paths:?}"
+    );
+    assert!(
+        moved_paths.iter().any(|p| p == "notes.txt"),
+        "{moved_paths:?}"
+    );
+    assert!(!is_doc_only_tx_paths(
+        moved_paths.iter().map(String::as_str),
+        &[]
+    ));
+
+    // 2. Container renamed from `Cargo.toml` to `notes.txt` must still classify as Heavy.
+    let mut renamed_tx = base_tx();
+    let mut renamed = c_cargo.clone();
+    renamed.path_meta = "notes.txt".into();
+    renamed.rehash();
+    renamed_tx
+        .container_writes
+        .insert("c_cargo".into(), renamed);
+    renamed_tx
+        .container_bases
+        .insert("c_cargo".into(), Some(c_cargo));
+    let renamed_paths = super::tx_touched_paths(&store, &renamed_tx).unwrap();
+    assert!(
+        renamed_paths.iter().any(|p| p == "Cargo.toml"),
+        "{renamed_paths:?}"
+    );
+    assert!(!is_doc_only_tx_paths(
+        renamed_paths.iter().map(String::as_str),
+        &[]
+    ));
+    assert_eq!(
+        classify_compile_paths(renamed_paths.iter().map(String::as_str), &[]),
+        CompileClass::Heavy
+    );
+
+    // 3. Missing container alongside `notes.txt` fails closed with `Err`.
+    let mut missing_ctr_tx = base_tx();
+    missing_ctr_tx
+        .writes
+        .insert("s_doc".into(), make_sym("s_doc", "c_doc"));
+    missing_ctr_tx
+        .writes
+        .insert("s_ghost".into(), make_sym("s_ghost", "c_missing"));
+    assert!(super::tx_touched_paths(&store, &missing_ctr_tx).is_err());
+
+    // 4. Empty `path_meta` fails closed with `Err`.
+    let mut empty_path_tx = base_tx();
+    empty_path_tx.container_writes.insert(
+        "c_blank".into(),
+        Container::new("c_blank", "text", "module", "   ", false),
+    );
+    assert!(super::tx_touched_paths(&store, &empty_path_tx).is_err());
+
+    // 5. Missing base snapshot (store error) fails closed with `Err`.
+    let mut bad_snap_tx = base_tx();
+    bad_snap_tx.base_snapshot_id = "no-such-snapshot".into();
+    bad_snap_tx
+        .writes
+        .insert("s_doc".into(), make_sym("s_doc", "c_doc"));
+    assert!(super::tx_touched_paths(&store, &bad_snap_tx).is_err());
 }

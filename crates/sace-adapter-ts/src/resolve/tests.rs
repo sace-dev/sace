@@ -464,6 +464,138 @@ export function unknown() {
 }
 
 #[test]
+fn emits_unresolved_member_calls_for_unknown_receivers_and_skips_noise() -> Result<(), String> {
+    let mesh = r"
+export class MeshSession {
+    isOpen(): boolean { return true; }
+    speaks(lang: string): boolean { return lang.length > 0; }
+}
+";
+    let deps_src = r"
+export interface OrdersRepo {
+    editNotes(id: string, note: string): void;
+}
+export interface AppDeps {
+    orders: OrdersRepo;
+}
+export const sharedDeps = { orders: { editNotes(_id: string, _note: string) {} } };
+";
+    let hub = r"
+import { MeshSession } from './mesh';
+import { AppDeps, sharedDeps } from './deps';
+
+function withSession(cb: (s: unknown) => void) { cb(null); }
+
+export class Hub {
+    private dialerFor(_peer: string): unknown { return {}; }
+    probeSet(sessions: Set<MeshSession>, peer: string) {
+        for (const session of sessions) {
+            if (session?.isOpen()) {
+                session.speaks('en');
+            }
+        }
+        this.dialerFor(peer).update(1, 2);
+    }
+    probeCallbacks() {
+        withSession((cb) => cb.speaks('fr'));
+    }
+    probePick(picked: Pick<MeshSession, 'isOpen'>) {
+        return picked.isOpen();
+    }
+    probeNested(deps: AppDeps, untypedDeps: any) {
+        deps.orders.editNotes('1', 'a');
+        untypedDeps.orders.editNotes('2', 'b');
+        sharedDeps.orders.editNotes('3', 'c');
+    }
+    probeResolved(known: MeshSession) {
+        return known.isOpen();
+    }
+    probeNoise() {
+        'x'.trim();
+        [1, 2].map((x) => x);
+        Math.max(1, 2);
+        JSON.stringify({});
+        console.log('ok');
+        Promise.all([]);
+    }
+}
+";
+    let mut snapshot = Snapshot::default();
+    for (path, source) in [("mesh.ts", mesh), ("deps.ts", deps_src), ("hub.ts", hub)] {
+        let (container, symbols) =
+            crate::project::build_file(path, source, oxc_span::SourceType::ts());
+        snapshot
+            .containers
+            .insert(container.container_id.clone(), container);
+        snapshot
+            .symbols
+            .extend(symbols.into_iter().map(|s| (s.symbol_id.clone(), s)));
+    }
+    link_snapshot(&mut snapshot, None, None, &crate::project::project)?;
+
+    let refs_of = |name: &str| -> Vec<(String, EdgeKind)> {
+        let sv = snapshot
+            .live_symbols()
+            .find(|(_, s)| s.display_name == name)
+            .expect(name)
+            .1;
+        sv.refs
+            .iter()
+            .map(|e| (e.to.clone(), e.kind.clone()))
+            .collect()
+    };
+
+    let probe_set = refs_of("Hub.probeSet");
+    assert!(
+        probe_set.contains(&("isOpen/0".into(), EdgeKind::UnresolvedMemberCall)),
+        "{probe_set:?}"
+    );
+    assert!(
+        probe_set.contains(&("speaks/1".into(), EdgeKind::UnresolvedMemberCall)),
+        "{probe_set:?}"
+    );
+    assert!(
+        probe_set.contains(&("update/2".into(), EdgeKind::UnresolvedMemberCall)),
+        "{probe_set:?}"
+    );
+
+    let probe_cb = refs_of("Hub.probeCallbacks");
+    assert!(
+        probe_cb.contains(&("speaks/1".into(), EdgeKind::UnresolvedMemberCall)),
+        "{probe_cb:?}"
+    );
+
+    let probe_pick = refs_of("Hub.probePick");
+    assert!(
+        probe_pick.contains(&("isOpen/0".into(), EdgeKind::UnresolvedMemberCall)),
+        "{probe_pick:?}"
+    );
+
+    let probe_nested = refs_of("Hub.probeNested");
+    assert!(
+        probe_nested.contains(&("editNotes/2".into(), EdgeKind::UnresolvedMemberCall)),
+        "{probe_nested:?}"
+    );
+
+    let probe_resolved = refs_of("Hub.probeResolved");
+    assert!(
+        !probe_resolved
+            .iter()
+            .any(|(_, k)| k.is_unresolved_member_call()),
+        "resolved call must not emit UnresolvedMemberCall: {probe_resolved:?}"
+    );
+
+    let probe_noise = refs_of("Hub.probeNoise");
+    assert!(
+        !probe_noise
+            .iter()
+            .any(|(_, k)| k.is_unresolved_member_call()),
+        "literal/global noise must not emit UnresolvedMemberCall: {probe_noise:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn react_lazy_dynamic_imports_and_wrappers_link_through_jsx() -> Result<(), String> {
     let mut fixture = Fixture::default();
     fixture.add(

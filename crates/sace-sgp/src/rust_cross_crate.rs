@@ -39,7 +39,7 @@ use crate::cargo_manifest::{CargoManifest, CargoManifests};
 use crate::runner_impact::impl_type_names;
 use sace_adapter_rs::cargo_layout::{DEFAULT_CARGO_LIB_PATH, is_proc_macro_body};
 use sace_engine::{ObjectStore, StoreError};
-use sace_model::{Container, EdgeKind, Snapshot, SymbolId, SymbolVersion};
+use sace_model::{Container, Snapshot, SymbolId, SymbolVersion};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// At most this many distinct visited `pub` method names are checked for hidden method calls;
@@ -782,7 +782,7 @@ impl PackageCheck<'_> {
         let targets: BTreeSet<SymbolId> = sv
             .refs
             .iter()
-            .filter(|edge| edge.kind != EdgeKind::Unresolved)
+            .filter(|edge| edge.kind.is_resolved())
             .map(|edge| edge.to.clone())
             .collect();
         let own = Owner::Package(self.pkg.to_owned());

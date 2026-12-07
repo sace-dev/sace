@@ -6,7 +6,7 @@ use crate::{SgpServer, str_param, tx_param};
 use sace_engine::{
     CommitEngine, ContainerMoveRequest, LanguageAdapter, MemberIndex, MovePlan, ObjectStore,
 };
-use sace_model::{Container, Diagnostic, Snapshot};
+use sace_model::{Container, Snapshot};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -192,7 +192,8 @@ impl SgpServer {
 
     /// Stage `plan` into `tx_id` (the caller restores the checkpoint on `Err`): per moved
     /// container a create at the new path, every live member moved there (with its rewritten
-    /// body), then the old container deleted; per rewritten file its imports, then its bodies.
+    /// body), then all rewritten imports, moved/rewritten symbols, emptied container deletes,
+    /// and face reanalyses staged in ONE batch call.
     fn apply_move_plan(
         &mut self,
         store: &dyn ObjectStore,
@@ -213,8 +214,72 @@ impl SgpServer {
             .iter()
             .map(|r| r.from_path.as_str())
             .collect();
-        let mut step_diags: Vec<Diagnostic> = Vec::new();
-        let mut moved = Vec::new();
+        let mut draft = MoveStageDraft::default();
+        self.collect_move_renames(
+            store,
+            adapter,
+            tx_id,
+            &by_path,
+            &index,
+            plan,
+            failure_detail,
+            &mut draft,
+        )?;
+        self.collect_move_file_rewrites(tx_id, overlay, &by_path, &moving, plan, &mut draft)?;
+        let (step_diags, reanalysed) = if draft.import_updates.is_empty()
+            && draft.delete_containers.is_empty()
+            && draft.reanalyse_ctrs.is_empty()
+        {
+            let diags = self
+                .commit_engine
+                .stage_writes(store, adapter, tx_id, draft.batch_writes)
+                .map_err(|e| {
+                    format!(
+                        "stage move writes: {}",
+                        Self::policy_tool_error(failure_detail, &e)
+                    )
+                })?;
+            (diags, Vec::new())
+        } else {
+            self.commit_engine
+                .stage_move_batch(
+                    store,
+                    adapter,
+                    tx_id,
+                    draft.batch_writes,
+                    draft.import_updates,
+                    draft.delete_containers,
+                    &draft.reanalyse_ctrs,
+                )
+                .map_err(|e| {
+                    format!(
+                        "stage move batch: {}",
+                        Self::policy_tool_error(failure_detail, &e)
+                    )
+                })?
+        };
+        Ok(json!({
+            "reanalysed_symbols": reanalysed,
+            "moved_containers": draft.moved,
+            "rewritten_files": draft.rewritten,
+            "intermediate_diagnostics": step_diags.len(),
+        }))
+    }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "collects moved container creates and symbol writes across rename entries"
+    )]
+    fn collect_move_renames(
+        &mut self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx_id: u64,
+        by_path: &BTreeMap<&str, &Container>,
+        index: &MemberIndex<'_>,
+        plan: &MovePlan,
+        failure_detail: &mut Option<Value>,
+        draft: &mut MoveStageDraft,
+    ) -> Result<(), String> {
         for r in &plan.container_renames {
             let old = by_path
                 .get(r.from_path.as_str())
@@ -266,41 +331,30 @@ impl SgpServer {
                 let touched: BTreeSet<String> = [old.container_id.clone(), new_cid.clone()]
                     .into_iter()
                     .collect();
-                step_diags.extend(
-                    self.commit_engine
-                        .stage_write(store, adapter, tx_id, next, touched)
-                        .map_err(|e| {
-                            format!(
-                                "move `{}`: {}",
-                                sv.symbol_id,
-                                Self::policy_tool_error(failure_detail, &e)
-                            )
-                        })?,
-                );
+                draft
+                    .staged_by_id
+                    .insert(sv.symbol_id.clone(), next.clone());
+                draft.batch_writes.push((next, touched));
                 members.push(sv.symbol_id.clone());
             }
-            step_diags.extend(
-                self.commit_engine
-                    .stage_delete_container(store, adapter, tx_id, old.container_id.clone(), false)
-                    .map_err(|e| {
-                        format!(
-                            "delete `{}`: {}",
-                            r.from_path,
-                            Self::policy_tool_error(failure_detail, &e)
-                        )
-                    })?,
-            );
-            moved.push(json!({
-                "from_path": r.from_path,
-                "to_path": r.to_path,
-                "old_container_id": old.container_id,
-                "new_container_id": new_cid,
-                "moved_symbols": members,
+            draft.delete_containers.push(old.container_id.clone());
+            draft.reanalyse_ctrs.insert(new_cid.clone());
+            draft.moved.push(json!({
+                "from_path": r.from_path, "to_path": r.to_path,
+                "old_container_id": old.container_id, "new_container_id": new_cid, "moved_symbols": members,
             }));
         }
-
-        let mut rewritten = Vec::new();
-        let mut header_changed_ctrs: Vec<String> = Vec::new();
+        Ok(())
+    }
+    fn collect_move_file_rewrites(
+        &self,
+        tx_id: u64,
+        overlay: &Snapshot,
+        by_path: &BTreeMap<&str, &Container>,
+        moving: &BTreeSet<&str>,
+        plan: &MovePlan,
+        draft: &mut MoveStageDraft,
+    ) -> Result<(), String> {
         for f in &plan.file_rewrites {
             let ctr = by_path
                 .get(f.path.as_str())
@@ -315,23 +369,9 @@ impl SgpServer {
             if let Some(imports) = &f.external_imports
                 && *imports != ctr.external_imports
             {
-                step_diags.extend(
-                    self.commit_engine
-                        .stage_update_container_imports(
-                            store,
-                            adapter,
-                            tx_id,
-                            ctr.container_id.clone(),
-                            imports.clone(),
-                        )
-                        .map_err(|e| {
-                            format!(
-                                "imports of `{}`: {}",
-                                f.path,
-                                Self::policy_tool_error(failure_detail, &e)
-                            )
-                        })?,
-                );
+                draft
+                    .import_updates
+                    .push((ctr.container_id.clone(), imports.clone()));
                 imports_changed = true;
             }
             let mut symbols = Vec::new();
@@ -340,7 +380,11 @@ impl SgpServer {
                     .commit_engine
                     .active_tx(tx_id)
                     .ok_or_else(|| format!("tx not found: {tx_id}"))?;
-                let current = match tx.writes.get(&w.symbol_id) {
+                let current = match draft
+                    .staged_by_id
+                    .get(&w.symbol_id)
+                    .or_else(|| tx.writes.get(&w.symbol_id))
+                {
                     Some(staged) => staged.clone(),
                     None => overlay
                         .symbols
@@ -364,92 +408,19 @@ impl SgpServer {
                     next.display_name.clone_from(name);
                 }
                 next.rehash();
-                step_diags.extend(
-                    self.commit_engine
-                        .stage_write(store, adapter, tx_id, next, BTreeSet::new())
-                        .map_err(|e| {
-                            format!(
-                                "rewrite `{}`: {}",
-                                w.symbol_id,
-                                Self::policy_tool_error(failure_detail, &e)
-                            )
-                        })?,
-                );
+                draft.staged_by_id.insert(w.symbol_id.clone(), next.clone());
+                draft.batch_writes.push((next, BTreeSet::new()));
                 symbols.push(w.symbol_id.clone());
             }
             if imports_changed {
-                header_changed_ctrs.push(ctr.container_id.clone());
+                draft.reanalyse_ctrs.insert(ctr.container_id.clone());
             }
-            rewritten.push(json!({
-                "path": f.path,
-                "container_id": ctr.container_id,
-                "imports_changed": imports_changed,
-                "rewritten_symbols": symbols,
+            draft.rewritten.push(json!({
+                "path": f.path, "container_id": ctr.container_id,
+                "imports_changed": imports_changed, "rewritten_symbols": symbols,
             }));
         }
-        let mut reanalyse = header_changed_ctrs;
-        reanalyse.extend(
-            moved
-                .iter()
-                .filter_map(|m| m["new_container_id"].as_str().map(ToString::to_string)),
-        );
-        let reanalysed = self.reanalyse_faces(store, adapter, tx_id, &reanalyse, failure_detail)?;
-        Ok(json!({
-            "reanalysed_symbols": reanalysed,
-            "moved_containers": moved,
-            "rewritten_files": rewritten,
-            "intermediate_diagnostics": step_diags.len(),
-        }))
-    }
-
-    /// A new header (moved container) or new imports can change the resolved face of members
-    /// whose body did not change (`Post $p` now names the moved class), and `stage_write` only
-    /// re-analyses versions whose body / refs / contract changed: analyse every live member of
-    /// `containers` once against the fully staged overlay and re-stage those whose refs or
-    /// contract moved, so commit validation never sees a stale contract.
-    fn reanalyse_faces(
-        &mut self,
-        store: &dyn ObjectStore,
-        adapter: &dyn LanguageAdapter,
-        tx_id: u64,
-        containers: &[String],
-        failure_detail: &mut Option<Value>,
-    ) -> Result<Vec<String>, String> {
-        if containers.is_empty() {
-            return Ok(Vec::new());
-        }
-        let seeds: BTreeSet<String> = containers.iter().cloned().collect();
-        let now = self
-            .commit_engine
-            .tx_overlay_closure(store, tx_id, &seeds)
-            .map_err(|e| e.to_string())?;
-        let index = MemberIndex::new(&now);
-        let mut out = Vec::new();
-        for cid in containers {
-            for &sv in index.live(cid) {
-                let (refs, contract) = adapter
-                    .analyze_symbol(&now, sv)
-                    .map_err(|e| format!("re-analyse `{}`: {e}", sv.symbol_id))?;
-                if refs == sv.refs && contract == sv.contract {
-                    continue;
-                }
-                let mut next = sv.clone();
-                next.refs = refs;
-                next.contract = contract;
-                next.rehash();
-                self.commit_engine
-                    .stage_write(store, adapter, tx_id, next, BTreeSet::new())
-                    .map_err(|e| {
-                        format!(
-                            "re-stage `{}`: {}",
-                            sv.symbol_id,
-                            Self::policy_tool_error(failure_detail, &e)
-                        )
-                    })?;
-                out.push(sv.symbol_id.clone());
-            }
-        }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -637,4 +608,19 @@ mod tests {
         let overlay = MarkdownOverlay::new(Box::new(RouterAdapter::new()), MarkdownAdapter::new());
         run_markdown_move_flow(&overlay);
     }
+}
+
+#[cfg(test)]
+#[path = "move_containers_tests.rs"]
+mod gate2_complexity_tests;
+
+#[derive(Default)]
+struct MoveStageDraft {
+    batch_writes: Vec<(sace_model::SymbolVersion, BTreeSet<String>)>,
+    staged_by_id: BTreeMap<String, sace_model::SymbolVersion>,
+    import_updates: Vec<(String, Vec<String>)>,
+    delete_containers: Vec<String>,
+    reanalyse_ctrs: BTreeSet<String>,
+    moved: Vec<Value>,
+    rewritten: Vec<Value>,
 }

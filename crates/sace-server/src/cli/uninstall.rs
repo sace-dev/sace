@@ -22,8 +22,9 @@ const USAGE: &str = "\
 sace uninstall [options]
 
   --dry-run           Plan and report every action without deleting or modifying anything
-  --all, --wipe-data  Also delete the SACE data directory (DBs, blobs, tokens, registry, TLS)
-  --yes               Required with --all / --wipe-data to confirm data deletion
+  --purge-all, --data Also delete the SACE data directory (DBs, blobs, tokens, registry, TLS)
+                      (legacy aliases: --all, --wipe-data)
+  --yes               Required with --purge-all / --data to confirm data deletion
   --bin-dir <dir>     Target install directory to sweep (default: directory of current exe)
   --data-dir <dir>    Target SACE data/home directory (default: SACE_HOME / ~/.sace)
   --service <name>    Specific service name to stop & disable instead of the default service
@@ -160,7 +161,7 @@ impl UninstallReport {
             DataStatus::Preserved => {
                 let _ = writeln!(
                     out,
-                    "Data preserved at {} (pass --all --yes to remove databases, registry, tokens, blobs, and TLS state)",
+                    "Data preserved at {} (pass --purge-all --yes or --data --yes to remove databases, registry, tokens, blobs, and TLS state)",
                     self.data_dir.display()
                 );
             }
@@ -383,13 +384,13 @@ fn validate_config_and_wipe(
         DataAction::Wipe { confirmed } => {
             if !confirmed && !config.dry_run {
                 return Err(
-                    "refusing to wipe SACE data without --yes; pass --all --yes to confirm (or --dry-run to preview)"
+                    "refusing to wipe SACE data without --yes; pass --purge-all --yes (or --data --yes) to confirm (or --dry-run to preview)"
                         .into(),
                 );
             }
             if !confirmed && config.dry_run {
                 warnings.push(
-                    "--all / --wipe-data requires --yes when executing without --dry-run"
+                    "--purge-all / --data requires --yes when executing without --dry-run"
                         .to_owned(),
                 );
             }
@@ -479,7 +480,15 @@ pub(super) async fn run(default_home: &Path, args: &[String]) -> Result<()> {
     }
     let options = Options::parse(
         args,
-        &["dry-run", "all", "wipe-data", "yes", "json"],
+        &[
+            "dry-run",
+            "purge-all",
+            "data",
+            "all",
+            "wipe-data",
+            "yes",
+            "json",
+        ],
         &["bin-dir", "data-dir", "service", "origin", "project"],
         0,
     )?;
@@ -495,7 +504,10 @@ pub(super) async fn run(default_home: &Path, args: &[String]) -> Result<()> {
     let data_dir = options
         .value("data-dir")
         .map_or_else(|| default_home.to_path_buf(), PathBuf::from);
-    let wipe = options.flag("all") || options.flag("wipe-data");
+    let wipe = options.flag("purge-all")
+        || options.flag("data")
+        || options.flag("all")
+        || options.flag("wipe-data");
     let data_action = if wipe {
         DataAction::Wipe {
             confirmed: options.flag("yes"),

@@ -64,34 +64,33 @@ async fn run(parsed: &Parsed) -> Result<bool> {
         }
         return Ok(true);
     }
-    let export_branch = if parsed.command == "export-git" {
+    let export_branch = if parsed.command == "export-git"
+        || (parsed.command == "pr" && parsed.flag("export-only"))
+    {
         parsed.value("branch")
     } else {
         None
     };
     if export_branch.is_some() && global.ref_name.is_some() {
-        return Err(usage(
-            "use either --branch or --ref with `sgp export-git`, not both",
-        ));
+        return Err(usage(format!(
+            "use either --branch or --ref with `sgp {}`, not both",
+            parsed.command
+        )));
     }
     let mut session = SgpSession::open(&home, target, &key)?;
     let has_tx = !global.no_tx && (global.tx.is_some() || session.state.tx_id.is_some());
     let plan = plan(parsed, has_tx, &read_stdin_input)?;
     let build = |state: &SessionState| -> Result<Value> {
-        let tx = tx_block(&global, state, export_branch);
-        Ok(match &plan {
-            Plan::Steps(steps) => json!({"tx": tx, "steps": steps}),
-            Plan::Raw(payload) => {
-                let mut payload = payload.clone();
-                if let Some(fields) = payload.as_object_mut() {
-                    fields.entry("tx").or_insert(tx);
-                }
-                payload
-            }
-            Plan::TxStatus => json!({"tx": tx, "steps": []}),
-        })
+        // @sace-calls build_pipeline_payload
+        Ok(build_pipeline_payload(&plan, &global, state, export_branch))
     };
-    let allow_retry_without_tx = can_retry_after_tx_loss(parsed);
+    let allow_retry_without_tx = can_retry_after_tx_loss(parsed)
+        || (parsed.command == "pr" && parsed.flag("export-only"))
+        || (parsed.command == "analyze"
+            && parsed
+                .positional
+                .first()
+                .is_some_and(|mode| mode == "split"));
     let record_ref = export_branch.is_none();
     let (body, pipeline_ok) = session
         .call(
@@ -168,3 +167,49 @@ mod tx_admin_tests;
 mod ux_307_tests;
 
 mod replace;
+
+/// Build the final JSON-RPC `sgp` request payload, injecting the sticky `tx` block (or active
+/// `tx_id` when a raw `sgp run` pipeline omits both `tx.tx_id` and `tx.ref` and `--no-tx` is not set).
+fn build_pipeline_payload(
+    plan: &Plan,
+    global: &Global,
+    state: &SessionState,
+    export_branch: Option<&str>,
+) -> Value {
+    // @sace-calls build_pipeline_payload
+    // @sace-calls tx_block
+    let tx = tx_block(global, state, export_branch);
+    match plan {
+        Plan::Steps(steps) => json!({"tx": tx, "steps": steps}),
+        Plan::Raw(payload) => {
+            let mut payload = payload.clone();
+            if let Some(fields) = payload.as_object_mut() {
+                match fields.get_mut("tx") {
+                    None | Some(Value::Null) => {
+                        fields.insert("tx".into(), tx);
+                    }
+                    Some(Value::Object(tx_obj)) => {
+                        let has_tx_id = tx_obj.get("tx_id").is_some_and(|v| !v.is_null());
+                        let has_ref = tx_obj.get("ref").is_some_and(|v| !v.is_null());
+                        if !has_tx_id && !has_ref {
+                            if !global.no_tx
+                                && let Some(id) = global.tx.or(state.tx_id)
+                            {
+                                tx_obj.insert("tx_id".into(), json!(id));
+                            }
+                            if let Some(ref_name) = export_branch
+                                .or(global.ref_name.as_deref())
+                                .or(state.ref_name.as_deref())
+                            {
+                                tx_obj.insert("ref".into(), json!(ref_name));
+                            }
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            payload
+        }
+        Plan::TxStatus => json!({"tx": tx, "steps": []}),
+    }
+}

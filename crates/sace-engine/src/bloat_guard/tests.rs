@@ -819,3 +819,100 @@ fn inherent_impl_with_for_text_is_not_exempt_while_trait_impl_metadata_is() {
         .collect();
     assert_eq!(flagged, BTreeSet::from(["sym_doc_dup", "sym_hrtb_dup"]));
 }
+
+#[test]
+fn check_tx_bloat_policy_suppresses_unresolved_member_call_before_truncation() {
+    let caller = make_symbol(
+        "sym_caller",
+        "ctr_hub",
+        "function",
+        "checkHub",
+        "public",
+        "function checkHub(s) { return s.isOpen(); }",
+        &[("isOpen/0", EdgeKind::UnresolvedMemberCall)],
+    );
+    let base_snap = snapshot_from(
+        vec![
+            make_container("ctr_hub", "src/hub.ts", &["sym_caller"]),
+            make_container("ctr_session", "src/session.ts", &[]),
+        ],
+        vec![caller],
+    );
+    let (store, root_commit) = crate::MemoryStore::init_with_root(base_snap.clone(), "main");
+    let head_snap = store.get_commit(&root_commit).unwrap().snapshot_id;
+
+    let mut method = make_symbol(
+        "sym_is_open",
+        "ctr_session",
+        "method",
+        "MeshSession.isOpen",
+        "private",
+        "private isOpen(): boolean { return true; }",
+        &[],
+    );
+    method.contract = Contract::new("typescript", "method isOpen: () => boolean");
+    method.rehash();
+
+    let mut ctr_session = make_container("ctr_session", "src/session.ts", &["sym_is_open"]);
+    ctr_session.rehash();
+    let tx = TxHandle {
+        tx_id: 1,
+        agent_id: "test".into(),
+        target_ref: "main".into(),
+        base_commit: root_commit,
+        base_snapshot_id: head_snap.clone(),
+        writes: BTreeMap::from([(method.symbol_id.clone(), method.clone())]),
+        order_touched: BTreeSet::new(),
+        contract_overrides: BTreeMap::new(),
+        container_writes: BTreeMap::from([(ctr_session.container_id.clone(), ctr_session)]),
+        deleted_containers: BTreeSet::new(),
+        container_bases: BTreeMap::new(),
+        unresolved_ratchet: crate::UnresolvedRatchet::default(),
+    };
+    let policy = RepoPolicy {
+        enforcement: Some(PolicyEnforcement::Error),
+        orphan_symbols: Some(true),
+        duplicate_helpers: Some(false),
+        ..Default::default()
+    };
+    check_tx_bloat_policy(&store, &tx, &head_snap, &BTreeMap::new(), &policy, None).expect(
+        "method called via UnresolvedMemberCall must not be blocked by check_tx_bloat_policy",
+    );
+
+    let mut after = base_snap.clone();
+    after.symbols.insert(method.symbol_id.clone(), method);
+    let mut extra_ids = Vec::new();
+    for i in 0..70 {
+        let id = format!("sym_dead_{i:02}");
+        let dead = make_symbol(
+            &id,
+            "ctr_session",
+            "function",
+            &format!("dead_{i:02}"),
+            "private",
+            "fn dead() {}",
+            &[],
+        );
+        after.symbols.insert(id.clone(), dead);
+        extra_ids.push(id);
+    }
+    if let Some(c) = after.containers.get_mut("ctr_session") {
+        c.members.push("sym_is_open".into());
+        c.members.extend(extra_ids);
+    }
+    let opts = BloatPolicyOptions {
+        enforcement: PolicyEnforcement::Error,
+        orphan_symbols: true,
+        ..Default::default()
+    };
+    let report = analyze_snapshots_with_store(Some(&store), &base_snap, &after, None, &opts);
+    assert_eq!(report.counts.orphan_symbols, 70);
+    assert_eq!(report.total_signals, 70);
+    assert!(report.truncated);
+    assert!(
+        !report
+            .signals
+            .iter()
+            .any(|s| s.symbol_ids.iter().any(|id| id == "sym_is_open"))
+    );
+}

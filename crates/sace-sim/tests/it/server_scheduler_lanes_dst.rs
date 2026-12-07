@@ -20,6 +20,9 @@ use sace_server::scheduler::{
     AdmissionRejected, BudgetPermit, COMPILE_WEIGHT_MB, JobLane, LaneScheduler, RejectReason,
     TestClass,
 };
+use sace_server::scheduler::{
+    CompileClass, MAX_EXPRESS_PACKAGES, classify_compile_paths, is_doc_only_tx_paths,
+};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -612,4 +615,100 @@ fn server_scheduler_lanes_page_cache_churn_never_deadlocks_dst() {
         post_spike_admitted > 0,
         "builds must resume after spike despite 98% page cache"
     );
+}
+
+/// DST for Model 27 extensions (#102): Heavy compile cap + Express RAM reserve never starves
+/// Express commits across arbitrary release sequences, while doc-only commits classify for
+/// weight-0 `FastAst` bypass and manifests / `> MAX_EXPRESS_PACKAGES` classify `Heavy`.
+#[test]
+fn server_scheduler_lanes_heavy_compile_cap_never_starves_express_dst() {
+    let aux: Vec<String> = Vec::new();
+    assert!(is_doc_only_tx_paths(["README.md", "docs/notes.txt"], &aux));
+    assert!(!is_doc_only_tx_paths(["CMakeLists.txt"], &aux));
+    assert!(!is_doc_only_tx_paths(["requirements.txt"], &aux));
+    assert_eq!(
+        classify_compile_paths(["crates/a/Cargo.toml"], &aux),
+        CompileClass::Heavy
+    );
+    assert_eq!(
+        classify_compile_paths(["web/tsconfig.json"], &aux),
+        CompileClass::Heavy
+    );
+    assert_eq!(
+        classify_compile_paths(["web/package.json"], &aux),
+        CompileClass::Heavy
+    );
+    let many_pkgs: Vec<String> = (0..=MAX_EXPRESS_PACKAGES)
+        .map(|i| format!("crates/p{i}/src/lib.rs"))
+        .collect();
+    assert_eq!(
+        classify_compile_paths(many_pkgs.iter().map(String::as_str), &aux),
+        CompileClass::Heavy
+    );
+
+    for slots in 2..=6usize {
+        let budget = u64::try_from(slots).unwrap() * COMPILE_WEIGHT_MB;
+        for seed in 0..8u64 {
+            let s = Arc::new(LaneScheduler::new(budget, slots).with_retry_seed(seed));
+            let cap = s.max_heavy_compile_slots();
+            assert!(cap >= 1 && cap < slots, "slots={slots} cap={cap}");
+            let mut rng = Rng(seed.wrapping_add(u64::try_from(slots).unwrap() * 17));
+            let mut heavy_held: Vec<BudgetPermit> = Vec::new();
+            for step in 0..40 {
+                if rng.pick(2) == 0 && !heavy_held.is_empty() {
+                    let p = heavy_held.swap_remove(rng.pick(heavy_held.len()));
+                    end_job(p, EXITS[rng.pick(EXITS.len())]);
+                } else {
+                    match s.try_admit_compile_class(CompileClass::Heavy) {
+                        Ok(p) => heavy_held.push(p),
+                        Err(err) => {
+                            assert!(
+                                matches!(
+                                    err.reason,
+                                    RejectReason::HeavyCompileCap
+                                        | RejectReason::BudgetFull
+                                        | RejectReason::NoFreeSlot
+                                ),
+                                "slots={slots} step={step}: {err:?}"
+                            );
+                        }
+                    }
+                }
+                assert!(s.snapshot().heavy_compile_active <= cap);
+                // While only Heavy compiles hold resources, an Express compile MUST succeed.
+                if s.snapshot().used_mb + COMPILE_WEIGHT_MB <= budget
+                    && s.snapshot().free_compile_slots > 0
+                {
+                    let express = s
+                        .try_admit_compile_class(CompileClass::Express)
+                        .expect("Heavy cap + Express reserve must prevent Express starvation");
+                    heavy_held.push(express);
+                    check_invariants(
+                        &s,
+                        &heavy_held,
+                        &format!("slots={slots} seed={seed} step={step} +express"),
+                    );
+                    if let Some(p) = heavy_held.pop() {
+                        end_job(p, Exit::Finish);
+                    }
+                } else {
+                    panic!(
+                        "slots={slots} step={step}: Heavy compiles alone starved Express! snap={:?}",
+                        s.snapshot()
+                    );
+                }
+                check_invariants(
+                    &s,
+                    &heavy_held,
+                    &format!("slots={slots} seed={seed} step={step}"),
+                );
+                let _fast = s.admit_fast();
+            }
+            while let Some(p) = heavy_held.pop() {
+                end_job(p, Exit::Finish);
+            }
+            check_invariants(&s, &heavy_held, "drained");
+            assert_eq!(s.snapshot().heavy_compile_active, 0);
+        }
+    }
 }

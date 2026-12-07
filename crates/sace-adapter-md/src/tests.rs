@@ -61,7 +61,7 @@ fn duplicate_headings_get_github_anchors_unique_names_and_ids() {
         first
             .refs
             .iter()
-            .any(|e| e.to == "sym_md_x_md__foo_1" && e.kind == EdgeKind::References)
+            .any(|e| e.to == "sym_md_x_md__foo_1" && e.kind == EdgeKind::DocLink)
     );
     assert_eq!(first.namespace, "x.md > Doc");
 

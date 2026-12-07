@@ -291,4 +291,41 @@ impl SqliteStore {
         tx.commit().map_err(backend)?;
         Ok(commit_id)
     }
+    /// Atomically commit a linear chain of delta commits and advance `refs/<ref>` from
+    /// `deltas[0].expected_parent_commit` to the final tip inside ONE `IMMEDIATE` `SQLite` tx (#102).
+    // @sace-calls os_commit_delta_chain
+    pub(crate) fn os_commit_delta_chain(
+        &mut self,
+        deltas: &[DeltaCommit<'_>],
+    ) -> Result<CommitId, StoreError> {
+        let Some(first) = deltas.first() else {
+            return Err(StoreError::Backend("empty delta commit chain".into()));
+        };
+        sace_engine::dag::check_commit_seq(self, first.commit)?;
+        for pair in deltas.windows(2) {
+            let (prev, next) = (&pair[0], &pair[1]);
+            if next.ref_name != prev.ref_name
+                || next.expected_parent_commit != prev.commit.commit_id
+                || next.parent_snapshot_id != prev.new_snapshot_id
+                || next.commit.parents.len() != 1
+                || next.commit.parents.first().map(String::as_str)
+                    != Some(prev.commit.commit_id.as_str())
+                || next.commit.seq <= prev.commit.seq
+            {
+                return Err(StoreError::Backend(
+                    "delta commit chain is not linear or strictly increasing in seq".into(),
+                ));
+            }
+        }
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        let mut tip = CommitId::new();
+        for &delta in deltas {
+            tip = Self::commit_delta_in_tx(&tx, delta)?;
+        }
+        tx.commit().map_err(backend)?;
+        Ok(tip)
+    }
 }

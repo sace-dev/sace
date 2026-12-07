@@ -9,7 +9,12 @@
 //! and `call_path`; every expanded hop's language and unresolved-name matches count too.
 
 use crate::SgpServer;
+use crate::graph_audit::{
+    CandidateCaller, LspConfirmContext, PackageScope, confirm_candidates_with_lsp,
+    find_unresolved_member_callers, target_member_signature,
+};
 use sace_engine::{LanguageAdapter, ObjectStore, SoundnessMode};
+use sace_model::EdgeKind;
 use sace_model::{SymbolId, SymbolVersion};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -258,23 +263,25 @@ pub(crate) fn callers_coverage(
 impl SgpServer {
     /// `callers` on a committed ref / commit id (see the module docs).
     pub(crate) fn callers_at_ref(
+        &self,
         store: &dyn ObjectStore,
         adapter: &dyn LanguageAdapter,
         params: &Value,
         ref_name: &str,
+        on_main: bool,
         reads: &mut BTreeSet<SymbolId>,
     ) -> Result<Value, String> {
         let depth = callers_depth(params)?;
         let snap_id = Self::head_snapshot_id(store, ref_name)?;
         let sid = crate::sgp::resolve_caller_name(store, &snap_id, None, params)?;
-        // Observed-runtime / directive-declared callers per callee (`graph_audit.rs`, #39).
+        let directives = self.cached_directive_index(store, &snap_id)?;
         let mut observed: BTreeMap<SymbolId, BTreeMap<SymbolId, BTreeSet<&'static str>>> =
             BTreeMap::new();
         let (traced, truncated) = trace_callers(&sid, depth, |callee| {
             let mut ids = store
                 .reverse_callers_in_snapshot(&snap_id, callee)
                 .map_err(|e| e.to_string())?;
-            let extra = Self::observed_callers(store, &snap_id, callee)?;
+            let extra = Self::observed_callers_with_index(store, &snap_id, callee, &directives)?;
             ids.extend(extra.keys().cloned());
             observed.insert(callee.to_string(), extra);
             let syms = store
@@ -294,7 +301,7 @@ impl SgpServer {
         }
         let refs: Vec<&SymbolVersion> = traced.iter().map(|t| &t.sv).collect();
         let locs = Self::hit_locations(store, adapter, &snap_id, &refs)?;
-        let list: Vec<Value> = traced
+        let mut list: Vec<Value> = traced
             .iter()
             .map(|t| {
                 reads.insert(t.sv.symbol_id.clone());
@@ -318,6 +325,24 @@ impl SgpServer {
                 })
             })
             .collect();
+        let mut confirmed_ids: BTreeSet<SymbolId> =
+            traced.iter().map(|t| t.sv.symbol_id.clone()).collect();
+        confirmed_ids.insert(sid.clone());
+        let candidate_list = if let Some(t) = &target {
+            append_ref_member_candidates(
+                store,
+                adapter,
+                &snap_id,
+                self.repo_root.as_deref(),
+                on_main,
+                t,
+                &confirmed_ids,
+                reads,
+                &mut list,
+            )?
+        } else {
+            Vec::new()
+        };
         let target_name = target
             .as_ref()
             .map(|sv| sv.display_name.clone())
@@ -331,6 +356,7 @@ impl SgpServer {
             "symbol_id": sid,
             "depth": depth,
             "callers": list,
+            "candidate_callers": candidate_list,
             "truncated": truncated,
             "coverage": callers_coverage(
                 adapter,
@@ -343,4 +369,255 @@ impl SgpServer {
             ),
         }))
     }
+}
+
+/// Serialize a confirmed-by-LSP or unconfirmed `UnresolvedMemberCall` caller entry.
+pub(crate) fn member_caller_json(
+    cand: &CandidateCaller,
+    target_id: &str,
+    path: Option<&str>,
+    line: Option<usize>,
+    call_site: &Value,
+    confirmed: bool,
+) -> Value {
+    let edge_kinds: Vec<Value> = cand
+        .sv
+        .refs
+        .iter()
+        .filter(|edge| edge.kind == EdgeKind::UnresolvedMemberCall && edge.to == cand.edge_to)
+        .map(|edge| json!(edge.kind))
+        .collect();
+    let provenance = if confirmed {
+        "lsp"
+    } else {
+        "unresolved_member_call"
+    };
+    let mut obj = json!({
+        "symbol_id": cand.sv.symbol_id,
+        "name": cand.sv.display_name,
+        "container_id": cand.sv.container_id,
+        "path": path,
+        "source_line": line,
+        "edge_kinds": edge_kinds,
+        "provenance": [provenance],
+        "contract": cand.sv.contract.surface,
+        "hop": 1usize,
+        "via": target_id,
+        "call_path": [cand.sv.symbol_id, target_id],
+        "call_site": call_site,
+    });
+    if !confirmed && let Value::Object(map) = &mut obj {
+        map.insert("arity".into(), json!(cand.arity));
+    }
+    obj
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares pre-resolved caller query context without re-fetching snapshot targets"
+)]
+fn append_ref_member_candidates(
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    snap_id: &str,
+    repo_root: Option<&std::path::Path>,
+    on_main: bool,
+    target: &SymbolVersion,
+    confirmed_ids: &BTreeSet<SymbolId>,
+    reads: &mut BTreeSet<SymbolId>,
+    list: &mut Vec<Value>,
+) -> Result<Vec<Value>, String> {
+    let t_locs = SgpServer::hit_locations(store, adapter, snap_id, &[target])?;
+    let t_loc = t_locs.get(&target.symbol_id);
+    let target_path = t_loc.map(|l| l.0.as_str());
+    let target_range = t_loc
+        .and_then(|l| l.1)
+        .map(|(_, start)| (start, start + target.body.lines().count().max(1) - 1));
+    let mut pkg_scope = PackageScope::default();
+    let raw_candidates = find_unresolved_member_callers(
+        store,
+        adapter,
+        snap_id,
+        None,
+        target,
+        target_path,
+        confirmed_ids,
+        &mut pkg_scope,
+    )?;
+    let cand_refs: Vec<&SymbolVersion> = raw_candidates.iter().map(|c| &c.sv).collect();
+    let cand_locs = SgpServer::hit_locations(store, adapter, snap_id, &cand_refs)?;
+    let split = if on_main {
+        let ctx = LspConfirmContext {
+            store,
+            adapter,
+            snap_id,
+            repo_root,
+            target,
+            target_path,
+            target_range,
+        };
+        confirm_candidates_with_lsp(&ctx, raw_candidates, &cand_locs)?
+    } else {
+        crate::graph_audit::LspConfirmedSplit {
+            confirmed: Vec::new(),
+            candidates: raw_candidates,
+        }
+    };
+    let method_name =
+        target_member_signature(target).map_or(target.display_name.as_str(), |(m, _)| m);
+    for cand in split.confirmed {
+        reads.insert(cand.sv.symbol_id.clone());
+        let loc = cand_locs.get(&cand.sv.symbol_id);
+        let line = loc.and_then(|l| l.1).map(|p| p.1);
+        let site = call_site(&cand.sv, method_name, line);
+        list.push(member_caller_json(
+            &cand,
+            &target.symbol_id,
+            loc.map(|l| l.0.as_str()),
+            line,
+            &site,
+            true,
+        ));
+    }
+    let mut candidate_list = Vec::with_capacity(split.candidates.len());
+    for cand in split.candidates {
+        reads.insert(cand.sv.symbol_id.clone());
+        let loc = cand_locs.get(&cand.sv.symbol_id);
+        let line = loc.and_then(|l| l.1).map(|p| p.1);
+        let site = call_site(&cand.sv, method_name, line);
+        candidate_list.push(member_caller_json(
+            &cand,
+            &target.symbol_id,
+            loc.map(|l| l.0.as_str()),
+            line,
+            &site,
+            false,
+        ));
+    }
+    Ok(candidate_list)
+}
+
+/// Confirm or discard `UnresolvedMemberCall` candidates using on-disk `main` LSP,
+/// verifying disk-vs-snapshot byte parity whenever `ctx.repo_root` is attached.
+#[expect(
+    clippy::type_complexity,
+    reason = "matches SgpServer::hit_locations map value type"
+)]
+pub(crate) fn confirm_candidates_with_lsp_checked(
+    ctx: &LspConfirmContext<'_>,
+    candidates: Vec<CandidateCaller>,
+    cand_locs: &BTreeMap<SymbolId, (String, Option<(usize, usize)>)>,
+) -> Result<crate::graph_audit::LspConfirmedSplit, String> {
+    const MAX_LSP_PROBES: usize = 16;
+    let mut split = crate::graph_audit::LspConfirmedSplit::default();
+    let Some((method, _)) = target_member_signature(ctx.target) else {
+        split.candidates = candidates;
+        return Ok(split);
+    };
+    let mut disk_cache: BTreeMap<String, bool> = BTreeMap::new();
+    if ctx.repo_root.is_some() {
+        let Some(target_path) = ctx.target_path else {
+            split.candidates = candidates;
+            return Ok(split);
+        };
+        if !disk_matches_snapshot_path(ctx, target_path, &mut disk_cache)? {
+            split.candidates = candidates;
+            return Ok(split);
+        }
+    }
+    for (idx, cand) in candidates.into_iter().enumerate() {
+        if idx >= MAX_LSP_PROBES {
+            split.candidates.push(cand);
+            continue;
+        }
+        let loc = cand_locs.get(&cand.sv.symbol_id);
+        let cand_path = loc.map(|l| l.0.as_str());
+        let cand_line = loc.and_then(|l| l.1).map(|p| p.1);
+        let (Some(path), Some(start)) = (cand_path, cand_line) else {
+            split.candidates.push(cand);
+            continue;
+        };
+        if !disk_matches_snapshot_path(ctx, path, &mut disk_cache)? {
+            split.candidates.push(cand);
+            continue;
+        }
+        let sites = crate::graph_audit::first_member_call_position(&cand.sv.body, start, method);
+        if sites.is_empty() {
+            split.candidates.push(cand);
+            continue;
+        }
+        let mut confirmed = false;
+        let mut all_other_method = true;
+        for (line, col) in sites {
+            let Some((raw_path, def_line)) =
+                ctx.adapter
+                    .resolve_definition_on_main(&cand.sv.language, path, line, col)
+            else {
+                all_other_method = false;
+                continue;
+            };
+            let def_path = raw_path.trim_start_matches("./").replace('\\', "/");
+            if !disk_matches_snapshot_path(ctx, &def_path, &mut disk_cache)? {
+                all_other_method = false;
+                continue;
+            }
+            let matches_target = ctx.target_path == Some(def_path.as_str())
+                && ctx
+                    .target_range
+                    .is_some_and(|(s, e)| def_line >= s && def_line <= e);
+            if matches_target {
+                confirmed = true;
+                break;
+            }
+            if !crate::graph_audit::resolves_to_other_method(ctx, &def_path, def_line)? {
+                all_other_method = false;
+            }
+        }
+        if confirmed {
+            split.confirmed.push(cand);
+        } else if !all_other_method {
+            split.candidates.push(cand);
+        }
+    }
+    Ok(split)
+}
+
+fn disk_matches_snapshot_path(
+    ctx: &LspConfirmContext<'_>,
+    rel_path: &str,
+    cache: &mut BTreeMap<String, bool>,
+) -> Result<bool, String> {
+    let Some(repo_root) = ctx.repo_root else {
+        return Ok(true);
+    };
+    if let Some(&ok) = cache.get(rel_path) {
+        return Ok(ok);
+    }
+    let normalized = rel_path.replace('\\', "/");
+    let safe = !normalized.is_empty()
+        && std::path::Path::new(&normalized)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+    let ok = if !safe {
+        false
+    } else if let (Ok(canon_root), Ok(canon_abs)) = (
+        sace_host::canonical_plain(repo_root),
+        sace_host::canonical_plain(&repo_root.join(&normalized)),
+    ) && canon_abs.starts_with(&canon_root)
+        && canon_abs.is_file()
+        && let Ok(disk_bytes) = std::fs::read(&canon_abs)
+        && let Some((ctr, members)) = crate::graph_audit::lookup_container_and_members(
+            ctx.store,
+            ctx.snap_id,
+            None,
+            &normalized,
+        )?
+    {
+        let projected = crate::graph_audit::load_container_text(ctx.adapter, &ctr, &members);
+        disk_bytes == projected.as_bytes()
+    } else {
+        false
+    };
+    cache.insert(rel_path.to_string(), ok);
+    Ok(ok)
 }

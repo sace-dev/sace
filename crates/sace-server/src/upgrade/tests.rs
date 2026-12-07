@@ -498,3 +498,57 @@ fn a_failed_backup_restarts_the_untouched_old_server_without_swapping() {
         ]
     );
 }
+
+#[test]
+fn server_lock_round_trips_detects_liveness_and_only_its_own_pid_clears_it() {
+    let dir = std::env::temp_dir().join(format!("sace-server-lock-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let live_pid = std::process::id();
+    let lock = ServerLock {
+        pid: live_pid,
+        bind: "127.0.0.1:8442".into(),
+        scheme: "http".into(),
+        data_dir: dir.clone(),
+        started_at_ms: Some(1234),
+        version: Some("0.1.0".into()),
+    };
+    write_server_lock(&dir, &lock).unwrap();
+    assert_eq!(read_server_lock(&dir), Some(lock.clone()));
+    assert_eq!(active_server_lock(&dir), Some(lock));
+
+    clear_server_lock(&dir, live_pid.saturating_add(1));
+    assert!(
+        read_server_lock(&dir).is_some(),
+        "another pid never clears server.lock.json"
+    );
+    clear_server_lock(&dir, live_pid);
+    assert!(read_server_lock(&dir).is_none());
+
+    // Stale lock (pid 0) is treated as inactive and replaced by ServerLockGuard::acquire.
+    let dead = ServerLock {
+        pid: 0,
+        bind: "127.0.0.1:8442".into(),
+        scheme: "http".into(),
+        data_dir: dir.clone(),
+        started_at_ms: None,
+        version: None,
+    };
+    write_server_lock(&dir, &dead).unwrap();
+    assert!(active_server_lock(&dir).is_none());
+
+    let guard = ServerLockGuard::acquire(&dir, "127.0.0.1:0", "http").unwrap();
+    guard.update("127.0.0.1:8442", "https").unwrap();
+    let active = active_server_lock(&dir).expect("guard must write active lock");
+    assert_eq!(active.pid, live_pid);
+    assert_eq!(active.bind, "127.0.0.1:8442");
+    assert_eq!(active.scheme, "https");
+    drop(guard);
+    assert!(
+        read_server_lock(&dir).is_none(),
+        "drop must clear server.lock.json"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

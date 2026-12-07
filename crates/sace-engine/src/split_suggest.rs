@@ -22,7 +22,7 @@ use self::fragments::{associate_imports, partition_container_roots};
 
 use crate::bloat_guard::{container_line_count, line_count};
 use crate::policy::TestClassifier;
-use sace_model::{ContainerId, EdgeKind, Snapshot, SymbolId, SymbolVersion};
+use sace_model::{ContainerId, Snapshot, SymbolId, SymbolVersion};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -271,7 +271,7 @@ fn intra_container_targets<'a>(
 ) -> Vec<&'a str> {
     let mut targets = Vec::new();
     for edge in &sv.refs {
-        if edge.kind != EdgeKind::Unresolved
+        if edge.kind.is_resolved()
             && let Some((&key, _)) = container_syms.get_key_value(edge.to.as_str())
         {
             targets.push(key);
@@ -297,7 +297,7 @@ fn collect_external_callers<'a>(
             continue;
         }
         for edge in &caller_sv.refs {
-            if edge.kind != EdgeKind::Unresolved && container_syms.contains_key(edge.to.as_str()) {
+            if edge.kind.is_resolved() && container_syms.contains_key(edge.to.as_str()) {
                 callers
                     .entry(edge.to.as_str())
                     .or_default()

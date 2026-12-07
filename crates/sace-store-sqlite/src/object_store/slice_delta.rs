@@ -5,7 +5,7 @@ use crate::codec::{EMPTY_MANIFEST, MASK_CTR, MAX_CHANGED_DELTA_STEPS, decode_blo
 use crate::{HeadIdx, MASK_SYM, SqliteStore, backend};
 use rusqlite::{Connection, OptionalExtension, params};
 use sace_engine::StoreError;
-use sace_model::{Container, ContainerId, EdgeKind, Snapshot, SnapshotId, SymbolId, SymbolVersion};
+use sace_model::{Container, ContainerId, Snapshot, SnapshotId, SymbolId, SymbolVersion};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Upper bound on delta-touched symbols before falling back to full `get_snapshot`.
@@ -348,7 +348,7 @@ fn load_forward_context(
         for to in sv.parent_id.iter().chain(
             sv.refs
                 .iter()
-                .filter(|e| e.kind != EdgeKind::Unresolved)
+                .filter(|e| e.kind.is_resolved())
                 .map(|e| &e.to),
         ) {
             if !maps.base_syms.contains_key(to)

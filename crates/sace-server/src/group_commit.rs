@@ -26,8 +26,9 @@
 //!     [`GroupTxOutcome::Unavailable`] without bisecting or corrupting repository state.
 //!
 //! A batch of `K` txs costs at most `2K - 1` deterministic passes (`bisect_passes`), and exactly
-//! one when green. Group commit runs on full-snapshot stores (`MemoryStore`); a delta store
-//! (`SqliteStore`) and txs with container operations or order changes are answered `Ineligible`
+//! one when green. Group commit runs on both full-snapshot stores (`MemoryStore`) and delta
+//! stores (`SqliteStore`, via `load_check_slice_delta` + `phase2_cas_delta`); Heavy commits
+//! (manifests or >3 packages), container operations, and order changes are answered `Ineligible`
 //! and keep using the `O(k)` two-phase path ([`crate::compiler_pool::RepoCommitter::two_phase_commit`]).
 
 use crate::compiler_pool::{CompilerPool, CompilerPoolError, SharedStore};
@@ -297,9 +298,10 @@ pub(super) struct Prepared {
 pub(super) enum Landing {
     /// The chain is stored and the ref moved `HEAD -> tip` (one commit per tx, in order).
     Published { commits: Vec<Commit>, tip: CommitId },
-    /// Per-tx derived writes along the chain differ from the union's: the green pass does not
-    /// decompose into per-tx commits, so the batch is split like a failed one.
+    /// Per-tx derived writes or batch pre-checks did not decompose cleanly: split and bisect.
     Undecomposable,
+    /// Single-tx pre-check or Phase 2 deterministic failure.
+    Rejected(CommitError),
     /// The ref moved outside the commit lock: nothing was published.
     RefMoved { head_commit: CommitId },
 }
@@ -355,13 +357,16 @@ impl RunState {
 }
 
 /// Why `tx` cannot be group-committed (`None` = eligible).
-pub(super) fn ineligible_reason(tx: &TxHandle, delta_store: bool) -> Option<String> {
-    if delta_store {
-        Some("delta store: commit through the O(k) two-phase path".into())
-    } else if !tx.container_writes.is_empty() || !tx.deleted_containers.is_empty() {
+pub(super) fn ineligible_reason(
+    tx: &TxHandle,
+    compile_class: crate::scheduler::CompileClass,
+) -> Option<String> {
+    if !tx.container_writes.is_empty() || !tx.deleted_containers.is_empty() {
         Some("container operations: commit through the two-phase path".into())
     } else if !tx.order_touched.is_empty() {
         Some("container order changes: commit through the two-phase path".into())
+    } else if compile_class == crate::scheduler::CompileClass::Heavy {
+        Some("heavy commit (manifests or >3 packages): commit isolated on two-phase path".into())
     } else {
         None
     }
@@ -369,7 +374,7 @@ pub(super) fn ineligible_reason(tx: &TxHandle, delta_store: bool) -> Option<Stri
 
 /// `true` when the per-tx derived writes computed along the chain (`chain`: id -> contract hash)
 /// are exactly the union pass's derived writes.
-fn derived_matches(
+pub(super) fn derived_matches(
     chain: &BTreeMap<SymbolId, String>,
     union: &BTreeMap<SymbolId, SymbolVersion>,
 ) -> bool {
@@ -778,6 +783,67 @@ impl GroupCommitter {
     ) -> Result<GroupCommitReport, CompilerPoolError> {
         self.commit_batch_async(pending).await
     }
+    /// Dispatch a green validated sub-batch to either delta CAS chain or full-snapshot chain.
+    // @sace-calls land_validated_batch
+    pub(super) fn land_validated_batch(
+        &self,
+        adapter: &dyn LanguageAdapter,
+        target_ref: &str,
+        delta_store: bool,
+        head: (&CommitId, &Commit, &Snapshot),
+        batch: &[Prepared],
+        union_derived: &BTreeMap<SymbolId, SymbolVersion>,
+    ) -> Result<Landing, CompilerPoolError> {
+        if delta_store {
+            GroupCommitter::land_chain_delta(
+                self,
+                adapter,
+                target_ref,
+                (head.0, head.1),
+                head.2,
+                batch,
+                union_derived,
+            )
+        } else {
+            self.land_chain(adapter, target_ref, head, batch, union_derived)
+        }
+    }
+    /// `HEAD` metadata only (`O(1)`): commit id and commit record without loading full snapshot.
+    // @sace-calls load_head_meta
+    pub(super) fn load_head_meta(
+        &self,
+        target_ref: &str,
+    ) -> Result<(CommitId, Commit), CompilerPoolError> {
+        Ok(self
+            .with_store(|s| -> Result<_, StoreError> {
+                let cid = s.get_ref(target_ref)?;
+                let commit = s.get_commit(&cid)?;
+                Ok((cid, commit))
+            })?
+            .map_err(CommitError::from)?)
+    }
+    /// Symbols `tx` writes whose version on `head_snap_id` differs from `tx.base` (`O(k)`).
+    // @sace-calls stale_symbols_in_snapshot
+    pub(super) fn stale_symbols_in_snapshot(
+        &self,
+        tx: &TxHandle,
+        head_snap_id: &str,
+    ) -> Result<Vec<SymbolId>, CompilerPoolError> {
+        let ids: BTreeSet<SymbolId> = tx.writes.keys().cloned().collect();
+        let (base, head) = self
+            .with_store(|s| -> Result<_, StoreError> {
+                let base = s.get_symbols_in_snapshot(&tx.base_snapshot_id, &ids)?;
+                let head = s.get_symbols_in_snapshot(head_snap_id, &ids)?;
+                Ok((base, head))
+            })?
+            .map_err(CommitError::from)?;
+        Ok(ids
+            .into_iter()
+            .filter(|id| {
+                base.get(id).map_or(0, |sv| sv.sym_ver) != head.get(id).map_or(0, |sv| sv.sym_ver)
+            })
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -788,3 +854,5 @@ mod test_harness;
 
 #[cfg(test)]
 mod tests;
+
+mod delta;

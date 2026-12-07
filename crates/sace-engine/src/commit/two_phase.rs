@@ -19,7 +19,7 @@ impl CommitEngine {
     /// Guard 1 refinement: a symbol this tx CREATES (absent at its base) that another agent
     /// concurrently created on `HEAD` with the same id and the same live scope is reported as
     /// the scope collision it is (importer-scheme ids are derived from path + name).
-    pub(super) fn concurrent_create(
+    pub fn concurrent_create(
         sym_id: &SymbolId,
         staged: &SymbolVersion,
         absent_at_base: bool,

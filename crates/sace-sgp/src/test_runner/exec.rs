@@ -206,6 +206,7 @@ pub(super) fn execute(
         impact_selection: None,
         cached: false,
         original_duration_ms: None,
+        cache_miss_reason: None,
     };
     drop(scratch);
     Ok(report)
@@ -287,23 +288,65 @@ pub(super) fn execute_batch(
     ))
 }
 
-/// Nearest ancestor directory of `rel` (relative to `root`) holding a package manifest, or `""`
-/// (the whole repository) when none does.
-pub(super) fn package_root(root: &Path, rel: &str) -> String {
+/// Whether `rel` is a non-code doc, config, or asset path that must never trigger mirroring of
+/// the repository root (`""`).
+pub(super) fn is_non_code_path(rel: &str) -> bool {
+    if sace_adapter_md::is_markdown_path(rel)
+        || sace_adapter_hcl::model::is_hcl_path(rel)
+        || sace_adapter_config::Format::for_path(rel).is_some()
+    {
+        return true;
+    }
+    let ext = Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    matches!(
+        ext.as_deref(),
+        Some(
+            "txt"
+                | "rst"
+                | "adoc"
+                | "hcl"
+                | "lock"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "svg"
+                | "webp"
+                | "ico"
+                | "pdf"
+        )
+    )
+}
+
+/// Nearest ancestor directory of `rel` (relative to `root`) holding a package manifest.
+///
+/// Returns `Some("libs/...")` for a nested package, `Some("")` ONLY when `root` itself contains a
+/// package manifest and `rel` is an importable code file (not a loose doc/config/asset), or
+/// `None` when no ancestor directory (including `root`) contains a package manifest.
+pub(super) fn package_root(root: &Path, rel: &str) -> Option<String> {
     let mut dir = Path::new(rel).parent();
     while let Some(d) = dir {
-        if d.as_os_str().is_empty() {
-            break;
+        let is_repo_root = d.as_os_str().is_empty();
+        if is_repo_root && is_non_code_path(rel) {
+            return None;
         }
+        let candidate = if is_repo_root {
+            root.to_path_buf()
+        } else {
+            root.join(d)
+        };
         if PACKAGE_MANIFESTS
             .iter()
-            .any(|m| root.join(d).join(m).is_file())
+            .any(|m| candidate.join(m).is_file())
         {
-            return d.to_string_lossy().replace('\\', "/");
+            return Some(d.to_string_lossy().replace('\\', "/"));
         }
         dir = d.parent();
     }
-    String::new()
+    None
 }
 
 pub(super) fn elapsed_ms(started: Instant) -> u64 {

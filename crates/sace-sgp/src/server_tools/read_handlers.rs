@@ -1,9 +1,10 @@
 //! Read-only graph queries, symbol search, grep, commit log/inspection, and GC sweep handlers.
 
 use super::tx_handlers::batch_strings;
+use super::tx_search::{exact_search_with_tx, semantic_search_with_tx};
 use crate::{SgpServer, ToolRequest, sgp, str_param, to_json, tx_reads, usize_param};
 use sace_engine::search::{SearchFilter, reciprocal_rank_fusion};
-use sace_engine::{LanguageAdapter, ObjectStore};
+use sace_engine::{LanguageAdapter, ObjectStore, TxHandle};
 use sace_model::{Container, ContainerId, EdgeKind, SymbolId, SymbolVersion};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -106,35 +107,31 @@ impl SgpServer {
     pub(crate) fn ranked_search(
         store: &dyn ObjectStore,
         snap_id: &str,
+        tx: Option<&TxHandle>,
         q: &str,
         mode: &str,
         filter: &SearchFilter,
     ) -> Result<Vec<(SymbolVersion, Option<f64>)>, String> {
+        // @sace-calls exact_search_with_tx
+        // @sace-calls semantic_search_with_tx
         let ranked = match mode {
-            "exact" => store
-                .search_symbols_filtered_in_snapshot(snap_id, q, filter)
-                .map_err(|e| e.to_string())?
+            "exact" => exact_search_with_tx(store, snap_id, tx, q, filter)?
                 .into_iter()
                 .map(|sv| (sv, None))
                 .collect(),
-            "semantic" => store
-                .search_symbols_bm25_in_snapshot(snap_id, q, filter)
-                .map_err(|e| e.to_string())?
+            "semantic" => semantic_search_with_tx(store, snap_id, tx, q, filter)?
                 .into_iter()
                 .map(|h| (h.symbol, Some(h.score)))
                 .collect(),
             "hybrid" => {
                 // The exact half hides `__stmt_N` pseudo-symbols too, unless asked.
                 let hide_stmt = !sace_engine::search::query_wants_stmt_symbols(q);
-                let exact: Vec<SymbolVersion> = store
-                    .search_symbols_filtered_in_snapshot(snap_id, q, filter)
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
-                    .filter(|sv| !(hide_stmt && sace_engine::search::is_stmt_pseudo_symbol(sv)))
-                    .collect();
-                let semantic = store
-                    .search_symbols_bm25_in_snapshot(snap_id, q, filter)
-                    .map_err(|e| e.to_string())?;
+                let exact: Vec<SymbolVersion> =
+                    exact_search_with_tx(store, snap_id, tx, q, filter)?
+                        .into_iter()
+                        .filter(|sv| !(hide_stmt && sace_engine::search::is_stmt_pseudo_symbol(sv)))
+                        .collect();
+                let semantic = semantic_search_with_tx(store, snap_id, tx, q, filter)?;
                 let mut pool: BTreeMap<SymbolId, SymbolVersion> = BTreeMap::new();
                 let exact_ids: Vec<SymbolId> =
                     exact.iter().map(|sv| sv.symbol_id.clone()).collect();
@@ -170,6 +167,34 @@ impl SgpServer {
         ref_name: &str,
         params: &Value,
     ) -> Result<Value, String> {
+        // @sace-calls search_symbols_inner
+        let snap_id = Self::head_snapshot_id(store, ref_name)?;
+        self.search_symbols_inner(store, adapter, &snap_id, None, params)
+    }
+
+    /// Run `search_symbols` against an open transaction's `tx.base + staged` overlay.
+    pub(crate) fn search_symbols_in_tx(
+        &self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx: &TxHandle,
+        params: &Value,
+    ) -> Result<Value, String> {
+        // @sace-calls search_symbols_inner
+        self.search_symbols_inner(store, adapter, &tx.base_snapshot_id, Some(tx), params)
+    }
+
+    fn search_symbols_inner(
+        &self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        snap_id: &str,
+        tx: Option<&TxHandle>,
+        params: &Value,
+    ) -> Result<Value, String> {
+        // @sace-calls ranked_search
+        // @sace-calls hit_locations
+        // @sace-calls hit_locations_with_tx
         let batch = batch_strings(params, "queries")?;
         let is_batch = batch.is_some();
         if is_batch && params.get("query").is_some() {
@@ -195,11 +220,10 @@ impl SgpServer {
         } else {
             limit
         };
-        let snap_id = Self::head_snapshot_id(store, ref_name)?;
         let mut seen = BTreeSet::new();
         let mut ranked = Vec::new();
         for query in &queries {
-            let candidates = Self::ranked_search(store, &snap_id, query, mode, &filter)?;
+            let candidates = Self::ranked_search(store, snap_id, tx, query, mode, &filter)?;
             if !is_batch {
                 ranked = candidates;
                 break;
@@ -218,7 +242,10 @@ impl SgpServer {
         let total = ranked.len().min(count_cap);
         ranked.truncate(limit);
         let refs: Vec<&SymbolVersion> = ranked.iter().map(|(sv, _)| sv).collect();
-        let locs = Self::hit_locations(store, adapter, &snap_id, &refs)?;
+        let locs = match tx {
+            Some(_) => hit_locations_with_tx(store, adapter, snap_id, tx, &refs)?,
+            None => Self::hit_locations(store, adapter, snap_id, &refs)?,
+        };
         let hits: Vec<Value> = ranked
             .iter()
             .map(|(sv, score)| {
@@ -347,7 +374,7 @@ impl SgpServer {
         let mut kinds: BTreeSet<&EdgeKind> = caller
             .refs
             .iter()
-            .filter(|e| e.to == target && e.kind != EdgeKind::Unresolved)
+            .filter(|e| e.to == target && e.kind.is_resolved())
             .map(|e| &e.kind)
             .collect();
         if caller.parent_id.as_deref() == Some(target) {
@@ -362,7 +389,7 @@ impl SgpServer {
             || sv
                 .refs
                 .iter()
-                .any(|e| e.to == target && e.kind != EdgeKind::Unresolved)
+                .any(|e| e.to == target && e.kind.is_resolved())
     }
 
     /// Resolve a SACE commit id, a ref name, or a Git commit SHA (full or an unambiguous prefix
@@ -679,7 +706,7 @@ pub(super) fn member_positions_with_tx(
     store: &dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
     snap_id: &str,
-    tx: Option<&sace_engine::TxHandle>,
+    tx: Option<&TxHandle>,
     ctr: &Container,
     sids: &BTreeSet<&str>,
 ) -> Result<BTreeMap<SymbolId, (usize, usize)>, String> {
@@ -715,7 +742,7 @@ pub(super) fn hit_locations_with_tx(
     store: &dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
     snap_id: &str,
-    tx: Option<&sace_engine::TxHandle>,
+    tx: Option<&TxHandle>,
     hits: &[&SymbolVersion],
 ) -> Result<BTreeMap<SymbolId, HitLocation>, String> {
     let mut by_ctr: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();

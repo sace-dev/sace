@@ -552,6 +552,7 @@ fn commit_id(result: &Value) -> Option<&str> {
 
 fn render_warnings(body: &Value, err: &mut String) {
     let warnings = &body["warnings"];
+    let mut seen = std::collections::BTreeSet::new();
     for key in [
         "shown",
         "sibling_additions",
@@ -559,12 +560,13 @@ fn render_warnings(body: &Value, err: &mut String) {
         "in_flight_overlap",
     ] {
         for item in warnings[key].as_array().into_iter().flatten() {
-            let _ = writeln!(
-                err,
-                "warning: {}",
-                item.as_str()
-                    .map_or_else(|| item.to_string(), str::to_string)
-            );
+            let line = item
+                .as_str()
+                .map_or_else(|| item.to_string(), str::to_string);
+            if !seen.contains(&line) {
+                let _ = writeln!(err, "warning: {line}");
+                seen.insert(line);
+            }
         }
     }
     if let Some(more) = warnings["overflow_count"].as_u64().filter(|more| *more > 0) {
@@ -627,6 +629,9 @@ pub(super) fn render(command: &str, body: &Value, passed: bool, json_output: boo
         "search" => render_search(last, out),
         "callers" => render_callers(last, out),
         "split" => render_split(last, out),
+        "analyze" if last.get("clusters").is_some() || last.get("total_lines").is_some() => {
+            render_split(last, out);
+        }
         // @sace-calls render_cleanup
         "cleanup" => render_cleanup(last, out),
         "list" => render_list(last, out),
@@ -634,24 +639,30 @@ pub(super) fn render(command: &str, body: &Value, passed: bool, json_output: boo
         "rename" => render_rename(last, result, out, &mut rendered.stderr),
         // @sace-calls render_replace
         "replace" => super::replace::render_replace(last, result, out, &mut rendered.stderr),
+        // @sace-calls render_preview
+        "diff" if last.get("would_commit").is_some() => {
+            rendered.ok = render_preview(&steps, last, out, &mut rendered.stderr);
+        }
         "diff" => {
             if !render_diff(last, out) {
                 rendered.stderr.push_str("no changes\n");
             }
         }
+        // @sace-calls render_preview
         "preview" => {
-            if let Some(diff) = steps.first().filter(|_| steps.len() > 1) {
-                render_diff(diff, out);
-            }
-            render_diagnostics(last, &mut rendered.stderr);
-            let would_commit = last["would_commit"] == true;
-            let _ = writeln!(out, "would_commit: {would_commit}");
-            if last["base_stale"] == true {
-                let _ = writeln!(out, "base_stale: true (sgp tx rebase)");
-            }
-            rendered.ok = would_commit;
+            rendered.ok = render_preview(&steps, last, out, &mut rendered.stderr);
+        }
+        // @sace-calls render_impacted
+        "test"
+            if last.get("tests").is_some()
+                && last.get("passed").is_none()
+                && last.get("status").is_none() =>
+        {
+            render_impacted(last, out);
         }
         "test" => rendered.ok = render_test(last, out),
+        // @sace-calls render_impacted
+        "impacted" => render_impacted(last, out),
         "commit" => {
             let _ = writeln!(out, "{}", commit_id(last).unwrap_or("committed"));
         }
@@ -758,4 +769,44 @@ pub(super) fn render_tx_status(state: Option<&SessionState>, key: &str) -> Strin
         let _ = writeln!(out, "ref {ref_name}");
     }
     out
+}
+
+fn render_preview(steps: &[&Value], last: &Value, out: &mut String, err: &mut String) -> bool {
+    // @sace-calls render_preview
+    if let Some(diff) = steps.first().filter(|_| steps.len() > 1) {
+        // @sace-calls render_diff
+        render_diff(diff, out);
+    }
+    // @sace-calls render_diagnostics
+    render_diagnostics(last, err);
+    let would_commit = last["would_commit"] == true;
+    let _ = writeln!(out, "would_commit: {would_commit}");
+    if last["base_stale"] == true {
+        let _ = writeln!(out, "base_stale: true (sgp tx rebase)");
+    }
+    would_commit
+}
+
+fn render_impacted(result: &Value, out: &mut String) {
+    // @sace-calls render_impacted
+    let tests: Vec<&Value> = result["tests"].as_array().into_iter().flatten().collect();
+    if result["fallback_to_full"] == true {
+        let _ = writeln!(out, "fallback_to_full: true");
+    }
+    if tests.is_empty() {
+        if result["fallback_to_full"] != true {
+            out.push_str("no impacted tests\n");
+        }
+        return;
+    }
+    for item in tests {
+        let filters: Vec<&str> = item["filters"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        // @sace-calls row
+        row(out, item, None, &filters.join(", "));
+    }
 }

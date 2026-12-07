@@ -877,33 +877,12 @@ check_remote_worker_pool() {
 
 check_server_scheduler_lanes() {
   local f=server_scheduler_lanes.qnt
-  echo "#### Model 27: 3-lane scheduler & weighted MemoryBudget admission control ($f)"
-  tlc $f "real: bounded RAM, exclusive slots, no HOL, clean idle" ssl_real "invAll" ok
-  tlc $f "bug 1: count-only test cap  -> RAM budget exceeded"     ssl_bug_unbounded_test_ram    "invMemBounded"        violation
-  tlc $f "bug 2: leak permit on cancel -> leaked weight"          ssl_bug_leak_permit_on_cancel "invMemBounded"        violation
-  tlc $f "bug 2: leak permit on cancel -> dirty idle state"       ssl_bug_leak_permit_on_cancel "invCleanIdle"         violation
-  tlc $f "bug 3: no slot check        -> shared worker slot"      ssl_bug_shared_slot           "invSlotExclusive"     violation
-  tlc $f "bug 4: fast lane needs slot -> head-of-line block"      ssl_bug_shared_pool_hol       "invNoFastHolBlocking" violation
-  obs $f "reachable: fast AST admitted while RAM+slots full"      ssl_real "obsFastDuringFullMem"
-  obs $f "reachable: overloaded test rejected with 429"           ssl_real "obsReject429"
-  obs $f "reachable: cancel + timeout recover cleanly"            ssl_real "obsRecoverAfterCancelTimeout"
-  obs $f "reachable: all compiler slots run in parallel"          ssl_real "obsAllSlotsUsedInParallel"
-  echo
+  source ./check_server_scheduler_lanes.sh
 }
 
 check_group_commit_bisect() {
   local f=group_commit_bisect.qnt
-  echo "#### Model 28: pre-commit bisecting group commit ($f)"
-  tlc $f "real: sound, no reverts, no lost updates, good kept"    gcb_real "invAll" ok
-  tlc $f "bug 1: commit before check  -> invalid tx on main"      gcb_bug_commit_before_validate         "invNeverCommitsInvalid"     violation
-  tlc $f "bug 1: commit before check  -> main reverted"           gcb_bug_commit_before_validate         "invNoReverts"               violation
-  tlc $f "bug 2: reject whole batch   -> valid peer dropped"      gcb_bug_reject_whole_batch             "invValidNotDroppedByBadPeer" violation
-  tlc $f "bug 3: skip right recheck   -> pairwise conflict lands" gcb_bug_skip_recheck_after_left_commit "invNeverCommitsInvalid"     violation
-  tlc $f "reachable (TLC): multi-tx batch lands in 1 pass"        gcb_real "notObsBatchLandedMulti"               violation
-  tlc $f "reachable (TLC): bisect isolates bad & lands good"      gcb_real "notObsBisectIsolatedBadAndLandedGood" violation
-  tlc $f "reachable (TLC): pairwise conflict isolated on split"   gcb_real "notObsPairwiseConflictIsolated"       violation
-  tlc $f "reachable (TLC): stale tx rebased & landed"             gcb_real "notObsStaleRebasedLanded"             violation
-  echo
+  source ./check_group_commit_bisect.sh
 }
 
 check_rebase_tx_rank_shift() {

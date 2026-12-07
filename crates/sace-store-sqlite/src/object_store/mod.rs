@@ -5,6 +5,9 @@ mod graph_queries;
 mod search_grep;
 mod slice_delta;
 
+#[cfg(test)]
+mod delta_chain_tests;
+
 use crate::codec::{CTR_TOMBSTONE, EMPTY_MANIFEST, codec_err, decode_blob, encode_blob};
 use crate::{Dedupe, SqliteStore, backend};
 use rusqlite::{Connection, OptionalExtension, params};

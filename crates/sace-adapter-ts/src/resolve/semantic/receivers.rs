@@ -13,7 +13,10 @@ use oxc_semantic::{AstNode, NodeId, Semantic};
 use oxc_span::{GetSpan, Span};
 use sace_model::{EdgeKind, SymbolMapEntry};
 
-use super::{BindingId, MemberAccess, Target, Usage, reference_target, reference_use, symbol_at};
+use super::{
+    BindingId, MemberAccess, MemberCallSite, Target, Usage, reference_target, reference_use_call,
+    symbol_at,
+};
 
 type Bindings = BTreeMap<BindingId, Target>;
 
@@ -33,7 +36,7 @@ impl Receivers {
         node: &AstNode<'_>,
         maps: &[SymbolMapEntry],
         bindings: &Bindings,
-    ) -> Option<Usage> {
+    ) -> Option<(Usage, Option<MemberCallSite>)> {
         match node.kind() {
             AstKind::IdentifierReference(id) => {
                 let reference = semantic.scoping().get_reference(id.reference_id.get()?);
@@ -44,26 +47,26 @@ impl Receivers {
                         .entry(binding)
                         .or_insert_with(|| local_target(semantic, binding, bindings))
                 {
-                    let mut usage =
-                        reference_use(semantic, node.id(), id.span, target.clone(), false);
+                    let (mut usage, call_site) =
+                        reference_use_call(semantic, node.id(), id.span, target.clone(), false);
                     if !usage.members.is_empty() {
                         usage.access = MemberAccess::Typed;
-                        return Some(usage);
+                        return Some((usage, call_site));
                     }
                 }
                 let target = reference_target(semantic, id, bindings)?;
                 let is_type = reference.flags().is_type();
                 if !is_type
-                    && let Some(usage) = new_expression_usage(semantic, node.id(), id.span, target)
+                    && let Some(found) = new_expression_usage(semantic, node.id(), id.span, target)
                 {
-                    return Some(usage);
+                    return Some(found);
                 }
-                let mut usage =
-                    reference_use(semantic, node.id(), id.span, target.clone(), is_type);
+                let (mut usage, call_site) =
+                    reference_use_call(semantic, node.id(), id.span, target.clone(), is_type);
                 if !is_type && is_class_heritage(semantic, node.id(), id.span, maps) {
                     usage.kind = EdgeKind::Extends;
                 }
-                Some(usage)
+                Some((usage, call_site))
             }
             AstKind::ThisExpression(_) | AstKind::Super(_) => {
                 let (class_node, class, is_static) = enclosing_class(semantic, node.id())?;
@@ -73,8 +76,8 @@ impl Receivers {
                 } else {
                     Target::Symbol(symbol_at(maps, class.span.start)?.clone())
                 };
-                let mut usage =
-                    reference_use(semantic, node.id(), node.kind().span(), target, false);
+                let (mut usage, call_site) =
+                    reference_use_call(semantic, node.id(), node.kind().span(), target, false);
                 let first = usage.members.first()?;
                 if !is_super
                     && usage.members.len() > 1
@@ -98,7 +101,7 @@ impl Receivers {
                         MemberAccess::Instance
                     };
                 }
-                Some(usage)
+                Some((usage, call_site))
             }
             _ => None,
         }
@@ -155,7 +158,7 @@ fn new_expression_usage(
     node: NodeId,
     mut span: Span,
     target: &Target,
-) -> Option<Usage> {
+) -> Option<(Usage, Option<MemberCallSite>)> {
     let mut prefix_members = Vec::new();
     for ancestor in semantic.nodes().ancestors(node) {
         match ancestor.kind() {
@@ -174,13 +177,18 @@ fn new_expression_usage(
                     };
                     import.names.extend(prefix_members);
                 }
-                let mut usage =
-                    reference_use(semantic, ancestor.id(), new_expr.span, callee_target, false);
+                let (mut usage, call_site) = reference_use_call(
+                    semantic,
+                    ancestor.id(),
+                    new_expr.span,
+                    callee_target,
+                    false,
+                );
                 if usage.members.is_empty() {
                     return None;
                 }
                 usage.access = MemberAccess::Typed;
-                return Some(usage);
+                return Some((usage, call_site));
             }
             _ => return None,
         }

@@ -233,7 +233,7 @@ fn projection_key<'a>(
     let mut cross_refs = BTreeSet::new();
     for sv in members {
         for edge in &sv.refs {
-            if edge.kind == EdgeKind::Unresolved {
+            if !edge.kind.is_resolved() {
                 continue;
             }
             let Some(t) = snap.symbols.get(&edge.to) else {

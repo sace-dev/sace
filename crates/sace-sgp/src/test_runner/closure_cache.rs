@@ -10,7 +10,9 @@
 mod tests;
 
 use super::TestRunSpec;
-use super::cache::{ClosureDigest, DISK_ROOT_CANDIDATES, ExecContext, ToolchainVersionCache};
+use super::cache::{
+    ClosureDigest, ClosureOutcome, DISK_ROOT_CANDIDATES, ExecContext, ToolchainVersionCache,
+};
 use sace_model::Snapshot;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -30,6 +32,7 @@ pub enum ClosureScopeKey {
     Path {
         runner: String,
         targets: Vec<String>,
+        config_paths: Vec<String>,
     },
 }
 
@@ -44,6 +47,7 @@ pub struct ClosureCacheKey {
 
 impl ClosureCacheKey {
     /// Derive the canonical cache key for `(snapshot_id, spec, is_batch, has_runtime_edges)`.
+    // @sace-calls parse_scoped_path_cache_key
     #[must_use]
     pub fn from_spec(
         snapshot_id: impl Into<String>,
@@ -58,14 +62,16 @@ impl ClosureCacheKey {
         {
             ClosureScopeKey::Cargo(packages)
         } else if !has_runtime_edges
-            && let Some(targets) =
-                ClosureDigest::parse_scoped_path_targets(&spec.command, &spec.args)
+            && let Some((runner, targets, config_paths)) =
+                ClosureDigest::parse_scoped_path_cache_key(&spec.command, &spec.args)
         {
             ClosureScopeKey::Path {
-                runner: ToolchainVersionCache::program_basename(&spec.command),
+                runner: runner.to_string(),
                 targets,
+                config_paths,
             }
         } else {
+            let _ = ToolchainVersionCache::program_basename(&spec.command);
             ClosureScopeKey::Full
         };
         Self {
@@ -109,14 +115,20 @@ pub struct ClosureCacheStats {
 #[derive(Debug, Clone)]
 struct CachedClosureEntry {
     digest: ClosureDigest,
+    fallback_reason: Option<String>,
     untracked_disk_roots: Vec<&'static str>,
+    extra_disk_paths: Vec<String>,
 }
+
+type InvocationSignature = (Option<String>, String, Vec<String>, Option<String>);
 
 #[derive(Debug)]
 struct ClosureCacheInner {
     capacity: usize,
     entries: BTreeMap<ClosureCacheKey, CachedClosureEntry>,
     order: VecDeque<ClosureCacheKey>,
+    last_closures: BTreeMap<InvocationSignature, String>,
+    last_closure_order: VecDeque<InvocationSignature>,
     hits: u64,
     misses: u64,
     evictions: u64,
@@ -149,6 +161,8 @@ impl ClosureDigestCache {
                 capacity,
                 entries: BTreeMap::new(),
                 order: VecDeque::new(),
+                last_closures: BTreeMap::new(),
+                last_closure_order: VecDeque::new(),
                 hits: 0,
                 misses: 0,
                 evictions: 0,
@@ -190,6 +204,34 @@ impl ClosureDigestCache {
         spec: &TestRunSpec,
         is_batch: bool,
     ) -> ClosureDigest {
+        self.compute_with_head_outcome(
+            snapshot,
+            has_runtime_edges,
+            repo_root,
+            git_head,
+            spec,
+            is_batch,
+        )
+        .digest
+    }
+
+    /// Compute or retrieve [`ClosureOutcome`] (digest + fallback reason) using a pre-verified Git
+    /// `HEAD` SHA.
+    // @sace-calls collect_untracked_disk_roots
+    // @sace-calls hash_untracked_list
+    // @sace-calls replace_disk_roots_digest
+    // @sace-calls insert_bounded
+    // @sace-calls compute_with_head_outcome
+    #[must_use]
+    pub fn compute_with_head_outcome(
+        &self,
+        snapshot: &Snapshot,
+        has_runtime_edges: bool,
+        repo_root: Option<&Path>,
+        git_head: Option<&str>,
+        spec: &TestRunSpec,
+        is_batch: bool,
+    ) -> ClosureOutcome {
         let key = ClosureCacheKey::from_snapshot(snapshot, spec, is_batch, has_runtime_edges);
         let hit = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -202,11 +244,20 @@ impl ClosureDigestCache {
             }
         };
         if let Some(entry) = hit {
-            let fresh_roots = hash_untracked_list(&entry.untracked_disk_roots, repo_root, git_head);
-            return replace_disk_roots_digest(entry.digest, fresh_roots);
+            let fresh_roots = hash_untracked_list(
+                &entry.untracked_disk_roots,
+                &entry.extra_disk_paths,
+                repo_root,
+                git_head,
+            );
+            return ClosureOutcome {
+                digest: replace_disk_roots_digest(entry.digest, fresh_roots),
+                fallback_reason: entry.fallback_reason,
+                extra_disk_paths: entry.extra_disk_paths,
+            };
         }
         let untracked_disk_roots = collect_untracked_disk_roots(snapshot);
-        let digest = ClosureDigest::compute_with_head(
+        let outcome = ClosureDigest::compute_with_head_outcome(
             snapshot,
             has_runtime_edges,
             repo_root,
@@ -215,12 +266,54 @@ impl ClosureDigestCache {
             is_batch,
         );
         let stored = CachedClosureEntry {
-            digest: replace_disk_roots_digest(digest.clone(), String::new()),
+            digest: replace_disk_roots_digest(outcome.digest.clone(), String::new()),
+            fallback_reason: outcome.fallback_reason.clone(),
             untracked_disk_roots,
+            extra_disk_paths: outcome.extra_disk_paths.clone(),
         };
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         insert_bounded(&mut guard, key, stored);
-        digest
+        outcome
+    }
+
+    /// Record the closure hash for an invocation and classify a miss as `"cold"` or
+    /// `"closure_changed"`.
+    #[must_use]
+    pub fn record_invocation_closure(
+        &self,
+        suite_name: Option<&str>,
+        command: &str,
+        args: &[String],
+        cwd: Option<&str>,
+        closure_hash: &str,
+    ) -> String {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.capacity == 0 {
+            return "cold".to_string();
+        }
+        let sig = (
+            suite_name.map(str::to_owned),
+            command.to_owned(),
+            args.to_vec(),
+            cwd.map(str::to_owned),
+        );
+        let reason = match guard.last_closures.get(&sig) {
+            Some(prev) if prev != closure_hash => "closure_changed",
+            _ => "cold",
+        };
+        if guard.last_closures.contains_key(&sig) {
+            guard.last_closures.insert(sig, closure_hash.to_owned());
+        } else {
+            while guard.last_closures.len() >= guard.capacity {
+                let Some(oldest) = guard.last_closure_order.pop_front() else {
+                    break;
+                };
+                guard.last_closures.remove(&oldest);
+            }
+            guard.last_closure_order.push_back(sig.clone());
+            guard.last_closures.insert(sig, closure_hash.to_owned());
+        }
+        reason.to_string()
     }
 
     /// Current cache hit/miss/eviction counters and occupancy.
@@ -257,6 +350,8 @@ impl ClosureDigestCache {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.entries.clear();
         guard.order.clear();
+        guard.last_closures.clear();
+        guard.last_closure_order.clear();
     }
 }
 
@@ -295,6 +390,7 @@ fn collect_untracked_disk_roots(snapshot: &Snapshot) -> Vec<&'static str> {
 
 fn hash_untracked_list(
     untracked: &[&'static str],
+    extra_disk_paths: &[String],
     repo_root: Option<&Path>,
     git_head: Option<&str>,
 ) -> String {
@@ -309,6 +405,22 @@ fn hash_untracked_list(
         {
             extras.push((rel, sace_model::sha256_hex(&bytes)));
         }
+    }
+    if !extra_disk_paths.is_empty() {
+        let mut extra_files: Vec<(String, String)> = Vec::with_capacity(extra_disk_paths.len());
+        for rel in extra_disk_paths {
+            let path = root.join(rel);
+            let hash = if path.is_file()
+                && let Ok(bytes) = std::fs::read(&path)
+            {
+                sace_model::sha256_hex(&bytes)
+            } else {
+                "<missing>".to_string()
+            };
+            extra_files.push((rel.clone(), hash));
+        }
+        extra_files.sort();
+        extras.push(("__config_chain__", sace_model::content_hash(&extra_files)));
     }
     sace_model::content_hash(&extras)
 }

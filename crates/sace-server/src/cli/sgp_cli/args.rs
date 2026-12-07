@@ -18,28 +18,27 @@ Read:
   list [--prefix <p>] [--paths-only] [--limit <n>]  List files (containers)
   callers <target>                                  Who references a symbol
   read <target>... [--no-bodies] [--scope file|symbol]
-  split <file> [--include-fragments]                Plan a cohesive module split
-  cleanup [--id <id>] [--limit <n>]                  Show cleanup progress and sample violations
-  cleanup retire [<id>]                             Retire completed cleanups
-  cleanup cancel <id> --reason <text>               Cancel a cleanup as an administrator
+  analyze split <file> [--include-fragments]        Plan a cohesive module split
+  analyze orphans [<from>..<to> | <commit>] [--prefix <p>]  Audit orphan symbols & bloat
+  cleanup [--id <id>] [--limit <n>] | retire [<id>] | cancel <id> --reason <text>
 Write (staged in the sticky transaction on `main` by default):
   edit <target> [--old <s> --new <s> | --body <s> | --file <p> | stdin]
   write-file <path> [--file <p> | stdin] [--overwrite]
   rename <target> <new-name> [--metadata-only]      Rename a symbol and update callers/imports
-  move <from> <to> [--dry-run]
+  move <from1> <to1> [<from2> <to2> ...] [--dry-run]
   replace <from> <to> [--preserve-case] [--prefix <p>] [--exclude <glob>] [--dry-run] [--limit <n>]
 Review and land:
-  diff [<from>..<to> | <commit>] [--seam-signals] [--prefix <p>]
-  preview                                           Diff + full pre-commit validation
-  test [--suite <s> | -- <cmd>...] [--impacted-only] [--no-cache]
+  diff [<from>..<to> | <commit>] [--validate] [--seam-signals] [--prefix <p>]
+  test [--suite <s> | -- <cmd>...] [--impacted-only] [--plan --impacted-only] [--no-cache]
   commit [-m <msg>]
   pr [--stack] [--draft] [--dry-run] [--title <t>] [--export-dir <dir>] [--commits <ids>] [--agent <a>]  Slice & export clean PRs off `main` (`slice_pr`)
-  export-git --out <dir> [--branch <b>] [--surgical]
+  pr --export-only --out <dir> [--branch <b>] [--surgical]  Export a branch to Git
 Other:
-  run [--file <p> | --json <pipeline> | stdin]      Raw JSON SGP pipeline
+  run [--file <p> | --pipeline <json> | --json <pipeline> | stdin]  Raw JSON SGP pipeline
   tx [status | list | show <id> | diff <id> | adopt <id> [--force] | export <id> [--out <dir>] | abort [<id>] | rebase]
   watch [--once] [--interval <secs>]                Live swarm progress, ETA & stall alerts
   hook-guard                                        PreToolUse guard (reads the hook on stdin)
+Legacy aliases still accepted: preview, split, export-git.
 
 Global options:
   --json              Print the raw JSON reply (hoists top-level `seam_signals` on `diff`)
@@ -166,12 +165,14 @@ const WRITE_FILE_OPTS: &[Opt] = &[
 
 const MOVE_OPTS: &[Opt] = &[Opt::flag("dry-run")];
 const RENAME_OPTS: &[Opt] = &[Opt::flag("metadata-only"), Opt::flag("validate")];
-const DIFF_OPTS: &[Opt] = &[Opt::flag("seam-signals"), PREFIX];
+const DIFF_OPTS: &[Opt] = &[Opt::flag("seam-signals"), PREFIX, Opt::flag("validate")];
 
 const TEST_OPTS: &[Opt] = &[
     Opt::value("suite"),
     Opt::flag("impacted-only"),
+    Opt::flag("plan"),
     Opt::flag("no-cache"),
+    Opt::value("target").repeatable(),
 ];
 
 const COMMIT_OPTS: &[Opt] = &[Opt::value("message").short('m')];
@@ -184,6 +185,10 @@ const PR_OPTS: &[Opt] = &[
     Opt::value("export-dir"),
     Opt::value("commits"),
     Opt::value("agent"),
+    Opt::flag("export-only"),
+    Opt::value("out").short('o'),
+    Opt::value("branch"),
+    Opt::flag("surgical"),
 ];
 
 const EXPORT_OPTS: &[Opt] = &[
@@ -195,6 +200,7 @@ const EXPORT_OPTS: &[Opt] = &[
 const RUN_OPTS: &[Opt] = &[
     Opt::value("file").short('f'),
     Opt::value("json"),
+    Opt::value("pipeline"),
     Opt::flag("validate"),
 ];
 
@@ -207,6 +213,7 @@ const COMMANDS: &[Command] = &[
     command("callers", NO_OPTS, 1, 1),
     command("read", READ_OPTS, 0, usize::MAX),
     command("split", &[Opt::flag("include-fragments")], 1, 1),
+    command("analyze", &[Opt::flag("include-fragments"), PREFIX], 1, 2),
     command(
         "cleanup",
         &[Opt::value("id"), Opt::value("limit"), Opt::value("reason")],
@@ -216,7 +223,7 @@ const COMMANDS: &[Command] = &[
     command("edit", EDIT_OPTS, 1, 1),
     command("write-file", WRITE_FILE_OPTS, 1, 1),
     command("rename", RENAME_OPTS, 2, 2),
-    command("move", MOVE_OPTS, 2, 2),
+    command("move", MOVE_OPTS, 2, usize::MAX),
     command("replace", REPLACE_OPTS, 2, 2),
     command("diff", DIFF_OPTS, 0, 1),
     command("preview", NO_OPTS, 0, 0),
@@ -224,7 +231,7 @@ const COMMANDS: &[Command] = &[
         name: "test",
         opts: TEST_OPTS,
         min_positional: 0,
-        max_positional: 0,
+        max_positional: usize::MAX,
         passthrough: true,
     },
     command("commit", COMMIT_OPTS, 0, 0),
@@ -351,11 +358,11 @@ pub(super) fn parse(raw: &[String]) -> Result<Parsed> {
         .iter()
         .enumerate()
         .filter(|(index, _)| Some(*index) != command_at)
-        .map(|(_, arg)| arg);
+        .peekable();
     let context = command.map_or_else(|| "sgp".to_string(), |c| format!("sgp {}", c.name));
-    while let Some(arg) = args.next() {
+    while let Some((index, arg)) = args.next() {
         if arg == "--" {
-            let rest: Vec<String> = args.by_ref().cloned().collect();
+            let rest: Vec<String> = args.by_ref().map(|(_, arg)| arg.clone()).collect();
             if command.is_some_and(|command| command.passthrough) {
                 parsed.passthrough = Some(rest);
             } else {
@@ -363,18 +370,49 @@ pub(super) fn parse(raw: &[String]) -> Result<Parsed> {
             }
             break;
         }
+        let lookup_cmd = if command_at.is_some_and(|at| index < at) {
+            None
+        } else {
+            command
+        };
         let (opt, inline, spelled) = if let Some(long) = arg.strip_prefix("--") {
             let (name, inline) = match long.split_once('=') {
                 Some((name, value)) => (name, Some(value.to_string())),
                 None => (long, None),
             };
-            let opt = find_opt(command, name)
-                .ok_or_else(|| usage(format!("unknown option --{name} for `{context}`")))?;
+            // Resolve `sgp run --json` as the global boolean output flag when it precedes another
+            // option, repeats after `--json <pipeline>`, or has no following value.
+            let run_global_json = lookup_cmd.is_some_and(|c| c.name == "run")
+                && name == "json"
+                && inline.is_none()
+                && (parsed.values.contains_key("json")
+                    || args.peek().is_none_or(|(_, next)| {
+                        next.strip_prefix("--")
+                            .and_then(|rest| {
+                                rest.split_once('=').map_or(Some(rest), |(n, _)| Some(n))
+                            })
+                            .is_some_and(|opt_name| {
+                                find_opt(None, opt_name).is_some()
+                                    || find_opt(lookup_cmd, opt_name).is_some()
+                            })
+                            || (next.starts_with('-')
+                                && !next.starts_with("--")
+                                && next.chars().nth(1).is_some_and(|ch| {
+                                    find_short(None, ch).is_some()
+                                        || find_short(lookup_cmd, ch).is_some()
+                                }))
+                    }));
+            let opt = if run_global_json {
+                find_opt(None, "json")
+            } else {
+                find_opt(lookup_cmd, name)
+            }
+            .ok_or_else(|| usage(format!("unknown option --{name} for `{context}`")))?;
             (opt, inline, format!("--{name}"))
         } else if let Some(short) = arg.strip_prefix('-').filter(|rest| !rest.is_empty()) {
             let mut chars = short.chars();
             let letter = chars.next().unwrap_or('-');
-            let opt = find_short(command, letter)
+            let opt = find_short(lookup_cmd, letter)
                 .ok_or_else(|| usage(format!("unknown option -{letter} for `{context}`")))?;
             let attached = chars.as_str();
             let inline = (!attached.is_empty())
@@ -390,7 +428,7 @@ pub(super) fn parse(raw: &[String]) -> Result<Parsed> {
                 Some(value) => value,
                 None => args
                     .next()
-                    .cloned()
+                    .map(|(_, value)| value.clone())
                     .ok_or_else(|| usage(format!("{spelled} needs a value")))?,
             };
             let values = parsed.values.entry(opt.long).or_default();

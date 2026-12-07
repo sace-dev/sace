@@ -1,3 +1,4 @@
+use super::member_calls::{MemberCallSite, has_unresolved_member_caller};
 use super::{BloatPolicyOptions, BloatSeverity, BloatSignal, BloatSignalKind};
 use crate::adapter::{LanguageAdapter, visibility_is_one_of};
 use crate::graph_audit::{declaration_covers, symbol_declared_targets};
@@ -514,6 +515,7 @@ pub(super) fn detect_orphan_symbols(
     severity: BloatSeverity,
 ) -> Vec<BloatSignal> {
     let mut in_degree_after: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut member_callers_after: BTreeMap<&str, Vec<MemberCallSite<'_>>> = BTreeMap::new();
     let mut trait_impl_parents: BTreeSet<&str> = BTreeSet::new();
     let mut declared_targets: BTreeSet<&str> = BTreeSet::new();
 
@@ -525,7 +527,20 @@ pub(super) fn detect_orphan_symbols(
             if matches!(edge.kind, EdgeKind::TraitImpl | EdgeKind::Implements) {
                 trait_impl_parents.insert(sid.as_str());
             }
-            if edge.to == *sid || matches!(edge.kind, EdgeKind::Unresolved | EdgeKind::ChildOf) {
+            if edge.kind == EdgeKind::UnresolvedMemberCall
+                && let Some((method, arity)) = edge.decode_unresolved_member_call()
+            {
+                member_callers_after
+                    .entry(method)
+                    .or_default()
+                    .push(MemberCallSite {
+                        caller_sid: sid.as_str(),
+                        arity,
+                        container_id: sv.container_id.as_str(),
+                    });
+                continue;
+            }
+            if edge.to == *sid || !edge.kind.is_resolved() || edge.kind == EdgeKind::ChildOf {
                 continue;
             }
             *in_degree_after.entry(edge.to.as_str()).or_insert(0) += 1;
@@ -536,13 +551,14 @@ pub(super) fn detect_orphan_symbols(
     let mut in_degree_before: BTreeMap<&str, usize> = BTreeMap::new();
     for (sid, sv) in before.live_symbols() {
         for edge in &sv.refs {
-            if edge.to == *sid || matches!(edge.kind, EdgeKind::Unresolved | EdgeKind::ChildOf) {
+            if edge.to == *sid || !edge.kind.is_resolved() || edge.kind == EdgeKind::ChildOf {
                 continue;
             }
             *in_degree_before.entry(edge.to.as_str()).or_insert(0) += 1;
         }
     }
 
+    let mut file_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut signals = Vec::new();
     for (sid, sv) in after.live_symbols() {
         if !is_callable(&sv.kind) {
@@ -581,6 +597,15 @@ pub(super) fn detect_orphan_symbols(
             .and_then(|s| s.runtime_edges_to(sid).ok())
             .is_some_and(|edges| edges.iter().any(|e| e.from != *sid))
         {
+            continue;
+        }
+        // @sace-calls has_unresolved_member_caller
+        if has_unresolved_member_caller(
+            (store, after, adapter),
+            (sid, sv, path),
+            &member_callers_after,
+            &mut file_cache,
+        ) {
             continue;
         }
 

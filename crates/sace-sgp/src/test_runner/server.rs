@@ -154,27 +154,20 @@ fn parse_command_batch(params: &Value) -> Result<Option<CommandBatch>, String> {
 }
 
 impl SgpServer {
-    /// Phase A of the `run_tests` tool: parse `params`, apply `impacted_only`, resolve the open
-    /// tx (`tx_id`) or the committed `ref` / commit id (default `main`) and plan the workspace.
-    // @sace-calls lookup_test_cache
-    pub fn prepare_run_tests(
+    /// Resolve `suite`, `command`, `commands`, default suites (#298), `sandbox`, and
+    /// `deps_workspace` into the initial [`InitialTestSpec`].
+    fn build_initial_test_spec(
         &self,
-        store: &mut dyn ObjectStore,
-        adapter: &dyn LanguageAdapter,
+        store: &dyn ObjectStore,
         params: &Value,
-    ) -> Result<PreparedTestRun, String> {
-        let ref_name = str_param(params, "ref").unwrap_or("main");
+        tx_id: Option<u64>,
+        ref_name: &str,
+    ) -> Result<InitialTestSpec, String> {
         let batch = parse_command_batch(params)?;
         let mut command = str_param(params, "command").unwrap_or_default().to_string();
-        let tx_id = params.get("tx_id").and_then(Value::as_u64);
         let timeout_ms = params.get("timeout_ms").and_then(Value::as_u64);
         let max_out = params.get("max_output_bytes").and_then(Value::as_u64);
         let mut args = string_list(params, "args")?.unwrap_or_default();
-        let mode = ProjectionMode::parse(str_param(params, "projection"))?;
-        let impacted_only = params
-            .get("impacted_only")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let suite = match str_param(params, "suite") {
             None => None,
             Some(_) if !command.is_empty() => {
@@ -252,6 +245,30 @@ impl SgpServer {
         if deps_ws.is_dir() {
             spec.deps_workspace = Some(deps_ws);
         }
+        Ok(InitialTestSpec { spec, suite, batch })
+    }
+
+    /// Phase A of the `run_tests` tool: parse `params`, apply `impacted_only`, resolve the open
+    /// tx (`tx_id`) or the committed `ref` / commit id (default `main`) and plan the workspace.
+    // @sace-calls build_initial_test_spec
+    // @sace-calls lookup_test_cache
+    // @sace-calls with_js_bin_path
+    // @sace-calls with_cache_miss_reason
+    pub fn prepare_run_tests(
+        &self,
+        store: &mut dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        params: &Value,
+    ) -> Result<PreparedTestRun, String> {
+        let ref_name = str_param(params, "ref").unwrap_or("main");
+        let tx_id = params.get("tx_id").and_then(Value::as_u64);
+        let mode = ProjectionMode::parse(str_param(params, "projection"))?;
+        let impacted_only = params
+            .get("impacted_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let InitialTestSpec { spec, suite, batch } =
+            self.build_initial_test_spec(store, params, tx_id, ref_name)?;
         let (spec, impact) = if batch.is_some() && impacted_only {
             (
                 spec,
@@ -260,8 +277,11 @@ impl SgpServer {
         } else {
             self.impacted_run_spec(store, adapter, tx_id, impacted_only, spec, suite.as_ref())?
         };
-        let spec = crate::runner_port::with_local_runner(spec, self.repo_root());
-        let cache_key = match self.lookup_test_cache(
+        let spec = super::with_js_bin_path(
+            crate::runner_port::with_local_runner(spec, self.repo_root()),
+            self.repo_root(),
+        );
+        let (cache_key, cache_miss_reason) = match self.lookup_test_cache(
             store,
             params,
             tx_id,
@@ -270,17 +290,20 @@ impl SgpServer {
             &spec,
             batch.as_ref(),
         )? {
-            Ok(hit) => {
+            CacheLookupOutcome::Hit(hit) => {
                 return Ok(PreparedTestRun::cached_hit(
                     spec,
                     batch,
                     tx_id,
                     self.repo_root(),
                     impact,
-                    hit,
+                    *hit,
                 ));
             }
-            Err(miss_key) => miss_key,
+            CacheLookupOutcome::Miss {
+                cache_key,
+                miss_reason,
+            } => (cache_key, Some(miss_reason)),
         };
         let target = match tx_id {
             Some(tx_id) => RunTarget::Staged {
@@ -295,6 +318,7 @@ impl SgpServer {
         let mut run = prepare_tests(store, self.repo_root(), target, spec)?
             .with_impact(impact)
             .with_cache_key(cache_key.clone())
+            .with_cache_miss_reason(cache_miss_reason)
             .with_coalescer(cache_key.is_some().then(|| self.test_coalescer.clone()))
             .with_remote_cache(cache_key.as_ref().and_then(|_| self.remote_cache.clone()));
         run.batch = batch;
@@ -302,9 +326,11 @@ impl SgpServer {
     }
 
     /// Check `test_result_cache` before workspace materialization (`models/test_cache.qnt`).
-    /// Returns `Ok(Ok(report))` on cache hit, `Ok(Err(Some(key)))` on cacheable miss, or
-    /// `Ok(Err(None))` when uncacheable (`no_cache`, uncacheable suite/batch, dirty/non-Git
-    /// checkout, or unknown toolchain).
+    /// Returns `CacheLookupOutcome::Hit` on cache hit, or `CacheLookupOutcome::Miss` with an
+    /// optional cache key (for storing on pass) and an explicit `miss_reason`.
+    // @sace-calls verified_checkout_head_with_reason
+    // @sace-calls compute_with_head_outcome
+    // @sace-calls record_invocation_closure
     #[expect(
         clippy::too_many_arguments,
         reason = "internal Phase A cache lookup helper"
@@ -318,27 +344,38 @@ impl SgpServer {
         suite: Option<&crate::repo_config::ResolvedSuite>,
         spec: &TestRunSpec,
         batch: Option<&CommandBatch>,
-    ) -> Result<Result<super::TestRunReport, Option<String>>, String> {
+    ) -> Result<CacheLookupOutcome, String> {
         if spec.command.trim().is_empty() {
             return Err("run_tests requires a non-empty `command`".into());
         }
+        let miss_uncacheable = |reason: String| {
+            Ok(CacheLookupOutcome::Miss {
+                cache_key: None,
+                miss_reason: reason,
+            })
+        };
         let no_cache = params
             .get("no_cache")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if no_cache
-            || !suite.is_none_or(|s| s.cacheable)
-            || !batch.is_none_or(|b| b.cacheable)
-            || crate::runtime_trace::wants_runtime_edges(params)
-        {
-            return Ok(Err(None));
+        if no_cache {
+            return miss_uncacheable("no_cache_flag".to_string());
+        }
+        if !suite.is_none_or(|s| s.cacheable) {
+            return miss_uncacheable("uncacheable_suite".to_string());
+        }
+        if !batch.is_none_or(|b| b.cacheable) {
+            return miss_uncacheable("uncacheable_batch".to_string());
+        }
+        if crate::runtime_trace::wants_runtime_edges(params) {
+            return miss_uncacheable("recording_runtime_edges".to_string());
         }
         let Some(toolchain_digest) = self.toolchain_versions.probe_for_spec(
             spec,
             batch.map(|b| b.commands.as_slice()),
             self.repo_root(),
         ) else {
-            return Ok(Err(None));
+            return miss_uncacheable(format!("unknown_toolchain:{}", spec.command));
         };
         let started = wall_clock_now();
         let base_snap_id = match tx_id {
@@ -350,51 +387,66 @@ impl SgpServer {
                 .clone(),
             None => Self::resolve_commit(store, ref_name)?.snapshot_id,
         };
-        let Some(checkout_head) = ExecContext::verified_checkout_head(self.repo_root()) else {
-            return Ok(Err(None));
+        let checkout_head = match ExecContext::verified_checkout_head_with_reason(self.repo_root())
+        {
+            Ok(head) => head,
+            Err(reason) => return miss_uncacheable(reason),
         };
         let count = store
             .container_count_in_snapshot(&base_snap_id)
             .map_err(|e| e.to_string())?;
-        let (effective_snapshot_id, closure) = if count <= FULL_PROJECTION_MAX_CONTAINERS {
-            let snapshot = match tx_id {
-                Some(id) => self
-                    .commit_engine()
-                    .tx_overlay_snapshot(store, id)
-                    .map_err(|e| e.to_string())?,
-                None => store
-                    .get_snapshot(&base_snap_id)
-                    .map_err(|e| e.to_string())?,
-            };
-            let has_runtime_edges = store.runtime_edge_count().unwrap_or(0) != 0;
-            let closure = self.closure_cache.compute_with_head(
-                &snapshot,
-                has_runtime_edges,
-                self.repo_root(),
-                checkout_head.as_deref(),
-                spec,
-                batch.is_some(),
-            );
-            (snapshot.snapshot_id, closure)
-        } else {
-            let eff_id = match tx_id {
-                Some(id) => {
-                    let tx = self
+        let (effective_snapshot_id, closure, fallback_reason) =
+            if count <= FULL_PROJECTION_MAX_CONTAINERS {
+                let snapshot = match tx_id {
+                    Some(id) => self
                         .commit_engine()
-                        .active_tx(id)
-                        .ok_or_else(|| format!("tx not found: {id}"))?;
-                    sace_model::content_hash(&(&base_snap_id, sace_model::content_hash(tx)))
-                }
-                None => base_snap_id,
+                        .tx_overlay_snapshot(store, id)
+                        .map_err(|e| e.to_string())?,
+                    None => store
+                        .get_snapshot(&base_snap_id)
+                        .map_err(|e| e.to_string())?,
+                };
+                let has_runtime_edges = store.runtime_edge_count().unwrap_or(0) != 0;
+                let outcome = self.closure_cache.compute_with_head_outcome(
+                    &snapshot,
+                    has_runtime_edges,
+                    self.repo_root(),
+                    checkout_head.as_deref(),
+                    spec,
+                    batch.is_some(),
+                );
+                (
+                    snapshot.snapshot_id,
+                    outcome.digest,
+                    outcome.fallback_reason,
+                )
+            } else {
+                let eff_id = match tx_id {
+                    Some(id) => {
+                        let tx = self
+                            .commit_engine()
+                            .active_tx(id)
+                            .ok_or_else(|| format!("tx not found: {id}"))?;
+                        sace_model::content_hash(&(&base_snap_id, sace_model::content_hash(tx)))
+                    }
+                    None => base_snap_id,
+                };
+                let closure = ClosureDigest::full_snapshot_with_head(
+                    eff_id.clone(),
+                    self.repo_root(),
+                    checkout_head.as_deref(),
+                );
+                (eff_id, closure, None)
             };
-            let closure = ClosureDigest::full_snapshot_with_head(
-                eff_id.clone(),
-                self.repo_root(),
-                checkout_head.as_deref(),
-            );
-            (eff_id, closure)
-        };
         let suite_name = suite.map(|s| s.name.clone());
+        let closure_hash = sace_model::content_hash(&closure);
+        let invocation_miss = self.closure_cache.record_invocation_closure(
+            suite_name.as_deref(),
+            &spec.command,
+            &spec.args,
+            spec.cwd.as_deref(),
+            &closure_hash,
+        );
         let ctx = ExecContext::from_spec(
             suite_name,
             spec,
@@ -407,9 +459,12 @@ impl SgpServer {
             let lookup_ms = super::exec::elapsed_ms(started);
             let report =
                 TestCacheCodec::report_from_entry(&entry, effective_snapshot_id, tx_id, lookup_ms);
-            return Ok(Ok(report));
+            return Ok(CacheLookupOutcome::Hit(Box::new(report)));
         }
-        Ok(Err(Some(key)))
+        Ok(CacheLookupOutcome::Miss {
+            cache_key: Some(key),
+            miss_reason: fallback_reason.unwrap_or(invocation_miss),
+        })
     }
 
     /// `run_tests(suite: name)` (#142): the `[tests.<name>]` suite of the `sace.toml` the run
@@ -510,6 +565,20 @@ impl RunTestsCall {
             result,
         }
     }
+}
+
+struct InitialTestSpec {
+    spec: TestRunSpec,
+    suite: Option<crate::repo_config::ResolvedSuite>,
+    batch: Option<CommandBatch>,
+}
+
+enum CacheLookupOutcome {
+    Hit(Box<super::TestRunReport>),
+    Miss {
+        cache_key: Option<String>,
+        miss_reason: String,
+    },
 }
 
 /// A `run_tests` tool call after Phase A ([`SgpServer::begin_run_tests`]): the prepared run (or

@@ -542,9 +542,10 @@ impl<'a> Ctx<'a> {
                 let kept: Vec<&&str> = cands
                     .keys()
                     .filter(|k| {
-                        prior
-                            .iter()
-                            .any(|e| e.to == **k && e.kind == EdgeKind::References)
+                        prior.iter().any(|e| {
+                            e.to == **k
+                                && matches!(e.kind, EdgeKind::DocLink | EdgeKind::References)
+                        })
                     })
                     .collect();
                 (kept.len() == 1).then(|| (*kept[0]).to_string())
@@ -567,7 +568,7 @@ impl<'a> Ctx<'a> {
                     if to != sv.symbol_id {
                         report.edges.insert(DependencyEdge {
                             to,
-                            kind: EdgeKind::References,
+                            kind: EdgeKind::DocLink,
                         });
                     }
                 }
@@ -577,7 +578,7 @@ impl<'a> Ctx<'a> {
                         Some(to) => {
                             report.edges.insert(DependencyEdge {
                                 to,
-                                kind: EdgeKind::References,
+                                kind: EdgeKind::DocLink,
                             });
                         }
                         None => {
@@ -599,7 +600,7 @@ impl<'a> Ctx<'a> {
             {
                 report.edges.insert(DependencyEdge {
                     to,
-                    kind: EdgeKind::References,
+                    kind: EdgeKind::DocLink,
                 });
             }
         }

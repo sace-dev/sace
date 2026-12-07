@@ -63,6 +63,9 @@ pub use tx_handoff::{
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod toctou_tests;
+
 use handle_ops::finish_warm_test;
 use rpc_helpers::{
     ToolCall, authenticated_tool_reply, call_arguments, commit_failure, detached_reply,

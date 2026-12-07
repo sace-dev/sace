@@ -53,6 +53,10 @@ use std::time::Duration;
 /// Runtime record `serve` writes into its data dir after binding (removed on clean exit).
 pub const SERVE_STATE_FILE: &str = "serve.json";
 
+/// Lock record `serve` writes into `<data-dir>/server.lock.json` while running
+/// (removed on clean exit). Checked before auto-spawning `:8442`.
+pub const SERVER_LOCK_FILE: &str = "server.lock.json";
+
 /// The stop file of a `serve` started without `$SACE_MANAGED_STOP`: it drains and exits once
 /// this file exists.
 pub const SERVE_STOP_FILE: &str = "serve.stop";
@@ -87,6 +91,20 @@ pub struct ServeState {
     pub env: BTreeMap<String, String>,
 }
 
+/// What a running `sace-server serve` records in `<data-dir>/server.lock.json` so local CLI
+/// invocations do not auto-spawn a stray `:8442` daemon against an active data directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerLock {
+    pub pid: u32,
+    pub bind: String,
+    pub scheme: String,
+    pub data_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
 /// Record `state` (atomic `0600` replace: the argv and environment may carry tokens).
 pub fn write_serve_state(data_dir: &Path, state: &ServeState) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
@@ -105,6 +123,13 @@ pub fn clear_serve_state(data_dir: &Path, pid: u32) {
     if read_serve_state(data_dir).is_some_and(|s| s.pid == pid) {
         let _ = fs::remove_file(data_dir.join(SERVE_STATE_FILE));
     }
+}
+
+/// Record `<data-dir>/server.lock.json` (atomic `0600` replace).
+pub fn write_server_lock(data_dir: &Path, lock: &ServerLock) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(lock).map_err(|e| e.to_string())?;
+    crate::registry::write_atomic(&data_dir.join(SERVER_LOCK_FILE), &bytes)
+        .map_err(|e| e.to_string())
 }
 
 /// The file whose creation stops this `serve`: `$SACE_MANAGED_STOP` (set by `sace up`, written
@@ -574,6 +599,77 @@ mod real_host;
 
 #[cfg(test)]
 mod tests;
+
+/// The recorded `server.lock.json`, if any (a corrupt file reads as absent).
+pub fn read_server_lock(data_dir: &Path) -> Option<ServerLock> {
+    let bytes = fs::read(data_dir.join(SERVER_LOCK_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The recorded `server.lock.json` if its owning process is still running.
+pub fn active_server_lock(data_dir: &Path) -> Option<ServerLock> {
+    // @sace-calls read_server_lock
+    // @sace-calls process_alive
+    read_server_lock(data_dir).filter(|lock| lock.pid != 0 && process_alive(lock.pid))
+}
+
+/// Remove `server.lock.json` on exit, only when it still belongs to `pid`.
+pub fn clear_server_lock(data_dir: &Path, pid: u32) {
+    // @sace-calls read_server_lock
+    if read_server_lock(data_dir).is_some_and(|lock| lock.pid == pid) {
+        let _ = fs::remove_file(data_dir.join(SERVER_LOCK_FILE));
+    }
+}
+
+/// RAII guard for `<data-dir>/server.lock.json` held by a running `sace-server serve`.
+#[derive(Debug)]
+pub struct ServerLockGuard {
+    data_dir: PathBuf,
+    pid: u32,
+}
+
+impl ServerLockGuard {
+    /// Check for another live `sace-server` holding `<data-dir>/server.lock.json` and claim it.
+    pub fn acquire(data_dir: &Path, bind: &str, scheme: &str) -> Result<Self, String> {
+        let pid = std::process::id();
+        if let Some(existing) = active_server_lock(data_dir)
+            && existing.pid != pid
+        {
+            return Err(format!(
+                "another sace-server (pid {}, {}://{}: data-dir {}) is already running",
+                existing.pid,
+                existing.scheme,
+                existing.bind,
+                existing.data_dir.display(),
+            ));
+        }
+        let guard = Self {
+            data_dir: data_dir.to_path_buf(),
+            pid,
+        };
+        guard.update(bind, scheme)?;
+        Ok(guard)
+    }
+
+    /// Update `<data-dir>/server.lock.json` with the bound address and scheme.
+    pub fn update(&self, bind: &str, scheme: &str) -> Result<(), String> {
+        let lock = ServerLock {
+            pid: self.pid,
+            bind: bind.to_string(),
+            scheme: scheme.to_string(),
+            data_dir: self.data_dir.clone(),
+            started_at_ms: Some(wall_clock_ms()),
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        };
+        write_server_lock(&self.data_dir, &lock)
+    }
+}
+
+impl Drop for ServerLockGuard {
+    fn drop(&mut self) {
+        clear_server_lock(&self.data_dir, self.pid);
+    }
+}
 
 pub use process::process_alive;
 

@@ -13,6 +13,7 @@ const SACE_DATA_MARKERS: &[&str] = &[
     "registry.json",
     "tokens.json",
     "serve.json",
+    "server.lock.json",
     "session.key",
     "sgp-sessions",
     "remotes.toml",

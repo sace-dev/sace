@@ -12,12 +12,18 @@
 //!    `no_cache`, `suite.cacheable == false`, dirty/non-Git checkout, or failed/timed-out runs
 //!    bypass lookup and/or store.
 
+mod cargo_closure;
 mod closure;
+mod vitest;
 
 #[cfg(test)]
 mod tests;
 
-pub use closure::ClosureDigest;
+#[cfg(test)]
+mod vitest_tests;
+
+pub use closure::{ClosureDigest, ClosureOutcome};
+pub(crate) use vitest::with_js_bin_path;
 
 use super::exec::secret_env_to_scrub;
 use super::{TestRunReport, TestRunSpec, child_path_var, wall_clock_now};
@@ -460,31 +466,85 @@ impl ExecContext {
     ///   subdirectories and worktrees) with a valid `HEAD`,
     /// - `None` (fail closed) when `repo_root` is not inside a Git work tree, has uncommitted or
     ///   untracked changes, or lacks a valid `HEAD`.
+    // @sace-calls verified_checkout_head_with_reason
     #[must_use]
     pub fn verified_checkout_head(repo_root: Option<&Path>) -> Option<Option<String>> {
+        Self::verified_checkout_head_with_reason(repo_root).ok()
+    }
+
+    /// Verify that `repo_root` (when present) is inside a clean Git work tree with a valid `HEAD`,
+    /// ignoring SACE's own generated hook and agent instruction files (`sace up`).
+    // @sace-calls is_ignored_sace_hook_path
+    // @sace-calls parse_git_porcelain_z_dirty_sample
+    // @sace-calls git_head
+    pub fn verified_checkout_head_with_reason(
+        repo_root: Option<&Path>,
+    ) -> Result<Option<String>, String> {
         let Some(root) = repo_root else {
-            return Some(None);
+            return Ok(None);
         };
         let inside = sace_host::command("git")
             .arg("-C")
             .arg(root)
             .args(["rev-parse", "--is-inside-work-tree"])
             .output()
-            .ok()?;
+            .map_err(|_| "dirty_working_tree:not_a_git_repo".to_string())?;
         if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
-            return None;
+            return Err("dirty_working_tree:not_a_git_repo".to_string());
         }
         let status = sace_host::command("git")
             .arg("-C")
             .arg(root)
-            .args(["status", "--porcelain"])
+            .args(["status", "--porcelain", "-z", "--untracked-files=all"])
             .output()
-            .ok()?;
-        if !status.status.success() || !status.stdout.is_empty() {
-            return None;
+            .map_err(|_| "dirty_working_tree:git_status_failed".to_string())?;
+        if !status.status.success() {
+            return Err("dirty_working_tree:git_status_failed".to_string());
         }
-        let head = Self::git_head(root)?;
-        Some(Some(head))
+        if let Some(sample) = Self::parse_git_porcelain_z_dirty_sample(&status.stdout) {
+            return Err(format!("dirty_working_tree:{sample}"));
+        }
+        let Some(head) = Self::git_head(root) else {
+            return Err("dirty_working_tree:no_head_commit".to_string());
+        };
+        Ok(Some(head))
+    }
+
+    fn parse_git_porcelain_z_dirty_sample(bytes: &[u8]) -> Option<String> {
+        let mut parts = bytes.split(|&b| b == 0).filter(|p| !p.is_empty());
+        while let Some(entry) = parts.next() {
+            let raw_str = String::from_utf8_lossy(entry);
+            let path = raw_str.get(3..).unwrap_or(raw_str.as_ref());
+            let status_xy = raw_str.get(..2).unwrap_or("");
+            let is_rename_or_copy = status_xy.contains('R') || status_xy.contains('C');
+            if !Self::is_ignored_sace_hook_path(path) {
+                return Some(path.to_string());
+            }
+            if is_rename_or_copy && let Some(orig) = parts.next() {
+                let orig_str = String::from_utf8_lossy(orig);
+                if !Self::is_ignored_sace_hook_path(&orig_str) {
+                    return Some(orig_str.into_owned());
+                }
+            }
+        }
+        None
+    }
+
+    fn is_ignored_sace_hook_path(raw: &str) -> bool {
+        let path = raw.trim_start_matches("./");
+        path == ".agents"
+            || path.starts_with(".agents/")
+            || matches!(
+                path,
+                ".claude/settings.json"
+                    | ".claude/settings.local.json"
+                    | ".cursor/hooks.json"
+                    | ".cursor/rules/sace.mdc"
+                    | "AGENTS.md"
+                    | "CLAUDE.md"
+                    | "GEMINI.md"
+                    | ".github/copilot-instructions.md"
+            )
     }
 
     /// Whether the backing checkout is verified clean (`checkout_clean` in `SACE.TestCache`).
@@ -599,6 +659,7 @@ impl TestCacheCodec {
             impact_selection: None,
             cached: true,
             original_duration_ms: Some(entry.duration_ms),
+            cache_miss_reason: None,
         }
     }
 

@@ -1,11 +1,12 @@
 //! Container staging, symbol creation, import updates, and multi-file rename refactoring.
 
+use super::rename_reconcile::{collect_descendants, plan_caller_rewrites};
 use crate::test_runner::{Materialization, ProjectionMode};
 use crate::{
     SgpServer, ToolRequest, slug, str_param, string_list, test_runner, tx_param, write_file,
 };
 use sace_engine::{CommitError, LanguageAdapter, ObjectStore, TxHandle};
-use sace_model::{Container, ContainerId, Diagnostic, EdgeKind, SymbolId, SymbolVersion};
+use sace_model::{Container, ContainerId, Diagnostic, SymbolId, SymbolVersion};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -197,6 +198,7 @@ impl SgpServer {
         new_name: &str,
         failure_detail: &mut Option<Value>,
     ) -> Result<Value, String> {
+        // @sace-calls rename_refactor_inner
         let stage = self
             .commit_engine
             .begin_deferred(tx_id)
@@ -233,7 +235,7 @@ impl SgpServer {
     }
 
     fn has_resolved_refs(sv: &SymbolVersion) -> bool {
-        sv.refs.iter().any(|e| e.kind != EdgeKind::Unresolved)
+        sv.refs.iter().any(|e| e.kind.is_resolved())
     }
 
     fn plan_container_imports(
@@ -320,6 +322,7 @@ impl SgpServer {
         sid: &str,
         planned_callers: &[(SymbolVersion, String, usize)],
         planned_imports: &[PlannedContainerImport],
+        descendant_ids: &BTreeSet<SymbolId>,
     ) -> Result<(), String> {
         let mut new_sym_ids: BTreeSet<&str> = BTreeSet::new();
         if !tx.writes.contains_key(sid) {
@@ -328,6 +331,11 @@ impl SgpServer {
         for (caller, _, _) in planned_callers {
             if !tx.writes.contains_key(&caller.symbol_id) {
                 new_sym_ids.insert(&caller.symbol_id);
+            }
+        }
+        for desc_id in descendant_ids {
+            if !tx.writes.contains_key(desc_id) {
+                new_sym_ids.insert(desc_id);
             }
         }
         let mut import_sym_count = 0usize;
@@ -443,6 +451,10 @@ impl SgpServer {
         // @sace-calls plan_container_imports
         // @sace-calls check_rename_stage_budget
         // @sace-calls stage_planned_imports
+        // @sace-calls collect_descendants
+        // @sace-calls plan_caller_rewrites
+        // @sace-calls stage_caller_rewrites
+        // @sace-calls reconcile_renamed_containers
         use sace_engine::rename::is_identifier;
         let tx = self
             .commit_engine
@@ -471,9 +483,6 @@ impl SgpServer {
                 "rename_symbol: `{sid}` is already named `{new_name}`"
             ));
         }
-
-        // Every live dependent at tx.base + staged: indexed reverse callers of the base, minus
-        // staged versions that no longer reference it, plus staged symbols that now do.
         let mut caller_ids = store
             .reverse_callers_in_snapshot(&tx.base_snapshot_id, sid)
             .map_err(|e| e.to_string())?;
@@ -485,9 +494,8 @@ impl SgpServer {
             }
         }
         caller_ids.remove(sid);
-        let mut regular_callers: Vec<SymbolVersion> = Vec::new();
-        let mut ref_import_ids: BTreeSet<SymbolId> = BTreeSet::new();
-        let mut caller_ctrs: BTreeSet<ContainerId> = BTreeSet::new();
+        let (mut regular_callers, mut ref_import_ids, mut caller_ctrs) =
+            (Vec::new(), BTreeSet::new(), BTreeSet::new());
         for id in &caller_ids {
             if let Some(sv) = load(id)?.filter(|sv| sv.alive && Self::references(sv, sid)) {
                 caller_ctrs.insert(sv.container_id.clone());
@@ -498,33 +506,21 @@ impl SgpServer {
                 }
             }
         }
-
-        // Plan all rewrites before staging so capture/syntax errors and stage-limit overflows fail
-        // fast before mutating the transaction.
+        let descendant_ids = collect_descendants(store, tx, &def.container_id, sid)?;
         let (def_body, def_occurrences) =
             adapter.rename_symbol_body(&def.language, &def.body, &old_name, new_name, true)?;
-        let mut planned_callers = Vec::new();
         let mut unchanged_callers = Vec::new();
-        let mut planned_caller_ids: BTreeSet<SymbolId> = BTreeSet::new();
-        for caller in regular_callers {
-            let (body, n) = adapter.rename_symbol_body(
-                &caller.language,
-                &caller.body,
-                &old_name,
-                new_name,
-                false,
-            )?;
-            if n == 0 {
-                unchanged_callers.push(json!({
-                    "symbol_id": caller.symbol_id,
-                    "name": caller.display_name,
-                    "reason": "no textual occurrence of the old name (aliased import or cross-language contract)",
-                }));
-                continue;
-            }
-            planned_caller_ids.insert(caller.symbol_id.clone());
-            planned_callers.push((caller, body, n));
-        }
+        let planned_callers = plan_caller_rewrites(
+            adapter,
+            regular_callers,
+            &old_name,
+            new_name,
+            &mut unchanged_callers,
+        )?;
+        let planned_caller_ids: BTreeSet<SymbolId> = planned_callers
+            .iter()
+            .map(|(c, _, _)| c.symbol_id.clone())
+            .collect();
         let target = RenameTarget {
             sid,
             def_container_id: &def.container_id,
@@ -546,9 +542,9 @@ impl SgpServer {
             sid,
             &planned_callers,
             &planned_imports,
+            &descendant_ids,
         )?;
 
-        // 1. The definition: name AND its own body.
         let mut renamed = def.renamed(new_name);
         renamed.body = def_body;
         renamed.rehash();
@@ -556,45 +552,39 @@ impl SgpServer {
             .commit_engine
             .stage_write(store, adapter, tx_id, renamed, BTreeSet::new())
             .map_err(|e| Self::policy_tool_error(failure_detail, &e))?;
-
-        // 2. Container imports & re-exports (`external_imports` and symbol-backed imports) BEFORE
-        //    caller bodies so caller re-analysis resolves `new_name` through the updated imports.
         let (updated_imports, import_diags) = self
             .stage_planned_imports(store, adapter, tx_id, sid, planned_imports)
             .map_err(|e| Self::policy_tool_error(failure_detail, &e))?;
         diags.extend(import_diags);
 
-        // 3. Every caller body (refs + contract re-extracted by stage_write).
-        let mut updated_callers = Vec::new();
-        for (caller, body, n) in planned_callers {
-            let mut next = caller.clone();
-            next.body = body;
-            next.rehash();
-            diags.extend(
-                self.commit_engine
-                    .stage_write(store, adapter, tx_id, next, BTreeSet::new())
-                    .map_err(|e| Self::policy_tool_error(failure_detail, &e))?,
-            );
-            updated_callers.push(json!({
-                "symbol_id": caller.symbol_id,
-                "name": caller.display_name,
-                "container_id": caller.container_id,
-                "occurrences": n,
-            }));
-        }
+        let (updated_callers, impl_caller_ctrs, caller_diags) =
+            self.stage_caller_rewrites(store, adapter, tx_id, planned_callers, failure_detail)?;
+        diags.extend(caller_diags);
+        let (updated_children, child_diags) = self.reconcile_renamed_containers(
+            store,
+            adapter,
+            tx_id,
+            &def.container_id,
+            (sid, &old_name, new_name, &descendant_ids),
+            &impl_caller_ctrs,
+            failure_detail,
+        )?;
+        diags.extend(child_diags);
+        let updated_child_ids: BTreeSet<&str> = updated_children
+            .iter()
+            .filter_map(|item| item["symbol_id"].as_str())
+            .collect();
+        unchanged_callers.retain(|entry| {
+            entry["symbol_id"]
+                .as_str()
+                .is_none_or(|id| !updated_child_ids.contains(id))
+        });
 
-        // Per-step diagnostics would see half-applied edits (e.g. the renamed definition before
-        // its callers): `rename_refactor` reports one validation of the tx as a whole instead.
         Ok(json!({
-            "staged": true,
-            "renamed_symbol": sid,
-            "old_name": old_name,
-            "new_name": new_name,
-            "update_references": true,
-            "definition_occurrences": def_occurrences,
-            "updated_callers": updated_callers,
-            "unchanged_callers": unchanged_callers,
-            "updated_imports": updated_imports,
+            "staged": true, "renamed_symbol": sid, "old_name": old_name, "new_name": new_name,
+            "update_references": true, "definition_occurrences": def_occurrences,
+            "updated_callers": updated_callers, "updated_children": updated_children,
+            "unchanged_callers": unchanged_callers, "updated_imports": updated_imports,
             "intermediate_step_diagnostics": diags.len(),
         }))
     }

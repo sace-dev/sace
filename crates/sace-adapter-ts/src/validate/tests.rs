@@ -8,6 +8,7 @@ use super::{
     syntax_diagnostics,
 };
 use crate::Checker;
+use crate::lsp::LspPool;
 use sace_engine::adapter::matches_validation_auxiliary_file;
 use sace_model::SymbolMapEntry;
 use std::collections::BTreeSet;
@@ -273,7 +274,8 @@ fn in_place_check_prefers_tsgo_over_a_project_tsc_and_never_fakes_deletions() {
     }
     let config = r#"{"include":["src"]}"#;
     std::fs::write(root.join("tsconfig.json"), config).unwrap();
-    let text = "export const a = 1;\n";
+    let text = "export const a = 1;
+";
     std::fs::write(root.join("src/a.ts"), text).unwrap();
     let mut overlay = ValidationOverlay::default();
     overlay
@@ -296,8 +298,9 @@ fn in_place_check_prefers_tsgo_over_a_project_tsc_and_never_fakes_deletions() {
     let targets = ["src/a.ts"];
     let canonical = sace_host::canonical_plain(root).unwrap();
     for checker in [Checker::Auto, Checker::Tsgo] {
-        let request = in_place_request(&workspace(checker), &overlay, &targets)
-            .expect("tsgo is installed in the project");
+        let request =
+            in_place_request(&LspPool::default(), &workspace(checker), &overlay, &targets)
+                .expect("tsgo is installed in the project");
         let tool = request.executable.file_name().unwrap().to_string_lossy();
         assert!(tool.starts_with("tsgo"), "{checker:?} ran {tool}");
         assert!(request.executable.starts_with(&canonical));
@@ -308,24 +311,49 @@ fn in_place_check_prefers_tsgo_over_a_project_tsc_and_never_fakes_deletions() {
         assert!(request.watched.contains(&canonical.join("src/gone.ts")));
     }
     assert!(
-        in_place_request(&workspace(Checker::Tsc), &overlay, &targets).is_none(),
+        in_place_request(
+            &LspPool::default(),
+            &workspace(Checker::Tsc),
+            &overlay,
+            &targets
+        )
+        .is_none(),
         "checker = \"tsc\" never starts tsgo"
     );
-    std::fs::write(root.join("src/gone.ts"), "export const gone = 1;\n").unwrap();
+    std::fs::write(
+        root.join("src/gone.ts"),
+        "export const gone = 1;
+",
+    )
+    .unwrap();
     assert!(
-        in_place_request(&workspace(Checker::Auto), &overlay, &targets).is_none(),
+        in_place_request(
+            &LspPool::default(),
+            &workspace(Checker::Auto),
+            &overlay,
+            &targets
+        )
+        .is_none(),
         "a deleted source still on disk is checked in the scratch tree"
     );
     std::fs::remove_file(root.join("src/gone.ts")).unwrap();
     overlay.sources.insert(
         "src/new_dir/moved.ts".to_owned(),
         ValidationSource {
-            text: "export const moved = 1;\n".to_owned(),
+            text: "export const moved = 1;
+"
+            .to_owned(),
             ..ValidationSource::default()
         },
     );
     assert!(
-        in_place_request(&workspace(Checker::Auto), &overlay, &targets).is_none(),
+        in_place_request(
+            &LspPool::default(),
+            &workspace(Checker::Auto),
+            &overlay,
+            &targets
+        )
+        .is_none(),
         "a virtual source whose parent directory is absent from disk must fall back to the scratch tree"
     );
 }
@@ -546,10 +574,16 @@ fn in_place_check_falls_back_when_untracked_ts_source_sits_on_disk() {
     }
     let config = r#"{"include":["src"]}"#;
     std::fs::write(root.join("tsconfig.json"), config).unwrap();
-    let text = "export const a = 1;\n";
+    let text = "export const a = 1;
+";
     std::fs::write(root.join("src/a.ts"), text).unwrap();
     // Ambient declaration file stays allowed in-place.
-    std::fs::write(root.join("src/env.d.ts"), "declare const ENV: string;\n").unwrap();
+    std::fs::write(
+        root.join("src/env.d.ts"),
+        "declare const ENV: string;
+",
+    )
+    .unwrap();
 
     let mut overlay = ValidationOverlay::default();
     overlay
@@ -570,18 +604,19 @@ fn in_place_check_falls_back_when_untracked_ts_source_sits_on_disk() {
     };
     let targets = ["src/a.ts"];
     assert!(
-        in_place_request(&workspace, &overlay, &targets).is_some(),
+        in_place_request(&LspPool::default(), &workspace, &overlay, &targets).is_some(),
         "ambient .d.ts file must not disable in-place tsgo"
     );
 
     // Adding an untracked broken .ts source forces the isolated scratch tree.
     std::fs::write(
         root.join("src/untracked_broken.ts"),
-        "export const x = {{{;\n",
+        "export const x = {{{;
+",
     )
     .unwrap();
     assert!(
-        in_place_request(&workspace, &overlay, &targets).is_none(),
+        in_place_request(&LspPool::default(), &workspace, &overlay, &targets).is_none(),
         "untracked .ts file on disk must force scratch fallback"
     );
 }
@@ -705,4 +740,173 @@ mod scale_tests {
                 .any(|diagnostic| diagnostic.symbol_id == target)
         );
     }
+}
+
+#[test]
+fn discover_ts7_lsp_prefers_tsc_native_and_caches_tsc_probe_by_mtime() {
+    let checkout = Checkout(std::env::temp_dir().join(format!(
+        "sace-ts-tsc-native-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    )));
+    let root = &checkout.0;
+    let _ = std::fs::remove_dir_all(root);
+    let native_bin = root.join("node_modules/tsc-native/bin");
+    let local_bin = root.join("node_modules/.bin");
+    std::fs::create_dir_all(&native_bin).unwrap();
+    std::fs::create_dir_all(&local_bin).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("tsconfig.json"), r#"{"include":["src"]}"#).unwrap();
+    std::fs::write(
+        root.join("src/a.ts"),
+        "export const a = 1;
+",
+    )
+    .unwrap();
+    let tsc_native = native_bin.join("tsc");
+    std::fs::write(&tsc_native, "").unwrap();
+    std::fs::write(local_bin.join("tsc"), "").unwrap();
+
+    let mut overlay = ValidationOverlay::default();
+    overlay
+        .configs
+        .insert("tsconfig.json".into(), r#"{"include":["src"]}"#.into());
+    overlay.known_configs.insert("tsconfig.json".into());
+    overlay.sources.insert(
+        "src/a.ts".into(),
+        ValidationSource {
+            text: "export const a = 1;
+"
+            .into(),
+            ..ValidationSource::default()
+        },
+    );
+    let workspace = ValidationWorkspace {
+        repo_root: Some(root),
+        project: None,
+        checker: Checker::Auto,
+    };
+    let request = in_place_request(&LspPool::default(), &workspace, &overlay, &["src/a.ts"])
+        .expect("tsc-native should be selected ahead of PATH or TS 5/6 tsc");
+    assert!(
+        request
+            .executable
+            .ends_with("node_modules/tsc-native/bin/tsc")
+    );
+
+    // Without tsgo or tsc-native, a non-TS7 `node_modules/.bin/tsc` falls back cleanly and
+    // caches probe results keyed by `(path, mtime)`.
+    std::fs::remove_file(&tsc_native).unwrap();
+    let pool = LspPool::default();
+    assert!(in_place_request(&pool, &workspace, &overlay, &["src/a.ts"]).is_none());
+
+    let probe_pool = LspPool::default();
+    let fake_tsc = local_bin.join("tsc");
+    let mut probe_calls = 0usize;
+    assert!(!probe_pool.cached_capability(&fake_tsc, |_| {
+        probe_calls += 1;
+        false
+    }));
+    assert!(!probe_pool.cached_capability(&fake_tsc, |_| {
+        probe_calls += 1;
+        true
+    }));
+    assert_eq!(probe_calls, 1, "same `(path, mtime)` must hit cache");
+}
+
+#[test]
+fn project_package_bin_windows_prefers_pathext_and_stops_at_root() {
+    let checkout = Checkout(std::env::temp_dir().join(format!(
+        "sace-ts-pkg-bin-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    )));
+    let parent = &checkout.0;
+    let _ = std::fs::remove_dir_all(parent);
+    let repo = parent.join("repo");
+    let nested = repo.join("apps/web");
+    let outside_bin = parent.join("node_modules/tsc-native/bin");
+    let repo_bin = repo.join("node_modules/tsc-native/bin");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir_all(&outside_bin).unwrap();
+    std::fs::create_dir_all(&repo_bin).unwrap();
+    std::fs::write(outside_bin.join("tsc"), "").unwrap();
+    let bare = repo_bin.join("tsc");
+    let cmd = repo_bin.join("tsc.cmd");
+    std::fs::write(&bare, "#!/bin/sh\n").unwrap();
+    std::fs::write(&cmd, "@echo off\r\n").unwrap();
+
+    let bins = sace_host::ProjectBins {
+        start: &nested,
+        root: &repo,
+    };
+    let win = super::compiler::project_package_bin_for_platform(
+        bins,
+        "node_modules/tsc-native/bin/tsc",
+        true,
+    )
+    .expect("windows finds tsc.cmd");
+    assert!(win.ends_with("tsc.cmd"), "expected tsc.cmd, got {win:?}");
+
+    let unix = super::compiler::project_package_bin_for_platform(
+        bins,
+        "node_modules/tsc-native/bin/tsc",
+        false,
+    )
+    .expect("unix finds bare tsc");
+    assert!(unix.ends_with("tsc"), "expected bare tsc, got {unix:?}");
+
+    // Starting outside `bins.root` must not walk upward into parent directories.
+    let escaped_bins = sace_host::ProjectBins {
+        start: parent,
+        root: &repo,
+    };
+    assert!(
+        super::compiler::project_package_bin_for_platform(
+            escaped_bins,
+            "node_modules/tsc-native/bin/tsc",
+            false,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn resolve_ts_definition_on_main_rejects_traversal_abs_and_symlink_escape() {
+    let checkout = Checkout(std::env::temp_dir().join(format!(
+        "sace-ts-def-sec-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    )));
+    let base = &checkout.0;
+    let _ = std::fs::remove_dir_all(base);
+    let repo = base.join("repo");
+    let outside = base.join("outside.ts");
+    let src = repo.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(&outside, "export const secret = 1;\n").unwrap();
+    let outside_bin = base.join("node_modules/tsc-native/bin");
+    std::fs::create_dir_all(&outside_bin).unwrap();
+    std::fs::write(outside_bin.join("tsc"), "#!/bin/sh\nexit 0\n").unwrap();
+
+    #[cfg(unix)]
+    sace_host::link_any(&outside, &src.join("escape.ts")).unwrap();
+
+    let adapter = crate::TsAdapter::with_repo_root(repo.clone());
+    assert!(
+        adapter
+            .resolve_ts_definition_on_main("../outside.ts", 1, 0)
+            .is_none()
+    );
+    assert!(
+        adapter
+            .resolve_ts_definition_on_main(&outside.display().to_string(), 1, 0)
+            .is_none()
+    );
+    #[cfg(unix)]
+    assert!(
+        adapter
+            .resolve_ts_definition_on_main("src/escape.ts", 1, 0)
+            .is_none()
+    );
 }

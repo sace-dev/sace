@@ -854,3 +854,102 @@ pub(super) fn test_cache_boundary(src: &RustSource) -> Vec<Finding> {
     }
     out
 }
+
+/// Rule O (#373): adapter wrappers must forward `ValidationHints` exhaustively instead of
+/// falling back to `..ValidationHints::default()` (or `..Default::default()`), so adding any
+/// future field forces explicit handling at compile time.
+pub(super) fn validation_hints_default_spread(src: &RustSource) -> Vec<Finding> {
+    fn is_wrapper_path(path: &str) -> bool {
+        path.starts_with("crates/sace-adapter-")
+            || path.starts_with("crates/sace-engine/src/router/")
+            || path == "crates/sace-engine/src/router.rs"
+            || path == "crates/sace-server/src/hot_swap.rs"
+            || path.starts_with("crates/sace-server/src/hot_swap/")
+    }
+
+    fn is_struct_update_base(code: &[char], mut cursor: usize) -> bool {
+        loop {
+            while cursor > 0 && code[cursor - 1].is_whitespace() {
+                cursor -= 1;
+            }
+            if cursor >= 2 && code[cursor - 2] == '.' && code[cursor - 1] == '.' {
+                return true;
+            }
+            if cursor >= 2 && code[cursor - 2] == ':' && code[cursor - 1] == ':' {
+                cursor -= 2;
+                while cursor > 0 && code[cursor - 1].is_whitespace() {
+                    cursor -= 1;
+                }
+                while cursor > 0 && is_ident(code[cursor - 1]) {
+                    cursor -= 1;
+                }
+                continue;
+            }
+            return false;
+        }
+    }
+
+    fn is_default_call(code: &[char], after_ident: usize) -> bool {
+        let Some(after_colons) = match_token(code, after_ident, "::") else {
+            return false;
+        };
+        let Some(after_default) = match_token(code, after_colons, "default") else {
+            return false;
+        };
+        let Some(after_lparen) = match_token(code, after_default, "(") else {
+            return false;
+        };
+        match_token(code, after_lparen, ")").is_some()
+    }
+
+    if !is_wrapper_path(&src.path) {
+        return Vec::new();
+    }
+    let code: Vec<char> = src.views.code.chars().collect();
+    let mut findings = Vec::new();
+    for pos in char_word_positions(&code, "ValidationHints") {
+        let after_ty = pos + "ValidationHints".len();
+        if is_default_call(&code, after_ty) && is_struct_update_base(&code, pos) {
+            let line = source_line(&code, pos);
+            if !src.is_test_line(line) {
+                findings.push(Finding::new(
+                    line,
+                    "..ValidationHints::default()",
+                    "`..ValidationHints::default()` silently drops future hint fields; destructure `ValidationHints` exhaustively and forward every field (#373)"
+                        .into(),
+                ));
+            }
+            continue;
+        }
+        if let Some(after_lbrace) = match_token(&code, after_ty, "{") {
+            let open = after_lbrace - 1;
+            let close = matching_close(&code, open);
+            for rel_pos in char_word_positions(&code[open..close], "Default") {
+                let abs_pos = open + rel_pos;
+                let depth = code[open + 1..abs_pos]
+                    .iter()
+                    .fold(0usize, |d, &c| match c {
+                        '{' => d + 1,
+                        '}' => d.saturating_sub(1),
+                        _ => d,
+                    });
+                if depth == 0
+                    && is_default_call(&code, abs_pos + "Default".len())
+                    && is_struct_update_base(&code, abs_pos)
+                {
+                    let line = source_line(&code, abs_pos);
+                    if !src.is_test_line(line) {
+                        findings.push(Finding::new(
+                            line,
+                            "..ValidationHints::default()",
+                            "`..Default::default()` on `ValidationHints` silently drops future hint fields; destructure `ValidationHints` exhaustively and forward every field (#373)"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    findings.sort_by_key(|f| f.line);
+    findings
+}

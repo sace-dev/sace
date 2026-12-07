@@ -577,46 +577,31 @@ macro_rules! __object_store_methods {
                         ))
                     }
 
-                    /// [`Self::commit_delta`] that may also delete containers (`delete_container`). The default
-                    /// forwards to `commit_delta` when nothing is deleted and refuses otherwise, so stores that
-                    /// predate container deletion keep working unchanged.
+                    /// [`Self::commit_delta`] with container deletion and atomic own-pin release.
                     fn commit_delta_full(&mut self, delta: DeltaCommit<'_>) -> Result<CommitId, StoreError> {
                         if !delta.deleted_containers.is_empty() {
-                            return Err(StoreError::Backend(
-                                "container deletion is unsupported by this store's commit_delta".into(),
-                            ));
+                            return Err(StoreError::Backend("container deletion is unsupported by this store's commit_delta".into()));
                         }
                         let cid = self.commit_delta(
-                            delta.ref_name,
-                            delta.expected_parent_commit,
-                            delta.parent_snapshot_id,
-                            delta.new_snapshot_id.to_string(),
-                            delta.commit.clone(),
-                            delta.delta_symbols,
-                            delta.delta_containers,
+                            delta.ref_name, delta.expected_parent_commit, delta.parent_snapshot_id,
+                            delta.new_snapshot_id.to_string(), delta.commit.clone(),
+                            delta.delta_symbols, delta.delta_containers,
                         )?;
-                        // Landed: the committing tx's own pins go (a failed commit returned above, keeping them).
-                        for pin in delta.pins.release {
-                            self.unpin(pin);
-                        }
+                        for pin in delta.pins.release { self.unpin(pin); }
                         Ok(cid)
                     }
 
-                    /// Land a Git sync (#246) as ONE step: the commit write / ref CAS of `landing`, then
-                    /// [`Self::record_git_sha`] (`git_sha` -> the landed commit) and
-                    /// [`Self::record_git_ref_cursor`] (the landed ref resumes from `git_sha`). This is the
-                    /// single-step `publish` of `proofs/SACE/GitExportSafety.lean`: either all of it is visible or
-                    /// none of it, so a crash or a lost CAS can never leave a ref whose Git cursor names an older
-                    /// sync (or a cursor naming a commit no ref reached).
-                    ///
-                    /// Durable stores override this with one transaction (`SqliteStore`: `BEGIN IMMEDIATE ...
-                    /// COMMIT`). The default is sequential: the SHA is validated first, so for an in-memory store
-                    /// nothing can fail after the CAS succeeded, and a failed CAS records nothing.
-                    ///
-                    /// # Errors
-                    ///
-                    /// `StoreError::CasFailed` when the ref moved (nothing is recorded), `StoreError::Backend`
-                    /// for a malformed SHA, or the store's own write error.
+                    /// Atomically commit a linear delta chain and advance `refs/<ref>` `head -> tip` (#102).
+                    fn commit_delta_chain_cas(&mut self, deltas: &[DeltaCommit<'_>]) -> Result<CommitId, StoreError> {
+                        match deltas {
+                            [] => Err(StoreError::Backend("empty delta commit chain".into())),
+                            [single] => self.commit_delta_full(*single),
+                            _ => Err(StoreError::Backend("atomic delta chain commit unsupported on this store".into())),
+                        }
+                    }
+
+                    /// Land a Git sync (#246) atomically (`SqliteStore`: one `BEGIN IMMEDIATE` tx):
+                    /// commit/CAS `landing`, then record `git_sha` and ref cursor (`GitExportSafety.lean`).
                     fn commit_git_sync(
                         &mut self,
                         landing: GitSyncLanding<'_>,

@@ -41,6 +41,11 @@ impl LanguageAdapter for RouterAdapter {
         snapshot: &Snapshot,
         writes: &BTreeMap<SymbolId, SymbolVersion>,
     ) -> BTreeMap<SymbolId, SymbolVersion> {
+        if writes.is_empty() {
+            return BTreeMap::new();
+        }
+        self.derived_write_passes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut by_lang: BTreeMap<&str, BTreeMap<SymbolId, SymbolVersion>> = BTreeMap::new();
         for (sid, sv) in writes {
             by_lang
@@ -51,7 +56,7 @@ impl LanguageAdapter for RouterAdapter {
         let mut out = BTreeMap::new();
         for (lang, lang_writes) in by_lang {
             if let Some(child) = self.adapter_for(lang) {
-                let slice = Self::language_view(snapshot, lang);
+                let slice = Self::language_view_for_writes(snapshot, lang, &lang_writes);
                 for (sid, mut derived) in child.compute_derived_writes(&slice, &lang_writes) {
                     // Derived writes keep the contract edges their stored version carries.
                     if let Some(prev) = writes.get(&sid).or_else(|| snapshot.symbols.get(&sid)) {
@@ -108,7 +113,7 @@ impl LanguageAdapter for RouterAdapter {
                     || sv
                         .refs
                         .iter()
-                        .any(|e| &e.to == target && e.kind != EdgeKind::Unresolved)
+                        .any(|e| &e.to == target && e.kind.is_resolved())
                 {
                     out.insert(sid.clone());
                 }
@@ -737,6 +742,36 @@ impl LanguageAdapter for RouterAdapter {
         let language = move_language(snapshot.containers.values(), moves)?;
         self.route(&language)?
             .plan_move_containers(&Self::language_view(snapshot, &language), moves)
+    }
+    fn resolve_definition_on_main(
+        &self,
+        language: &str,
+        container_path: &str,
+        line_1_based: usize,
+        character_0_based: usize,
+    ) -> Option<(String, usize)> {
+        self.adapter_for(language)?.resolve_definition_on_main(
+            language,
+            container_path,
+            line_1_based,
+            character_0_based,
+        )
+    }
+    fn unresolved_member_call_scope_compatible(
+        &self,
+        language: &str,
+        target_path: &str,
+        caller_path: &str,
+        read_file: &mut dyn FnMut(&str) -> Option<String>,
+    ) -> bool {
+        self.adapter_for(language).is_none_or(|adapter| {
+            adapter.unresolved_member_call_scope_compatible(
+                language,
+                target_path,
+                caller_path,
+                read_file,
+            )
+        })
     }
 }
 

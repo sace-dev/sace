@@ -3,7 +3,7 @@
 use super::evaluation::{
     PolicyEdit, any_glob, normalize_policy_path, policy_glob_matches, violation,
 };
-use sace_model::{EdgeKind, PolicyViolation, RepoPolicy};
+use sace_model::{PolicyViolation, RepoPolicy};
 
 /// Whether `policy` configures any import or dependency boundary rules.
 pub(super) fn has_import_boundary_rules(policy: &RepoPolicy) -> bool {
@@ -186,7 +186,7 @@ fn external_qualified_refs<'a>(edit: &'a PolicyEdit<'a>) -> Vec<&'a str> {
         .filter(|symbol| symbol.alive)
         .into_iter()
         .flat_map(|symbol| symbol.refs.iter())
-        .filter(|edge| edge.kind != EdgeKind::Unresolved)
+        .filter(|edge| edge.kind.is_resolved())
         .map(|edge| edge.to.as_str())
         .filter(|target| !edit.resolved_refs.iter().any(|id| id == target))
         .filter(|target| has_module_separator(target))

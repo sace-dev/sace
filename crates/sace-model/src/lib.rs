@@ -80,10 +80,41 @@ pub enum EdgeKind {
     DerivesContract,
     CrossLangContract,
     Unresolved,
+    /// A syntactic member call (`<unknown>.method(...)`) whose receiver type could not be
+    /// resolved statically. Target `to` encodes `"<method>/<arity>"` (see
+    /// [`DependencyEdge::unresolved_member_call`]). Never treated as a resolved edge, but
+    /// retained for package-scoped candidate caller discovery, orphan suppression, and
+    /// on-demand LSP resolution.
+    UnresolvedMemberCall,
+    /// A documentation or prose reference (for example, a Markdown link or heading anchor).
+    /// Rewritten by document moves, but never traversed by executable code impact selection
+    /// or test closure caching.
+    DocLink,
     /// A call observed while executing code (`run_tests(record_runtime_edges: true)`). Never
     /// stored in `SymbolVersion::refs`: runtime edges live beside the static graph
     /// ([`RuntimeEdge`]) and are only reported by read tools (`callers`, `find_impacted_tests`).
     ObservedRuntime,
+}
+
+impl EdgeKind {
+    /// Whether this edge points to a resolved symbol rather than an unresolved target string.
+    #[must_use]
+    pub const fn is_resolved(&self) -> bool {
+        !matches!(self, Self::Unresolved | Self::UnresolvedMemberCall)
+    }
+
+    /// Whether this edge represents an executable code relationship (as opposed to a
+    /// documentation-only link).
+    #[must_use]
+    pub const fn is_code_edge(&self) -> bool {
+        !matches!(self, Self::DocLink)
+    }
+
+    /// Whether this edge records an unresolved member call (`<unknown>.method(...)`).
+    #[must_use]
+    pub const fn is_unresolved_member_call(&self) -> bool {
+        matches!(self, Self::UnresolvedMemberCall)
+    }
 }
 
 /// One caller -> callee transition recorded while running tests, with its provenance.
@@ -102,6 +133,36 @@ pub struct RuntimeEdge {
 pub struct DependencyEdge {
     pub to: SymbolId,
     pub kind: EdgeKind,
+}
+
+impl DependencyEdge {
+    /// Construct an [`EdgeKind::UnresolvedMemberCall`] edge encoding `"<method>/<arity>"`.
+    #[must_use]
+    pub fn unresolved_member_call(method: &str, arity: usize) -> Self {
+        Self {
+            to: format!("{method}/{arity}"),
+            kind: EdgeKind::UnresolvedMemberCall,
+        }
+    }
+
+    /// Decode an [`EdgeKind::UnresolvedMemberCall`] edge into `(method_name, Option<arity>)`.
+    #[must_use]
+    pub fn decode_unresolved_member_call(&self) -> Option<(&str, Option<usize>)> {
+        if !self.kind.is_unresolved_member_call() {
+            return None;
+        }
+        match self.to.rsplit_once('/') {
+            Some((method, arity_str)) if !method.is_empty() => {
+                if let Ok(arity) = arity_str.parse::<usize>() {
+                    Some((method, Some(arity)))
+                } else {
+                    Some((self.to.as_str(), None))
+                }
+            }
+            _ if !self.to.is_empty() => Some((self.to.as_str(), None)),
+            _ => None,
+        }
+    }
 }
 
 /// Namespace- and parent-aware scope uniqueness key (§3.3, §7).
@@ -300,11 +361,11 @@ impl SymbolVersion {
         }
     }
 
-    /// Resolved outgoing dependencies (excludes `EdgeKind::Unresolved`).
+    /// Resolved outgoing dependencies (excludes `EdgeKind::Unresolved` and `EdgeKind::UnresolvedMemberCall`).
     pub fn resolved_deps(&self) -> BTreeSet<SymbolId> {
         self.refs
             .iter()
-            .filter(|e| e.kind != EdgeKind::Unresolved)
+            .filter(|e| e.kind.is_resolved())
             .map(|e| e.to.clone())
             .collect()
     }
