@@ -23,6 +23,7 @@ use sace_server::compiler_pool::SharedStore;
 use sace_server::group_commit::{
     GroupCommitConfig, GroupCommitReport, GroupCommitter, GroupTxOutcome, PendingCommit,
 };
+use sace_store_sqlite::SqliteStore;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -448,7 +449,7 @@ fn group_commit_bisect_mixed_batches_isolate_every_broken_tx() {
 /// expecting `fn(i32)`; each is valid alone, together they are not. With valid peer `e` the
 /// batch `[a, b, e]` bisects to `[a] | [b, e]`: `a` lands, `[b, e]` is RE-VALIDATED against the
 /// post-`a` `main` (where it fails, although it passes against the pre-`a` snapshot), then
-/// `[b] | [e]`: `b` is rejected with `g`'s diagnostic and `e` lands. 5 passes = `2K - 1`.
+/// culprit-first isolates `b` with `g`'s diagnostic and `e` lands in pass 4 (4 passes vs 5 binary).
 #[test]
 fn group_commit_bisect_rechecks_right_half_against_post_left_main() {
     let store = repo(
@@ -637,4 +638,168 @@ fn group_commit_bisect_same_symbol_conflicts_never_lose_an_update() {
     assert_eq!(head(&store).0.seq, 1);
     assert_eq!(head(&store).1.symbols["s0"].body, "by 1");
     assert_history_valid_and_linear(&store, &report);
+}
+
+/// DST for Model 28 extensions (#102): real `SqliteStore` delta batch coalescing (8 -> 1
+/// pass), O(1) culprit-first 1-of-8 isolation across seeds, and safe fallback to `n/2` on
+/// cross-tx coupling / multi-tx failures.
+#[test]
+fn group_commit_bisect_sqlite_delta_coalescing_and_culprit_first_dst() {
+    let ctrs = ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"];
+    let base_syms = || {
+        (0..8)
+            .map(|i| sym(&format!("s{i}"), ctrs[i], "v1", "fn()", &[]))
+            .collect::<Vec<_>>()
+    };
+
+    // (a) 8 concurrent Express commits on SqliteStore coalesce into ONE validation pass.
+    let store = sqlite_repo_dst(&ctrs, base_syms());
+    let adapter = Arc::new(DstAdapter::default());
+    let gc = GroupCommitter::new(
+        store.clone(),
+        adapter.clone(),
+        GroupCommitConfig {
+            window_ms: 0,
+            max_batch_size: 16,
+        },
+    );
+    let batch: Vec<PendingCommit> = (0..8)
+        .map(|i| {
+            pending(tx_on_head_store(
+                &store,
+                u64::try_from(i).unwrap() + 1,
+                vec![sym(&format!("s{i}"), ctrs[i], "v2", "fn()", &[])],
+            ))
+        })
+        .collect();
+    let report = gc.commit_batch(adapter.as_ref(), batch).unwrap();
+    assert_eq!(report.validation_passes, 1);
+    assert_eq!(adapter.passes(), 1);
+    assert_eq!(report.validated_txs, 8);
+    for id in 1..=8u64 {
+        committed(&report, id);
+    }
+
+    // (b) Seeded 1-of-8 broken tx across all 8 positions isolates in O(1) = 2 passes on SqliteStore.
+    for bad_pos in 0..8usize {
+        let sql = sqlite_repo_dst(&ctrs, base_syms());
+        let ad = Arc::new(DstAdapter::default());
+        let g = GroupCommitter::new(sql.clone(), ad.clone(), GroupCommitConfig::default());
+        let batch: Vec<PendingCommit> = (0..8)
+            .map(|i| {
+                let body = if i == bad_pos { "BAD" } else { "v2" };
+                pending(tx_on_head_store(
+                    &sql,
+                    u64::try_from(i).unwrap() + 1,
+                    vec![sym(&format!("s{i}"), ctrs[i], body, "fn()", &[])],
+                ))
+            })
+            .collect();
+        let rep = g.commit_batch(ad.as_ref(), batch).unwrap();
+        assert_eq!(
+            rep.validation_passes, 3,
+            "bad_pos={bad_pos}: O(1) verified culprit (3 passes vs 7 binary)"
+        );
+        assert_eq!(ad.passes(), 3, "bad_pos={bad_pos}");
+        assert_eq!(rep.bisects, 1);
+        for i in 0..8usize {
+            let id = u64::try_from(i).unwrap() + 1;
+            if i == bad_pos {
+                assert!(!rejected_diagnostics(&rep, id).is_empty());
+            } else {
+                committed(&rep, id);
+            }
+        }
+    }
+
+    // (c) Cross-tx coupling + good peers on SqliteStore must fall back beyond 2 passes and
+    // isolate `(s0, s1)` cleanly without dropping good peers.
+    let coupled = sqlite_repo_dst(&ctrs, base_syms());
+    let ad_c = Arc::new(DstAdapter::default());
+    let g_c = GroupCommitter::new(coupled.clone(), ad_c.clone(), GroupCommitConfig::default());
+    let rep_c = g_c
+        .commit_batch(
+            ad_c.as_ref(),
+            vec![
+                pending(tx_on_head_store(
+                    &coupled,
+                    1,
+                    vec![sym("s0", "c0", "v2", "fn(i32)", &[])],
+                )),
+                pending(tx_on_head_store(
+                    &coupled,
+                    2,
+                    vec![sym("s1", "c1", "expects s0 fn()", "fn()", &["s0"])],
+                )),
+                pending(tx_on_head_store(
+                    &coupled,
+                    3,
+                    vec![sym("s2", "c2", "v2", "fn()", &[])],
+                )),
+                pending(tx_on_head_store(
+                    &coupled,
+                    4,
+                    vec![sym("s3", "c3", "v2", "fn()", &[])],
+                )),
+            ],
+        )
+        .unwrap();
+    assert!(rep_c.validation_passes > 3);
+    committed(&rep_c, 1);
+    assert!(!rejected_diagnostics(&rep_c, 2).is_empty());
+    committed(&rep_c, 3);
+    committed(&rep_c, 4);
+}
+
+// @sace-calls tx_on_head_store
+fn tx_on_head_store<S: ObjectStore>(
+    store: &Mutex<S>,
+    tx_id: u64,
+    writes: Vec<SymbolVersion>,
+) -> TxHandle {
+    let s = store.lock().unwrap();
+    let base_commit = s.get_ref("main").unwrap();
+    let base_snapshot_id = s.get_commit(&base_commit).unwrap().snapshot_id;
+    TxHandle {
+        tx_id,
+        agent_id: format!("agent-{tx_id}"),
+        target_ref: "main".into(),
+        base_commit,
+        base_snapshot_id,
+        writes: writes
+            .into_iter()
+            .map(|sv| (sv.symbol_id.clone(), sv))
+            .collect(),
+        order_touched: BTreeSet::new(),
+        contract_overrides: BTreeMap::new(),
+        container_writes: BTreeMap::new(),
+        deleted_containers: BTreeSet::new(),
+        container_bases: BTreeMap::new(),
+        unresolved_ratchet: UnresolvedRatchet::Off,
+    }
+}
+
+// @sace-calls sqlite_repo_dst
+fn sqlite_repo_dst(ctrs: &[&str], syms: Vec<SymbolVersion>) -> Arc<Mutex<SqliteStore>> {
+    let mut containers = BTreeMap::new();
+    let mut symbols = BTreeMap::new();
+    for c in ctrs {
+        let mut ctr = Container::new((*c).to_string(), "dst", "module", format!("{c}.dst"), false);
+        ctr.members = syms
+            .iter()
+            .filter(|s| s.container_id == *c)
+            .map(|s| s.symbol_id.clone())
+            .collect();
+        ctr.rehash();
+        containers.insert((*c).to_string(), ctr);
+    }
+    for s in syms {
+        symbols.insert(s.symbol_id.clone(), s);
+    }
+    let mut store = SqliteStore::open_in_memory(8).unwrap();
+    store
+        .ensure_root(Snapshot::from_maps(symbols, containers), "main")
+        .unwrap();
+    assert!(store.supports_delta_commit());
+    Arc::new(Mutex::new(store))
 }

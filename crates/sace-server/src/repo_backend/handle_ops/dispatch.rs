@@ -87,11 +87,12 @@ impl RepoHandle {
         msg: &Value,
         call: &ToolCall<'_>,
         tx_id: u64,
+        tx: Option<TxHandle>,
     ) -> Option<Value> {
         if let Err(refusal) = self.lease_check(&call.id, tx_id) {
             return Some(refusal);
         }
-        let Some(tx) = self.sgp().tx_snapshot(tx_id) else {
+        let Some(tx) = tx else {
             return self.locked_tx_call(session_key, msg, call, tx_id);
         };
         let store: &dyn sace_engine::ObjectStore = self.store().as_ref();
@@ -333,10 +334,7 @@ impl RepoHandle {
         let queue_tx = call.tx_id.filter(|_| {
             owned.is_some() && call.tool == "run_tests" && call.args["queue_on_busy"] == true
         });
-        // Lane admission (issue #101, Model 27), held until this call returns: the reservation
-        // is released on success, error, timeout, cancellation and an unwinding panic alike. A
-        // heavy call on a tx renews its lease first, so an agent backing off on a `429` keeps
-        // its tx; a refusal reserves nothing (`OVERLOADED` / HTTP `429` + `Retry-After`).
+        // Lane admission (issue #101 / #102, Model 27), held until this call returns.
         let lane = crate::scheduler::tool_lane(call.tool, call.tx_id.is_some());
         if lane != crate::scheduler::JobLane::FastAst
             && let Some(tx_id) = call.tx_id
@@ -345,23 +343,52 @@ impl RepoHandle {
             return Some(refusal);
         }
         let class = crate::scheduler::run_tests_class(call.args, is_cargo_run(call.args));
+        // Freeze `commit` / snapshot `preview_tx` ONCE before routing & admission so a concurrent
+        // stage call cannot mutate a doc-only tx into code/manifest after `FastAst` routing.
+        let mut commit_guard = None;
+        let mut routing_tx = None;
         if call.tool == "commit"
             && let Some(tx_id) = call.tx_id
         {
-            let queue = self.test_queue();
-            let runtime = self.sgp();
-            let inner = runtime.lock();
-            if let Some(tx) = inner.server.commit_engine().active_tx(tx_id)
-                && let Err(refusal) =
-                    queue.commit_gate(tx_id, &sace_model::content_hash(tx), &tx.base_snapshot_id)
+            let (guard, tx) = match self.sgp().begin_commit(tx_id) {
+                Ok(pair) => pair,
+                Err(TxBusy) => return Some(tx_busy_error(call.id.clone(), tx_id)),
+            };
+            if let Some(tx) = tx.as_ref()
+                && let Err(refusal) = self.test_queue().commit_gate(
+                    tx_id,
+                    &sace_model::content_hash(tx),
+                    &tx.base_snapshot_id,
+                )
             {
                 return Some(tool_reply(call.id.clone(), false, no_warnings(), refusal));
+            }
+            commit_guard = Some(guard);
+            routing_tx = tx;
+        } else if call.tool == "preview_tx"
+            && let Some(tx_id) = call.tx_id
+        {
+            match self.sgp().detach_tx(tx_id, false) {
+                Ok(Some((tx, _))) => routing_tx = Some(tx),
+                Ok(None) => {}
+                Err(TxBusy) => return Some(tx_busy_error(call.id.clone(), tx_id)),
             }
         }
         if let Some(tx_id) = queue_tx {
             return Some(queued_tests::schedule(owned?, session_key, &call, tx_id));
         }
-        let _permit = match self.sgp().admit_lane(lane, class) {
+        let (effective_lane, compile_class) =
+            self.dispatch_compile_routing(&call, lane, routing_tx.as_ref());
+        let permit_res = if effective_lane == crate::scheduler::JobLane::Compile
+            && compile_class == crate::scheduler::CompileClass::Heavy
+        {
+            self.sgp()
+                .scheduler()
+                .try_admit_compile_class(compile_class)
+        } else {
+            self.sgp().admit_lane(effective_lane, class)
+        };
+        let _permit = match permit_res {
             Ok(permit) => permit,
             Err(refused) => {
                 return Some(crate::scheduler::admission_rejected_reply(
@@ -374,7 +401,13 @@ impl RepoHandle {
         match (call.tool, call.tx_id) {
             ("begin_tx", _) => self.sgp_begin_tx(session_key, msg, &call),
             ("abort", Some(tx_id)) => self.sgp_abort(session_key, msg, &call, tx_id),
-            ("commit", Some(tx_id)) => self.sgp_commit(session_key, msg, &call, tx_id),
+            ("commit", Some(tx_id)) => {
+                if let Some(guard) = commit_guard {
+                    self.sgp_commit(session_key, msg, &call, tx_id, guard, routing_tx.as_ref())
+                } else {
+                    Some(tx_busy_error(call.id.clone(), tx_id))
+                }
+            }
             ("run_tests", None) if sace_sgp::runtime_trace::wants_runtime_edges(call.args) => {
                 Some(self.sgp_run_tests_traced(&call))
             }
@@ -406,7 +439,9 @@ impl RepoHandle {
                     None,
                 ))
             }
-            ("preview_tx", Some(tx_id)) => self.sgp_preview_tx(session_key, msg, &call, tx_id),
+            ("preview_tx", Some(tx_id)) => {
+                self.sgp_preview_tx(session_key, msg, &call, tx_id, routing_tx)
+            }
             (tool, Some(tx_id)) => {
                 if let Err(refusal) = self.lease_check(&call.id, tx_id) {
                     return Some(refusal);
@@ -545,6 +580,55 @@ impl RepoHandle {
             params,
             agent,
         )
+    }
+    /// Route doc-only `.md`/`.txt` commits to `FastAst` and classify remaining compiles.
+    ///
+    /// Fails closed to `(lane, Heavy)` on any store/metadata resolution error or unresolved
+    /// non-empty tx so misclassified code/manifest changes can never bypass `Compile` admission.
+    fn dispatch_compile_routing(
+        &self,
+        call: &ToolCall<'_>,
+        lane: crate::scheduler::JobLane,
+        tx: Option<&TxHandle>,
+    ) -> (crate::scheduler::JobLane, crate::scheduler::CompileClass) {
+        if lane != crate::scheduler::JobLane::Compile {
+            return (lane, crate::scheduler::CompileClass::Express);
+        }
+        let fallback = if tx.is_none() && call.tool != "commit" && call.tool != "preview_tx" {
+            call.tx_id.and_then(|id| self.sgp().tx_snapshot(id))
+        } else {
+            None
+        };
+        let Some(tx) = tx.or(fallback.as_ref()) else {
+            return (lane, crate::scheduler::CompileClass::Express);
+        };
+        let aux = self.adapter().known_validation_auxiliary_files();
+        let store = self.sgp().store_lock();
+        let paths_res = crate::scheduler::tx_touched_paths(&*store, tx);
+        drop(store);
+        let Ok(paths) = paths_res else {
+            return (lane, crate::scheduler::CompileClass::Heavy);
+        };
+        if paths.is_empty() {
+            let has_edits = !tx.writes.is_empty()
+                || !tx.container_writes.is_empty()
+                || !tx.deleted_containers.is_empty()
+                || !tx.order_touched.is_empty();
+            return if has_edits {
+                (lane, crate::scheduler::CompileClass::Heavy)
+            } else {
+                (lane, crate::scheduler::CompileClass::Express)
+            };
+        }
+        let refs = paths.iter().map(String::as_str);
+        if call.tool == "commit" && crate::scheduler::is_doc_only_tx_paths(refs.clone(), &aux) {
+            (
+                crate::scheduler::JobLane::FastAst,
+                crate::scheduler::CompileClass::Express,
+            )
+        } else {
+            (lane, crate::scheduler::classify_compile_paths(refs, &aux))
+        }
     }
 }
 

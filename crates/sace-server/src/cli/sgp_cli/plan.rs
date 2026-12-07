@@ -143,6 +143,8 @@ pub(super) fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Re
             put("op", json!(parsed.command));
             put("target", json!(pos(0)));
         }
+        // @sace-calls plan_analyze
+        "analyze" => return plan_analyze(parsed),
         // @sace-calls plan_cleanup
         "cleanup" => return plan_cleanup(parsed),
         // @sace-calls plan_replace
@@ -237,58 +239,32 @@ pub(super) fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Re
             }
         }
         "move" => {
+            if parsed.positional.len() < 2 || !parsed.positional.len().is_multiple_of(2) {
+                return Err(usage(
+                    "`sgp move` takes pairs of paths: <from1> <to1> [<from2> <to2> ...]",
+                ));
+            }
+            let moves: Vec<Value> = parsed
+                .positional
+                .chunks_exact(2)
+                .map(|pair| json!({"from_path": pair[0], "to_path": pair[1]}))
+                .collect();
             put("op", json!("move"));
-            put("moves", json!([{"from_path": pos(0), "to_path": pos(1)}]));
+            put("moves", json!(moves));
             if parsed.flag("dry-run") {
                 put("dry_run", json!(true));
             }
         }
-        "diff" => {
-            put("op", json!("diff"));
-            let range = parsed.positional.first();
-            match range.map(|range| range.split_once("..")) {
-                Some(Some((from, to))) => {
-                    if !from.is_empty() {
-                        put("from", json!(from));
-                    }
-                    if !to.is_empty() {
-                        put("to", json!(to));
-                    }
-                }
-                Some(None) => put("commit_id", json!(pos(0))),
-                None => {}
-            }
-            let tx_diff = range.is_none() && has_tx;
-            if let Some(prefix) = prefix {
-                put(if tx_diff { "path" } else { "path_prefix" }, json!(prefix));
-            }
-            if parsed.flag("seam-signals") {
-                if tx_diff {
-                    return Err(usage(
-                        "--seam-signals needs a <from>..<to> range or a commit",
-                    ));
-                }
-                put("seam_signals", json!(true));
-            }
-        }
+        // @sace-calls plan_diff
+        "diff" => return plan_diff(parsed, has_tx),
         "preview" => {
             return Ok(Plan::Steps(vec![
                 json!({"op": "diff"}),
                 json!({"op": "preview"}),
             ]));
         }
-        "test" => {
-            put("op", json!("test"));
-            match (parsed.value("suite"), &parsed.passthrough) {
-                (Some(_), Some(_)) => return Err(usage("choose one of --suite and -- <cmd>")),
-                (Some(suite), None) => put("suite", json!(suite)),
-                (None, Some(argv)) if !argv.is_empty() => put("command", json!(argv)),
-                _ => return Err(usage("`sgp test` needs --suite <s> or -- <cmd>...")),
-            }
-            if parsed.flag("impacted-only") {
-                put("impacted_only", json!(true));
-            }
-        }
+        // @sace-calls plan_test
+        "test" => return plan_test(parsed, has_tx),
         "commit" => {
             if !has_tx {
                 return Err("no open transaction to commit; stage an edit first".into());
@@ -310,21 +286,8 @@ pub(super) fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Re
                 put("surgical", json!(true));
             }
         }
-        "run" => {
-            if parsed.value("file").is_some() && parsed.value("json").is_some() {
-                return Err(usage("choose one of --file, --json and stdin"));
-            }
-            let text = input("run", parsed.value("json"), parsed.value("file"))?;
-            let mut payload: Value = serde_json::from_str(&text)
-                .map_err(|error| format!("the pipeline is not valid JSON: {error}"))?;
-            let Some(obj) = payload.as_object_mut() else {
-                return Err("the pipeline must be a JSON object".into());
-            };
-            if parsed.flag("validate") {
-                obj.insert("validate".into(), json!(true));
-            }
-            return Ok(Plan::Raw(payload));
-        }
+        // @sace-calls plan_run
+        "run" => return plan_run(parsed, input),
         "tx" => match parsed.positional.first().map_or("status", String::as_str) {
             "status" => return Ok(Plan::TxStatus),
             action @ ("abort" | "rebase") => {
@@ -371,6 +334,38 @@ pub(super) fn plan_step(parsed: &Parsed, mut step: Map<String, Value>) -> Result
 }
 
 fn plan_pr(parsed: &Parsed) -> Result<Plan> {
+    if parsed.flag("export-only") {
+        if parsed.flag("stack")
+            || parsed.flag("draft")
+            || parsed.flag("dry-run")
+            || parsed.value("title").is_some()
+            || parsed.value("export-dir").is_some()
+            || parsed.value("commits").is_some()
+            || parsed.value("agent").is_some()
+        {
+            return Err(usage(
+                "`sgp pr --export-only` only accepts --out <dir>, --branch <b> and --surgical",
+            ));
+        }
+        let out = parsed
+            .value("out")
+            .ok_or_else(|| usage("`sgp pr --export-only` needs --out <dir>"))?;
+        let mut step = Map::new();
+        step.insert("op".into(), json!("export_git"));
+        // @sace-calls absolute
+        step.insert("out_dir".into(), json!(absolute(out)?));
+        if parsed.flag("surgical") {
+            step.insert("surgical".into(), json!(true));
+        }
+        // @sace-calls plan_step
+        return plan_step(parsed, step);
+    }
+    if parsed.value("out").is_some() || parsed.value("branch").is_some() || parsed.flag("surgical")
+    {
+        return Err(usage(
+            "--out, --branch and --surgical require --export-only on `sgp pr`",
+        ));
+    }
     let mut step = Map::new();
     step.insert("op".into(), json!("pr"));
     for (flag, key) in [
@@ -412,4 +407,195 @@ fn plan_pr(parsed: &Parsed) -> Result<Plan> {
     }
     // @sace-calls plan_step
     plan_step(parsed, step)
+}
+
+fn plan_analyze(parsed: &Parsed) -> Result<Plan> {
+    // @sace-calls plan_analyze
+    let mut step = Map::new();
+    match parsed.positional.as_slice() {
+        [mode, file] if mode == "split" => {
+            if parsed.value("prefix").is_some() {
+                return Err(usage("--prefix is only for `sgp analyze orphans`"));
+            }
+            step.insert("op".into(), json!("split"));
+            step.insert("target".into(), json!(file));
+            if parsed.flag("include-fragments") {
+                step.insert("include_fragments".into(), json!(true));
+            }
+        }
+        [mode] if mode == "split" => {
+            return Err(usage("`sgp analyze split` needs a <file> argument"));
+        }
+        [mode, rest @ ..] if mode == "orphans" => {
+            if parsed.flag("include-fragments") {
+                return Err(usage("--include-fragments is only for `sgp analyze split`"));
+            }
+            step.insert("op".into(), json!("audit_bloat"));
+            step.insert("orphan_symbols".into(), json!(true));
+            if let Some(range) = rest.first() {
+                match range.split_once("..") {
+                    Some((from, to)) => {
+                        if !from.is_empty() {
+                            step.insert("from".into(), json!(from));
+                        }
+                        if !to.is_empty() {
+                            step.insert("to".into(), json!(to));
+                        }
+                    }
+                    None => {
+                        step.insert("commit_id".into(), json!(range));
+                    }
+                }
+            }
+            if let Some(prefix) = parsed.value("prefix") {
+                step.insert("path_prefix".into(), json!(prefix));
+            }
+        }
+        [other, ..] => {
+            return Err(usage(format!(
+                "unknown analyze mode `{other}` (expected split or orphans)"
+            )));
+        }
+        [] => return Err(usage("`sgp analyze` needs `split` or `orphans`")),
+    }
+    // @sace-calls plan_step
+    plan_step(parsed, step)
+}
+
+fn plan_diff(parsed: &Parsed, has_tx: bool) -> Result<Plan> {
+    // @sace-calls plan_diff
+    let range = parsed.positional.first();
+    let prefix = parsed.value("prefix");
+    if parsed.flag("validate") {
+        if range.is_some() || parsed.flag("seam-signals") {
+            return Err(usage(
+                "--validate previews the open transaction and cannot be combined with a commit/range or --seam-signals",
+            ));
+        }
+        let mut diff_step = Map::new();
+        diff_step.insert("op".into(), json!("diff"));
+        if let Some(prefix) = prefix {
+            diff_step.insert("path".into(), json!(prefix));
+        }
+        return Ok(Plan::Steps(vec![
+            Value::Object(diff_step),
+            json!({"op": "preview"}),
+        ]));
+    }
+    let mut step = Map::new();
+    step.insert("op".into(), json!("diff"));
+    match range.map(|range| range.split_once("..")) {
+        Some(Some((from, to))) => {
+            if !from.is_empty() {
+                step.insert("from".into(), json!(from));
+            }
+            if !to.is_empty() {
+                step.insert("to".into(), json!(to));
+            }
+        }
+        Some(None) => {
+            step.insert("commit_id".into(), json!(range.map_or("", String::as_str)));
+        }
+        None => {}
+    }
+    let tx_diff = range.is_none() && has_tx;
+    if let Some(prefix) = prefix {
+        step.insert(
+            if tx_diff { "path" } else { "path_prefix" }.into(),
+            json!(prefix),
+        );
+    }
+    if parsed.flag("seam-signals") {
+        if tx_diff {
+            return Err(usage(
+                "--seam-signals needs a <from>..<to> range or a commit",
+            ));
+        }
+        step.insert("seam_signals".into(), json!(true));
+    }
+    // @sace-calls plan_step
+    plan_step(parsed, step)
+}
+
+fn plan_test(parsed: &Parsed, has_tx: bool) -> Result<Plan> {
+    // @sace-calls plan_test
+    let mut step = Map::new();
+    if parsed.flag("plan") {
+        if parsed.value("suite").is_some() || parsed.passthrough.is_some() {
+            return Err(usage(
+                "`sgp test --plan` cannot be combined with --suite or -- <cmd>",
+            ));
+        }
+        if !parsed.flag("impacted-only") {
+            return Err(usage("`sgp test --plan` requires --impacted-only"));
+        }
+        let targets: Vec<&String> = parsed
+            .positional
+            .iter()
+            .chain(parsed.values("target"))
+            .collect();
+        if targets.is_empty() && !has_tx {
+            return Err(usage(
+                "`sgp test --plan --impacted-only` needs an open transaction or target(s)",
+            ));
+        }
+        step.insert("op".into(), json!("impacted"));
+        if targets.len() == 1 {
+            step.insert("target".into(), json!(targets[0]));
+        } else if targets.len() > 1 {
+            step.insert("targets".into(), json!(targets));
+        }
+    } else {
+        if let Some(extra) = parsed.positional.first() {
+            return Err(usage(format!(
+                "unexpected argument `{extra}` for `sgp test`"
+            )));
+        }
+        if !parsed.values("target").is_empty() {
+            return Err(usage(
+                "--target is only valid with `sgp test --plan --impacted-only`",
+            ));
+        }
+        step.insert("op".into(), json!("test"));
+        match (parsed.value("suite"), &parsed.passthrough) {
+            (Some(_), Some(_)) => return Err(usage("choose one of --suite and -- <cmd>")),
+            (Some(suite), None) => {
+                step.insert("suite".into(), json!(suite));
+            }
+            (None, Some(argv)) if !argv.is_empty() => {
+                step.insert("command".into(), json!(argv));
+            }
+            _ => return Err(usage("`sgp test` needs --suite <s> or -- <cmd>...")),
+        }
+        if parsed.flag("impacted-only") {
+            step.insert("impacted_only".into(), json!(true));
+        }
+    }
+    // @sace-calls plan_step
+    plan_step(parsed, step)
+}
+
+fn plan_run(parsed: &Parsed, input: &InputSource<'_>) -> Result<Plan> {
+    // @sace-calls plan_run
+    let inline = match (parsed.value("pipeline"), parsed.value("json")) {
+        (Some(_), Some(_)) => {
+            return Err(usage("choose one of --file, --pipeline, --json and stdin"));
+        }
+        (Some(pipeline), None) => Some(pipeline),
+        (None, Some(inline)) => Some(inline),
+        (None, None) => None,
+    };
+    if parsed.value("file").is_some() && inline.is_some() {
+        return Err(usage("choose one of --file, --pipeline, --json and stdin"));
+    }
+    let text = input("run", inline, parsed.value("file"))?;
+    let mut payload: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("the pipeline is not valid JSON: {error}"))?;
+    let Some(obj) = payload.as_object_mut() else {
+        return Err("the pipeline must be a JSON object".into());
+    };
+    if parsed.flag("validate") {
+        obj.insert("validate".into(), json!(true));
+    }
+    Ok(Plan::Raw(payload))
 }

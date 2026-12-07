@@ -1,3 +1,4 @@
+use super::CompileClass;
 use super::{
     COMPILE_WEIGHT_MB, JobLane, LaneScheduler, RejectReason, TestClass, admission_rejected_reply,
     run_tests_class, tool_lane,
@@ -71,5 +72,26 @@ fn scheduler_admit_lane_and_overloaded_reply() {
     assert!(no_tx["error"]["data"].get("tx_id").is_none());
     assert_eq!(s.snapshot().used_mb, COMPILE_WEIGHT_MB);
     drop((compile, fast));
+    assert!(s.snapshot().is_drained());
+}
+
+#[test]
+fn scheduler_admit_lane_with_compile_routes_heavy_vs_express() {
+    let s = Arc::new(LaneScheduler::new(100_000, 3));
+    let heavy = s
+        .admit_lane_with_compile(JobLane::Compile, TestClass::Light, CompileClass::Heavy)
+        .unwrap();
+    let second_heavy = s
+        .admit_lane_with_compile(JobLane::Compile, TestClass::Light, CompileClass::Heavy)
+        .unwrap_err();
+    assert_eq!(second_heavy.reason, RejectReason::HeavyCompileCap);
+    let express_one = s
+        .admit_lane_with_compile(JobLane::Compile, TestClass::Light, CompileClass::Express)
+        .unwrap();
+    let express_two = s
+        .admit_lane_with_compile(JobLane::Compile, TestClass::Light, CompileClass::Express)
+        .unwrap();
+    assert_eq!(s.snapshot().free_compile_slots, 0);
+    drop((heavy, express_one, express_two));
     assert!(s.snapshot().is_drained());
 }

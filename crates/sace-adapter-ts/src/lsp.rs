@@ -12,17 +12,29 @@
 //! with no client file watcher it caches disk files until `workspace/didChangeWatchedFiles`
 //! names them. Older `tsgo` builds without pull diagnostics are reported [`Failure::Unsupported`].
 
+pub(crate) use self::protocol::{
+    LspDiagnostic, LspLocation, file_uri, parse_definition_locations, uri_to_relative_path,
+};
+#[cfg(test)]
+use self::protocol::{file_uri_from, read_frame};
+use self::protocol::{
+    language_id, parse_report, read_messages, server_request_result, write_frame,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::process::{Child, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
+
+mod protocol;
+
+#[cfg(test)]
+mod tests;
 
 /// Default deadline of one request; `SACE_TS_EXTERNAL_TIMEOUT_MS` overrides it.
 const REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
@@ -40,14 +52,14 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Time charged per received message against a request's deadline.
 const MESSAGE_COST: Duration = Duration::from_millis(1);
 
-/// Largest accepted message from the server.
-const MESSAGE_LIMIT: usize = 64 * 1024 * 1024;
-
-/// LSP `DiagnosticSeverity.Error`; warnings and hints (e.g. TS6133 unused) are not failures.
-const SEVERITY_ERROR: u64 = 1;
-
 /// Warm servers one adapter keeps by default; past it the least recently used one shuts down.
 const DEFAULT_CAPACITY: usize = 4;
+
+/// Idle timeout in seconds before an unused warm language server session is evicted.
+const DEFAULT_IDLE_SECS: u64 = 600;
+
+/// Public handle alias for a live language server session.
+pub(crate) type LspClient = Session;
 
 /// The warm sessions of one adapter, keyed by `(root, executable)`: one live server per
 /// checkout and `tsgo`, each behind its own lock, so validations of different roots (or of the
@@ -67,29 +79,28 @@ impl Default for LspPool {
 
 #[derive(Debug)]
 struct PoolState {
-    sessions: Slots<SessionKey, Option<Session>>,
+    sessions: Slots<SessionKey, Option<LspClient>>,
     /// Executables that could not start a usable server; the CLI checker is used instead.
     unsupported: BTreeSet<PathBuf>,
+    /// Cached TS 7 / `--lsp` capability probes keyed by `(executable_path, mtime)`.
+    capabilities: BTreeMap<(PathBuf, Option<SystemTime>), bool>,
 }
 
-/// What one warm server is rooted at and runs.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct SessionKey {
     root: PathBuf,
     project: Option<PathBuf>,
     executable: PathBuf,
     baseline: Option<String>,
+    /// Dedicated read-only `main` session; never receives uncommitted multi-tx `didOpen` overlays.
+    read_only: bool,
 }
 
-/// A bounded map of independently locked slots with least-recently-used eviction. The map
-/// lock is held only to find or insert a slot; the slot's own lock guards its value, so callers
-/// on different keys proceed in parallel. An evicted slot is dropped from the map at once and
-/// its value when the last caller holding it releases it.
 #[derive(Debug)]
 struct Slots<K, V> {
     capacity: usize,
     clock: u64,
-    entries: BTreeMap<K, (Arc<Mutex<V>>, u64)>,
+    entries: BTreeMap<K, (Arc<Mutex<V>>, u64, Instant)>,
 }
 
 impl<K: Ord + Clone, V: Default> Slots<K, V> {
@@ -103,20 +114,23 @@ impl<K: Ord + Clone, V: Default> Slots<K, V> {
 
     /// The slot of `key` (a new, default one if absent), marked most recently used.
     fn checkout(&mut self, key: &K) -> Arc<Mutex<V>> {
+        let now = now_instant();
+        self.evict_idle_at(idle_timeout(), now);
         self.clock += 1;
         let clock = self.clock;
-        let (slot, used) = self
+        let (slot, used, last_used) = self
             .entries
             .entry(key.clone())
-            .or_insert_with(|| (Arc::new(Mutex::new(V::default())), clock));
+            .or_insert_with(|| (Arc::new(Mutex::new(V::default())), clock, now));
         *used = clock;
+        *last_used = now;
         let slot = Arc::clone(slot);
         while self.entries.len() > self.capacity {
             let oldest = self
                 .entries
                 .iter()
                 .filter(|(other, _)| *other != key)
-                .min_by_key(|(_, (_, used))| *used)
+                .min_by_key(|(_, (_, used, _))| *used)
                 .map(|(other, _)| other.clone());
             match oldest {
                 Some(oldest) => self.entries.remove(&oldest),
@@ -134,6 +148,12 @@ impl<K: Ord + Clone, V: Default> Slots<K, V> {
     #[cfg(test)]
     fn keys(&self) -> Vec<K> {
         self.entries.keys().cloned().collect()
+    }
+
+    /// Evict entries whose last checkout elapsed past `timeout` relative to `now`.
+    fn evict_idle_at(&mut self, timeout: Duration, now: Instant) {
+        self.entries
+            .retain(|_, (_, _, last_used)| now.saturating_duration_since(*last_used) <= timeout);
     }
 }
 
@@ -158,15 +178,6 @@ pub(crate) struct Request<'a> {
     pub(crate) modules: Vec<PathBuf>,
 }
 
-/// One error-severity diagnostic, at a 0-based line and UTF-16 character.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LspDiagnostic {
-    pub(crate) line: usize,
-    pub(crate) character: usize,
-    pub(crate) code: String,
-    pub(crate) message: String,
-}
-
 impl LspPool {
     /// A pool keeping at most `capacity` (at least one) warm servers.
     pub(crate) fn with_capacity(capacity: usize) -> Self {
@@ -174,6 +185,7 @@ impl LspPool {
             state: Mutex::new(PoolState {
                 sessions: Slots::new(capacity),
                 unsupported: BTreeSet::new(),
+                capabilities: BTreeMap::new(),
             }),
         }
     }
@@ -263,13 +275,49 @@ impl LspPool {
             project: request.project.clone(),
             executable: request.executable.clone(),
             baseline: request.baseline.clone(),
+            read_only: false,
         };
+        let modules = fingerprint_modules(&request.modules);
+        self.with_session(&key, modules, |running| running.diagnose(request))
+    }
+
+    /// Resolve `textDocument/definition` via a dedicated read-only `main` session.
+    pub(crate) fn definition_on_main(
+        &self,
+        executable: &Path,
+        root: &Path,
+        project: Option<&Path>,
+        file: &Path,
+        line: usize,
+        character: usize,
+    ) -> Result<Vec<LspLocation>, String> {
+        // @sace-calls definition
+        let key = SessionKey {
+            root: root.to_path_buf(),
+            project: project.map(Path::to_path_buf),
+            executable: executable.to_path_buf(),
+            baseline: None,
+            read_only: true,
+        };
+        let uri = file_uri(file);
+        self.with_session(&key, BTreeMap::new(), |running| {
+            running.definition(&uri, line, character)
+        })
+    }
+
+    /// Run `action` against a warm session for `key`, starting or restarting as needed.
+    fn with_session<T>(
+        &self,
+        key: &SessionKey,
+        modules: BTreeMap<PathBuf, Option<SystemTime>>,
+        action: impl FnOnce(&mut Session) -> Result<T, String>,
+    ) -> Result<T, String> {
         let slot = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.unsupported.contains(&request.executable) {
+            if state.unsupported.contains(&key.executable) {
                 return Err(format!(
                     "{} has no usable language server",
-                    request.executable.display()
+                    key.executable.display()
                 ));
             }
             if key.baseline.is_some() {
@@ -277,27 +325,30 @@ impl LspPool {
                     !(other.root == key.root
                         && other.project == key.project
                         && other.executable == key.executable
+                        && other.read_only == key.read_only
                         && other.baseline.is_some()
                         && other.baseline != key.baseline)
                 });
             }
-            Slots::checkout(&mut state.sessions, &key)
+            Slots::checkout(&mut state.sessions, key)
         };
         let mut session = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        let modules = fingerprint_modules(&request.modules);
         let reusable = session.as_mut().is_some_and(|session| {
             session.dirty_uris.is_empty()
                 && session.modules == modules
-                && matches!(session.child.try_wait(), Ok(None))
+                && session
+                    .child
+                    .as_mut()
+                    .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
         });
         if !reusable {
             *session = None;
-            match Session::start(&request.executable, &request.root, modules) {
+            match Session::start(&key.executable, &key.root, modules) {
                 Ok(started) => *session = Some(started),
                 Err(Failure::Unsupported(error)) => {
                     let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    state.unsupported.insert(request.executable.clone());
-                    state.sessions.remove(&key);
+                    state.unsupported.insert(key.executable.clone());
+                    state.sessions.remove(key);
                     return Err(error);
                 }
                 Err(Failure::Failed(error)) => return Err(error),
@@ -306,11 +357,39 @@ impl LspPool {
         let Some(running) = session.as_mut() else {
             return Err("tsgo --lsp session is unavailable".into());
         };
-        let result = running.diagnose(request);
+        let result = action(running);
         if result.is_err() || !running.dirty_uris.is_empty() {
             *session = None;
         }
         result
+    }
+
+    /// Probe and memoize whether `executable` supports TS 7 `--lsp`, keyed by `(path, mtime)`.
+    pub(crate) fn cached_capability(
+        &self,
+        executable: &Path,
+        probe: impl FnOnce(&Path) -> bool,
+    ) -> bool {
+        let mtime = fs::metadata(executable)
+            .and_then(|meta| meta.modified())
+            .ok();
+        let key = (executable.to_path_buf(), mtime);
+        if let Some(&supported) = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .capabilities
+            .get(&key)
+        {
+            return supported;
+        }
+        let supported = probe(executable);
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .capabilities
+            .insert(key, supported);
+        supported
     }
 }
 
@@ -323,11 +402,9 @@ enum Failure {
     Failed(String),
 }
 
-/// A running `tsgo --lsp --stdio`, in its own process group.
-#[derive(Debug)]
-struct Session {
-    child: Child,
-    stdin: Option<ChildStdin>,
+pub(crate) struct Session {
+    child: Option<Child>,
+    stdin: Option<Box<dyn Write + Send>>,
     messages: Receiver<Value>,
     next_id: u64,
     next_version: u64,
@@ -340,6 +417,8 @@ struct Session {
     used: bool,
     /// URIs opened via `didOpen` and not yet confirmed closed via `didClose`.
     dirty_uris: BTreeSet<String>,
+    /// Whether the server advertised `definitionProvider` during `initialize`.
+    supports_definition: bool,
 }
 
 impl Session {
@@ -376,9 +455,6 @@ impl Session {
                 let message = format!("could not start {} --lsp: {error}", executable.display());
                 // A missing working directory can also cause NotFound. Only cache an
                 // executable-wide failure when the requested working directory is valid.
-                // Windows errors 2, 3, 193, and 216 are FILE_NOT_FOUND, PATH_NOT_FOUND,
-                // BAD_EXE_FORMAT, and EXE_MACHINE_TYPE_MISMATCH. ERROR_DIRECTORY (267) is a
-                // working-directory failure.
                 let program_unavailable = error.kind() == io::ErrorKind::NotFound
                     || (cfg!(windows) && matches!(error.raw_os_error(), Some(2 | 3 | 193 | 216)));
                 if program_unavailable && root.is_dir() {
@@ -387,8 +463,7 @@ impl Session {
                     Failure::Failed(message)
                 }
             })?;
-        let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
-        let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             sace_host::kill_tree(&mut child);
             let _ = child.wait();
             return Err(Failure::Failed("tsgo --lsp has no stdio pipes".into()));
@@ -405,8 +480,8 @@ impl Session {
             )));
         }
         let mut session = Self {
-            child,
-            stdin: Some(stdin),
+            child: Some(child),
+            stdin: Some(Box::new(stdin)),
             messages,
             next_id: 1,
             next_version: 1,
@@ -415,18 +490,18 @@ impl Session {
             modules,
             used: false,
             dirty_uris: BTreeSet::new(),
+            supports_definition: false,
         };
         let uri = file_uri(root);
         let params = json!({
             "processId": std::process::id(),
             "rootUri": uri,
             "workspaceFolders": [{"uri": uri, "name": "sace"}],
-            "capabilities": {
-                "textDocument": {
-                    "synchronization": {"dynamicRegistration": false},
-                    "diagnostic": {"dynamicRegistration": false},
-                },
-            },
+            "capabilities": {"textDocument": {
+                "synchronization": {"dynamicRegistration": false},
+                "diagnostic": {"dynamicRegistration": false},
+                "definition": {"dynamicRegistration": false, "linkSupport": true},
+            }},
         });
         let initialized = session
             .request(
@@ -444,6 +519,9 @@ impl Session {
                 executable.display()
             )));
         }
+        session.supports_definition = !initialized
+            .pointer("/capabilities/definitionProvider")
+            .is_none_or(Value::is_null);
         session
             .notify("initialized", &json!({}))
             .map_err(Failure::Failed)?;
@@ -589,17 +667,66 @@ impl Session {
             return Ok(message.get("result").cloned().unwrap_or(Value::Null));
         }
     }
+
+    /// Query `textDocument/definition` at 0-indexed `(line, character)` of `uri`.
+    pub(crate) fn definition(
+        &mut self,
+        uri: &str,
+        line: usize,
+        character: usize,
+    ) -> Result<Vec<LspLocation>, String> {
+        if !self.supports_definition {
+            return Ok(Vec::new());
+        }
+        let params = json!({
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": character},
+        });
+        let response = self.request("textDocument/definition", &params, self.timeout)?;
+        Ok(parse_definition_locations(&response))
+    }
+
+    /// Build an in-memory LSP client session over arbitrary writer/receiver streams for tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(stdin: Box<dyn Write + Send>, messages: Receiver<Value>) -> Self {
+        Self {
+            child: None,
+            stdin: Some(stdin),
+            messages,
+            next_id: 1,
+            next_version: 1,
+            timeout: REQUEST_TIMEOUT,
+            files: BTreeMap::new(),
+            modules: BTreeMap::new(),
+            used: false,
+            dirty_uris: BTreeSet::new(),
+            supports_definition: true,
+        }
+    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
+        let Some(mut child) = self.child.take() else {
+            self.stdin = None;
+            return;
+        };
+        if matches!(child.try_wait(), Ok(None)) {
             let _ = self.request("shutdown", &Value::Null, SHUTDOWN_TIMEOUT);
             let _ = self.notify("exit", &Value::Null);
         }
         // Closing stdin ends the server's read loop; past the deadline its tree is killed.
         self.stdin = None;
-        let _ = sace_host::wait_bounded(&mut self.child, SHUTDOWN_TIMEOUT);
+        let _ = sace_host::wait_bounded(&mut child, SHUTDOWN_TIMEOUT);
+    }
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("next_id", &self.next_id)
+            .field("supports_definition", &self.supports_definition)
+            .finish_non_exhaustive()
     }
 }
 
@@ -662,18 +789,6 @@ impl std::fmt::Debug for OpenDocuments<'_> {
     }
 }
 
-/// The answer to a request the server sends the client: no settings, no-op registrations.
-fn server_request_result(method: &str, message: &Value) -> Value {
-    if method == "workspace/configuration" {
-        let items = message
-            .pointer("/params/items")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        return Value::Array(vec![Value::Null; items]);
-    }
-    Value::Null
-}
-
 fn fingerprint_modules(modules: &[PathBuf]) -> BTreeMap<PathBuf, Option<SystemTime>> {
     modules
         .iter()
@@ -684,145 +799,20 @@ fn fingerprint_modules(modules: &[PathBuf]) -> BTreeMap<PathBuf, Option<SystemTi
         .collect()
 }
 
-fn language_id(path: &Path) -> &'static str {
-    match path.extension().and_then(std::ffi::OsStr::to_str) {
-        Some("tsx") => "typescriptreact",
-        Some("jsx") => "javascriptreact",
-        Some("js" | "mjs" | "cjs") => "javascript",
-        _ => "typescript",
-    }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "process-local LSP idle eviction timeout only; never enters deterministic state"
+)]
+fn now_instant() -> Instant {
+    Instant::now()
 }
 
-/// The error-severity diagnostics of a full `textDocument/diagnostic` report.
-fn parse_report(report: &Value) -> Result<Vec<LspDiagnostic>, String> {
-    let items = report
-        .get("items")
-        .and_then(Value::as_array)
-        .ok_or_else(|| format!("unexpected tsgo --lsp diagnostic report: {report}"))?;
-    let mut diagnostics = Vec::new();
-    for item in items {
-        if item
-            .get("severity")
-            .and_then(Value::as_u64)
-            .is_some_and(|severity| severity != SEVERITY_ERROR)
-        {
-            continue;
-        }
-        let position = |field: &str| {
-            item.pointer(&format!("/range/start/{field}"))
-                .and_then(Value::as_u64)
-                .and_then(|value| usize::try_from(value).ok())
-        };
-        let (Some(line), Some(character)) = (position("line"), position("character")) else {
-            return Err(format!("tsgo --lsp diagnostic has no position: {item}"));
-        };
-        let code = match item.get("code") {
-            Some(Value::Number(code)) => code.to_string(),
-            Some(Value::String(code)) => code.trim_start_matches("TS").to_owned(),
-            _ => "0".to_owned(),
-        };
-        let message = item
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        diagnostics.push(LspDiagnostic {
-            line,
-            character,
-            code,
-            message,
-        });
-    }
-    Ok(diagnostics)
+fn idle_timeout() -> Duration {
+    std::env::var("SACE_LSP_IDLE_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or_else(
+            || Duration::from_secs(DEFAULT_IDLE_SECS),
+            Duration::from_secs,
+        )
 }
-
-fn read_messages(stdout: ChildStdout, sender: &Sender<Value>) {
-    let mut reader = BufReader::new(stdout);
-    while let Ok(Some(message)) = read_frame(&mut reader) {
-        if sender.send(message).is_err() {
-            return;
-        }
-    }
-}
-
-/// One `Content-Length`-framed JSON-RPC message, or `None` at the end of the stream.
-fn read_frame(reader: &mut impl BufRead) -> io::Result<Option<Value>> {
-    let mut length = None;
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            return Ok(None);
-        }
-        let header = line.trim_end();
-        if header.is_empty() {
-            if length.is_some() {
-                break;
-            }
-            continue;
-        }
-        if let Some((name, value)) = header.split_once(':')
-            && name.trim().eq_ignore_ascii_case("content-length")
-        {
-            length = value.trim().parse::<usize>().ok();
-        }
-    }
-    let length = length
-        .filter(|length| *length <= MESSAGE_LIMIT)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length"))?;
-    let mut body = Vec::new();
-    reader.take(length as u64).read_to_end(&mut body)?;
-    if body.len() != length {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
-    serde_json::from_slice(&body)
-        .map(Some)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-}
-
-fn write_frame(writer: &mut impl Write, message: &Value) -> io::Result<()> {
-    let body = message.to_string();
-    write!(writer, "Content-Length: {}\r\n\r\n{body}", body.len())?;
-    writer.flush()
-}
-
-/// The `file://` URI of absolute `path`, on any platform: `\` separators become `/`, a
-/// verbatim `\\?\` prefix is dropped, a drive path gains a leading `/` (`file:///C:/...`), a
-/// UNC path keeps its host (`file://server/share/...`), and every byte outside the RFC 3986
-/// unreserved set, `/` and a drive's `:` is percent-encoded (UTF-8).
-pub(crate) fn file_uri(path: &Path) -> String {
-    file_uri_from(&path.to_string_lossy())
-}
-
-fn file_uri_from(path: &str) -> String {
-    let path = path.replace('\\', "/");
-    let path = if let Some(unc) = path.strip_prefix("//?/UNC/") {
-        format!("//{unc}")
-    } else {
-        path.strip_prefix("//?/").unwrap_or(&path).to_owned()
-    };
-    let (prefix, rest) = match path.strip_prefix("//") {
-        Some(unc) => ("file://", unc),
-        None if path.starts_with('/') => ("file://", path.as_str()),
-        None => ("file:///", path.as_str()),
-    };
-    let drive = rest.len() >= 2
-        && rest.as_bytes()[0].is_ascii_alphabetic()
-        && rest.as_bytes()[1] == b':'
-        && prefix == "file:///";
-    let mut uri = String::from(prefix);
-    for (index, byte) in rest.bytes().enumerate() {
-        let keep = byte.is_ascii_alphanumeric()
-            || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/')
-            || (drive && index == 1);
-        if keep {
-            uri.push(char::from(byte));
-        } else {
-            let _ = write!(uri, "%{byte:02X}");
-        }
-    }
-    uri
-}
-
-#[cfg(test)]
-mod tests;

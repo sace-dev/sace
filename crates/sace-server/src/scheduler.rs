@@ -24,6 +24,7 @@
 
 use crate::pressure::PressureLevel;
 use crate::sgp_http::{rpc_code, rpc_error};
+use sace_engine::{ObjectStore, StoreError, TxHandle};
 use sace_sgp::tool_registry::ToolLane;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -161,6 +162,49 @@ pub fn classify_test_command(command: &str, args: &[String]) -> TestClass {
     }
 }
 
+/// Admission class of a [`JobLane::Compile`] request (Model 27, issue #102).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompileClass {
+    /// Leaf code change (`<= MAX_EXPRESS_PACKAGES`, no build/config manifests).
+    Express,
+    /// Manifest or multi-package change (`> MAX_EXPRESS_PACKAGES` packages).
+    Heavy,
+}
+
+/// Distinct package roots tolerated before a commit is treated as [`CompileClass::Heavy`].
+pub const MAX_EXPRESS_PACKAGES: usize = 3;
+
+/// Concurrent [`CompileClass::Heavy`] cap (`max(1, slots / 3)`, `< compile_slots` when `slots >= 2`).
+pub const fn max_heavy_compile_slots(compile_slots: usize) -> usize {
+    let cap = compile_slots / 3;
+    if compile_slots <= 1 || cap == 0 {
+        1
+    } else {
+        cap
+    }
+}
+
+/// `true` when `paths` is non-empty and touches only non-build `.md` or `.txt` files.
+pub fn is_doc_only_tx_paths<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+    aux_files: &[String],
+) -> bool {
+    classify::is_doc_only_tx_paths(paths, aux_files)
+}
+
+/// Classify touched container paths into [`CompileClass::Heavy`] or [`CompileClass::Express`].
+pub fn classify_compile_paths<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+    aux_files: &[String],
+) -> CompileClass {
+    classify::classify_compile_paths(paths, aux_files)
+}
+
+/// Collect every container path touched by `tx` using `O(k)` delta lookups, failing closed.
+pub fn tx_touched_paths(store: &dyn ObjectStore, tx: &TxHandle) -> Result<Vec<String>, StoreError> {
+    classify::tx_touched_paths(store, tx)
+}
+
 /// Why a heavy request was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectReason {
@@ -168,6 +212,8 @@ pub enum RejectReason {
     BudgetFull,
     /// `Compile`: every exclusive worker slot is busy.
     NoFreeSlot,
+    /// `Compile(Heavy)`: concurrent Heavy build cap or Express reserve reached.
+    HeavyCompileCap,
     /// `Test` under Yellow pressure: it fits the budget only by eating the `Compile` reserve.
     TestShedUnderPressure,
     /// Red pressure: the heavy admission budget is `0`.
@@ -179,6 +225,7 @@ impl RejectReason {
         match self {
             Self::BudgetFull => "budget_full",
             Self::NoFreeSlot => "no_free_compile_slot",
+            Self::HeavyCompileCap => "heavy_compile_cap",
             Self::TestShedUnderPressure => "test_shed_under_pressure",
             Self::PressureRed => "pressure_red",
         }
@@ -188,7 +235,10 @@ impl RejectReason {
     pub const fn retry_window_secs(self) -> (u64, u64) {
         match self {
             Self::PressureRed => (5, 6),
-            Self::BudgetFull | Self::NoFreeSlot | Self::TestShedUnderPressure => (1, 4),
+            Self::BudgetFull
+            | Self::NoFreeSlot
+            | Self::HeavyCompileCap
+            | Self::TestShedUnderPressure => (1, 4),
         }
     }
 }
@@ -255,6 +305,7 @@ struct LaneState {
     /// Free `Compile` worker slots (`slotHeld == FREE`).
     free_slots: BTreeSet<usize>,
     active_heavy: usize,
+    heavy_compile_active: usize,
     fast_active: usize,
 }
 
@@ -325,6 +376,8 @@ pub struct SchedulerSnapshot {
     pub effective_budget_mb: u64,
     pub level: PressureLevel,
     pub active_heavy_jobs: usize,
+    pub heavy_compile_active: usize,
+    pub max_heavy_compile_slots: usize,
     pub fast_active: usize,
     pub free_compile_slots: usize,
     pub compile_slots: usize,
@@ -334,6 +387,7 @@ impl SchedulerSnapshot {
     /// `invCleanIdle`: no heavy job, nothing reserved, every slot free.
     pub fn is_drained(&self) -> bool {
         self.active_heavy_jobs == 0
+            && self.heavy_compile_active == 0
             && self.used_mb == 0
             && self.free_compile_slots == self.compile_slots
     }
@@ -354,6 +408,7 @@ impl LaneScheduler {
                 level: PressureLevel::Green,
                 free_slots: (0..compile_slots).collect(),
                 active_heavy: 0,
+                heavy_compile_active: 0,
                 fast_active: 0,
             }),
             admitted: Default::default(),
@@ -412,14 +467,15 @@ impl LaneScheduler {
         BudgetPermit {
             scheduler: Arc::clone(self),
             lane: JobLane::FastAst,
+            compile_class: None,
             weight_mb: 0,
             slot: None,
         }
     }
 
-    /// `Compile`: [`COMPILE_WEIGHT_MB`] and a free exclusive slot, atomically, or `429` at once.
+    /// `Compile`: [`COMPILE_WEIGHT_MB`] and a free exclusive slot (`Express` class), or `429`.
     pub fn try_admit_compile(self: &Arc<Self>) -> Result<BudgetPermit, AdmissionRejected> {
-        self.try_admit_heavy(JobLane::Compile, COMPILE_WEIGHT_MB, true)
+        self.try_admit_compile_class(CompileClass::Express)
     }
 
     /// `Test`: the class weight within the budget, or `429` at once.
@@ -427,7 +483,7 @@ impl LaneScheduler {
         self: &Arc<Self>,
         class: TestClass,
     ) -> Result<BudgetPermit, AdmissionRejected> {
-        self.try_admit_heavy(JobLane::Test, class.weight_mb(), true)
+        self.try_admit_heavy(JobLane::Test, None, class.weight_mb(), true)
     }
 
     /// Admit `lane` with an explicit weight (`FastAst` ignores it and is never refused).
@@ -438,23 +494,31 @@ impl LaneScheduler {
     ) -> Result<BudgetPermit, AdmissionRejected> {
         match lane {
             JobLane::FastAst => Ok(self.admit_fast()),
-            JobLane::Compile | JobLane::Test => self.try_admit_heavy(lane, weight_mb, true),
+            JobLane::Compile => {
+                self.try_admit_heavy(lane, Some(CompileClass::Express), weight_mb, true)
+            }
+            JobLane::Test => self.try_admit_heavy(lane, None, weight_mb, true),
         }
     }
 
-    /// The heavy-lane admission guard (`compileAdmissible` / `testAdmissible`, strengthened by the
-    /// dynamic budget). The weight is clamped to `1..=static_budget_mb` so one job alone can
-    /// always run on an idle Green server. Refusal reserves nothing.
+    /// Heavy-lane admission guard (`compileAdmissible` / `testAdmissible`, plus Heavy cap).
     fn try_admit_heavy(
         self: &Arc<Self>,
         lane: JobLane,
+        compile_class: Option<CompileClass>,
         requested_mb: u64,
         record_refusal: bool,
     ) -> Result<BudgetPermit, AdmissionRejected> {
         let weight_mb = requested_mb.clamp(1, self.static_budget_mb);
+        let max_heavy = self.max_heavy_compile_slots();
         let mut state = self.state();
         let reserve_mb = if lane == JobLane::Test && state.level == PressureLevel::Yellow {
             COMPILE_WEIGHT_MB.min(state.effective_budget_mb)
+        } else if compile_class == Some(CompileClass::Heavy)
+            && self.compile_slots >= 2
+            && state.effective_budget_mb >= COMPILE_WEIGHT_MB.saturating_mul(2)
+        {
+            COMPILE_WEIGHT_MB
         } else {
             0
         };
@@ -464,12 +528,20 @@ impl LaneScheduler {
             Some(RejectReason::PressureRed)
         } else if wanted_mb > limit_mb {
             if reserve_mb > 0 && wanted_mb <= state.effective_budget_mb {
-                Some(RejectReason::TestShedUnderPressure)
+                Some(if lane == JobLane::Test {
+                    RejectReason::TestShedUnderPressure
+                } else {
+                    RejectReason::HeavyCompileCap
+                })
             } else {
                 Some(RejectReason::BudgetFull)
             }
         } else if lane == JobLane::Compile && state.free_slots.is_empty() {
             Some(RejectReason::NoFreeSlot)
+        } else if compile_class == Some(CompileClass::Heavy)
+            && state.heavy_compile_active >= max_heavy
+        {
+            Some(RejectReason::HeavyCompileCap)
         } else {
             None
         };
@@ -479,13 +551,14 @@ impl LaneScheduler {
             if record_refusal {
                 self.rejected[lane.index()].fetch_add(1, Ordering::Relaxed);
             }
+            let retry_after_secs = if record_refusal {
+                self.retry_after_secs(reason)
+            } else {
+                1
+            };
             return Err(AdmissionRejected {
                 lane,
-                retry_after_secs: if record_refusal {
-                    self.retry_after_secs(reason)
-                } else {
-                    1
-                },
+                retry_after_secs,
                 used_mb,
                 limit_mb,
                 reason,
@@ -498,11 +571,15 @@ impl LaneScheduler {
         };
         state.used_mb = wanted_mb;
         state.active_heavy = state.active_heavy.saturating_add(1);
+        if lane == JobLane::Compile && compile_class == Some(CompileClass::Heavy) {
+            state.heavy_compile_active = state.heavy_compile_active.saturating_add(1);
+        }
         drop(state);
         self.admitted[lane.index()].fetch_add(1, Ordering::Relaxed);
         Ok(BudgetPermit {
             scheduler: Arc::clone(self),
             lane,
+            compile_class,
             weight_mb,
             slot,
         })
@@ -516,7 +593,13 @@ impl LaneScheduler {
     }
 
     /// The ONE release path (`release`): exactly the job's weight and slot come back.
-    fn release(&self, lane: JobLane, weight_mb: u64, slot: Option<usize>) {
+    fn release(
+        &self,
+        lane: JobLane,
+        compile_class: Option<CompileClass>,
+        weight_mb: u64,
+        slot: Option<usize>,
+    ) {
         let mut state = self.state();
         if lane == JobLane::FastAst {
             state.fast_active = state.fast_active.saturating_sub(1);
@@ -524,6 +607,9 @@ impl LaneScheduler {
         }
         state.used_mb = state.used_mb.saturating_sub(weight_mb);
         state.active_heavy = state.active_heavy.saturating_sub(1);
+        if lane == JobLane::Compile && compile_class == Some(CompileClass::Heavy) {
+            state.heavy_compile_active = state.heavy_compile_active.saturating_sub(1);
+        }
         if let Some(slot) = slot {
             state.free_slots.insert(slot);
         }
@@ -539,6 +625,8 @@ impl LaneScheduler {
             effective_budget_mb: state.effective_budget_mb,
             level: state.level,
             active_heavy_jobs: state.active_heavy,
+            heavy_compile_active: state.heavy_compile_active,
+            max_heavy_compile_slots: self.max_heavy_compile_slots(),
             fast_active: state.fast_active,
             free_compile_slots: state.free_slots.len(),
             compile_slots: self.compile_slots,
@@ -597,15 +685,27 @@ impl LaneScheduler {
             );
         }
     }
+    /// Maximum concurrent [`CompileClass::Heavy`] compiles permitted by this scheduler.
+    pub const fn max_heavy_compile_slots(&self) -> usize {
+        max_heavy_compile_slots(self.compile_slots)
+    }
+    /// `Compile` with explicit [`CompileClass`]: `Heavy` builds are capped at
+    /// [`Self::max_heavy_compile_slots`] so Express leaf commits cannot be starved.
+    pub fn try_admit_compile_class(
+        self: &Arc<Self>,
+        class: CompileClass,
+    ) -> Result<BudgetPermit, AdmissionRejected> {
+        self.try_admit_heavy(JobLane::Compile, Some(class), COMPILE_WEIGHT_MB, true)
+    }
 }
 
-/// RAII reservation of one admitted job. Dropping it, on finish, error, timeout, cancel or an
-/// unwinding panic alike, returns exactly its weight and its `Compile` slot.
+/// RAII reservation of one admitted job: releasing returns exact weight and slot.
 #[derive(Debug)]
 #[must_use = "dropping the permit releases its reservation at once"]
 pub struct BudgetPermit {
     scheduler: Arc<LaneScheduler>,
     lane: JobLane,
+    compile_class: Option<CompileClass>,
     weight_mb: u64,
     slot: Option<usize>,
 }
@@ -627,7 +727,8 @@ impl BudgetPermit {
 
 impl Drop for BudgetPermit {
     fn drop(&mut self) {
-        self.scheduler.release(self.lane, self.weight_mb, self.slot);
+        self.scheduler
+            .release(self.lane, self.compile_class, self.weight_mb, self.slot);
     }
 }
 
@@ -772,9 +873,18 @@ impl LaneScheduler {
         lane: JobLane,
         class: TestClass,
     ) -> Result<BudgetPermit, AdmissionRejected> {
+        self.admit_lane_with_compile(lane, class, CompileClass::Express)
+    }
+    /// Admit one call on `lane` with explicit [`CompileClass`] for [`JobLane::Compile`].
+    pub fn admit_lane_with_compile(
+        self: &Arc<Self>,
+        lane: JobLane,
+        class: TestClass,
+        compile_class: CompileClass,
+    ) -> Result<BudgetPermit, AdmissionRejected> {
         match lane {
             JobLane::FastAst => Ok(self.admit_fast()),
-            JobLane::Compile => self.try_admit_compile(),
+            JobLane::Compile => self.try_admit_compile_class(compile_class),
             JobLane::Test => self.try_admit_test(class),
         }
     }
@@ -821,7 +931,7 @@ pub(crate) fn try_admit_queued_test(
     class: TestClass,
 ) -> Option<BudgetPermit> {
     scheduler
-        .try_admit_heavy(JobLane::Test, class.weight_mb(), false)
+        .try_admit_heavy(JobLane::Test, None, class.weight_mb(), false)
         .ok()
 }
 
@@ -830,3 +940,5 @@ mod admission_tests;
 
 #[cfg(test)]
 mod tests;
+
+mod classify;

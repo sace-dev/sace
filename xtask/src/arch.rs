@@ -28,10 +28,15 @@
 //! - **N, test-cache sidecar & purity boundary (#359):** no production code outside
 //!   `crates/sace-store-sqlite/` references `.test-cache.db` directly, and no production code
 //!   in `crates/sace-engine/` reads `SACE_TEST_CACHE_*` environment variables.
+//! - **O, exhaustive `ValidationHints` forwarding (#373):** no `..ValidationHints::default()`
+//!   (or `..Default::default()` on `ValidationHints`) in adapter wrapper crates
+//!   (`crates/sace-adapter-*`, `crates/sace-engine/src/router/`, `crates/sace-server/src/hot_swap.rs`).
 //!
 //! Test code is exempt: `#[cfg(test)]` / `#[cfg(all(test, ...))]` items and the files of
 //! out-of-line `#[cfg(test)] mod x;` modules. An allowlist entry that no longer matches anything
 //! is an error, so the lists only shrink.
+
+use rules::validation_hints_default_spread;
 
 mod lexer;
 mod rules;
@@ -218,6 +223,7 @@ pub(crate) fn check_architecture(root: &Path) -> Result<usize> {
         report.add('I', src, hardcoded_python(src), &[]);
         report.add('J', src, raw_rest_canonicalize(src), &[]);
         report.add('N', src, test_cache_boundary(src), &[]);
+        report.add('O', src, validation_hints_default_spread(src), &[]);
     }
     for src in rust_sources(root, &["xtask/src"])? {
         production_count += 1;

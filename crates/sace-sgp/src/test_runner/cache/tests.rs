@@ -324,9 +324,19 @@ fn blocker2_node_preload_and_env_file_flags_fail_closed() {
 
 #[test]
 fn blocker2_vitest_flags_substring_collision_and_ancestor_configs() {
-    for bad_args in [
+    for ok_args in [
         vec!["run", "-c", "alt.ts", "web/auth.test.ts"],
         vec!["run", "--config=alt.ts", "web/auth.test.ts"],
+        vec!["run", "--config", "alt.ts", "web/auth.test.ts"],
+    ] {
+        let args: Vec<String> = ok_args.into_iter().map(String::from).collect();
+        assert_eq!(
+            ClosureDigest::parse_scoped_path_targets("vitest", &args),
+            Some(vec!["web/auth.test.ts".to_string()]),
+            "vitest config args {args:?} must parse scoped target"
+        );
+    }
+    for bad_args in [
         vec!["run", "-r", "web", "web/auth.test.ts"],
         vec!["run", "--root", "web", "web/auth.test.ts"],
         vec!["run", "--root=web", "web/auth.test.ts"],

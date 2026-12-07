@@ -101,7 +101,8 @@ async fn server_scheduler_lanes_http_gate_refuses_heavy_and_serves_fast() {
     let dir = std::env::temp_dir().join(format!("sace-lanes-gate-{}-{seq}", std::process::id()));
     let (data, root) = (dir.join("data"), dir.join("src"));
     std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("a.txt"), "original\n").unwrap();
+    std::fs::write(root.join("requirements.txt"), "original==1.0\n").unwrap();
+    std::fs::write(root.join("notes.txt"), "doc\n").unwrap();
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new(1_700_000_000_000));
     let adapters = vec![("text".to_string(), vec!["builtin".to_string()])];
     RepoRegistry::open(RegistryConfig::new(data.clone()), Arc::clone(&clock))
@@ -135,7 +136,7 @@ async fn server_scheduler_lanes_http_gate_refuses_heavy_and_serves_fast() {
         session,
         &json!({
             "tx": { "ref": "main", "keep_tx_on_error": true },
-            "steps": [{ "op": "write_file", "path": "a.txt", "content": "updated\n", "overwrite": true }]
+            "steps": [{ "op": "write_file", "path": "requirements.txt", "content": "updated==2.0\n", "overwrite": true }]
         }),
     )
     .await;
@@ -157,7 +158,7 @@ async fn server_scheduler_lanes_http_gate_refuses_heavy_and_serves_fast() {
         &router,
         &token,
         session,
-        &json!({ "steps": [{ "op": "read", "targets": ["a.txt"], "scope": "file" }] }),
+        &json!({ "steps": [{ "op": "read", "targets": ["requirements.txt"], "scope": "file" }] }),
     )
     .await;
     assert!(read.ok(), "{}", read.body);
@@ -208,6 +209,8 @@ async fn server_scheduler_lanes_http_gate_refuses_heavy_and_serves_fast() {
     .await;
     assert_429(&commit);
     assert_eq!(scheduler.snapshot(), saturated, "a 429 reserves nothing");
+    // @sace-calls assert_doc_commit_bypasses_compile
+    assert_doc_commit_bypasses_compile(&router, &token).await;
     assert_eq!(scheduler.rejected_total(JobLane::FastAst), 0);
     assert!(scheduler.rejected_total(JobLane::Compile) >= 2);
     assert!(scheduler.rejected_total(JobLane::Test) >= 1);
@@ -228,4 +231,25 @@ async fn server_scheduler_lanes_http_gate_refuses_heavy_and_serves_fast() {
     assert!(snap.is_drained(), "{snap:?}");
     assert_eq!(snap.fast_active, 0);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn assert_doc_commit_bypasses_compile(router: &Router, token: &str) {
+    let doc = gate_post(
+        router,
+        token,
+        "gate-s3",
+        &json!({
+            "tx": { "ref": "main", "keep_tx_on_error": true },
+            "steps": [
+                { "op": "write_file", "path": "notes.txt", "content": "updated doc\n", "overwrite": true },
+                { "op": "commit", "message": "doc bypass" }
+            ]
+        }),
+    )
+    .await;
+    assert!(
+        doc.ok(),
+        "doc-only commit must bypass Compile saturation: {}",
+        doc.body
+    );
 }

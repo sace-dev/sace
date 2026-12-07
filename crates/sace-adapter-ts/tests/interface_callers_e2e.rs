@@ -425,3 +425,82 @@ export function touchCycle(cycle: CycleA): void {
     );
     Ok(())
 }
+
+#[test]
+fn commit_and_merge_allow_ts_unresolved_member_call_edges() -> Result<(), String> {
+    mod in_process_ts {
+        use super::TsAdapter;
+        pub(super) struct InProcessTs(pub(super) TsAdapter);
+        sace_engine::delegate_language_adapter! {
+            impl LanguageAdapter for InProcessTs => |this| &this.0;
+            fn validate_scoped(
+                &self,
+                _overlay_snapshot: &Snapshot,
+                _to_check: &BTreeSet<SymbolId>,
+            ) -> Result<(), Vec<Diagnostic>> {
+                Ok(())
+            }
+            fn validate_scoped_with_hints(
+                &self,
+                _overlay_snapshot: &Snapshot,
+                _to_check: &BTreeSet<SymbolId>,
+                _hints: ValidationHints,
+            ) -> Result<(), Vec<Diagnostic>> {
+                Ok(())
+            }
+        }
+    }
+    use in_process_ts::InProcessTs;
+
+    let base = import_project(&[
+        (
+            "src/session.ts",
+            "export class MeshSession {\n  isOpen(): boolean {\n    return true;\n  }\n}\n",
+        ),
+        (
+            "src/hub.ts",
+            "export function checkHub(sessions: unknown[]): boolean {\n  for (const s of sessions as any[]) {\n    if (s?.isOpen()) return true;\n  }\n  return false;\n}\n",
+        ),
+    ])?;
+    let hub_id = symbol_id(&base, "checkHub")?;
+    let hub = base.symbols.get(&hub_id).ok_or("missing checkHub")?.clone();
+    assert!(
+        hub.refs
+            .iter()
+            .any(|e| e.kind == EdgeKind::UnresolvedMemberCall),
+        "expected UnresolvedMemberCall edge on checkHub, got {:?}",
+        hub.refs
+    );
+
+    let (mut store, root_commit) = sace_engine::MemoryStore::init_with_root(base, "main");
+    sace_engine::ObjectStore::cas_ref(&mut store, "feature", None, root_commit)
+        .map_err(|e| e.to_string())?;
+    let adapter = InProcessTs(TsAdapter::default());
+    let mut engine = sace_engine::CommitEngine::new(2);
+
+    let tx_id = engine
+        .begin_tx(&mut store, "agent-1", "feature")
+        .map_err(|e| format!("{e:?}"))?;
+    let mut updated = hub;
+    updated.body = "export function checkHub(sessions: unknown[]): boolean {\n  // updated\n  for (const s of sessions as any[]) {\n    if (s?.isOpen()) return true;\n  }\n  return false;\n}".into();
+    let diags = engine
+        .stage_write(&store, &adapter, tx_id, updated, BTreeSet::new())
+        .map_err(|e| format!("{e:?}"))?;
+    assert!(diags.is_empty(), "stage diagnostics: {diags:?}");
+    let commit = engine
+        .commit(&mut store, &adapter, tx_id)
+        .map_err(|e| format!("{e:?}"))?;
+
+    let merged = sace_engine::MergeEngine::merge_into_ref(
+        &mut store,
+        &adapter,
+        &[commit.commit_id],
+        "main",
+        "agent-1",
+        &sace_engine::PolicyContext::TrustedImport,
+    )
+    .map_err(|e| e.to_string())?
+    .map_err(|conflicts| format!("merge conflicts: {conflicts:?}"))?;
+    assert!(!merged.commit_id.is_empty());
+    Ok(())
+}

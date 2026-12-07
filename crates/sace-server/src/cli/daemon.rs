@@ -134,6 +134,25 @@ where
     L: FnOnce(&Path, SocketAddr) -> super::Result<P>,
 {
     let admin_file = client::admin_token_path(home);
+    if let Ok(token) = fs::read_to_string(&admin_file) {
+        let api = LocalDaemonClient::at(addr, &token, None)?;
+        if api.is_live(LIVE_PROBE).await {
+            return Ok(api);
+        }
+    }
+    // @sace-calls active_server_lock_for_home
+    if let Some(lock) = active_server_lock_for_home(home) {
+        return Err(format!(
+            "a SACE server is already running for {} (pid {}, {}://{}); refusing to auto-spawn another daemon on {addr}. Pass --server {}://{} --token <token> or stop it with `sace down`.",
+            lock.data_dir.display(),
+            lock.pid,
+            lock.scheme,
+            lock.bind,
+            lock.scheme,
+            lock.bind,
+        )
+        .into());
+    }
     let token = match fs::read_to_string(&admin_file) {
         Ok(token) => token,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -664,6 +683,102 @@ mod tests {
             .err()
             .ok_or("expected a startup failure")?;
         assert_eq!(error.to_string(), "the SACE daemon exited during startup");
+        let _ = std::fs::remove_dir_all(&home);
+        Ok(())
+    }
+}
+
+/// Check `<home>/data/server.lock.json` and `<home>/server.lock.json` for a live `sace-server`.
+// @sace-calls active_server_lock_for_home
+fn active_server_lock_for_home(home: &Path) -> Option<crate::upgrade::ServerLock> {
+    [home.join("data"), home.to_path_buf()]
+        .into_iter()
+        .find_map(|dir| crate::upgrade::active_server_lock(&dir))
+}
+
+#[cfg(test)]
+mod server_lock_tests {
+    use super::{DaemonProcess, ensure_started_at};
+    use crate::upgrade::{ServerLock, write_server_lock};
+    use axum::Json;
+    use axum::Router;
+    use axum::routing::get;
+    use serde_json::json;
+    use std::net::SocketAddr;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct LiveStub;
+
+    impl DaemonProcess for LiveStub {
+        fn exited(&mut self) -> std::io::Result<bool> {
+            Ok(false)
+        }
+
+        fn stop(&mut self) {}
+    }
+
+    fn serve_stub(addr: SocketAddr) -> std::io::Result<()> {
+        let listener = std::net::TcpListener::bind(addr)?;
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        let app = Router::new().route("/v1/repos", get(|| async { Json(json!({ "repos": [] })) }));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_server_lock_prevents_stray_autospawn_and_stale_lock_allows_it()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let home = std::env::temp_dir().join(format!("sace-daemon-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let data_dir = home.join("data");
+        std::fs::create_dir_all(&data_dir)?;
+        let addr: SocketAddr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+
+        write_server_lock(
+            &data_dir,
+            &ServerLock {
+                pid: std::process::id(),
+                bind: "127.0.0.1:9443".into(),
+                scheme: "https".into(),
+                data_dir: data_dir.clone(),
+                started_at_ms: None,
+                version: None,
+            },
+        )?;
+        let launches = Arc::new(AtomicUsize::new(0));
+        let launches_ref = Arc::clone(&launches);
+        let err = ensure_started_at(&home, addr, move |_: &Path, _| {
+            launches_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(LiveStub)
+        })
+        .await
+        .expect_err("live server.lock.json must block auto-spawn");
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        assert!(err.to_string().contains("refusing to auto-spawn"), "{err}");
+
+        write_server_lock(
+            &data_dir,
+            &ServerLock {
+                pid: 0,
+                bind: addr.to_string(),
+                scheme: "http".into(),
+                data_dir: data_dir.clone(),
+                started_at_ms: None,
+                version: None,
+            },
+        )?;
+
+        let launches_ref = Arc::clone(&launches);
+        ensure_started_at(&home, addr, move |_: &Path, addr| {
+            launches_ref.fetch_add(1, Ordering::SeqCst);
+            serve_stub(addr)?;
+            Ok(LiveStub)
+        })
+        .await?;
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&home);
         Ok(())
     }

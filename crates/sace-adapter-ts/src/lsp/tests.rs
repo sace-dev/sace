@@ -1,10 +1,14 @@
 use super::{
-    LspDiagnostic, LspPool, Request, Slots, file_uri_from, parse_report, read_frame, write_frame,
+    LspClient, LspDiagnostic, LspLocation, LspPool, Request, Slots, file_uri_from,
+    parse_definition_locations, parse_report, read_frame, uri_to_relative_path, write_frame,
 };
 use serde_json::json;
 use std::io::Cursor;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
 /// Each `(root, executable)` gets its own slot: holding one locked never blocks another, a
 /// checkout reuses the same slot, and past the capacity the least recently used slot leaves
@@ -180,4 +184,164 @@ fn reports_keep_only_errors_with_their_codes() {
         ]
     );
     assert!(parse_report(&json!({"kind": "unchanged"})).is_err());
+}
+
+#[test]
+fn slots_idle_eviction_drops_stale_entries_and_keeps_active() {
+    let mut slots: Slots<&str, u32> = Slots::new(4);
+    let base = super::now_instant();
+    *slots.checkout(&"stale").lock().unwrap() = 1;
+    *slots.checkout(&"fresh").lock().unwrap() = 2;
+    {
+        let (_, _, last_used) = slots.entries.get_mut(&"fresh").unwrap();
+        *last_used = base + Duration::from_secs(500);
+    }
+    slots.evict_idle_at(Duration::from_secs(200), base + Duration::from_mins(10));
+    assert_eq!(slots.keys(), ["fresh"]);
+}
+
+#[test]
+fn parse_definition_handles_location_array_and_location_link() {
+    let single = json!({
+        "uri": "file:///repo/src/mesh.ts",
+        "range": {"start": {"line": 12, "character": 4}, "end": {"line": 12, "character": 10}}
+    });
+    assert_eq!(
+        parse_definition_locations(&single),
+        [LspLocation {
+            path: PathBuf::from("/repo/src/mesh.ts"),
+            line: 12,
+            character: 4,
+        }]
+    );
+    let links = json!([
+        {
+            "targetUri": "file:///repo/src/dialer.ts",
+            "targetRange": {"start": {"line": 20, "character": 0}, "end": {"line": 25, "character": 1}},
+            "targetSelectionRange": {"start": {"line": 21, "character": 2}, "end": {"line": 21, "character": 8}}
+        }
+    ]);
+    assert_eq!(
+        parse_definition_locations(&links),
+        [LspLocation {
+            path: PathBuf::from("/repo/src/dialer.ts"),
+            line: 21,
+            character: 2,
+        }]
+    );
+    assert!(parse_definition_locations(&serde_json::Value::Null).is_empty());
+    assert_eq!(
+        uri_to_relative_path(
+            "file:///repo/src/mesh%20file.ts",
+            std::path::Path::new("/repo")
+        ),
+        Some(PathBuf::from("src/mesh file.ts"))
+    );
+}
+
+#[test]
+fn lsp_client_definition_sends_request_and_parses_location() {
+    // @sace-calls for_test
+    #[derive(Clone)]
+    struct SharedSink(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = mpsc::channel();
+    tx.send(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": [{
+            "uri": "file:///repo/src/session.ts",
+            "range": {"start": {"line": 8, "character": 2}}
+        }]
+    }))
+    .unwrap();
+    let mut client = LspClient::for_test(Box::new(SharedSink(Arc::clone(&written))), rx);
+    let locs = client
+        .definition("file:///repo/src/caller.ts", 14, 18)
+        .unwrap();
+    assert_eq!(
+        locs,
+        [LspLocation {
+            path: PathBuf::from("/repo/src/session.ts"),
+            line: 8,
+            character: 2,
+        }]
+    );
+    let bytes = written.lock().unwrap().clone();
+    let mut cursor = Cursor::new(bytes);
+    let sent = read_frame(&mut cursor).unwrap().unwrap();
+    assert_eq!(sent["method"], "textDocument/definition");
+    assert_eq!(sent["params"]["position"]["line"], 14);
+    assert_eq!(sent["params"]["position"]["character"], 18);
+}
+
+#[test]
+fn head_mismatch_evicts_read_only_sessions_and_missing_definition_is_noop() {
+    #[derive(Clone)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "sace-lsp-ro-evict-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::write(
+        dir.join(".git/HEAD"),
+        "1111111111111111111111111111111111111111\n",
+    )
+    .unwrap();
+
+    let pool = LspPool::default();
+    let ro_key = super::SessionKey {
+        root: dir.clone(),
+        project: None,
+        executable: PathBuf::from("tsgo"),
+        baseline: None,
+        read_only: true,
+    };
+    {
+        let mut state = pool.state.lock().unwrap();
+        let _ = state.sessions.checkout(&ro_key);
+        assert_eq!(state.sessions.keys().len(), 1);
+    }
+    let mut req = spawn_request(dir.clone(), PathBuf::from("tsgo"));
+    req.baseline = Some("2222222222222222222222222222222222222222".into());
+    let err = pool.diagnose(&req).unwrap_err();
+    assert!(err.contains("no longer matches baseline"), "{err}");
+    assert!(
+        pool.state.lock().unwrap().sessions.keys().is_empty(),
+        "HEAD mismatch must evict read_only sessions too"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let (_tx, rx) = mpsc::channel();
+    let mut client = LspClient::for_test(Box::new(Sink(Arc::clone(&written))), rx);
+    client.supports_definition = false;
+    let locs = client
+        .definition("file:///repo/src/caller.ts", 1, 2)
+        .expect("missing definitionProvider must return Ok(empty), not kill session");
+    assert!(locs.is_empty());
+    assert!(written.lock().unwrap().is_empty());
 }

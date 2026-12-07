@@ -95,6 +95,7 @@ mod tests;
 
 mod warm_slot;
 
+pub(crate) use cache::with_js_bin_path;
 pub use cache::{ClosureDigest, ExecContext, TestCacheCodec, ToolchainVersionCache};
 pub use closure_cache::{
     ClosureCacheKey, ClosureCacheStats, ClosureDigestCache, ClosureScopeKey,
@@ -357,6 +358,9 @@ pub struct TestRunReport {
     /// Original execution duration in milliseconds when `cached == true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub original_duration_ms: Option<u64>,
+    /// Why the test result cache was missed or bypassed when `cached == false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_miss_reason: Option<String>,
 }
 
 /// Result of a single command in a compound test run.
@@ -686,6 +690,8 @@ pub struct PreparedTestRun {
     coalescer: Option<InFlightTestCoalescer>,
     /// Optional L2 shared remote HTTP test cache client for off-lock GET/PUT (#361).
     remote_cache: Option<std::sync::Arc<RemoteTestCacheClient>>,
+    /// Cache miss or bypass reason computed in Phase A (`server.rs`).
+    cache_miss_reason: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -744,6 +750,7 @@ impl PreparedTestRun {
             cached_hit: Some(report),
             coalescer: None,
             remote_cache: None,
+            cache_miss_reason: None,
         }
     }
 
@@ -763,6 +770,13 @@ impl PreparedTestRun {
     #[must_use]
     pub fn with_cache_key(mut self, cache_key: Option<String>) -> Self {
         self.cache_key = cache_key;
+        self
+    }
+
+    /// Attach the cache miss or bypass reason computed in Phase A.
+    #[must_use]
+    pub fn with_cache_miss_reason(mut self, reason: Option<String>) -> Self {
+        self.cache_miss_reason = reason;
         self
     }
 
@@ -820,7 +834,7 @@ impl PreparedTestRun {
                 return Ok(self.impact.finish(report));
             }
         }
-        let report = execute(
+        let mut report = execute(
             adapter,
             self.repo_root.as_deref(),
             &self.plan,
@@ -831,6 +845,9 @@ impl PreparedTestRun {
                 .map(|dir| (dir, self.warm_slot.as_ref())),
             self.batch.as_ref(),
         )?;
+        if report.cache_miss_reason.is_none() {
+            report.cache_miss_reason = self.cache_miss_reason;
+        }
         let cacheable_pass =
             report.passed && !report.timed_out && !report.cached && report.exit_code == Some(0);
         if cacheable_pass {
@@ -870,6 +887,7 @@ impl PreparedTestRun {
 /// Phase A of `run_tests`: validate `spec` and plan `target` against `store`. A committed
 /// snapshot is pinned only while it is read here; the result borrows nothing, so the caller can
 /// release every repo lock before [`PreparedTestRun::run`].
+// @sace-calls with_js_bin_path
 pub fn prepare_tests(
     store: &mut dyn ObjectStore,
     repo_root: Option<&Path>,
@@ -877,6 +895,7 @@ pub fn prepare_tests(
     spec: TestRunSpec,
 ) -> Result<PreparedTestRun, String> {
     let spec = with_local_runner(spec, repo_root);
+    let spec = with_js_bin_path(spec, repo_root);
     if spec.command.trim().is_empty() {
         return Err("run_tests requires a non-empty `command`".into());
     }
@@ -926,6 +945,7 @@ pub fn prepare_tests(
         cached_hit: None,
         coalescer: None,
         remote_cache: None,
+        cache_miss_reason: None,
     })
 }
 

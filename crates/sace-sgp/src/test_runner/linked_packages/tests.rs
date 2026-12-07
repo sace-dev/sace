@@ -333,7 +333,10 @@ fn l3_test_tsconfig_does_not_split_package_root() {
         "import { x } from '../src/mod';\n",
     );
 
-    assert_eq!(package_root(root, "pkg/test/mod.test.ts"), "pkg");
+    assert_eq!(
+        package_root(root, "pkg/test/mod.test.ts").as_deref(),
+        Some("pkg")
+    );
 
     let files = BTreeMap::from([(
         "pkg/test/mod.test.ts".to_owned(),

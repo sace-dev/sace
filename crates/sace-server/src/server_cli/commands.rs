@@ -738,3 +738,55 @@ fn bearer_token_arg(args: &Args) -> Result<String, CliError> {
 /// Registry mutations are persisted to disk; a running `serve` live-reloads `registry.json`.
 const RESTART_NOTE_REPOS: &str = "sace-server: note: a running `serve` serves newly registered \
      repos on their first request (or at once via `POST /v1/admin/reload`)";
+
+/// Parse `sace-server serve` CLI flags and reject unsupported group-commit options.
+// @sace-calls parse_serve_args
+pub(super) fn parse_serve_args(raw: &[String]) -> Result<Args, CliError> {
+    let value_opts: Vec<&str> = [
+        "bind",
+        "data-dir",
+        "cert",
+        "key",
+        "client-ca",
+        "lease-ms",
+        "workers",
+        "adapter-idle-secs",
+        "two-phase-max-symbols",
+        "tx-warn-threshold",
+        "test-slots",
+        "scratch-root",
+        "tool-profile",
+        "memory-budget-mb",
+        "group-commit-window-ms",
+        "group-commit-max-batch",
+        "remote-workers",
+        "remote-worker-timeout-ms",
+        "worker-token",
+        "worker-ca",
+        "worker-generation",
+        "adapter",
+        "root",
+    ]
+    .into_iter()
+    .chain(super::BLOB_STORE_OPTS.iter().copied())
+    .collect();
+    let args = Args::parse(
+        raw,
+        &[
+            "insecure-http",
+            "require-pq",
+            "worker-mode",
+            "s3-create-bucket",
+        ],
+        &value_opts,
+    )?;
+    args.no_positional("serve")?;
+    for flag in ["group-commit-window-ms", "group-commit-max-batch"] {
+        if args.opt(flag).is_some() {
+            return err(format!(
+                "--{flag} is not yet supported: group commit live wiring is not yet enabled on `sace-server serve` (see issue #102)"
+            ));
+        }
+    }
+    Ok(args)
+}

@@ -4,6 +4,9 @@
 mod build_inputs;
 mod manifest;
 
+#[cfg(all(test, unix))]
+mod tests;
+
 #[cfg(test)]
 pub(super) use build_inputs::slot_target_base_for;
 pub(super) use build_inputs::{
@@ -90,6 +93,38 @@ fn has_hidden_dir_component(rel: &str) -> bool {
     false
 }
 
+/// Language reported by `adapter` for `rel` when `adapter` imports it (excluding config-routed
+/// non-config files such as lockfiles where `Format::for_path` is `None`).
+fn classified_language(adapter: &dyn LanguageAdapter, rel: &str) -> Option<String> {
+    let lang = adapter.language_for_path(rel)?;
+    if lang == sace_adapter_config::LANGUAGE && sace_adapter_config::Format::for_path(rel).is_none()
+    {
+        return None;
+    }
+    Some(lang)
+}
+
+/// Whether `rel` is a code file whose package root's source directories should be mirrored so a
+/// realpath-resolving module loader never escapes into `repo_root`.
+fn is_mirrored_code_file(adapter: Option<&dyn LanguageAdapter>, rel: &str) -> bool {
+    if super::exec::is_non_code_path(rel) {
+        return false;
+    }
+    let Some(adapter) = adapter else {
+        return true;
+    };
+    let Some(lang) = classified_language(adapter, rel) else {
+        return false;
+    };
+    !matches!(
+        lang.as_str(),
+        sace_adapter_md::LANGUAGE
+            | sace_adapter_text::LANGUAGE
+            | sace_adapter_hcl::LANGUAGE
+            | sace_adapter_config::LANGUAGE
+    )
+}
+
 /// Fast O(1) pre-filter for regular disk files that *may* be deleted tracked sources.
 ///
 /// Never flags:
@@ -118,14 +153,7 @@ fn is_ghost_candidate(
     {
         return false;
     }
-    let Some(lang) = adapter.language_for_path(rel) else {
-        return false;
-    };
-    if lang == sace_adapter_config::LANGUAGE && sace_adapter_config::Format::for_path(rel).is_none()
-    {
-        return false;
-    }
-    true
+    classified_language(adapter, rel).is_some()
 }
 
 /// Resolve ghost candidates in ONE batched [`sace_host::WorkspaceDiscovery::check`]:
@@ -208,20 +236,11 @@ pub(super) fn materialize_with_adapter(
             .keys()
             .map(String::as_str)
             .chain(deleted.iter().copied())
-            .map(|rel| package_root(root, rel))
+            .filter(|rel| is_mirrored_code_file(adapter, rel))
+            .filter_map(|rel| package_root(root, rel))
             .collect();
-        let mirrored: BTreeSet<&str> = plan
-            .source_paths
-            .iter()
-            .map(String::as_str)
-            .filter(|p| {
-                roots.iter().any(|r| {
-                    r.is_empty()
-                        || p.strip_prefix(r.as_str())
-                            .is_some_and(|t| t.starts_with('/'))
-                })
-            })
-            .collect();
+        // @sace-calls mirrored_sources
+        let mirrored = mirrored_sources(root, adapter, &plan.source_paths, &roots);
         let mut touched: BTreeSet<String> = keep_real.clone();
         touched.insert(String::new());
         for rel in files
@@ -614,4 +633,35 @@ pub(super) struct OverlayOpts<'a> {
     pub(super) deps_workspace: Option<&'a Path>,
     /// Active language adapter used to prune tracked source files deleted in earlier commits.
     pub(super) adapter: Option<&'a dyn LanguageAdapter>,
+}
+
+/// Source paths beneath each touched package root that must be mirrored as real files.
+/// When the repository root itself is a package (`""`), only root-owned code files are
+/// mirrored so nested subpackages (`libs/*`, `apps/*`, ...) remain symlinked.
+fn mirrored_sources<'a>(
+    root: &Path,
+    adapter: Option<&dyn LanguageAdapter>,
+    source_paths: &'a BTreeSet<String>,
+    roots: &BTreeSet<String>,
+) -> BTreeSet<&'a str> {
+    let has_root_pkg = roots.contains("");
+    let mut dir_pkg_roots: BTreeMap<&str, Option<String>> = BTreeMap::new();
+    source_paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| {
+            roots.iter().any(|r| {
+                !r.is_empty()
+                    && p.strip_prefix(r.as_str())
+                        .is_some_and(|t| t.starts_with('/'))
+            }) || (has_root_pkg && is_mirrored_code_file(adapter, p) && {
+                let parent = p.rsplit_once('/').map_or("", |(dir, _)| dir);
+                dir_pkg_roots
+                    .entry(parent)
+                    .or_insert_with(|| package_root(root, p))
+                    .as_deref()
+                    == Some("")
+            })
+        })
+        .collect()
 }

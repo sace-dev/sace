@@ -11,8 +11,7 @@ use super::{
 use crate::adapter::{LanguageAdapter, ValidationHints};
 use crate::store::ObjectStore;
 use sace_model::{
-    Commit, CommitId, Container, ContainerId, Diagnostic, EdgeKind, Snapshot, SymbolId,
-    SymbolVersion,
+    Commit, CommitId, Container, ContainerId, Diagnostic, Snapshot, SymbolId, SymbolVersion,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -180,7 +179,7 @@ fn slice_dependencies(symbol: &SymbolVersion) -> impl Iterator<Item = &SymbolId>
         symbol
             .refs
             .iter()
-            .filter(|edge| edge.kind != EdgeKind::Unresolved)
+            .filter(|edge| edge.kind.is_resolved())
             .map(|edge| &edge.to),
     )
 }

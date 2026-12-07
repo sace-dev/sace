@@ -4,8 +4,10 @@
 //! without `tx_id` (`main`, a commit id, ...) can never observe uncommitted writes.
 
 use crate::callers_trace::{
-    call_site, callers_coverage, callers_depth, expanded_hops, expanded_unresolved, trace_callers,
+    call_site, callers_coverage, callers_depth, expanded_hops, expanded_unresolved,
+    member_caller_json, trace_callers,
 };
+use crate::graph_audit::{PackageScope, find_unresolved_member_callers, target_member_signature};
 use crate::{SgpServer, str_param, to_json, tx_param};
 use sace_engine::{CommitEngine, LanguageAdapter, MemberIndex, ObjectStore, TxHandle};
 use sace_model::{Container, ContainerId, Snapshot, SymbolId, SymbolVersion};
@@ -223,6 +225,10 @@ impl SgpServer {
             }),
             "callers" => Self::tx_callers(store, adapter, tx, params, reads),
             "grep_graph" => crate::server_tools::grep::grep_graph_in_tx(store, adapter, tx, params),
+            "search_symbols" => {
+                // @sace-calls search_symbols_in_tx
+                self.search_symbols_in_tx(store, adapter, tx, params)
+            }
             other => Err(format!("`{other}` does not accept tx_id")),
         }?;
         if let Value::Object(o) = &mut out {
@@ -441,10 +447,6 @@ impl SgpServer {
         Ok(out)
     }
 
-    /// `callers(tx_id)`: live dependents of `symbol_id` at `tx.base + staged` (a staged caller
-    /// that drops the reference, or is deleted, disappears; a staged new caller appears), traced
-    /// `depth` hops (see [`crate::callers_trace`]). `coverage` is measured at the tx base
-    /// snapshot.
     fn tx_callers(
         store: &dyn ObjectStore,
         adapter: &dyn LanguageAdapter,
@@ -472,8 +474,16 @@ impl SgpServer {
             found.retain(|_, sv| sv.alive && Self::references(sv, callee));
             Ok(found.into_values().cloned().collect())
         })?;
-        let seeds: BTreeSet<ContainerId> =
+        let target = match tx.writes.get(&sid) {
+            Some(sv) => Some(sv.clone()),
+            None => store
+                .get_symbol_in_snapshot(base, &sid)
+                .map_err(|e| e.to_string())?,
+        };
+        let mut seeds: BTreeSet<ContainerId> =
             traced.iter().map(|t| t.sv.container_id.clone()).collect();
+        let raw_candidates =
+            collect_tx_candidate_callers(store, adapter, tx, target.as_ref(), &traced, &mut seeds)?;
         let snap = Self::tx_overlay(store, tx, &seeds)?;
         let index = MemberIndex::new(&snap);
         let mut exact_by_ctr: BTreeMap<ContainerId, BTreeMap<SymbolId, usize>> = BTreeMap::new();
@@ -491,20 +501,16 @@ impl SgpServer {
             )
             .ok()
             .map(|proj| Self::projected_lines(&proj));
-            let lines = location_lines(
-                ctr,
-                index.live(cid).iter().copied(),
-                projected,
-                tx_edits_container(tx, cid),
+            exact_by_ctr.insert(
+                cid.clone(),
+                location_lines(
+                    ctr,
+                    index.live(cid).iter().copied(),
+                    projected,
+                    tx_edits_container(tx, cid),
+                ),
             );
-            exact_by_ctr.insert(cid.clone(), lines);
         }
-        let target = match tx.writes.get(&sid) {
-            Some(sv) => Some(sv.clone()),
-            None => store
-                .get_symbol_in_snapshot(base, &sid)
-                .map_err(|e| e.to_string())?,
-        };
         let mut names: BTreeMap<&str, &str> = BTreeMap::new();
         if let Some(t) = &target {
             names.insert(&t.symbol_id, &t.display_name);
@@ -512,36 +518,50 @@ impl SgpServer {
         for t in &traced {
             names.insert(&t.sv.symbol_id, &t.sv.display_name);
         }
-        let list: Vec<Value> = traced
+        let list: Vec<Value> = traced.iter().map(|t| {
+            let sv = &t.sv;
+            note_read(tx, reads, &sv.symbol_id);
+            let ctr = snap.containers.get(&sv.container_id);
+            let line = ctr.and_then(|c| position_of(c, index.live(&sv.container_id), &sv.symbol_id, exact_by_ctr.get(&sv.container_id))).map(|p| p.1);
+            let via_name = names.get(t.via.as_str()).copied().unwrap_or_default();
+            json!({
+                "symbol_id": sv.symbol_id, "name": sv.display_name, "container_id": sv.container_id,
+                "path": ctr.map(|c| c.path_meta.clone()), "source_line": line,
+                "edge_kinds": Self::edge_kinds(sv, &t.via), "contract": sv.contract.surface,
+                "staged": tx.writes.contains_key(&sv.symbol_id), "hop": t.hop, "via": t.via,
+                "call_path": t.call_path, "call_site": call_site(sv, via_name, line),
+            })
+        }).collect();
+        let method_name = target
+            .as_ref()
+            .and_then(target_member_signature)
+            .map(|(m, _)| m)
+            .or_else(|| target.as_ref().map(|sv| sv.display_name.as_str()))
+            .unwrap_or_default();
+        let candidate_list: Vec<Value> = raw_candidates
             .iter()
-            .map(|t| {
-                let sv = &t.sv;
+            .map(|cand| {
+                let sv = &cand.sv;
                 note_read(tx, reads, &sv.symbol_id);
                 let ctr = snap.containers.get(&sv.container_id);
-                let pos = ctr.and_then(|c| {
-                    position_of(
-                        c,
-                        index.live(&sv.container_id),
-                        &sv.symbol_id,
-                        exact_by_ctr.get(&sv.container_id),
-                    )
-                });
-                let line = pos.map(|p| p.1);
-                let via_name = names.get(t.via.as_str()).copied().unwrap_or_default();
-                json!({
-                    "symbol_id": sv.symbol_id,
-                    "name": sv.display_name,
-                    "container_id": sv.container_id,
-                    "path": ctr.map(|c| c.path_meta.clone()),
-                    "source_line": line,
-                    "edge_kinds": Self::edge_kinds(sv, &t.via),
-                    "contract": sv.contract.surface,
-                    "staged": tx.writes.contains_key(&sv.symbol_id),
-                    "hop": t.hop,
-                    "via": t.via,
-                    "call_path": t.call_path,
-                    "call_site": call_site(sv, via_name, line),
-                })
+                let line = ctr
+                    .and_then(|c| {
+                        position_of(
+                            c,
+                            index.live(&sv.container_id),
+                            &sv.symbol_id,
+                            exact_by_ctr.get(&sv.container_id),
+                        )
+                    })
+                    .map(|p| p.1);
+                member_caller_json(
+                    cand,
+                    &sid,
+                    ctr.map(|c| c.path_meta.as_str()),
+                    line,
+                    &call_site(sv, method_name, line),
+                    false,
+                )
             })
             .collect();
         let target_name = target
@@ -554,21 +574,10 @@ impl SgpServer {
         let expanded = expanded_hops(&traced, &sid, depth);
         let expanded_stats = expanded_unresolved(store, base, &expanded)?;
         Ok(json!({
-            "symbol_id": sid,
-            "depth": depth,
-            "callers": list,
-            "truncated": truncated,
-            "target_staged": tx.writes.contains_key(&sid),
+            "symbol_id": sid, "depth": depth, "callers": list, "candidate_callers": candidate_list,
+            "truncated": truncated, "target_staged": tx.writes.contains_key(&sid),
             "target_alive": target.as_ref().is_some_and(|sv| sv.alive),
-            "coverage": callers_coverage(
-                adapter,
-                target.as_ref(),
-                &expanded,
-                target_stats,
-                expanded_stats,
-                depth,
-                "tx.base + staged (unresolved counts at the tx base snapshot)",
-            ),
+            "coverage": callers_coverage(adapter, target.as_ref(), &expanded, target_stats, expanded_stats, depth, "tx.base + staged (unresolved counts at the tx base snapshot)"),
         }))
     }
 }
@@ -691,4 +700,44 @@ impl SgpServer {
     pub fn restore_detached_tx(&mut self, tx: TxHandle) -> Result<(), String> {
         self.commit_engine.restore_tx(tx).map_err(|e| e.to_string())
     }
+}
+
+fn collect_tx_candidate_callers(
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    tx: &TxHandle,
+    target: Option<&SymbolVersion>,
+    traced: &[crate::callers_trace::TracedCaller],
+    seeds: &mut BTreeSet<ContainerId>,
+) -> Result<Vec<crate::graph_audit::CandidateCaller>, String> {
+    let Some(t) = target else {
+        return Ok(Vec::new());
+    };
+    seeds.insert(t.container_id.clone());
+    let mut confirmed_ids: BTreeSet<SymbolId> =
+        traced.iter().map(|c| c.sv.symbol_id.clone()).collect();
+    confirmed_ids.insert(t.symbol_id.clone());
+    let mut overlay = SgpServer::tx_overlay(store, tx, seeds)?;
+    for (id, sv) in &tx.writes {
+        overlay.symbols.insert(id.clone(), sv.clone());
+    }
+    let target_path = overlay
+        .containers
+        .get(&t.container_id)
+        .map(|c| c.path_meta.as_str());
+    let mut pkg_scope = PackageScope::default();
+    let candidates = find_unresolved_member_callers(
+        store,
+        adapter,
+        &tx.base_snapshot_id,
+        Some(&overlay),
+        t,
+        target_path,
+        &confirmed_ids,
+        &mut pkg_scope,
+    )?;
+    for cand in &candidates {
+        seeds.insert(cand.sv.container_id.clone());
+    }
+    Ok(candidates)
 }

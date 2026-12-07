@@ -683,3 +683,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "affected_tests_doclink_tests.rs"]
+mod doclink_tests;

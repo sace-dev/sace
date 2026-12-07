@@ -274,16 +274,13 @@ impl RepoHandle {
         msg: &Value,
         call: &ToolCall<'_>,
         tx_id: u64,
+        guard: super::CommitGuard<'_>,
+        tx: Option<&TxHandle>,
     ) -> Option<Value> {
-        let (guard, tx) = match self.sgp().begin_commit(tx_id) {
-            Ok(started) => started,
-            Err(TxBusy) => return Some(tx_busy_error(call.id.clone(), tx_id)),
-        };
         if let Err(refusal) = self.lease_check(&call.id, tx_id) {
             return Some(refusal);
         }
         let queued_test = match tx
-            .as_ref()
             .map(|tx| {
                 self.test_queue().commit_gate(
                     tx_id,
@@ -319,7 +316,7 @@ impl RepoHandle {
             queued_test.is_some()
                 || (sgp.two_phase_max_symbols > 0 && !sgp.large_repo.load(Ordering::Relaxed))
         });
-        let pooled = match (runtime, &tx) {
+        let pooled = match (runtime, tx) {
             (Some(runtime), Some(tx)) => {
                 self.two_phase_commit(&runtime, session_key, call, tx, queued_test.as_ref())
             }

@@ -759,6 +759,12 @@ impl ObjectStore for SqliteStore {
     ) -> Result<CommitId, StoreError> {
         self.os_commit_git_sync(landing, git_sha)
     }
+    fn commit_delta_chain_cas(
+        &mut self,
+        deltas: &[DeltaCommit<'_>],
+    ) -> Result<CommitId, StoreError> {
+        self.os_commit_delta_chain(deltas)
+    }
 }
 
 /// Serialize heavy multi-thousand-symbol stress tests against the `< 20 ms` graph-audit latency

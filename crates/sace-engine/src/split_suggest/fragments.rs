@@ -2,7 +2,7 @@
 
 use super::SplitCluster;
 use crate::policy::TestClassifier;
-use sace_model::{EdgeKind, SymbolId, SymbolVersion};
+use sace_model::{SymbolId, SymbolVersion};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -429,9 +429,7 @@ fn index_cluster_for_imports<'a>(
         sym_to_cluster.insert(sym_key, idx);
         if let Some(ext_targets) = cluster_ext_targets.get_mut(idx) {
             for edge in &sv.refs {
-                if edge.kind != EdgeKind::Unresolved
-                    && !container_syms.contains_key(edge.to.as_str())
-                {
+                if edge.kind.is_resolved() && !container_syms.contains_key(edge.to.as_str()) {
                     ext_targets.insert(edge.to.as_str());
                 }
             }
@@ -505,9 +503,7 @@ pub(super) fn associate_imports(
             let mut imp_idents: BTreeSet<&str> = BTreeSet::new();
             for sv in imp_members {
                 for edge in &sv.refs {
-                    if edge.kind != EdgeKind::Unresolved
-                        && !container_syms.contains_key(edge.to.as_str())
-                    {
+                    if edge.kind.is_resolved() && !container_syms.contains_key(edge.to.as_str()) {
                         imp_targets.insert(edge.to.as_str());
                     }
                 }

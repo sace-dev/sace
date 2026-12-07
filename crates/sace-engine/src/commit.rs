@@ -13,6 +13,7 @@
 //! - Interactive `rebase_tx`: two-step pin-new-before-unpin-old rebase advancing `tx.base` to `HEAD`.
 
 pub use baseline::PREEXISTING_BASE_DIAGNOSTIC_CODE;
+pub use delta::{OwnedDeltaStep, build_delta_step};
 
 mod analysis;
 mod baseline;
@@ -21,6 +22,7 @@ mod overlay;
 mod placement;
 mod rebase;
 mod staging;
+mod staging_batch;
 mod two_phase;
 mod tx_overlay;
 

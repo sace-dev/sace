@@ -318,7 +318,7 @@ fn imports_lossless_with_cross_doc_and_doc_to_code_edges() {
         !refs.contains("sym_tx_handle") && !refs.contains("sym_other_tx_handle"),
         "ambiguous stays soft"
     );
-    assert!(usage.refs.iter().all(|e| e.kind == EdgeKind::References));
+    assert!(usage.refs.iter().all(|e| e.kind == EdgeKind::DocLink));
     // The legacy broken link is recorded as this section's baseline; the file link resolves to
     // the linked file's first symbol (independently of any backtick mention).
     let notes = repo.sym("a.md", "Notes");
@@ -326,7 +326,7 @@ fn imports_lossless_with_cross_doc_and_doc_to_code_edges() {
         notes
             .refs
             .iter()
-            .any(|e| e.to == "sym_other_tx_handle" && e.kind == EdgeKind::References)
+            .any(|e| e.to == "sym_other_tx_handle" && e.kind == EdgeKind::DocLink)
     );
     assert!(notes.refs.contains(&DependencyEdge {
         to: "md-broken-link:./missing.md".into(),

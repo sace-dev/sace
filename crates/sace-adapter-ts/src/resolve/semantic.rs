@@ -9,8 +9,8 @@ use oxc_allocator::Allocator;
 use oxc_ast::{
     AstKind,
     ast::{
-        ExportDefaultDeclarationKind, Expression, ImportDeclaration, ImportDeclarationSpecifier,
-        Statement,
+        ChainElement, ExportDefaultDeclarationKind, Expression, ImportDeclaration,
+        ImportDeclarationSpecifier, Statement,
     },
 };
 use oxc_parser::Parser;
@@ -55,6 +55,15 @@ pub(super) struct Module {
     pub(super) stars: Vec<String>,
     pub(super) uses: BTreeMap<SymbolId, BTreeSet<Usage>>,
     pub(super) relations: interfaces::ModuleRelations,
+    pub(super) unresolved_member_calls: BTreeMap<SymbolId, BTreeSet<(String, usize)>>,
+    pub(super) usage_call_arities: BTreeMap<SymbolId, MemberCallArities>,
+}
+
+/// Call-site metadata for a [`StaticMemberExpression`] call produced by [`reference_use_call`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MemberCallSite {
+    pub(super) call_span: (u32, u32),
+    pub(super) arity: usize,
 }
 
 fn symbol_at(maps: &[SymbolMapEntry], byte: u32) -> Option<&SymbolId> {
@@ -206,19 +215,21 @@ fn collect_exports(
     }
 }
 
-fn reference_use(
+pub(super) fn reference_use_call(
     semantic: &Semantic<'_>,
     node: NodeId,
     mut span: Span,
     target: Target,
     is_type: bool,
-) -> Usage {
+) -> (Usage, Option<MemberCallSite>) {
     let mut members = Vec::new();
     let mut kind = if is_type {
         EdgeKind::TypeRef
     } else {
         EdgeKind::References
     };
+    let mut last_was_static_member = false;
+    let mut call_site = None;
     for parent in semantic.nodes().ancestor_kinds(node) {
         match parent {
             AstKind::AwaitExpression(expr) if expr.argument.span() == span => {
@@ -229,6 +240,7 @@ fn reference_use(
             }
             AstKind::StaticMemberExpression(member) if member.object.span() == span => {
                 members.push(member.property.name.to_string());
+                last_was_static_member = true;
                 span = member.span;
             }
             AstKind::ComputedMemberExpression(member) if member.object.span() == span => {
@@ -236,18 +248,22 @@ fn reference_use(
                     break;
                 };
                 members.push(property.value.to_string());
+                last_was_static_member = false;
                 span = member.span;
             }
             AstKind::PrivateFieldExpression(member) if member.object.span() == span => {
                 members.push(format!("#{}", member.field.name));
+                last_was_static_member = false;
                 span = member.span;
             }
             AstKind::JSXMemberExpression(member) if member.object.span() == span => {
                 members.push(member.property.name.to_string());
+                last_was_static_member = false;
                 span = member.span;
             }
             AstKind::TSQualifiedName(name) if name.left.span() == span => {
                 members.push(name.right.name.to_string());
+                last_was_static_member = false;
                 span = name.span;
             }
             AstKind::ChainExpression(chain) if chain.expression.span() == span => {
@@ -255,6 +271,12 @@ fn reference_use(
             }
             AstKind::CallExpression(call) if call.callee.span() == span => {
                 kind = EdgeKind::Calls;
+                if last_was_static_member && !members.is_empty() {
+                    call_site = Some(MemberCallSite {
+                        call_span: (call.span.start, call.span.end),
+                        arity: call.arguments.len(),
+                    });
+                }
                 break;
             }
             AstKind::NewExpression(call) if call.callee.span() == span => {
@@ -268,12 +290,178 @@ fn reference_use(
             _ => break,
         }
     }
-    Usage {
-        target,
-        kind,
-        members,
-        access: MemberAccess::Static,
+    (
+        Usage {
+            target,
+            kind,
+            members,
+            access: MemberAccess::Static,
+        },
+        call_site,
+    )
+}
+
+fn unwrap_expr<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
+    loop {
+        match expr {
+            Expression::ParenthesizedExpression(p) => expr = &p.expression,
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::TSNonNullExpression(e) => expr = &e.expression,
+                _ => return expr,
+            },
+            Expression::TSAsExpression(e) => expr = &e.expression,
+            Expression::TSTypeAssertion(e) => expr = &e.expression,
+            Expression::TSSatisfiesExpression(e) => expr = &e.expression,
+            Expression::TSNonNullExpression(e) => expr = &e.expression,
+            _ => return expr,
+        }
     }
+}
+
+fn is_builtin_js_global(name: &str) -> bool {
+    matches!(
+        name,
+        "Math"
+            | "JSON"
+            | "Object"
+            | "Array"
+            | "Promise"
+            | "Number"
+            | "String"
+            | "Boolean"
+            | "Symbol"
+            | "Reflect"
+            | "Intl"
+            | "Date"
+            | "Error"
+            | "TypeError"
+            | "RangeError"
+            | "SyntaxError"
+            | "ReferenceError"
+            | "URIError"
+            | "EvalError"
+            | "AggregateError"
+            | "Map"
+            | "Set"
+            | "WeakMap"
+            | "WeakSet"
+            | "RegExp"
+            | "BigInt"
+            | "Buffer"
+            | "process"
+            | "console"
+            | "globalThis"
+            | "window"
+            | "self"
+            | "document"
+            | "navigator"
+            | "crypto"
+            | "URL"
+            | "URLSearchParams"
+            | "TextEncoder"
+            | "TextDecoder"
+            | "AbortController"
+            | "Atomics"
+            | "DataView"
+            | "ArrayBuffer"
+            | "SharedArrayBuffer"
+            | "Uint8Array"
+            | "Int8Array"
+            | "Uint8ClampedArray"
+            | "Int16Array"
+            | "Uint16Array"
+            | "Int32Array"
+            | "Uint32Array"
+            | "Float32Array"
+            | "Float64Array"
+            | "BigInt64Array"
+            | "BigUint64Array"
+            | "Proxy"
+            | "Function"
+            | "WebAssembly"
+            | "FinalizationRegistry"
+            | "WeakRef"
+            | "fetch"
+            | "performance"
+            | "queueMicrotask"
+            | "structuredClone"
+    )
+}
+
+fn is_noise_receiver(semantic: &Semantic<'_>, expr: &Expression<'_>, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match unwrap_expr(expr) {
+        Expression::StringLiteral(_)
+        | Expression::TemplateLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::RegExpLiteral(_)
+        | Expression::ArrayExpression(_)
+        | Expression::ObjectExpression(_)
+        | Expression::ImportExpression(_)
+        | Expression::FunctionExpression(_)
+        | Expression::ArrowFunctionExpression(_) => true,
+        Expression::Identifier(id) => {
+            id.reference_id.get().is_some_and(|ref_id| {
+                semantic
+                    .scoping()
+                    .get_reference(ref_id)
+                    .symbol_id()
+                    .is_none()
+            }) && is_builtin_js_global(id.name.as_str())
+        }
+        Expression::CallExpression(call) => match unwrap_expr(&call.callee) {
+            Expression::StaticMemberExpression(member) => {
+                is_noise_receiver(semantic, &member.object, depth + 1)
+            }
+            Expression::ChainExpression(chain) => match &chain.expression {
+                ChainElement::StaticMemberExpression(member) => {
+                    is_noise_receiver(semantic, &member.object, depth + 1)
+                }
+                _ => false,
+            },
+            _ => false,
+        },
+        Expression::ChainExpression(chain) => match &chain.expression {
+            ChainElement::CallExpression(call) => match unwrap_expr(&call.callee) {
+                Expression::StaticMemberExpression(member) => {
+                    is_noise_receiver(semantic, &member.object, depth + 1)
+                }
+                _ => false,
+            },
+            ChainElement::StaticMemberExpression(member) => {
+                is_noise_receiver(semantic, &member.object, depth + 1)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn extract_static_member_call<'a>(
+    semantic: &Semantic<'_>,
+    call: &'a oxc_ast::ast::CallExpression<'a>,
+) -> Option<(&'a str, usize)> {
+    let (object, method) = match unwrap_expr(&call.callee) {
+        Expression::StaticMemberExpression(member) => {
+            (&member.object, member.property.name.as_str())
+        }
+        Expression::ChainExpression(chain) => match &chain.expression {
+            ChainElement::StaticMemberExpression(member) => {
+                (&member.object, member.property.name.as_str())
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if is_noise_receiver(semantic, object, 0) {
+        return None;
+    }
+    Some((method, call.arguments.len()))
 }
 
 pub(super) fn analyze_module(
@@ -325,9 +513,24 @@ pub(super) fn analyze_module(
     );
     interfaces::collect_relations(semantic, &maps, &bindings, &mut module);
     let mut receivers = receivers::Receivers::default();
+    let mut resolved_call_spans: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut pending_member_calls: Vec<(SymbolId, (u32, u32), String, usize)> = Vec::new();
     for node in semantic.nodes().iter() {
         if let AstKind::ImportExpression(import) = node.kind() {
             dynamic::record(semantic, node, import, &maps, &bindings, &mut module);
+            continue;
+        }
+        if let AstKind::CallExpression(call) = node.kind() {
+            if let Some(owner) = symbol_at(&maps, call.span.start)
+                && let Some((method, arity)) = extract_static_member_call(semantic, call)
+            {
+                pending_member_calls.push((
+                    owner.clone(),
+                    (call.span.start, call.span.end),
+                    method.to_owned(),
+                    arity,
+                ));
+            }
             continue;
         }
         let span = match node.kind() {
@@ -339,8 +542,27 @@ pub(super) fn analyze_module(
         let Some(owner) = symbol_at(&maps, span.start) else {
             continue;
         };
-        if let Some(usage) = receivers.usage(semantic, node, &maps, &bindings) {
+        if let Some((usage, call_site)) = receivers.usage(semantic, node, &maps, &bindings) {
+            if let Some(site) = call_site {
+                resolved_call_spans.insert(site.call_span);
+                module
+                    .usage_call_arities
+                    .entry(owner.clone())
+                    .or_default()
+                    .entry((usage.target.clone(), usage.members.clone()))
+                    .or_default()
+                    .insert(site.arity);
+            }
             module.uses.entry(owner.clone()).or_default().insert(usage);
+        }
+    }
+    for (owner, call_span, method, arity) in pending_member_calls {
+        if !resolved_call_spans.contains(&call_span) {
+            module
+                .unresolved_member_calls
+                .entry(owner)
+                .or_default()
+                .insert((method, arity));
         }
     }
     Ok(module)
@@ -361,3 +583,5 @@ fn record_module_use(module: &mut Module, owner: Option<&SymbolId>, target: Targ
         });
     }
 }
+
+pub(super) type MemberCallArities = BTreeMap<(Target, Vec<String>), BTreeSet<usize>>;

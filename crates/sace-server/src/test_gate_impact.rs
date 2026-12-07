@@ -2,7 +2,7 @@
 
 use crate::compiler_pool::{CommitPreconditions, PreconditionFailed};
 use sace_engine::{ObjectStore, TxHandle};
-use sace_model::{Container, EdgeKind, Snapshot, SymbolVersion};
+use sace_model::{Container, Snapshot, SymbolVersion};
 use sace_sgp::cargo_manifest::CargoManifest;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -145,7 +145,7 @@ impl TestedImpact {
             }
             for edge in &symbol.refs {
                 match snapshot.symbols.get(&edge.to) {
-                    Some(target) if target.alive && edge.kind != EdgeKind::Unresolved => {
+                    Some(target) if target.alive && edge.kind.is_resolved() => {
                         link(&mut graph, id, &target.container_id);
                     }
                     _ => {

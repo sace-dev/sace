@@ -115,6 +115,7 @@ pub struct RouterAdapter {
     reserved: BTreeSet<String>,
     label: String,
     path_filter: Option<PathFilter>,
+    derived_write_passes: std::sync::atomic::AtomicUsize,
 }
 
 impl fmt::Debug for RouterAdapter {
@@ -130,6 +131,12 @@ impl fmt::Debug for RouterAdapter {
             .field("fallback", &self.fallback)
             .field("reserved", &self.reserved)
             .field("path_filter", &self.path_filter.is_some())
+            .field(
+                "derived_write_passes",
+                &self
+                    .derived_write_passes
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -152,6 +159,7 @@ impl RouterAdapter {
             reserved: BTreeSet::new(),
             label: "polyglot".into(),
             path_filter: None,
+            derived_write_passes: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -408,16 +416,7 @@ impl RouterAdapter {
         snapshot: &'a Snapshot,
         language: &str,
     ) -> std::borrow::Cow<'a, Snapshot> {
-        let native = snapshot.containers.values().all(|c| c.language == language)
-            && snapshot.symbols.values().all(|sv| {
-                sv.language == language
-                    && !sv.contract.surface.contains(cross_lang::SCHEMA_MARKER)
-                    && sv
-                        .refs
-                        .iter()
-                        .all(|e| e.kind != EdgeKind::CrossLangContract)
-            });
-        if native {
+        if Self::is_native_language_slice(snapshot, language) {
             std::borrow::Cow::Borrowed(snapshot)
         } else {
             std::borrow::Cow::Owned(Self::language_slice(snapshot, language))
@@ -521,6 +520,78 @@ impl RouterAdapter {
             route.discover_import_paths = Some(discover);
         }
     }
+    /// Number of `compute_derived_writes` passes executed through this router.
+    #[must_use]
+    pub fn derived_write_passes(&self) -> usize {
+        self.derived_write_passes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Reset the `compute_derived_writes` pass counter on this router.
+    pub fn reset_derived_write_passes(&self) {
+        self.derived_write_passes
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn is_native_language_slice(snapshot: &Snapshot, language: &str) -> bool {
+        snapshot.containers.values().all(|c| c.language == language)
+            && snapshot.symbols.values().all(|sv| {
+                sv.language == language
+                    && !sv.contract.surface.contains(cross_lang::SCHEMA_MARKER)
+                    && sv
+                        .refs
+                        .iter()
+                        .all(|e| e.kind != EdgeKind::CrossLangContract)
+            })
+    }
+    /// Scoped [`Self::language_slice`] for `compute_derived_writes`: includes ONLY containers of
+    /// `language` touched by `writes`, their direct dependents in `language`, and their
+    /// intra-language transitive closure, never cloning unrelated containers in large polyglot
+    /// snapshots.
+    #[must_use]
+    pub fn language_slice_for_writes(
+        snapshot: &Snapshot,
+        language: &str,
+        writes: &BTreeMap<SymbolId, SymbolVersion>,
+    ) -> Snapshot {
+        let mut wanted_ctrs = collect_write_seed_containers(snapshot, language, writes);
+        collect_write_dependent_containers(snapshot, language, writes, &mut wanted_ctrs);
+        expand_language_closure(snapshot, language, &mut wanted_ctrs);
+
+        let containers = wanted_ctrs
+            .iter()
+            .filter_map(|id| {
+                snapshot
+                    .containers
+                    .get(id)
+                    .filter(|c| c.language == language)
+                    .map(|c| (id.clone(), c.clone()))
+            })
+            .collect();
+        let symbols = snapshot
+            .symbols
+            .iter()
+            .filter(|(_, sv)| sv.language == language && wanted_ctrs.contains(&sv.container_id))
+            .map(|(id, sv)| (id.clone(), strip_contract_edges(sv)))
+            .collect();
+        Snapshot {
+            snapshot_id: snapshot.snapshot_id.clone(),
+            symbols,
+            containers,
+        }
+    }
+    /// [`Self::language_slice_for_writes`] without the copy when `snapshot` already IS a native
+    /// single-language slice.
+    #[must_use]
+    pub fn language_view_for_writes<'a>(
+        snapshot: &'a Snapshot,
+        language: &str,
+        writes: &BTreeMap<SymbolId, SymbolVersion>,
+    ) -> std::borrow::Cow<'a, Snapshot> {
+        if Self::is_native_language_slice(snapshot, language) {
+            std::borrow::Cow::Borrowed(snapshot)
+        } else {
+            std::borrow::Cow::Owned(Self::language_slice_for_writes(snapshot, language, writes))
+        }
+    }
 }
 
 /// `sv` as its native adapter knows it: no `CrossLangContract` edges, no schema suffix on the
@@ -560,3 +631,187 @@ pub use adapter_impl::{DiscoverImportPaths, move_language};
 
 #[cfg(test)]
 mod tests;
+
+fn collect_write_seed_containers(
+    snapshot: &Snapshot,
+    language: &str,
+    writes: &BTreeMap<SymbolId, SymbolVersion>,
+) -> BTreeSet<ContainerId> {
+    let mut seeds = BTreeSet::new();
+    for (sid, sv) in writes {
+        if snapshot
+            .containers
+            .get(&sv.container_id)
+            .is_some_and(|c| c.language == language)
+        {
+            seeds.insert(sv.container_id.clone());
+        }
+        if let Some(old) = snapshot.symbols.get(sid)
+            && old.language == language
+        {
+            seeds.insert(old.container_id.clone());
+        }
+        if let Some(pid) = &sv.parent_id
+            && let Some(parent) = snapshot.symbols.get(pid)
+            && parent.language == language
+        {
+            seeds.insert(parent.container_id.clone());
+        }
+    }
+    seeds
+}
+
+fn is_potential_unresolved_dep(
+    snapshot: &Snapshot,
+    sv: &SymbolVersion,
+    unresolved_to: &str,
+    write_dirs: &BTreeSet<&str>,
+    alive_names: &BTreeSet<&str>,
+) -> bool {
+    let tail = unresolved_to
+        .rsplit_once(':')
+        .map_or(unresolved_to, |(_, r)| r);
+    if alive_names
+        .iter()
+        .any(|name| tail == *name || tail.ends_with(name))
+    {
+        return true;
+    }
+    tail.contains('.')
+        && snapshot.containers.get(&sv.container_id).is_some_and(|c| {
+            let dir = c.path_meta.rsplit_once('/').map_or("", |(d, _)| d);
+            write_dirs.contains(dir)
+        })
+}
+
+fn collect_write_dependent_containers(
+    snapshot: &Snapshot,
+    language: &str,
+    writes: &BTreeMap<SymbolId, SymbolVersion>,
+    wanted_ctrs: &mut BTreeSet<ContainerId>,
+) {
+    if writes.is_empty() {
+        return;
+    }
+    let written_ids: BTreeSet<&str> = writes.keys().map(String::as_str).collect();
+    let initial_ctrs = wanted_ctrs.clone();
+    for (cid, ctr) in &snapshot.containers {
+        if ctr.language == language
+            && ctr
+                .dep_order
+                .iter()
+                .any(|d| initial_ctrs.contains(&d.container_id))
+        {
+            wanted_ctrs.insert(cid.clone());
+        }
+    }
+    let write_dirs: BTreeSet<&str> = initial_ctrs
+        .iter()
+        .filter_map(|cid| snapshot.containers.get(cid))
+        .map(|c| c.path_meta.rsplit_once('/').map_or("", |(d, _)| d))
+        .collect();
+    let has_alive_writes = writes.values().any(|sv| sv.alive);
+    let alive_names: BTreeSet<&str> = writes
+        .values()
+        .filter(|sv| sv.alive && !sv.display_name.is_empty())
+        .map(|sv| sv.display_name.as_str())
+        .collect();
+
+    for sv in snapshot.symbols.values() {
+        if sv.language != language || wanted_ctrs.contains(&sv.container_id) {
+            continue;
+        }
+        let direct_ref = sv.refs.iter().any(|e| {
+            e.kind.is_resolved()
+                && e.kind != EdgeKind::CrossLangContract
+                && written_ids.contains(e.to.as_str())
+        });
+        if direct_ref
+            || (has_alive_writes
+                && sv.refs.iter().any(|e| {
+                    if e.kind == EdgeKind::Unresolved {
+                        is_potential_unresolved_dep(snapshot, sv, &e.to, &write_dirs, &alive_names)
+                    } else if let Some((method, _)) = e.decode_unresolved_member_call() {
+                        alive_names
+                            .iter()
+                            .any(|n| n.rsplit('.').next() == Some(method))
+                    } else {
+                        false
+                    }
+                }))
+        {
+            wanted_ctrs.insert(sv.container_id.clone());
+        }
+    }
+}
+
+fn expand_language_closure(
+    snapshot: &Snapshot,
+    language: &str,
+    wanted_ctrs: &mut BTreeSet<ContainerId>,
+) {
+    let mut frontier: Vec<ContainerId> = wanted_ctrs.iter().cloned().collect();
+    let mut visited_missing_members = false;
+    while let Some(cid) = frontier.pop() {
+        let Some(ctr) = snapshot.containers.get(&cid) else {
+            continue;
+        };
+        if ctr.language != language {
+            continue;
+        }
+        for dep in &ctr.dep_order {
+            if snapshot
+                .containers
+                .get(&dep.container_id)
+                .is_some_and(|c| c.language == language)
+                && wanted_ctrs.insert(dep.container_id.clone())
+            {
+                frontier.push(dep.container_id.clone());
+            }
+        }
+        if ctr.members.is_empty() {
+            visited_missing_members = true;
+            continue;
+        }
+        for sid in &ctr.members {
+            if let Some(sv) = snapshot.symbols.get(sid)
+                && sv.language == language
+            {
+                for edge in &sv.refs {
+                    if edge.kind.is_resolved()
+                        && edge.kind != EdgeKind::CrossLangContract
+                        && let Some(target) = snapshot.symbols.get(&edge.to)
+                        && target.language == language
+                        && wanted_ctrs.insert(target.container_id.clone())
+                    {
+                        frontier.push(target.container_id.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if visited_missing_members {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for sv in snapshot.symbols.values() {
+                if sv.language == language && wanted_ctrs.contains(&sv.container_id) {
+                    for edge in &sv.refs {
+                        if edge.kind.is_resolved()
+                            && edge.kind != EdgeKind::CrossLangContract
+                            && let Some(target) = snapshot.symbols.get(&edge.to)
+                            && target.language == language
+                            && wanted_ctrs.insert(target.container_id.clone())
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod derived_writes_slice_tests;

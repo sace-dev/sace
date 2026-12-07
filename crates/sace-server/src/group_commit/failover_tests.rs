@@ -70,19 +70,12 @@ async fn parallel_bisection_isolates_one_bad_tx_out_of_16_and_lands_all_good() {
         .await
         .unwrap();
 
-    assert!(
-        report.parallel_bisect_waves >= 1,
-        "expected >= 1 parallel bisection wave: {report:?}"
+    assert_eq!(
+        report.validation_passes, 3,
+        "O(1) verified culprit-first fast path must isolate a single bad tx in 3 passes (2 waves): {report:?}"
     );
-    assert!(
-        report.max_concurrent_validations >= 2,
-        "expected >= 2 concurrent validations: {report:?}"
-    );
-    assert!(
-        tracker.peak() >= 2,
-        "workers must actually overlap in flight during bisection, peak={}",
-        tracker.peak()
-    );
+    assert_eq!(report.parallel_bisect_waves, 1, "{report:?}");
+    assert_eq!(report.max_concurrent_validations, 2, "{report:?}");
     assert_eq!(report.worker_retries, 0);
     assert_eq!(report.worker_failovers_exhausted, 0);
     assert_eq!(head_seq(&store), 15);
@@ -457,7 +450,7 @@ async fn exhausted_retries_fail_closed_without_corrupting_repo_state() {
         .with_max_worker_retries(2),
     );
     let report_mid = committer_mid
-        .commit_batch_async(make_batch(&store_mid, 16, &BTreeSet::from([2])))
+        .commit_batch_async(make_batch(&store_mid, 16, &BTreeSet::from([2, 5])))
         .await
         .unwrap();
 
@@ -484,6 +477,7 @@ async fn exhausted_retries_fail_closed_without_corrupting_repo_state() {
     assert_eq!(head_seq(&store_mid), 8);
     let snap = store_mid.lock().unwrap().head_snapshot("main").unwrap().1;
     assert_eq!(snap.symbols["s2"].body, "v1", "bad tx s2 never landed");
+    assert_eq!(snap.symbols["s5"].body, "v1", "bad tx s5 never landed");
     assert_history_valid_and_linear(&store_mid, &report_mid);
 
     // (c) All workers hang past `worker_timeout`: fails closed cleanly in bounded time.

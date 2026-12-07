@@ -13,7 +13,7 @@ fn source_directories(sources: &BTreeMap<String, ValidationSource>) -> BTreeSet<
         .collect()
 }
 
-pub(super) fn safe_relative_path(path: &Path) -> bool {
+pub(crate) fn safe_relative_path(path: &Path) -> bool {
     let Some(text) = path.to_str() else {
         return false;
     };
@@ -247,4 +247,60 @@ pub(super) fn group_targets<'a>(
         groups.entry(project).or_default().push(*path);
     }
     Ok(groups)
+}
+
+/// Package-scope boundary for TS/JS `UnresolvedMemberCall` matching: true when `target_path`
+/// has no owning `package.json`, or `caller_path` lives in the same package or a package that
+/// declares a dependency on `target_path`'s package.
+pub(crate) fn unresolved_member_call_scope_compatible(
+    target_path: &str,
+    caller_path: &str,
+    read_file: &mut dyn FnMut(&str) -> Option<String>,
+) -> bool {
+    let find_pkg = |file_path: &str, read: &mut dyn FnMut(&str) -> Option<String>| {
+        let normalized = file_path.replace('\\', "/");
+        let mut dir = normalized.rsplit_once('/').map_or("", |(d, _)| d);
+        loop {
+            let pkg_path = if dir.is_empty() {
+                "package.json".to_owned()
+            } else {
+                format!("{dir}/package.json")
+            };
+            if let Some(text) = read(&pkg_path)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+                && let Some(obj) = val.as_object()
+            {
+                let name = obj
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                let mut deps = BTreeSet::new();
+                for field in [
+                    "dependencies",
+                    "devDependencies",
+                    "peerDependencies",
+                    "optionalDependencies",
+                ] {
+                    if let Some(map) = obj.get(field).and_then(serde_json::Value::as_object) {
+                        deps.extend(map.keys().cloned());
+                    }
+                }
+                return Some((dir.to_owned(), name, deps));
+            }
+            if dir.is_empty() {
+                return None;
+            }
+            dir = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
+        }
+    };
+    let Some((target_dir, target_name, _)) = find_pkg(target_path, read_file) else {
+        return true;
+    };
+    let Some((caller_dir, _, caller_deps)) = find_pkg(caller_path, read_file) else {
+        return false;
+    };
+    caller_dir == target_dir
+        || target_name
+            .as_deref()
+            .is_some_and(|name| caller_deps.contains(name))
 }

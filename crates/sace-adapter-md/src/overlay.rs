@@ -275,7 +275,28 @@ impl LanguageAdapter for MarkdownOverlay {
         if !code.is_empty() {
             match self.inner.as_deref() {
                 Some(inner) => {
+                    let sace_engine::ValidationHints {
+                        direct_packages_only,
+                        advisory,
+                        base_matches_checkout,
+                        mut changed_containers,
+                        base_git_sha,
+                        untracked_verified,
+                        baseline_paths,
+                        include_test_targets,
+                    } = hints;
                     let mut view = Self::code_view(overlay_snapshot);
+                    let existing_inputs: BTreeSet<ContainerId> = if changed_containers.is_some() {
+                        view.containers
+                            .iter()
+                            .filter(|(_, ctr)| {
+                                ctr.kind == sace_engine::adapter::VALIDATION_INPUT_KIND
+                            })
+                            .map(|(cid, _)| cid.clone())
+                            .collect()
+                    } else {
+                        BTreeSet::new()
+                    };
                     diags.extend(markdown_validation_inputs(
                         &self.md,
                         inner,
@@ -283,10 +304,24 @@ impl LanguageAdapter for MarkdownOverlay {
                         &mut view,
                         &code,
                     ));
+                    if let Some(changed) = changed_containers.as_mut() {
+                        for (cid, ctr) in &view.containers {
+                            if ctr.kind == sace_engine::adapter::VALIDATION_INPUT_KIND
+                                && !existing_inputs.contains(cid)
+                            {
+                                changed.insert(cid.clone());
+                            }
+                        }
+                    }
                     let inner_hints = sace_engine::ValidationHints {
-                        direct_packages_only: hints.direct_packages_only && md.is_empty(),
-                        advisory: hints.advisory,
-                        ..sace_engine::ValidationHints::default()
+                        direct_packages_only: direct_packages_only && md.is_empty(),
+                        advisory,
+                        base_matches_checkout,
+                        changed_containers,
+                        base_git_sha,
+                        untracked_verified,
+                        baseline_paths,
+                        include_test_targets,
                     };
                     if let Err(d) = inner.validate_scoped_with_hints(&view, &code, inner_hints) {
                         diags.extend(d);
@@ -588,6 +623,40 @@ impl LanguageAdapter for MarkdownOverlay {
             )
         }
     }
+    fn resolve_definition_on_main(
+        &self,
+        language: &str,
+        container_path: &str,
+        line_1_based: usize,
+        character_0_based: usize,
+    ) -> Option<(String, usize)> {
+        match self.inner.as_deref() {
+            Some(inner) if language != LANGUAGE => inner.resolve_definition_on_main(
+                language,
+                container_path,
+                line_1_based,
+                character_0_based,
+            ),
+            _ => None,
+        }
+    }
+    fn unresolved_member_call_scope_compatible(
+        &self,
+        language: &str,
+        target_path: &str,
+        caller_path: &str,
+        read_file: &mut dyn FnMut(&str) -> Option<String>,
+    ) -> bool {
+        match self.inner.as_deref() {
+            Some(inner) if language != LANGUAGE => inner.unresolved_member_call_scope_compatible(
+                language,
+                target_path,
+                caller_path,
+                read_file,
+            ),
+            _ => true,
+        }
+    }
 }
 
 /// Markdown files the code validator reads at compile time (e.g. a crate's
@@ -665,3 +734,7 @@ mod move_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "overlay_tests.rs"]
+mod validation_hints_tests;

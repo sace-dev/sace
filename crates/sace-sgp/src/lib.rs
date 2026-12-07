@@ -116,6 +116,8 @@ pub struct SgpServer {
     remote_cache: Option<std::sync::Arc<test_runner::RemoteTestCacheClient>>,
     /// Shared in-memory audit metadata for branches created through this server and its pooled readers (#367).
     branch_audit: branches::SharedBranchAudit,
+    /// Per-snapshot memoized `@sace-calls` / `@sace-dynamic` directive index (#374).
+    directive_cache: std::sync::Mutex<BTreeMap<String, sace_engine::graph_audit::DirectiveIndex>>,
 }
 
 /// One export receipt (#56): `(symbol_id, version_hash, provenance)`.
@@ -208,6 +210,7 @@ impl SgpServer {
                 .and_then(|cfg| test_runner::RemoteTestCacheClient::new(cfg).ok())
                 .map(std::sync::Arc::new),
             branch_audit: branches::new_shared_branch_audit(),
+            directive_cache: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -401,6 +404,80 @@ impl SgpServer {
         Self::resolve_commit(store, ref_or_commit).map(|c| c.snapshot_id)
     }
 
+    fn dispatch_read_tool(
+        &self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        req: &ToolRequest,
+        ref_name: &str,
+        returned_reads: &mut BTreeSet<SymbolId>,
+    ) -> Option<Result<Value, String>> {
+        let on_main = str_param(&req.params, "ref").unwrap_or("main") == "main";
+        Some(match req.tool.as_str() {
+            // External dependency symbols: read-only, never stageable (see `dep_index`).
+            "read_dependency" => self.read_dependency(store, &req.params),
+            "read_symbol" if dep_index::is_dep_read(&req.params) => {
+                self.read_dependency(store, &req.params)
+            }
+            tool if dep_index::is_dep_write(tool, &req.params) => {
+                Err(dep_index::read_only_error(&req.params))
+            }
+
+            // `tx_id` reads see the caller's OWN open tx (`tx.base + staged`), never `main`.
+            "read_symbol" | "read_symbols" | "read_neighborhood" | "read_container" | "callers"
+            | "grep_graph" | "search_symbols"
+                if req.params.get("tx_id").is_some_and(|t| !t.is_null()) =>
+            {
+                self.read_in_tx(store, adapter, &req.tool, &req.params, returned_reads)
+            }
+
+            "search_symbols" => self.search_symbols_at(store, adapter, ref_name, &req.params),
+
+            "grep_graph" => grep_graph_at(store, adapter, ref_name, &req.params),
+
+            "read_symbol" => {
+                Self::handle_read_symbol(store, adapter, ref_name, &req.params, returned_reads)
+            }
+
+            "read_symbols" => {
+                Self::handle_read_symbols(store, adapter, ref_name, &req.params, returned_reads)
+            }
+
+            "read_neighborhood" => Self::head_snapshot_id(store, ref_name).and_then(|snapshot| {
+                read_neighborhood::read_neighborhood(
+                    store,
+                    &snapshot,
+                    None,
+                    &req.params,
+                    returned_reads,
+                )
+            }),
+
+            "read_container" => Self::head_snapshot_id(store, ref_name).and_then(|snap_id| {
+                Self::read_container_targets(&req.params, |target| {
+                    Self::read_container_at_snapshot(
+                        store,
+                        adapter,
+                        &snap_id,
+                        target,
+                        returned_reads,
+                    )
+                })
+            }),
+
+            "callers" => self.callers_at_ref(
+                store,
+                adapter,
+                &req.params,
+                ref_name,
+                on_main,
+                returned_reads,
+            ),
+
+            _ => return None,
+        })
+    }
+
     pub fn handle(
         &mut self,
         store: &mut dyn ObjectStore,
@@ -478,166 +555,126 @@ impl SgpServer {
             .as_ref()
             .map_or(ref_name, |(_, commit, _)| commit.as_str());
 
-        let outcome: Result<Value, String> = match req.tool.as_str() {
-            "head" | "list_containers" | "log_commits" | "commit_info" | "gc_sweep" => {
-                self.handle_inspect_tool(store, adapter, req, ref_name)
-            }
-            "search_symbols" => self.search_symbols_at(store, adapter, ref_name, &req.params),
+        let outcome: Result<Value, String> = if matches!(
+            req.tool.as_str(),
+            "head" | "list_containers" | "log_commits" | "commit_info" | "gc_sweep"
+        ) {
+            self.handle_inspect_tool(store, adapter, req, ref_name)
+        } else if let Some(result) = {
+            // @sace-calls dispatch_read_tool
+            self.dispatch_read_tool(store, adapter, req, ref_name, &mut returned_reads)
+        } {
+            result
+        } else {
+            match req.tool.as_str() {
+                "begin_tx" | "write_symbol" | "replace_in_symbol" | "rename_symbol"
+                | "move_symbol" | "delete_symbol" | "rebase_tx" | "commit" | "abort"
+                | "merge_branches" | "preview_merge" => self.handle_tx_tool_guarded(
+                    store,
+                    adapter,
+                    req,
+                    ref_name,
+                    include_refs,
+                    &mut failure_detail,
+                ),
 
-            // External dependency symbols: read-only, never stageable (see `dep_index`).
-            "read_dependency" => self.read_dependency(&*store, &req.params),
-            "read_symbol" if dep_index::is_dep_read(&req.params) => {
-                self.read_dependency(&*store, &req.params)
-            }
-            tool if dep_index::is_dep_write(tool, &req.params) => {
-                Err(dep_index::read_only_error(&req.params))
-            }
+                "export_pr" | "export_git" | "slice_pr" | "sync_from_git" | "pull_from_git" => {
+                    self.handle_git_tool(store, adapter, req, ref_name)
+                }
 
-            // `tx_id` reads see the caller's OWN open tx (`tx.base + staged`), never `main`.
-            "read_symbol" | "read_symbols" | "read_neighborhood" | "read_container" | "callers"
-            | "grep_graph"
-                if req.params.get("tx_id").is_some_and(|t| !t.is_null()) =>
-            {
-                self.read_in_tx(store, adapter, &req.tool, &req.params, &mut returned_reads)
-            }
+                "move_containers" => self
+                    .check_move_paths(&req.params)
+                    .map_err(|error| Self::policy_tool_error(&mut failure_detail, &error))
+                    .and_then(|()| {
+                        self.move_containers(
+                            store,
+                            adapter,
+                            &req.params,
+                            false,
+                            &mut failure_detail,
+                        )
+                    }),
 
-            "grep_graph" => grep_graph_at(store, adapter, ref_name, &req.params),
+                "plan_move_containers" => {
+                    self.move_containers(store, adapter, &req.params, true, &mut failure_detail)
+                }
 
-            "read_symbol" => Self::handle_read_symbol(
-                &*store,
-                adapter,
-                ref_name,
-                &req.params,
-                &mut returned_reads,
-            ),
+                "create_container"
+                | "delete_container"
+                | "update_container_imports"
+                | "create_symbol" => self.handle_container_and_create_tool(
+                    store,
+                    adapter,
+                    req,
+                    include_refs,
+                    &mut failure_detail,
+                ),
 
-            "read_symbols" => Self::handle_read_symbols(
-                &*store,
-                adapter,
-                ref_name,
-                &req.params,
-                &mut returned_reads,
-            ),
-
-            "read_neighborhood" => Self::head_snapshot_id(&*store, ref_name).and_then(|snapshot| {
-                read_neighborhood::read_neighborhood(
-                    &*store,
-                    &snapshot,
-                    None,
+                "write_file" => {
+                    self.write_file_tool(store, adapter, &req.params, &mut failure_detail)
+                }
+                "replace_in_graph" => self.replace_in_graph(
+                    store,
+                    adapter,
                     &req.params,
-                    &mut returned_reads,
-                )
-            }),
+                    ref_name,
+                    &mut failure_detail,
+                ),
+                "find_impacted_tests" => {
+                    self.find_impacted_tests_tool(store, adapter, &req.params, ref_name)
+                }
+                "diff_refs" => {
+                    Self::diff_refs(store, adapter, self.repo_root.as_deref(), &req.params)
+                }
+                "audit_bloat" => {
+                    bloat_audit::audit_bloat_tool(self, store, adapter, &req.params, ref_name)
+                }
+                "suggest_split" => {
+                    split_suggest::suggest_split_tool(self, store, &req.params, ref_name)
+                }
+                "cleanup_status" | "cleanup_retire" | "cleanup_cancel" => {
+                    self.cleanup_tool(store, adapter, req)
+                }
+                "diff_tx" => self.diff_tx(store, adapter, &req.params),
+                "preview_tx" => self.preview_tx(store, adapter, &req.params),
 
-            "read_container" => Self::head_snapshot_id(store, ref_name).and_then(|snap_id| {
-                Self::read_container_targets(&req.params, |target| {
-                    Self::read_container_at_snapshot(
-                        store,
-                        adapter,
-                        &snap_id,
-                        target,
-                        &mut returned_reads,
-                    )
-                })
-            }),
+                "graph_health" => Self::graph_health_tool(store, &req.params, ref_name),
+                "list_unresolved" => self.list_unresolved_tool(store, &req.params, ref_name),
+                "run_tests" => self.run_tests_tool(store, adapter, &req.params),
 
-            "callers" => {
-                Self::callers_at_ref(store, adapter, &req.params, ref_name, &mut returned_reads)
+                "run_codegen" => self
+                    .run_codegen(store, adapter, &req.params)
+                    .and_then(|report| {
+                        let error = report.error.clone();
+                        let value = to_json(report)?;
+                        if let Some(error) = error {
+                            failure_detail = Some(value);
+                            Err(error)
+                        } else {
+                            Ok(value)
+                        }
+                    }),
+
+                "install_packages" => self
+                    .deps_tool(store, adapter, &req.session_id, &req.params)
+                    .map_err(|error| {
+                        if let Some(violation) = &error.policy_violation {
+                            failure_detail = Some(json!({
+                                "error_code": "POLICY_DENIED",
+                                "policy_violation": violation,
+                            }));
+                        }
+                        error.to_string()
+                    }),
+
+                "create_branch" | "list_branches" | "delete_branch" => {
+                    self.branch_tool(store, req, &mut failure_detail)
+                }
+                "propose_merge" | "approve_merge" => {
+                    self.handle_review_merge_tool(store, adapter, req, &mut failure_detail)
+                }
+                other => Err(format!("unknown tool: {other}")),
             }
-
-            "begin_tx" | "write_symbol" | "replace_in_symbol" | "rename_symbol" | "move_symbol"
-            | "delete_symbol" | "rebase_tx" | "commit" | "abort" | "merge_branches"
-            | "preview_merge" => self.handle_tx_tool_guarded(
-                store,
-                adapter,
-                req,
-                ref_name,
-                include_refs,
-                &mut failure_detail,
-            ),
-
-            "export_pr" | "export_git" | "slice_pr" | "sync_from_git" | "pull_from_git" => {
-                self.handle_git_tool(store, adapter, req, ref_name)
-            }
-
-            "move_containers" => self
-                .check_move_paths(&req.params)
-                .map_err(|error| Self::policy_tool_error(&mut failure_detail, &error))
-                .and_then(|()| {
-                    self.move_containers(store, adapter, &req.params, false, &mut failure_detail)
-                }),
-
-            "plan_move_containers" => {
-                self.move_containers(store, adapter, &req.params, true, &mut failure_detail)
-            }
-
-            "create_container"
-            | "delete_container"
-            | "update_container_imports"
-            | "create_symbol" => self.handle_container_and_create_tool(
-                store,
-                adapter,
-                req,
-                include_refs,
-                &mut failure_detail,
-            ),
-
-            "write_file" => self.write_file_tool(store, adapter, &req.params, &mut failure_detail),
-            "replace_in_graph" => {
-                self.replace_in_graph(store, adapter, &req.params, ref_name, &mut failure_detail)
-            }
-            "find_impacted_tests" => {
-                self.find_impacted_tests_tool(store, adapter, &req.params, ref_name)
-            }
-            "diff_refs" => Self::diff_refs(store, adapter, self.repo_root.as_deref(), &req.params),
-            "audit_bloat" => {
-                bloat_audit::audit_bloat_tool(self, store, adapter, &req.params, ref_name)
-            }
-            "suggest_split" => {
-                split_suggest::suggest_split_tool(self, store, &req.params, ref_name)
-            }
-            "cleanup_status" | "cleanup_retire" | "cleanup_cancel" => {
-                self.cleanup_tool(store, adapter, req)
-            }
-            "diff_tx" => self.diff_tx(store, adapter, &req.params),
-            "preview_tx" => self.preview_tx(store, adapter, &req.params),
-
-            "graph_health" => Self::graph_health_tool(store, &req.params, ref_name),
-            "list_unresolved" => self.list_unresolved_tool(store, &req.params, ref_name),
-            "run_tests" => self.run_tests_tool(store, adapter, &req.params),
-
-            "run_codegen" => self
-                .run_codegen(store, adapter, &req.params)
-                .and_then(|report| {
-                    let error = report.error.clone();
-                    let value = to_json(report)?;
-                    if let Some(error) = error {
-                        failure_detail = Some(value);
-                        Err(error)
-                    } else {
-                        Ok(value)
-                    }
-                }),
-
-            "install_packages" => self
-                .deps_tool(store, adapter, &req.session_id, &req.params)
-                .map_err(|error| {
-                    if let Some(violation) = &error.policy_violation {
-                        failure_detail = Some(json!({
-                            "error_code": "POLICY_DENIED",
-                            "policy_violation": violation,
-                        }));
-                    }
-                    error.to_string()
-                }),
-
-            "create_branch" | "list_branches" | "delete_branch" => {
-                self.branch_tool(store, req, &mut failure_detail)
-            }
-            "propose_merge" | "approve_merge" => {
-                self.handle_review_merge_tool(store, adapter, req, &mut failure_detail)
-            }
-            other => Err(format!("unknown tool: {other}")),
         };
 
         let outcome = outcome.and_then(|value| {

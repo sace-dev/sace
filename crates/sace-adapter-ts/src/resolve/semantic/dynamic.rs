@@ -1,6 +1,6 @@
 //! Resolve static dynamic imports and React lazy loaders through the normal export index.
 
-use super::{BindingId, Module, Request, Target, reference_target, reference_use, symbol_at};
+use super::{BindingId, Module, Request, Target, reference_target, reference_use_call, symbol_at};
 use oxc_ast::{
     AstKind,
     ast::{Argument, BindingPattern, Expression, ImportExpression, ObjectPropertyKind},
@@ -24,7 +24,7 @@ pub(super) fn record(
     let Some(owner) = symbol_at(maps, import.span.start) else {
         return;
     };
-    let mut usage = reference_use(
+    let (mut usage, _) = reference_use_call(
         semantic,
         node.id(),
         import.span,

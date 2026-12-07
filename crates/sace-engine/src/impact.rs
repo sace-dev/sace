@@ -65,6 +65,16 @@ pub trait ImpactPolicy {
         scopes: &BTreeMap<String, Vec<SymbolVersion>>,
         visited: &BTreeSet<SymbolId>,
     ) -> Result<Option<String>, StoreError>;
+    /// Whether an unresolved edge from a container in `source_language` targeting
+    /// `unresolved_to` can hide a reference to a visited symbol in any of `target_languages`.
+    fn unresolved_edge_compatible(
+        &self,
+        _source_language: &str,
+        _unresolved_to: &str,
+        _target_languages: &BTreeSet<String>,
+    ) -> bool {
+        true
+    }
 }
 
 /// Staged state layered over the base snapshot (empty for a committed snapshot).
@@ -132,7 +142,7 @@ fn depends_on(sv: &SymbolVersion, target: &str) -> bool {
         || sv
             .refs
             .iter()
-            .any(|e| e.to == target && e.kind != EdgeKind::Unresolved)
+            .any(|e| e.to == target && e.kind.is_resolved() && e.kind.is_code_edge())
 }
 
 /// Mutable BFS state shared by the plan's helpers.
@@ -204,9 +214,20 @@ impl Walk<'_> {
         base: Option<&SymbolVersion>,
     ) -> Result<BTreeSet<SymbolId>, StoreError> {
         let id = sv.symbol_id.as_str();
-        let mut out = self
+        let raw_callers = self
             .store
             .reverse_callers_in_snapshot(self.snapshot_id, id)?;
+        let caller_versions = self
+            .store
+            .get_symbols_in_snapshot(self.snapshot_id, &raw_callers)?;
+        let mut out: BTreeSet<SymbolId> = raw_callers
+            .into_iter()
+            .filter(|cid| {
+                caller_versions
+                    .get(cid)
+                    .is_none_or(|csv| depends_on(csv, id))
+            })
+            .collect();
         // Observed-runtime and directive-declared callers (issue #39): not static edges, but a
         // test that reached `sv` at runtime is impacted by it.
         out.extend(crate::graph_audit::runtime_callers(
@@ -237,7 +258,9 @@ impl Walk<'_> {
                 let targets: BTreeSet<SymbolId> = v
                     .refs
                     .iter()
-                    .filter(|e| e.kind != EdgeKind::Unresolved && e.kind != EdgeKind::Calls)
+                    .filter(|e| {
+                        e.kind.is_resolved() && e.kind.is_code_edge() && e.kind != EdgeKind::Calls
+                    })
                     .map(|e| e.to.clone())
                     .collect();
                 for (tid, t) in self.versions(&targets)? {
@@ -258,6 +281,81 @@ fn fallback(mut plan: ImpactTestPlan, reason: String) -> ImpactTestPlan {
     plan
 }
 
+struct SeedInfo {
+    seeds: BTreeSet<SymbolId>,
+    reason: Option<String>,
+    test_seed: Option<String>,
+}
+
+fn collect_seed_symbols(
+    walk: &mut Walk<'_>,
+    seed_symbols: &BTreeSet<SymbolId>,
+    seed_containers: &BTreeSet<ContainerId>,
+) -> Result<SeedInfo, StoreError> {
+    let mut seeds: BTreeSet<SymbolId> = seed_symbols.clone();
+    for cid in seed_containers {
+        for sv in walk
+            .store
+            .container_members_in_snapshot(walk.snapshot_id, cid)?
+        {
+            seeds.insert(sv.symbol_id);
+        }
+        seeds.extend(
+            walk.overlay
+                .symbols
+                .values()
+                .filter(|sv| &sv.container_id == cid)
+                .map(|sv| sv.symbol_id.clone()),
+        );
+    }
+    walk.load_paths(seed_containers)?;
+    let mut reason: Option<String> = None;
+    for cid in seed_containers {
+        let path = walk.path(cid).to_string();
+        if reason.is_none() && walk.policy.global_input(&path) {
+            reason = Some(format!(
+                "touched `{path}` (manifest / build script / test config)"
+            ));
+        }
+    }
+    // A seed inside a test file must never yield a narrowed EMPTY plan (step 4).
+    let test_seed = seed_containers
+        .iter()
+        .map(|cid| walk.path(cid))
+        .find(|p| walk.policy.test_path(p))
+        .map(|p| format!("container `{p}`"));
+    Ok(SeedInfo {
+        seeds,
+        reason,
+        test_seed,
+    })
+}
+
+fn seed_fallback_reason(
+    policy: &dyn ImpactPolicy,
+    sv: &SymbolVersion,
+    base: Option<&SymbolVersion>,
+    path: &str,
+    is_test: bool,
+) -> Option<String> {
+    let macro_def = [Some(sv), base]
+        .into_iter()
+        .flatten()
+        .any(|v| policy.opaque_expansion(v, is_test));
+    if macro_def {
+        Some(format!(
+            "seed `{}` is a macro (its expansion sites are invisible to the graph)",
+            sv.display_name
+        ))
+    } else if policy.global_input(path) {
+        Some(format!(
+            "touched `{path}` (manifest / build script / test config)"
+        ))
+    } else {
+        None
+    }
+}
+
 fn plan(
     store: &dyn ObjectStore,
     snapshot_id: &str,
@@ -275,45 +373,21 @@ fn plan(
         directives: std::cell::OnceCell::new(),
     };
     let mut result = ImpactTestPlan::default();
-    let mut reason: Option<String> = None;
 
     // 1. Seeds: the symbols plus every member (base and staged) of the seed containers.
-    let mut seeds: BTreeSet<SymbolId> = seed_symbols.clone();
-    for cid in seed_containers {
-        for sv in store.container_members_in_snapshot(snapshot_id, cid)? {
-            seeds.insert(sv.symbol_id);
-        }
-        seeds.extend(
-            overlay
-                .symbols
-                .values()
-                .filter(|sv| &sv.container_id == cid)
-                .map(|sv| sv.symbol_id.clone()),
-        );
-    }
-    walk.load_paths(seed_containers)?;
-    for cid in seed_containers {
-        let path = walk.path(cid).to_string();
-        if reason.is_none() && policy.global_input(&path) {
-            reason = Some(format!(
-                "touched `{path}` (manifest / build script / test config)"
-            ));
-        }
-    }
-
-    // A seed inside a test file must never yield a narrowed EMPTY plan (step 4).
-    let mut test_seed: Option<String> = seed_containers
-        .iter()
-        .map(|cid| walk.path(cid))
-        .find(|p| policy.test_path(p))
-        .map(|p| format!("container `{p}`"));
+    // @sace-calls collect_seed_symbols
+    let SeedInfo {
+        seeds,
+        mut reason,
+        mut test_seed,
+    } = collect_seed_symbols(&mut walk, seed_symbols, seed_containers)?;
 
     // 2. Cycle-safe BFS over reverse edges, one layer per round.
     let mut depth_of: BTreeMap<SymbolId, usize> = BTreeMap::new();
     let mut frontier: BTreeSet<SymbolId> = seeds;
     let mut depth = 0usize;
     let mut tests: BTreeMap<SymbolId, ImpactedTest> = BTreeMap::new();
-    let mut names: BTreeSet<String> = BTreeSet::new();
+    let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     // Visited symbols per policy-defined external scope, for the external coverage check.
     let mut exported: BTreeMap<String, Vec<SymbolVersion>> = BTreeMap::new();
     while !frontier.is_empty() {
@@ -350,20 +424,9 @@ fn plan(
                 policy.test_names(sv, &path)
             };
             if depth == 0 && reason.is_none() {
-                let base = bases.get(id);
-                let macro_def = [Some(sv), base].into_iter().flatten().any(|v| {
-                    policy.opaque_expansion(v, test.as_ref().is_some_and(|names| !names.is_empty()))
-                });
-                if macro_def {
-                    reason = Some(format!(
-                        "seed `{}` is a macro (its expansion sites are invisible to the graph)",
-                        sv.display_name
-                    ));
-                } else if policy.global_input(&path) {
-                    reason = Some(format!(
-                        "touched `{path}` (manifest / build script / test config)"
-                    ));
-                }
+                let is_test = test.as_ref().is_some_and(|names| !names.is_empty());
+                // @sace-calls seed_fallback_reason
+                reason = seed_fallback_reason(policy, sv, bases.get(id), &path, is_test);
             }
             if let Some(pkg) = policy.external_scope(sv, &path) {
                 exported
@@ -372,7 +435,10 @@ fn plan(
                     .push(sv.clone());
             }
             if test.as_ref().is_none_or(Vec::is_empty) {
-                names.insert(sv.display_name.clone());
+                names
+                    .entry(sv.display_name.clone())
+                    .or_default()
+                    .insert(sv.language.clone());
             }
             if let Some(test_names) = test {
                 tests.insert(
@@ -403,7 +469,7 @@ fn plan(
 
     // 3. Coverage: an unresolved edge naming a visited symbol may hide a caller (and its tests).
     if reason.is_none() {
-        reason = coverage_gap(store, snapshot_id, &names)?;
+        reason = coverage_gap(store, snapshot_id, &names, policy)?;
     }
     if reason.is_none() {
         let visited: BTreeSet<SymbolId> = depth_of.keys().cloned().collect();
@@ -436,19 +502,53 @@ fn plan(
 fn coverage_gap(
     store: &dyn ObjectStore,
     snapshot_id: &str,
-    names: &BTreeSet<String>,
+    names: &BTreeMap<String, BTreeSet<String>>,
+    policy: &dyn ImpactPolicy,
 ) -> Result<Option<String>, StoreError> {
     let mut checked = 0usize;
-    for name in names {
+    let mut snapshot_edges: Option<Vec<crate::graph_audit::UnresolvedEdge>> = None;
+    for (name, target_languages) in names {
         let (total, matching) = store.unresolved_edge_stats_in_snapshot(snapshot_id, name)?;
         if total == 0 {
             // The adapter reports no unresolved edges at all: nothing more to learn.
             return Ok(None);
         }
         if matching > 0 {
-            return Ok(Some(format!(
-                "{matching} unresolved edge(s) name `{name}`: callers may be hidden from the graph"
-            )));
+            let all_edges = match &snapshot_edges {
+                Some(edges) => edges,
+                None => snapshot_edges.insert(store.unresolved_edges_in_snapshot(snapshot_id, "")?),
+            };
+            let matching_any: Vec<&crate::graph_audit::UnresolvedEdge> = all_edges
+                .iter()
+                .filter(|edge| {
+                    !crate::graph_audit::is_marker_key(&edge.to_name)
+                        && crate::search::unresolved_names_target(&edge.to_name, name)
+                })
+                .collect();
+            if matching_any.is_empty() {
+                return Ok(Some(format!(
+                    "{matching} unresolved edge(s) name `{name}`: callers may be hidden from the graph"
+                )));
+            }
+            let compatible: Vec<&crate::graph_audit::UnresolvedEdge> = matching_any
+                .iter()
+                .copied()
+                .filter(|edge| {
+                    policy.unresolved_edge_compatible(
+                        &edge.language,
+                        &edge.to_name,
+                        target_languages,
+                    )
+                })
+                .collect();
+            if let Some(sample) = compatible.first() {
+                return Ok(Some(format!(
+                    "{} unresolved edge(s) name `{name}` (e.g. {} -> `{}`): callers may be hidden from the graph",
+                    compatible.len(),
+                    sample.path,
+                    sample.to_name,
+                )));
+            }
         }
         checked += 1;
         if checked >= MAX_COVERAGE_NAMES {

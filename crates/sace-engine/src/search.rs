@@ -331,9 +331,31 @@ pub fn reciprocal_rank_fusion(lists: &[Vec<SymbolId>]) -> Vec<(SymbolId, f64)> {
 }
 
 /// Whether an `Unresolved` edge target (`to`: the unresolved identifier, path or specifier as
-/// the adapter recorded it) names `target_name` as one of its identifier segments.
+/// the adapter recorded it) names `target_name` as one of its identifier or member segments.
+///
+/// Rejects structured adapter bookkeeping keys (`md-broken-link:...`, `html-ref:...`, ...), URI
+/// schemes (`https://...`), and prose/URL heading anchors containing hyphenated slugs (such as
+/// `../architecture/foo.md#bootstrap-the-first-operator`) so documentation links never masquerade
+/// as executable code identifiers.
 pub fn unresolved_names_target(to: &str, target_name: &str) -> bool {
-    !target_name.is_empty() && words(to).any(|w| w == target_name)
+    if target_name.is_empty()
+        || crate::graph_audit::is_marker_key(to)
+        || to.contains("://")
+        || to.starts_with('#')
+    {
+        return false;
+    }
+    if let Some((_, fragment)) = to.split_once('#')
+        && fragment.contains('-')
+    {
+        return false;
+    }
+    to.split("->")
+        .flat_map(|part| {
+            part.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '-'))
+                .filter(|seg| !seg.is_empty())
+        })
+        .any(|seg| seg == target_name)
 }
 
 /// Display-name prefix of the synthetic statement pseudo-symbols adapters create for loose
@@ -402,10 +424,56 @@ mod tests {
 
     #[test]
     fn unresolved_name_matching() {
+        assert!(unresolved_names_target("foo", "foo"));
+        assert!(unresolved_names_target("obj.foo", "foo"));
+        assert!(unresolved_names_target("pkg::foo", "foo"));
+        assert!(unresolved_names_target("./foo", "foo"));
+        assert!(unresolved_names_target("self->handler", "handler"));
+        assert!(unresolved_names_target("./a.js#Foo", "Foo"));
         assert!(unresolved_names_target(
             "./util::formatCents",
             "formatCents"
         ));
         assert!(!unresolved_names_target("formatCentsX", "formatCents"));
+        // Prose/URL heading anchors and structured non-code markers must not match code names.
+        assert!(!unresolved_names_target(
+            "../architecture/foo.md#bootstrap-the-first-operator",
+            "bootstrap"
+        ));
+        assert!(!unresolved_names_target(
+            "../architecture/foo.md#bootstrap-the-first-operator",
+            "foo"
+        ));
+        assert!(!unresolved_names_target(
+            "md-broken:../architecture/enterprise-identity.md#bootstrap-the-first-operator",
+            "bootstrap"
+        ));
+        assert!(!unresolved_names_target(
+            "md-broken-link:../architecture/enterprise-identity.md#bootstrap-the-first-operator",
+            "bootstrap"
+        ));
+        assert!(!unresolved_names_target(
+            "md-off-snapshot:bootstrap",
+            "bootstrap"
+        ));
+        assert!(!unresolved_names_target(
+            "hcl-unresolved:local.bootstrap",
+            "bootstrap"
+        ));
+        assert!(!unresolved_names_target("html-id:bootstrap", "bootstrap"));
+        assert!(!unresolved_names_target(
+            "blade-route:bootstrap",
+            "bootstrap"
+        ));
+        assert!(!unresolved_names_target("ng-member:bootstrap", "bootstrap"));
+        assert!(!unresolved_names_target(
+            "https://example.com/bootstrap#section",
+            "bootstrap"
+        ));
+        assert!(!unresolved_names_target("#bootstrap", "bootstrap"));
+        assert!(!unresolved_names_target(
+            "bootstrap-the-first-operator",
+            "bootstrap"
+        ));
     }
 }

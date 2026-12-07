@@ -599,58 +599,21 @@ const BLOB_STORE_OPTS: &[&str] = &[
 async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
     // Before anything slow: a launcher that exits meanwhile would reparent this process.
     let supervisor = crate::service::supervisor();
-    let value_opts: Vec<&str> = [
-        "bind",
-        "data-dir",
-        "cert",
-        "key",
-        "client-ca",
-        "lease-ms",
-        "workers",
-        "adapter-idle-secs",
-        "two-phase-max-symbols",
-        "tx-warn-threshold",
-        "test-slots",
-        "scratch-root",
-        "tool-profile",
-        "memory-budget-mb",
-        "group-commit-window-ms",
-        "group-commit-max-batch",
-        "remote-workers",
-        "remote-worker-timeout-ms",
-        "worker-token",
-        "worker-ca",
-        "worker-generation",
-        "adapter",
-        "root",
-    ]
-    .into_iter()
-    .chain(BLOB_STORE_OPTS.iter().copied())
-    .collect();
-    let args = Args::parse(
-        raw,
-        &[
-            "insecure-http",
-            "require-pq",
-            "worker-mode",
-            "s3-create-bucket",
-        ],
-        &value_opts,
-    )?;
-    args.no_positional("serve")?;
-    for flag in ["group-commit-window-ms", "group-commit-max-batch"] {
-        if args.opt(flag).is_some() {
-            return err(format!(
-                "--{flag} is not yet supported: group commit live wiring is not yet enabled on `sace-server serve` (see issue #102)"
-            ));
-        }
-    }
+    // @sace-calls parse_serve_args
+    let args = commands::parse_serve_args(raw)?;
     let tls = tls_from_args(&args)?;
     if args.flag("worker-mode") {
         return cmd_worker(&args, tls.as_ref()).await;
     }
     let config = serve_config(&args)?;
     std::fs::create_dir_all(&config.data_dir)?;
+    let initial_scheme = if tls.is_some() { "https" } else { "http" };
+    let server_lock = crate::upgrade::ServerLockGuard::acquire(
+        &config.data_dir,
+        &config.bind_addr,
+        initial_scheme,
+    )
+    .map_err(CliError)?;
     // Before any repo opens: every `run_tests` projection and target dir lives under it (#282).
     if let Some(root) = args.opt("scratch-root") {
         sace_sgp::test_runner::set_scratch_root(PathBuf::from(root)).map_err(CliError)?;
@@ -729,6 +692,9 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
         &stop_file,
         supervisor,
     );
+    if let Err(e) = server_lock.update(&addr.to_string(), scheme) {
+        eprintln!("sace-server: warning: cannot update server.lock.json ({e})");
+    }
     let (stop_reaper, reaper_stopped) = watch::channel(false);
     let pressure_loop = tokio::spawn(crate::pressure::run_pressure_loop(
         scheduler,
@@ -775,6 +741,7 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
     }
     scratch.cleanup_on_exit().await;
     crate::upgrade::clear_serve_state(&config.data_dir, pid);
+    drop(server_lock);
     result?;
     eprintln!("sace-server: stopped cleanly");
     Ok(())

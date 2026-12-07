@@ -1,3 +1,4 @@
+use super::rules::validation_hints_default_spread;
 use super::rules::{
     blocking_sleeps, global_statics, hardcoded_python, language_boundary, lean_soundness_errors,
     nested_live_symbol_scans, production_file_line_cap, production_file_size, quint_tautologies,
@@ -495,4 +496,60 @@ fn env_fixture() {
     );
     assert!(findings("crates/sace-store-sqlite/src/test_cache.rs", env_src).is_empty());
     assert!(findings("crates/sace-server/src/cli/cache.rs", env_src).is_empty());
+}
+
+#[test]
+fn rule_o_flags_validation_hints_default_spread() {
+    let bad = r#"
+fn forward(hints: ValidationHints) -> ValidationHints {
+    let direct = ValidationHints {
+        advisory: hints.advisory,
+        ..ValidationHints::default()
+    };
+    let qualified = ValidationHints {
+        advisory: hints.advisory,
+        ..sace_engine::ValidationHints::default()
+    };
+    let via_default = ValidationHints {
+        advisory: hints.advisory,
+        ..Default::default()
+    };
+    // ..ValidationHints::default() in a comment is allowed.
+    let _text = "..ValidationHints::default()";
+    let ok = ValidationHints {
+        advisory: hints.advisory,
+        ..hints.clone()
+    };
+    let plain_default = sace_engine::ValidationHints::default();
+    let _ = (direct, qualified, via_default, ok, plain_default);
+    hints
+}
+#[cfg(test)]
+fn fixture(hints: ValidationHints) -> ValidationHints {
+    ValidationHints {
+        advisory: hints.advisory,
+        ..ValidationHints::default()
+    }
+}
+"#;
+    let flagged = |path: &str| {
+        validation_hints_default_spread(&RustSource::parse(path, bad))
+            .into_iter()
+            .map(|f| f.line)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        flagged("crates/sace-adapter-md/src/overlay.rs"),
+        vec![5, 9, 13]
+    );
+    assert_eq!(
+        flagged("crates/sace-engine/src/router/adapter_impl.rs"),
+        vec![5, 9, 13]
+    );
+    assert_eq!(
+        flagged("crates/sace-server/src/hot_swap.rs"),
+        vec![5, 9, 13]
+    );
+    assert!(flagged("crates/sace-engine/src/commit/baseline.rs").is_empty());
+    assert!(flagged("crates/sace-server/src/cli/mod.rs").is_empty());
 }

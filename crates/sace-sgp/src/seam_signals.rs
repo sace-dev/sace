@@ -522,7 +522,7 @@ fn scoped_overlap_groups<'a>(
                 by_caller.entry(caller).or_default().insert(index);
             }
             for edge in &callables[index].1.refs {
-                if edge.kind != EdgeKind::Unresolved
+                if edge.kind.is_resolved()
                     && let Some(&target) = by_id.get(edge.to.as_str())
                     && scopes[index] != scopes[target]
                 {

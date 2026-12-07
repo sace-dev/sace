@@ -128,11 +128,7 @@ macro_rules! __language_adapter_methods {
 
                 /// Compute intra-scope derived contract updates triggered by `writes` (e.g. non-exported
                 /// inferred return types in the same module).
-                fn compute_derived_writes(
-                    &self,
-                    snapshot: &Snapshot,
-                    writes: &BTreeMap<SymbolId, SymbolVersion>,
-                ) -> BTreeMap<SymbolId, SymbolVersion>;
+                fn compute_derived_writes(&self, snapshot: &Snapshot, writes: &BTreeMap<SymbolId, SymbolVersion>) -> BTreeMap<SymbolId, SymbolVersion>;
 
                 /// Classify contract compatibility between `old` and `new`.
                 fn classify_compat(&self, old: &Contract, new: &Contract) -> CompatClass;
@@ -145,18 +141,10 @@ macro_rules! __language_adapter_methods {
                 /// Scoped validation over `overlay_snapshot`: checks ONLY `to_check` symbols (never the
                 /// whole repository). Must return `Err(diagnostics)` if any symbol in `to_check` violates
                 /// type, shadowing, structural, derived-contract, or container-ordering rules.
-                fn validate_scoped(
-                    &self,
-                    overlay_snapshot: &Snapshot,
-                    to_check: &BTreeSet<SymbolId>,
-                ) -> Result<(), Vec<Diagnostic>>;
+                fn validate_scoped(&self, overlay_snapshot: &Snapshot, to_check: &BTreeSet<SymbolId>) -> Result<(), Vec<Diagnostic>>;
 
                 /// Pure deterministic one-way projection of a container into source files + `SymbolMap`.
-                fn project_container(
-                    &self,
-                    snapshot: &Snapshot,
-                    container_id: &ContainerId,
-                ) -> Result<ProjectedContainer, String>;
+                fn project_container(&self, snapshot: &Snapshot, container_id: &ContainerId) -> Result<ProjectedContainer, String>;
             }
             provided {
                 /// Whether this language's import line may bind names it does not spell out.
@@ -421,35 +409,20 @@ macro_rules! __language_adapter_methods {
                 ///
                 /// The default is `false`: visibility vocabularies are language-specific, so only the
                 /// adapter that emitted `symbol.visibility` can tell (see [`visibility_is_one_of`]).
-                fn is_public(&self, _symbol: &SymbolVersion) -> bool {
-                    false
-                }
-
-                /// Whether `symbol` is a test (or test-only code) by its language's own conventions, e.g.
-                /// a test attribute or a test-framework call. Runner/file conventions (test directories,
-                /// `*_test` files) are layered on top by callers. The default recognizes nothing.
-                fn is_test(&self, _symbol: &SymbolVersion) -> bool {
-                    false
-                }
-
-                /// Number of test-disabling markers (skip / ignore / expected-failure annotations) in
-                /// `symbol`'s body. `deny_test_weakening` rejects an edit that raises it. The default is `0`.
-                fn skipped_test_markers(&self, _symbol: &SymbolVersion) -> usize {
-                    0
-                }
-
-                /// Whether `symbol` carries at least one test-disabling marker
-                /// ([`Self::skipped_test_markers`] `> 0`).
-                fn has_skipped_test(&self, symbol: &SymbolVersion) -> bool {
-                    self.skipped_test_markers(symbol) > 0
-                }
-
-                /// Body substrings that every test symbol of this adapter's languages contains at least one
-                /// of. Impact selection greps a snapshot for them to decide whether it holds any test at
-                /// all; under-reporting can only make that probe miss tests. The default reports none.
-                fn test_probe_markers(&self) -> Vec<String> {
-                    Vec::new()
-                }
+                fn is_public(&self, _symbol: &SymbolVersion) -> bool { false }
+                /// Whether `symbol` is a test (or test-only code) by its language's own conventions.
+                fn is_test(&self, _symbol: &SymbolVersion) -> bool { false }
+                /// Number of test-disabling markers in `symbol`'s body (`deny_test_weakening`).
+                fn skipped_test_markers(&self, _symbol: &SymbolVersion) -> usize { 0 }
+                /// Whether `symbol` carries at least one test-disabling marker.
+                fn has_skipped_test(&self, symbol: &SymbolVersion) -> bool { self.skipped_test_markers(symbol) > 0 }
+                /// Body substrings that every test symbol of this adapter's languages contains.
+                fn test_probe_markers(&self) -> Vec<String> { Vec::new() }
+                /// Resolve committed `main` definition `(container_path, 1_based_line)` at `(line, character)`.
+                fn resolve_definition_on_main(&self, _language: &str, _container_path: &str, _line_1_based: usize, _character_0_based: usize) -> Option<(String, usize)> { None }
+                /// Package/workspace scope check for matching an `EdgeKind::UnresolvedMemberCall`
+                /// caller at `caller_path` to a target member at `target_path`.
+                fn unresolved_member_call_scope_compatible(&self, _language: &str, _target_path: &str, _caller_path: &str, _read_file: &mut dyn FnMut(&str) -> Option<String>) -> bool { true }
             }
         }
     };

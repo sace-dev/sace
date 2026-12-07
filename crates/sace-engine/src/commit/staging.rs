@@ -1,7 +1,12 @@
-use super::analysis::{analysis_probe, analyze_one, load_slice_with_drift, needs_analysis};
+use super::analysis::{analyze_one, load_slice_with_drift, needs_analysis};
 use super::overlay::{
     SnapView, StoreView, identifier_tokens, import_line_names, import_target_seeds,
     validate_container_path,
+};
+use super::staging_batch::{
+    analyze_batch_writes, build_probe_overlay_in_place, commit_batch_to_tx,
+    load_batch_advisory_base, mutate_overlay_in_place, prepare_import_updates,
+    reanalyse_container_members, restore_probe_undo, validate_batch_writes_and_deletes,
 };
 use super::{CommitEngine, CommitError, StageMode, TxHandle, TxId};
 use crate::adapter::{LanguageAdapter, ValidationHints};
@@ -69,19 +74,8 @@ impl CommitEngine {
         self.stage_write_with_contract(store, adapter, tx_id, symbol, touched_containers, None)
     }
 
-    /// [`Self::stage_write`] with an optional explicit contract override.
-    ///
-    /// Soundness (`proofs/SACE/Extract.lean`, `models/extract.qnt`): Phase 2's outgoing-dependency
-    /// guard and every reverse-impact query read the STORED `refs` / `contract`. If a body edit kept
-    /// the previous ones, a newly added call would be invisible to the staleness guards and a changed
-    /// signature would not change the face, so a broken commit could land. Therefore, whenever the
-    /// body of a live symbol differs from its version at `tx.base` (or the symbol is new), this calls
-    /// [`LanguageAdapter::analyze_symbol`] on `base + staged writes` and stores the returned refs and
-    /// contract. `contract_override` (an explicit `contract_surface`) replaces only the contract; refs
-    /// are always re-extracted. Analysis errors fail the write (fail closed).
-    ///
-    /// A live symbol must target a container that exists at `tx.base + staged`
-    /// (`ContainerNotFound` otherwise, e.g. `move_symbol` into a deleted container).
+    /// [`Self::stage_write`] with an optional explicit contract override (delegates to
+    /// [`Self::stage_writes_with_contract`]).
     pub fn stage_write_with_contract(
         &mut self,
         store: &dyn ObjectStore,
@@ -91,21 +85,12 @@ impl CommitEngine {
         touched_containers: BTreeSet<ContainerId>,
         contract_override: Option<Contract>,
     ) -> Result<Vec<Diagnostic>, CommitError> {
-        // Policy admits the staged overlay BEFORE the advisory (possibly compiler-backed)
-        // `validate_scoped`, so a denied write fails fast without running the checker (#259).
-        // Validation only reads the overlay: staged state and diagnostics are unchanged.
-        let (overlay, check_set) =
-            self.stage_with_policy(store, Some(adapter), tx_id, |engine| {
-                engine.stage_write_with_contract_inner(
-                    store,
-                    adapter,
-                    tx_id,
-                    symbol,
-                    touched_containers,
-                    contract_override,
-                )
-            })?;
-        Ok(self.advisory_check(adapter, &overlay, &check_set))
+        self.stage_writes_with_contract(
+            store,
+            adapter,
+            tx_id,
+            vec![(symbol, touched_containers, contract_override)],
+        )
     }
 
     /// The per-step advisory validation of `to_check` on `overlay`, or nothing in
@@ -116,7 +101,7 @@ impl CommitEngine {
         overlay: &Snapshot,
         to_check: &BTreeSet<SymbolId>,
     ) -> Vec<Diagnostic> {
-        if self.stage_mode == StageMode::Deferred {
+        if self.stage_mode == StageMode::Deferred || to_check.is_empty() {
             return Vec::new();
         }
         adapter
@@ -125,89 +110,151 @@ impl CommitEngine {
             .unwrap_or_default()
     }
 
-    fn stage_write_with_contract_inner(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "unified staging path for single write, batch writes, and move plans"
+    )]
+    fn stage_writes_batch_inner(
         &mut self,
         store: &dyn ObjectStore,
         adapter: &dyn LanguageAdapter,
         tx_id: TxId,
-        mut symbol: SymbolVersion,
-        touched_containers: BTreeSet<ContainerId>,
-        contract_override: Option<Contract>,
-    ) -> Result<(Snapshot, BTreeSet<SymbolId>), CommitError> {
+        writes: Vec<(SymbolVersion, BTreeSet<ContainerId>, Option<Contract>)>,
+        import_updates: Vec<(ContainerId, Vec<String>)>,
+        delete_containers: Vec<ContainerId>,
+        reanalyse_containers: &BTreeSet<ContainerId>,
+    ) -> Result<(Snapshot, BTreeSet<SymbolId>, Vec<SymbolId>), CommitError> {
         let tx = self.tx(tx_id)?;
-        let sym_id = symbol.symbol_id.clone();
-        if !tx.writes.contains_key(&sym_id) {
-            self.check_stage_limit(tx, 1)?;
+        if writes.is_empty()
+            && import_updates.is_empty()
+            && delete_containers.is_empty()
+            && reanalyse_containers.is_empty()
+        {
+            return Ok((Snapshot::default(), BTreeSet::new(), Vec::new()));
         }
-        if symbol.alive && Self::staged_container(store, tx, &symbol.container_id)?.is_none() {
-            return Err(CommitError::ContainerNotFound(symbol.container_id.clone()));
+        let imports = prepare_import_updates(self, store, adapter, tx, import_updates)?;
+        let mut cached_containers = BTreeMap::new();
+        let deletes = validate_batch_writes_and_deletes(
+            self,
+            store,
+            tx,
+            &writes,
+            &imports,
+            delete_containers,
+            &mut cached_containers,
+        )?;
+        let mut seen = BTreeSet::new();
+        let has_duplicates = writes
+            .iter()
+            .any(|(s, _, _)| !seen.insert(s.symbol_id.clone()));
+        let mut snap = load_batch_advisory_base(
+            store,
+            adapter,
+            tx,
+            &writes,
+            &imports,
+            &deletes,
+            reanalyse_containers,
+            &cached_containers,
+        )?;
+        let mut base_syms: BTreeMap<SymbolId, Option<SymbolVersion>> = BTreeMap::new();
+        for sid in tx
+            .writes
+            .keys()
+            .chain(writes.iter().map(|(s, _, _)| &s.symbol_id))
+        {
+            base_syms
+                .entry(sid.clone())
+                .or_insert_with(|| snap.symbols.get(sid).cloned());
         }
-
-        let seed_ctrs = Self::tx_seed_containers(tx, &[symbol.container_id.as_str()]);
-        let mut seed_ctrs = seed_ctrs;
-        seed_ctrs.extend(touched_containers.iter().cloned());
-        let base_snapshot = Self::advisory_base(store, adapter, tx, seed_ctrs, Some(&symbol))?;
-        let ops = tx.container_ops();
-
-        // Analyse when the body (or a previously re-extracted cache, e.g. an edit then a revert in
-        // the same tx) differs from the base version. A later write never inherits stale refs.
-        if needs_analysis(&symbol, base_snapshot.symbols.get(&sym_id)) {
-            let probe_sym = analysis_probe(&symbol, base_snapshot.symbols.get(&sym_id));
-            let mut probe_writes = tx.writes.clone();
-            probe_writes.insert(sym_id.clone(), probe_sym.clone());
-            let mut probe_touched = tx.order_touched.clone();
-            probe_touched.extend(touched_containers.iter().cloned());
-            let probe = Self::overlay(
-                &base_snapshot,
-                &probe_writes,
-                &BTreeMap::new(),
-                ops,
-                &probe_touched,
-                0,
-                None,
-            );
-            symbol = analyze_one(adapter, &probe, &probe_sym, contract_override.as_ref())?;
-        } else if let Some(contract) = &contract_override {
-            symbol.contract = adapter.finalize_contract(&symbol, contract);
-        }
-
-        symbol.rehash();
-        let tx = self
-            .txs
-            .get_mut(&tx_id)
-            .ok_or(CommitError::TxNotFound(tx_id))?;
-        match contract_override {
-            Some(c) => {
-                tx.contract_overrides.insert(sym_id.clone(), c);
+        let need_any_analysis = writes.iter().any(|(sym, _, _)| {
+            needs_analysis(sym, base_syms.get(&sym.symbol_id).and_then(Option::as_ref))
+        });
+        let mutate_for_probe = need_any_analysis || !reanalyse_containers.is_empty();
+        let mut undo = mutate_for_probe.then(|| {
+            build_probe_overlay_in_place(
+                adapter,
+                &mut snap,
+                tx,
+                &writes,
+                &imports,
+                &deletes,
+                &base_syms,
+                self.stage_mode == StageMode::Validate,
+            )
+        });
+        let (analyzed_writes, analyzed_ids, any_contract_changed) = if mutate_for_probe {
+            analyze_batch_writes(adapter, &mut snap, writes, &base_syms, has_duplicates)?
+        } else {
+            let mut out = Vec::with_capacity(writes.len());
+            for (mut sv, touched, ov) in writes {
+                if let Some(c) = &ov {
+                    sv.contract = adapter.finalize_contract(&sv, c);
+                }
+                sv.rehash();
+                out.push((sv, touched, ov));
             }
-            None => {
-                tx.contract_overrides.remove(&sym_id);
+            (out, BTreeSet::new(), false)
+        };
+        let (reanalysed_writes, reanalysed_ids) = reanalyse_container_members(
+            adapter,
+            &mut snap,
+            reanalyse_containers,
+            &analyzed_ids,
+            any_contract_changed,
+            undo.as_mut(),
+        )?;
+        let check_set = commit_batch_to_tx(
+            self,
+            tx_id,
+            imports,
+            analyzed_writes,
+            reanalysed_writes,
+            deletes,
+        )?;
+        if self.stage_mode == StageMode::Deferred {
+            return Ok((Snapshot::default(), BTreeSet::new(), reanalysed_ids));
+        }
+        if let Some(u) = undo {
+            restore_probe_undo(&mut snap, u);
+        }
+        let tx = self.tx(tx_id)?;
+        record_derived_write_pass();
+        let derived = adapter.compute_derived_writes(&snap, &tx.writes);
+        let mut prev: BTreeMap<SymbolId, SymbolVersion> = BTreeMap::new();
+        for sid in derived.keys().chain(tx.writes.keys()) {
+            if !prev.contains_key(sid)
+                && let Some(sv) = snap.symbols.get(sid)
+            {
+                prev.insert(sid.clone(), sv.clone());
             }
         }
-        tx.writes.insert(sym_id.clone(), symbol);
-        tx.order_touched.extend(touched_containers);
-
-        let derived = adapter.compute_derived_writes(&base_snapshot, &tx.writes);
-        let overlay = Self::overlay(
-            &base_snapshot,
-            &tx.writes,
-            &derived,
+        for (sid, sv) in derived.iter().chain(tx.writes.iter()) {
+            let mut copy = sv.clone();
+            copy.sym_ver = 0;
+            copy.rehash();
+            snap.symbols.insert(sid.clone(), copy);
+        }
+        mutate_overlay_in_place(
+            &mut snap,
+            &prev,
+            tx.writes.keys().chain(derived.keys()).cloned(),
             tx.container_ops(),
             &tx.order_touched,
-            0,
-            None,
         );
-        Ok((overlay, BTreeSet::from([sym_id])))
+        snap.compute_id();
+        Ok((snap, check_set, reanalysed_ids))
     }
 
     /// Stage a brand-new symbol (`create_symbol`).
     ///
     /// Validates that the target container is alive at `tx.base + staged`, that `symbol_id` is
     /// unused (`SymbolExists`) and that no live symbol at `tx.base + staged` owns the same
-    /// `(container_id, parent_id, namespace, display_name)` (`ScopeCollision`), then stages it exactly like
-    /// [`Self::stage_write_with_contract`] (refs + contract auto-extracted by `analyze_symbol`) and
-    /// returns advisory diagnostics. Phase 2 re-checks scope uniqueness and the live container
-    /// against `HEAD`, so a concurrent same-name create or container delete is still rejected.
+    /// `(container_id, parent_id, namespace, display_name)` (`ScopeCollision`), then stages it
+    /// exactly like [`Self::stage_write_with_contract`] (refs + contract auto-extracted by
+    /// `analyze_symbol`) and returns advisory diagnostics. Phase 2 re-checks scope uniqueness and
+    /// the live container against `HEAD`, so a concurrent same-name create or container delete is
+    /// still rejected.
     pub fn stage_create_symbol(
         &mut self,
         store: &dyn ObjectStore,
@@ -386,7 +433,6 @@ impl CommitEngine {
             + usize::from(!created_here && !tx.container_writes.contains_key(&container_id));
         self.check_stage_limit(tx, new_items)?;
 
-        // Callers of every tombstoned symbol that survive this tx (advisory only).
         let mut callers: BTreeSet<SymbolId> = BTreeSet::new();
         for sid in live.keys() {
             callers.extend(store.reverse_callers_in_snapshot(&tx.base_snapshot_id, sid)?);
@@ -420,16 +466,25 @@ impl CommitEngine {
                 });
             }
         }
-
-        let caller_ctrs: Vec<String> = caller_syms
-            .values()
-            .map(|sv| sv.container_id.clone())
-            .collect();
-        let extra: Vec<&str> = caller_ctrs.iter().map(String::as_str).collect();
-        let mut seeds = Self::tx_seed_containers(tx, &extra);
-        let base_slice =
-            load_slice_with_drift(store, adapter, tx, &tx.base_snapshot_id, &mut seeds)?;
-
+        let alive_callers: BTreeSet<SymbolId> = diags.iter().map(|d| d.symbol_id.clone()).collect();
+        let base_slice = if !alive_callers.is_empty() && self.stage_mode == StageMode::Validate {
+            let caller_ctrs: Vec<String> = caller_syms
+                .values()
+                .map(|sv| sv.container_id.clone())
+                .collect();
+            let extra: Vec<&str> = caller_ctrs.iter().map(String::as_str).collect();
+            let mut seeds = Self::tx_seed_containers(tx, &extra);
+            record_db_closure_load();
+            Some(load_slice_with_drift(
+                store,
+                adapter,
+                tx,
+                &tx.base_snapshot_id,
+                &mut seeds,
+            )?)
+        } else {
+            None
+        };
         let tx = self
             .txs
             .get_mut(&tx_id)
@@ -447,9 +502,7 @@ impl CommitEngine {
                 .or_insert(base_record);
             tx.deleted_containers.insert(container_id);
         }
-
-        let alive_callers: BTreeSet<SymbolId> = diags.iter().map(|d| d.symbol_id.clone()).collect();
-        if !alive_callers.is_empty() && self.stage_mode == StageMode::Validate {
+        if let Some(base_slice) = base_slice {
             let overlay = Self::overlay(
                 &base_slice,
                 &tx.writes,
@@ -524,8 +577,6 @@ impl CommitEngine {
         let live = Self::staged_live_members(store, tx, &container_id)?;
         let (names, wildcard) = import_line_names(adapter, &next.language, &changed_lines);
         let mut seeds = Self::tx_seed_containers(tx, &[container_id.as_str()]);
-        // The closure follows only EXISTING edges and `dep_order`, so a target an added line
-        // newly binds is not in it yet: seed it explicitly, or re-analysis cannot bind to it.
         seeds.extend(import_target_seeds(
             store,
             &tx.base_snapshot_id,
@@ -533,9 +584,9 @@ impl CommitEngine {
             wildcard,
             live.values(),
         )?);
+        record_db_closure_load();
         let base_slice =
             load_slice_with_drift(store, adapter, tx, &tx.base_snapshot_id, &mut seeds)?;
-
         let tx = self
             .txs
             .get_mut(&tx_id)
@@ -544,7 +595,6 @@ impl CommitEngine {
             .entry(container_id.clone())
             .or_insert(base_record);
         tx.container_writes.insert(container_id, next);
-
         let overlay = Self::overlay(
             &base_slice,
             &tx.writes,
@@ -557,8 +607,6 @@ impl CommitEngine {
         let mut restaged: Vec<SymbolVersion> = Vec::new();
         for sv in live.values() {
             let current = overlay.symbols.get(&sv.symbol_id).unwrap_or(sv);
-            // Only a member mentioning a name bound by an added / removed line can rebind
-            // (every member when a changed line is a wildcard / glob import).
             if !wildcard && identifier_tokens(&current.body).is_disjoint(&names) {
                 continue;
             }
@@ -583,6 +631,11 @@ impl CommitEngine {
             }
             tx.writes.insert(sv.symbol_id.clone(), sv);
         }
+        let check: BTreeSet<SymbolId> = live.into_keys().collect();
+        if check.is_empty() || self.stage_mode == StageMode::Deferred {
+            return Ok(Vec::new());
+        }
+        record_derived_write_pass();
         let derived = adapter.compute_derived_writes(&base_slice, &tx.writes);
         let overlay = Self::overlay(
             &base_slice,
@@ -593,10 +646,134 @@ impl CommitEngine {
             0,
             None,
         );
-        let check: BTreeSet<SymbolId> = live.into_keys().collect();
-        if check.is_empty() {
-            return Ok(Vec::new());
-        }
         Ok(self.advisory_check(adapter, &overlay, &check))
     }
+
+    /// Number of DB closure / advisory-base loads recorded on this thread by staging.
+    #[must_use]
+    pub fn stage_db_closure_loads() -> usize {
+        STAGE_DB_CLOSURE_LOADS.with(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Number of `compute_derived_writes` passes recorded on this thread by staging.
+    #[must_use]
+    pub fn stage_derived_write_passes() -> usize {
+        STAGE_DERIVED_WRITE_PASSES.with(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Reset the per-thread staging instrumentation counters.
+    pub fn reset_stage_metrics() {
+        STAGE_DB_CLOSURE_LOADS.with(|c| c.store(0, std::sync::atomic::Ordering::Relaxed));
+        STAGE_DERIVED_WRITE_PASSES.with(|c| c.store(0, std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// Stage a batch of symbol writes in ONE closure load, ONE mutable overlay, and ONE
+    /// `compute_derived_writes` pass (see [`Self::stage_writes_with_contract`]).
+    pub fn stage_writes(
+        &mut self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx_id: TxId,
+        writes: Vec<(SymbolVersion, BTreeSet<ContainerId>)>,
+    ) -> Result<Vec<Diagnostic>, CommitError> {
+        let batch = writes
+            .into_iter()
+            .map(|(sv, touched)| (sv, touched, None))
+            .collect();
+        self.stage_writes_with_contract(store, adapter, tx_id, batch)
+    }
+
+    /// Stage a batch of symbol writes with optional explicit contract overrides in ONE closure
+    /// load, ONE mutable overlay, and ONE `compute_derived_writes` pass.
+    pub fn stage_writes_with_contract(
+        &mut self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx_id: TxId,
+        writes: Vec<(SymbolVersion, BTreeSet<ContainerId>, Option<Contract>)>,
+    ) -> Result<Vec<Diagnostic>, CommitError> {
+        let _ = self.tx(tx_id)?;
+        if writes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (overlay, check_set, _) =
+            self.stage_with_policy(store, Some(adapter), tx_id, |engine| {
+                engine.stage_writes_batch_inner(
+                    store,
+                    adapter,
+                    tx_id,
+                    writes,
+                    Vec::new(),
+                    Vec::new(),
+                    &BTreeSet::new(),
+                )
+            })?;
+        Ok(self.advisory_check(adapter, &overlay, &check_set))
+    }
+
+    /// Stage an atomic container move/rewrite batch (`writes`, `import_updates`,
+    /// `delete_containers`, and `reanalyse_containers`) in ONE closure load and ONE mutable
+    /// overlay.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batches writes, import updates, deletes, and reanalyses into one overlay"
+    )]
+    pub fn stage_move_batch(
+        &mut self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx_id: TxId,
+        writes: Vec<(SymbolVersion, BTreeSet<ContainerId>)>,
+        import_updates: Vec<(ContainerId, Vec<String>)>,
+        delete_containers: Vec<ContainerId>,
+        reanalyse_containers: &BTreeSet<ContainerId>,
+    ) -> Result<(Vec<Diagnostic>, Vec<SymbolId>), CommitError> {
+        let _ = self.tx(tx_id)?;
+        if writes.is_empty()
+            && import_updates.is_empty()
+            && delete_containers.is_empty()
+            && reanalyse_containers.is_empty()
+        {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let batch = writes
+            .into_iter()
+            .map(|(sv, touched)| (sv, touched, None))
+            .collect();
+        let (overlay, check_set, reanalysed) =
+            self.stage_with_policy(store, Some(adapter), tx_id, |engine| {
+                engine.stage_writes_batch_inner(
+                    store,
+                    adapter,
+                    tx_id,
+                    batch,
+                    import_updates,
+                    delete_containers,
+                    reanalyse_containers,
+                )
+            })?;
+        Ok((
+            self.advisory_check(adapter, &overlay, &check_set),
+            reanalysed,
+        ))
+    }
+}
+
+std::thread_local! {
+    static STAGE_DB_CLOSURE_LOADS: std::sync::atomic::AtomicUsize =
+        const { std::sync::atomic::AtomicUsize::new(0) };
+    static STAGE_DERIVED_WRITE_PASSES: std::sync::atomic::AtomicUsize =
+        const { std::sync::atomic::AtomicUsize::new(0) };
+}
+
+pub(super) fn record_db_closure_load() {
+    STAGE_DB_CLOSURE_LOADS.with(|c| {
+        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+fn record_derived_write_pass() {
+    STAGE_DERIVED_WRITE_PASSES.with(|c| {
+        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
 }
