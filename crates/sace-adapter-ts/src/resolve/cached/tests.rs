@@ -209,7 +209,7 @@ fn replay_follows_barrel_importers_and_checks_negative_resolution_probes()
     )
     .ok_or("provider change should have an exact reverse scope")?;
     assert_eq!(
-        scope,
+        scope.files,
         BTreeSet::from(["provider.js".into(), "barrel.ts".into(), "caller.ts".into()])
     );
 
@@ -243,5 +243,144 @@ fn replay_follows_barrel_importers_and_checks_negative_resolution_probes()
     )?;
     let expected = TsAdapter::default().import_repo(&root.to_string_lossy())?;
     assert_eq!(cached_links(&facts), full_links(&expected));
+    Ok(())
+}
+
+#[test]
+fn hierarchy_replay_keeps_unrelated_modules_out_of_dispatch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = sace_host::ScratchDir::new("cached-ts-hierarchy")?;
+    let root = directory.path();
+    let paths = [
+        ("api.ts", "export interface Provider { run(): number; }"),
+        (
+            "alternate.ts",
+            "export interface Alternate { run(): number; }",
+        ),
+        ("barrel.ts", "export { Provider } from './api';"),
+        (
+            "caller.ts",
+            "import { Provider } from './barrel'; export function invoke(p: Provider) { return p.run(); }",
+        ),
+        (
+            "alternate-caller.ts",
+            "import { Alternate } from './alternate'; export function invoke(p: Alternate) { return p.run(); }",
+        ),
+        (
+            "impl.ts",
+            "import { Provider } from './api'; export class Engine implements Provider {}",
+        ),
+        (
+            "unrelated.ts",
+            "export interface Other { run(): number; } export class OtherEngine implements Other { run() { return 2; } }",
+        ),
+    ];
+    for (path, body) in paths {
+        fs::write(root.join(path), body)?;
+    }
+    let adapter = TsAdapter::default();
+    let mut facts = scan(root, paths.into_iter().map(|(path, _)| path.to_owned()))?;
+    let aliases = BTreeMap::new();
+    let mut observed = link(
+        root,
+        None,
+        &aliases,
+        None,
+        &mut facts,
+        None,
+        |_, _, _, _| Ok(()),
+    )?;
+    assert_eq!(
+        cached_links(&facts),
+        full_links(&adapter.import_repo(&root.to_string_lossy())?)
+    );
+
+    let changed_paths = BTreeSet::from(["impl.ts".into()]);
+    let empty = BTreeSet::new();
+    let pin: PinnedSourceLookup = Arc::new(|_| true);
+    let input = IndexedImport {
+        store: &sace_engine::MemoryStore::new(),
+        base_snapshot: "baseline",
+        baseline: &|| Err("the previous facts are already loaded".into()),
+        target_root: root,
+        target_path_exists: &pin,
+        before_source: "before",
+        target_source: "target",
+        changed_paths: &changed_paths,
+        removed_paths: &empty,
+        replaced_container_ids: &empty,
+        aliases: &aliases,
+        excluded_bridge_languages: &empty,
+        trace: None,
+    };
+    for (body, changed_callers) in [
+        (
+            "import { Provider } from './api'; export class Engine implements Provider { run() { return 1; } }",
+            &["caller.ts"][..],
+        ),
+        (
+            "import { Alternate } from './alternate'; export class Engine implements Alternate { run() { return 1; } }",
+            &["caller.ts", "alternate-caller.ts"][..],
+        ),
+        (
+            "export class Engine { run() { return 1; } }",
+            &["alternate-caller.ts"][..],
+        ),
+    ] {
+        let before: Vec<_> = changed_callers
+            .iter()
+            .map(|path| facts[*path].linked.clone())
+            .collect();
+        fs::write(root.join("impl.ts"), body)?;
+        let updated = scan(root, ["impl.ts".into()])?;
+        let state = ResolverState {
+            aliases_hash: sace_model::content_hash(&aliases),
+            hierarchy: observed.hierarchy,
+            inputs: Some(observed.inputs),
+            hierarchy_inputs: observed.hierarchy_inputs,
+        };
+        let scope = relink_scope(
+            &input,
+            &state,
+            &state.aliases_hash,
+            &facts,
+            &updated,
+            &empty,
+        )
+        .ok_or("a hierarchy change should not replay every module")?;
+        assert!(scope.hierarchy_change.is_some());
+
+        facts.extend(updated);
+        let mut replayed = BTreeSet::new();
+        observed = link(
+            root,
+            None,
+            &aliases,
+            Some(Arc::clone(&pin)),
+            &mut facts,
+            Some((state.hierarchy, &scope)),
+            |path, _, _, _| {
+                replayed.insert(path.to_owned());
+                Ok(())
+            },
+        )?;
+        if let Some(inputs) = state.inputs {
+            observed.inputs.extend(inputs);
+        }
+        for (path, prior) in changed_callers.iter().zip(before) {
+            assert!(replayed.contains(*path));
+            assert_ne!(
+                prior, facts[*path].linked,
+                "dispatch should change for {path}"
+            );
+        }
+        assert!(!replayed.contains("unrelated.ts"));
+        assert!(observed.replayed_locally);
+        assert_eq!(observed.replay_files, replayed.len());
+        assert_eq!(
+            cached_links(&facts),
+            full_links(&adapter.import_repo(&root.to_string_lossy())?)
+        );
+    }
     Ok(())
 }

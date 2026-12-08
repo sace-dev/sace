@@ -70,8 +70,16 @@ pub(crate) fn run_bridge_command(
     command: Command,
     operation: &str,
 ) -> Result<String, GitBridgeError> {
+    run_bridge_command_with_input(command, operation, Stdio::null())
+}
+
+pub(crate) fn run_bridge_command_with_input(
+    command: Command,
+    operation: &str,
+    input: Stdio,
+) -> Result<String, GitBridgeError> {
     let timeout = sace_host::timeout_from_env("SACE_GIT_TIMEOUT_MS", Duration::from_mins(1));
-    run_bridge_command_within(command, operation, timeout)
+    run_bridge_command_within(command, operation, timeout, input)
 }
 
 /// [`run_bridge_command`] with an explicit deadline. The child leads its own process group
@@ -82,6 +90,7 @@ pub(super) fn run_bridge_command_within(
     mut command: Command,
     operation: &str,
     timeout: Duration,
+    input: Stdio,
 ) -> Result<String, GitBridgeError> {
     const ERROR_BYTES: u64 = 8192;
 
@@ -92,7 +101,7 @@ pub(super) fn run_bridge_command_within(
         .stdout(fs::File::create_new(&stdout)?)
         .stderr(fs::File::create_new(&stderr)?);
 
-    let mut child = sace_host::spawn_in_group(&mut command)
+    let mut child = sace_host::spawn_in_group_with_stdin(&mut command, input)
         .map_err(|error| GitBridgeError::Git(format!("{operation}: {error}")))?;
     let exit = sace_host::wait_bounded(&mut child, timeout).map_err(|error| {
         GitBridgeError::Git(format!("{operation}: cannot wait for command: {error}"))

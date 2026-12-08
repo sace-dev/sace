@@ -2102,6 +2102,8 @@ dependencies = [
  "sace-engine",
  "sace-host",
  "sace-model",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

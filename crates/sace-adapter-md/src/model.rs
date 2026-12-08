@@ -97,7 +97,7 @@ impl DiskDoc {
 
 /// Anchor table of one Markdown container: `anchor -> owning symbol`, plus each section's
 /// `(level, anchor)`.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Anchors {
     pub(crate) by_anchor: BTreeMap<String, SymbolId>,
     pub(crate) of_symbol: BTreeMap<SymbolId, (u8, String)>,

@@ -1,91 +1,17 @@
 //! Relink Markdown from extracted link inputs and indexed code declarations.
 
-use crate::links::{self, CodeSpan, Link, Target};
-use crate::model::{Anchors, Ctx, LANGUAGE, LinkTargets, members, refs_with_baseline};
-use crate::parse::PartKind;
-use sace_engine::adapter::IndexedImport;
-use sace_model::{Container, ContainerId, DependencyEdge, Snapshot, SymbolId, SymbolVersion};
+use crate::model::{Ctx, LANGUAGE, LinkTargets, refs_with_baseline};
+use sace_engine::adapter::{IndexedImport, IndexedImportSemantics};
+use sace_engine::store::symbol_name_keys;
+use sace_model::{Container, ContainerId, Snapshot, SymbolId, SymbolVersion};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod facts;
 
 const GROUP_SIZE: usize = 32;
 
-#[derive(Default)]
-struct Documents {
-    sections: BTreeMap<SymbolId, Section>,
-    paths: BTreeSet<String>,
-    names: BTreeSet<String>,
-    targets: LinkTargets,
-}
-
-struct Section {
-    container_id: ContainerId,
-    previous: BTreeSet<DependencyEdge>,
-    links: Vec<Link>,
-    spans: Vec<CodeSpan>,
-}
-
-impl Documents {
-    fn collect(&mut self, snapshot: &Snapshot, container: &Container) {
-        let sections = members(snapshot, &container.container_id);
-        let id = &container.container_id;
-        self.targets
-            .anchors
-            .insert(id.clone(), Anchors::build(&sections));
-        if let Some(first) = sections.first() {
-            self.targets
-                .first_members
-                .insert(id.clone(), first.symbol_id.clone());
-        }
-        for symbol in sections {
-            if symbol.kind == PartKind::Frontmatter.as_str() {
-                continue;
-            }
-            let (found, spans) = links::scan(&symbol.body);
-            for link in &found {
-                add_path(&mut self.paths, &link.target, &container.path_meta);
-            }
-            for span in &spans {
-                let text = span.text.trim();
-                if text.contains('/') && !text.contains(char::is_whitespace) {
-                    self.paths
-                        .insert(links::normalize(text.trim_start_matches("./")));
-                    add_path(&mut self.paths, text, &container.path_meta);
-                } else if let Some(segments) = links::identifier_path(text)
-                    && let Some(last) = segments.last()
-                    && (segments.len() > 1 || last.chars().count() >= 3)
-                {
-                    self.names.insert(last.clone());
-                    if segments.len() > 1 {
-                        self.names.insert(segments.join("::"));
-                        self.names.insert(segments.join("."));
-                    }
-                }
-            }
-            self.sections.insert(
-                symbol.symbol_id.clone(),
-                Section {
-                    container_id: id.clone(),
-                    previous: symbol.refs.clone(),
-                    links: found,
-                    spans,
-                },
-            );
-        }
-    }
-}
-
-fn add_path(paths: &mut BTreeSet<String>, target: &str, from: &str) {
-    if let Target::Path { path, .. } = links::classify(target, from) {
-        paths.insert(path);
-    }
-}
-
 fn candidate_name(keys: &BTreeSet<String>, name: &str) -> bool {
-    keys.contains(name)
-        || ["::", "."].iter().any(|separator| {
-            name.rsplit_once(separator)
-                .is_some_and(|(_, last)| keys.contains(last))
-        })
+    symbol_name_keys(name).any(|key| keys.contains(key))
 }
 
 fn compact_name(mut symbol: SymbolVersion) -> SymbolVersion {
@@ -108,18 +34,24 @@ fn code_index(
     let mut candidates = BTreeSet::new();
     input
         .store
-        .visit_live_symbol_names(input.base_snapshot, &mut |id, name, container| {
+        .visit_matching_symbol_names(input.base_snapshot, names, &mut |id, _, container| {
             if !input.replaced_container_ids.contains(container)
                 && !partial.symbols.contains_key(id)
                 && catalog
                     .get(container)
                     .is_some_and(|owner| owner.language != LANGUAGE)
-                && candidate_name(names, name)
             {
                 candidates.insert(id.to_owned());
             }
         })
         .map_err(|error| error.to_string())?;
+    if let Some(trace) = input.trace {
+        trace(&format!(
+            "markdown-name-index keys={} candidates={}",
+            names.len(),
+            candidates.len()
+        ));
+    }
 
     let mut records = BTreeMap::new();
     for group in candidates
@@ -145,6 +77,9 @@ fn code_index(
             })
             .map(|(id, symbol)| (id.clone(), compact_name(symbol.clone()))),
     );
+    if let Some(trace) = input.trace {
+        trace(&format!("markdown-declarations records={}", records.len()));
+    }
     let missing_parents: BTreeSet<_> = records
         .values()
         .filter_map(|symbol| {
@@ -191,55 +126,19 @@ fn code_index(
     Ok(records)
 }
 
-fn document_inputs(
-    input: &IndexedImport<'_>,
-    partial: &Snapshot,
-    containers: &BTreeMap<ContainerId, Container>,
-) -> Result<Documents, String> {
-    let mut docs = Documents::default();
-    let retained: Vec<_> = containers
-        .values()
-        .filter_map(|container| {
-            (container.language == LANGUAGE
-                && !partial.containers.contains_key(&container.container_id))
-            .then_some(&container.container_id)
-        })
-        .collect();
-    for group in retained.chunks(GROUP_SIZE) {
-        let rows = input
-            .store
-            .get_container_slice(
-                input.base_snapshot,
-                &group.iter().map(|id| (*id).clone()).collect(),
-            )
-            .map_err(|error| error.to_string())?;
-        for container in rows.containers.values() {
-            docs.collect(&rows, container);
-        }
-    }
-    for container in partial
-        .containers
-        .values()
-        .filter(|c| c.language == LANGUAGE)
-    {
-        docs.collect(partial, container);
-    }
-    Ok(docs)
-}
-
 fn code_path_targets(
     input: &IndexedImport<'_>,
     partial: &Snapshot,
     catalog: &BTreeMap<ContainerId, Container>,
-    docs: &mut Documents,
+    paths: &BTreeSet<String>,
+    targets: &mut LinkTargets,
 ) -> Result<(), String> {
     // As in Ctx, the last container ID wins if more than one container owns a path.
     let by_path: BTreeMap<_, _> = catalog
         .values()
         .map(|c| (c.path_meta.as_str(), c))
         .collect();
-    let requested: BTreeSet<_> = docs
-        .paths
+    let requested: BTreeSet<_> = paths
         .iter()
         .filter_map(|path| {
             by_path
@@ -279,7 +178,7 @@ fn code_path_targets(
                 .filter(|symbol| symbol.alive && symbol.container_id == *id)
                 .min_by(|a, b| (a.order_rank, &a.symbol_id).cmp(&(b.order_rank, &b.symbol_id)));
             if let Some(first) = first {
-                docs.targets
+                targets
                     .first_members
                     .insert(id.clone(), first.symbol_id.clone());
             }
@@ -288,30 +187,61 @@ fn code_path_targets(
     Ok(())
 }
 
-pub(crate) fn reconcile(input: &IndexedImport<'_>, partial: &mut Snapshot) -> Result<(), String> {
-    let mut catalog: BTreeMap<_, _> = input
+pub(crate) fn reconcile(
+    input: &IndexedImport<'_>,
+    partial: &mut Snapshot,
+) -> Result<Vec<IndexedImportSemantics>, String> {
+    let mut previous = BTreeMap::new();
+    let mut catalog = BTreeMap::new();
+    for container in input
         .store
         .list_containers_in_snapshot(input.base_snapshot, "")
         .map_err(|error| error.to_string())?
-        .into_iter()
-        .filter(|container| {
-            !input
-                .replaced_container_ids
-                .contains(&container.container_id)
-                && !input.removed_paths.contains(&container.path_meta)
-        })
-        .map(|container| (container.container_id.clone(), container))
-        .collect();
+    {
+        let replaced = input
+            .replaced_container_ids
+            .contains(&container.container_id);
+        if replaced || container.language == LANGUAGE {
+            previous.insert(container.container_id.clone(), container.clone());
+        }
+        if !replaced && !input.removed_paths.contains(&container.path_meta) {
+            catalog.insert(container.container_id.clone(), container);
+        }
+    }
     catalog.extend(partial.containers.clone());
-    let mut docs = document_inputs(input, partial, &catalog)?;
+    let mut docs = facts::ReconcileDocuments::load(input, &previous, partial, &catalog)?;
     if let Some(trace) = input.trace {
-        trace("markdown-inputs");
+        trace(&format!(
+            "markdown-inputs cached={} documents={} rechecked={}",
+            docs.cache_hit,
+            docs.documents.len(),
+            docs.affected.len()
+        ));
     }
-    if docs.sections.is_empty() {
-        return Ok(());
+    if docs.affected.is_empty() {
+        return docs.finish(input);
     }
-    code_path_targets(input, partial, &catalog, &mut docs)?;
-    let declarations = code_index(input, partial, &catalog, &docs.names)?;
+
+    // A changed document can point at any existing Markdown heading, including a document
+    // whose own outgoing links do not need to be checked again.
+    let mut targets = LinkTargets::default();
+    let mut paths = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    for (id, document) in &docs.documents {
+        targets.anchors.insert(id.clone(), document.anchors.clone());
+        if let Some(first) = &document.first {
+            targets.first_members.insert(id.clone(), first.clone());
+        }
+        if docs.affected.contains(id) {
+            paths.extend(document.paths.iter().cloned());
+            names.extend(document.names.iter().cloned());
+        }
+    }
+    code_path_targets(input, partial, &catalog, &paths, &mut targets)?;
+    if let Some(trace) = input.trace {
+        trace(&format!("markdown-path-targets paths={}", paths.len()));
+    }
+    let declarations = code_index(input, partial, &catalog, &names)?;
     if let Some(trace) = input.trace {
         trace("markdown-targets");
     }
@@ -323,31 +253,34 @@ pub(crate) fn reconcile(input: &IndexedImport<'_>, partial: &mut Snapshot) -> Re
     let ctx = Ctx::for_indexed_import(
         &view,
         input.target_root,
-        &docs.targets,
+        &targets,
         input.target_path_exists.as_ref(),
     );
     let prior = BTreeSet::new();
     let mut updates = BTreeMap::new();
-    for (id, section) in &docs.sections {
-        // A full import starts with a Markdown-only graph, so an ambiguous code name
-        // cannot inherit a prior code target from an earlier revision.
-        let report = ctx.link_inputs(
-            &section.container_id,
-            id,
-            &prior,
-            &section.links,
-            &section.spans,
-        );
-        let refs = refs_with_baseline(&report, None);
-        if refs == section.previous {
-            continue;
+    let mut updated_documents = BTreeSet::new();
+    for doc_id in &docs.affected {
+        if let Some(document) = docs.documents.get_mut(doc_id) {
+            for (id, section) in &mut document.sections {
+                // Full imports do not inherit old code targets for newly ambiguous names.
+                let report = ctx.link_inputs(doc_id, id, &prior, &section.links, &section.spans);
+                let refs = refs_with_baseline(&report, None);
+                if refs == section.previous {
+                    continue;
+                }
+                section.previous.clone_from(&refs);
+                updated_documents.insert(doc_id.clone());
+                if let Some(symbol) = partial.symbols.get_mut(id) {
+                    symbol.refs = refs;
+                    symbol.rehash();
+                } else {
+                    updates.insert(id.clone(), refs);
+                }
+            }
         }
-        if let Some(symbol) = partial.symbols.get_mut(id) {
-            symbol.refs = refs;
-            symbol.rehash();
-        } else {
-            updates.insert(id.clone(), refs);
-        }
+    }
+    for id in updated_documents {
+        docs.note_updated(&id);
     }
     let ids: Vec<_> = updates.keys().cloned().collect();
     for group in ids.chunks(GROUP_SIZE) {
@@ -370,7 +303,7 @@ pub(crate) fn reconcile(input: &IndexedImport<'_>, partial: &mut Snapshot) -> Re
     if let Some(trace) = input.trace {
         trace("markdown-links");
     }
-    Ok(())
+    docs.finish(input)
 }
 
 #[cfg(test)]
@@ -378,10 +311,40 @@ mod tests {
     use super::reconcile;
     use crate::MarkdownAdapter;
     use sace_engine::adapter::IndexedImport;
-    use sace_engine::{LanguageAdapter, MemoryStore};
+    use sace_engine::{LanguageAdapter, MemoryStore, StoreError};
     use sace_host::ScratchDir;
-    use sace_model::{Container, EdgeKind, Snapshot};
+    use sace_model::{Container, ContainerId, EdgeKind, Snapshot};
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Mutex;
+
+    struct CachedReadStore<'a> {
+        inner: &'a MemoryStore,
+        entries: BTreeMap<String, Vec<u8>>,
+        document_ids: BTreeSet<ContainerId>,
+        looked_up: Mutex<BTreeSet<String>>,
+    }
+
+    fn refuse_write(operation: &str) -> StoreError {
+        StoreError::Backend(format!("fixture cannot {operation}"))
+    }
+
+    sace_engine::delegate_object_store! {
+        impl ObjectStore for CachedReadStore<'_> => |this| this.inner;
+        refuse_writes => refuse_write;
+        fn get_container_slice(&self, snapshot_id: &str, ids: &BTreeSet<ContainerId>) -> Result<Snapshot, StoreError> {
+            assert!(ids.is_disjoint(&self.document_ids), "warm Markdown reloaded old bodies");
+            self.inner.get_container_slice(snapshot_id, ids)
+        }
+        fn visit_matching_symbol_names(&self, snapshot_id: &str, keys: &BTreeSet<String>, visit: &mut dyn FnMut(&str, &str, &str)) -> Result<(), StoreError> {
+            self.looked_up.lock().unwrap().extend(keys.iter().cloned());
+            self.inner.visit_matching_symbol_names(snapshot_id, keys, visit)
+        }
+        fn load_incremental_semantics(&self, _source: &str, _adapter: &str) -> Result<Option<BTreeMap<String, Vec<u8>>>, StoreError> {
+            Ok(Some(self.entries.clone()))
+        }
+        fn unpin(&mut self, _pin_id: &str) {}
+        fn gc_sweep(&mut self) -> usize { 0 }
+    }
 
     fn add_code(snapshot: &mut Snapshot, file: &str, symbol: &str, name: &str) {
         let mut donor = MarkdownAdapter::import_in_memory("donor.md", "declaration\n").unwrap();
@@ -408,6 +371,16 @@ mod tests {
         let md = MarkdownAdapter::new();
         let readme = "# Guide\n\n`OnlyOne` and `Api.run`.\n\n[code](lib/file.ts#L5) and [future](later.md#target).\n\n[tracked](tracked.svg), [local](local.svg) and [root](/).\n";
         std::fs::write(root.join("README.md"), readme).unwrap();
+        std::fs::write(
+            root.join("code-mentions.md"),
+            "# Code mentions\n\n`OnlyOne` and `AppearsLater`.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("independent.md"),
+            "# Independent\n\n`NeverChanged`.\n",
+        )
+        .unwrap();
         std::fs::write(root.join("tracked.svg"), "<svg/>").unwrap();
         let mut base = md.import_repo(root_text).unwrap();
         add_code(&mut base, "lib/old.ts", "code-only", "OnlyOne");
@@ -416,7 +389,7 @@ mod tests {
         md.relink(&mut base, None, Some(root));
         let before = base
             .live_symbols()
-            .find(|(_, symbol)| symbol.language == crate::LANGUAGE)
+            .find(|(_, symbol)| base.containers[&symbol.container_id].path_meta == "README.md")
             .unwrap()
             .1;
         assert!(before.refs.iter().any(|edge| edge.to == "code-only"));
@@ -434,7 +407,7 @@ mod tests {
             .import_files(root_text, &["later.md".to_owned()])
             .unwrap();
         add_code(&mut partial, "lib/new.ts", "code-duplicate", "OnlyOne");
-        add_code(&mut partial, "lib/sole.ts", "code-later", "Later");
+        add_code(&mut partial, "lib/sole.ts", "code-later", "AppearsLater");
         // The indexed code scope updates no Markdown bodies outside the changed file.
         let target_path_exists: sace_engine::PinnedSourceLookup =
             std::sync::Arc::new(|path| path == "tracked.svg");
@@ -453,7 +426,41 @@ mod tests {
             trace: None,
             aliases: &BTreeMap::new(),
         };
-        reconcile(&input, &mut partial).unwrap();
+        let mut warm_partial = partial.clone();
+        let semantics = reconcile(&input, &mut partial).unwrap();
+        let baseline_cache = semantics
+            .into_iter()
+            .find(|cache| cache.source.as_deref() == Some("base"))
+            .unwrap();
+        let warm_store = CachedReadStore {
+            inner: &store,
+            entries: baseline_cache
+                .entries
+                .into_iter()
+                .map(|(id, bytes)| (id, bytes.unwrap()))
+                .collect(),
+            document_ids: base
+                .containers
+                .values()
+                .filter(|c| c.language == crate::LANGUAGE)
+                .map(|c| c.container_id.clone())
+                .collect(),
+            looked_up: Mutex::new(BTreeSet::new()),
+        };
+        let warm_input = IndexedImport {
+            store: &warm_store,
+            ..input
+        };
+        reconcile(&warm_input, &mut warm_partial).unwrap();
+        assert_eq!(warm_partial, partial);
+        assert!(warm_store.looked_up.lock().unwrap().contains("OnlyOne"));
+        assert!(
+            !warm_store
+                .looked_up
+                .lock()
+                .unwrap()
+                .contains("NeverChanged")
+        );
 
         std::fs::remove_file(root.join("local.svg")).unwrap();
         let mut fresh = md.import_repo(root_text).unwrap();
@@ -461,7 +468,7 @@ mod tests {
         add_code(&mut fresh, "lib/api.ts", "code-run", "Api::run");
         add_code(&mut fresh, "lib/file.ts", "code-file", "Other");
         add_code(&mut fresh, "lib/new.ts", "code-duplicate", "OnlyOne");
-        add_code(&mut fresh, "lib/sole.ts", "code-later", "Later");
+        add_code(&mut fresh, "lib/sole.ts", "code-later", "AppearsLater");
         md.relink(&mut fresh, None, Some(root));
         let readme_id = &before.symbol_id;
         let refs = &partial.symbols[readme_id].refs;
@@ -482,6 +489,16 @@ mod tests {
             !partial.containers.contains_key(&before.container_id),
             "edge-only relink is a sparse symbol write"
         );
+        let mentions = base
+            .containers
+            .values()
+            .find(|c| c.path_meta == "code-mentions.md")
+            .unwrap();
+        let old_mentions = &base.symbols[&mentions.members[0]];
+        let new_mentions = &warm_partial.symbols[&old_mentions.symbol_id];
+        assert!(old_mentions.refs.iter().any(|edge| edge.to == "code-only"));
+        assert!(!new_mentions.refs.iter().any(|edge| edge.to == "code-only"));
+        assert!(new_mentions.refs.iter().any(|edge| edge.to == "code-later"));
         for (id, expected) in fresh
             .live_symbols()
             .filter(|(_, symbol)| symbol.language == crate::LANGUAGE)

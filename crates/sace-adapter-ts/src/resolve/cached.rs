@@ -29,7 +29,7 @@ use crate::{LANGUAGE, project};
 
 mod invalidation;
 
-use invalidation::relink_scope;
+use invalidation::{RelinkScope, relink_scope};
 
 const FACTS_SCHEMA: &str = "typescript/1";
 const RESOLVER_STATE: &str = "";
@@ -56,6 +56,8 @@ struct LinkObservation {
     inputs: ResolutionInputs,
     hierarchy_inputs: Option<BTreeSet<String>>,
     routes_changed: BTreeSet<String>,
+    replayed_locally: bool,
+    replay_files: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -269,7 +271,7 @@ fn link(
     aliases: &BTreeMap<String, Vec<u8>>,
     checkout_paths: Option<PinnedSourceLookup>,
     facts: &mut Cached,
-    only: Option<(TypeHierarchy, &BTreeSet<String>)>,
+    scope: Option<(TypeHierarchy, &RelinkScope)>,
     mut visit: impl FnMut(&str, &str, &Linked, &Linked) -> Result<(), String>,
 ) -> Result<LinkObservation, String> {
     let shape = skeleton(facts);
@@ -298,26 +300,42 @@ fn link(
             })
             .collect(),
     )?;
-    let (selected, hierarchy_inputs) = if let Some((hierarchy, selected)) = only {
-        index.hierarchy = hierarchy;
-        (Some(selected), None)
-    } else {
-        index.hierarchy = index.prepared_hierarchy(workers_for_batch()?)?;
-        let providers = index
-            .observed_graph_modules()
-            .into_values()
-            .flatten()
-            .collect();
-        (None, Some(providers))
+    let (selected, hierarchy_inputs) = match scope {
+        Some((hierarchy, scope)) if scope.hierarchy_change.is_none() => {
+            index.hierarchy = hierarchy;
+            (Some(scope.files.clone()), None)
+        }
+        scope => {
+            index.hierarchy = index.prepared_hierarchy(workers_for_batch()?)?;
+            let providers = index
+                .observed_graph_modules()
+                .into_values()
+                .flatten()
+                .collect();
+            let selected = scope.and_then(|(before, scope)| {
+                let mut files = scope.files.clone();
+                scope.hierarchy_change.as_ref()?.expand(
+                    &before,
+                    &index.hierarchy,
+                    &shape,
+                    facts,
+                    &mut files,
+                )?;
+                Some(files)
+            });
+            (selected, Some(providers))
+        }
     };
+    let mut replay_files = 0;
     let mut pending = facts
         .iter_mut()
-        .filter(|(path, _)| selected.is_none_or(|paths| paths.contains(*path)));
+        .filter(|(path, _)| selected.as_ref().is_none_or(|paths| paths.contains(*path)));
     loop {
         let group: Vec<_> = pending.by_ref().take(LINK_BATCH).collect();
         if group.is_empty() {
             break;
         }
+        replay_files += group.len();
         let linked = parallel_try_map_with_limit(&group, workers_for_batch()?, |(path, facts)| {
             let full = index.root.join(path);
             let mut refs = BTreeMap::new();
@@ -351,6 +369,8 @@ fn link(
         inputs: index.files.take_observed_inputs(),
         hierarchy_inputs,
         routes_changed,
+        replayed_locally: selected.is_some(),
+        replay_files,
     })
 }
 
@@ -568,8 +588,6 @@ pub(crate) fn reconcile(
     let scan = scan_start.map_or(Duration::ZERO, |start| start.elapsed());
     let link_start = timings.then(Instant::now);
     let mut dirty = changed.clone();
-    let replayed_locally = local_scope.is_some();
-    let replay_files = local_scope.as_ref().map_or(facts.len(), BTreeSet::len);
     let (local_plan, prior_inputs, prior_hierarchy_inputs) = previous_state
         .zip(local_scope.as_ref())
         .map_or((None, None, None), |(state, paths)| {
@@ -612,6 +630,9 @@ pub(crate) fn reconcile(
     )?;
 
     let link = link_start.map_or(Duration::ZERO, |start| start.elapsed());
+    let replayed_locally = observed.replayed_locally;
+    let replay_files = observed.replay_files;
+    let hierarchy_rebuilt = observed.hierarchy_inputs.is_some();
     let encode_start = timings.then(Instant::now);
     let module_count = facts.len();
     let rooted = input.before_source == input.target_source;
@@ -628,6 +649,7 @@ pub(crate) fn reconcile(
     }
     if rooted
         || !replayed_locally
+        || hierarchy_rebuilt
         || prior_inputs
             .as_ref()
             .is_some_and(|prior| observed.inputs.has_new_paths(prior))
@@ -650,7 +672,7 @@ pub(crate) fn reconcile(
     if timings {
         let encode = encode_start.map_or(Duration::ZERO, |start| start.elapsed());
         eprintln!(
-            "[sace-indexed-sync:ts] cache_hit={cache_hit} local_links={replayed_locally} modules={module_count} replay_files={replay_files} parsed={} relinked={} load={}ms scan={}ms link={}ms encode={}ms",
+            "[sace-indexed-sync:ts] cache_hit={cache_hit} local_links={replayed_locally} modules={module_count} replay_files={replay_files} parsed={} relinked={} load={}ms scan={}ms link={}ms encode={}ms hierarchy_rebuilt={hierarchy_rebuilt}",
             changed.len(),
             dirty.len().saturating_sub(changed.len()),
             load.as_millis(),

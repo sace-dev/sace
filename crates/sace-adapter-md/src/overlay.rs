@@ -658,6 +658,20 @@ impl LanguageAdapter for MarkdownOverlay {
         })
     }
 
+    fn supports_sparse_indexed_import(&self) -> bool {
+        self.inner
+            .as_deref()
+            .is_none_or(LanguageAdapter::supports_sparse_indexed_import)
+    }
+
+    fn sparse_indexed_import_auxiliary_file(&self, path: &str) -> bool {
+        is_markdown_path(path)
+            || self
+                .inner
+                .as_deref()
+                .is_some_and(|adapter| adapter.sparse_indexed_import_auxiliary_file(path))
+    }
+
     fn reconcile_indexed_import(
         &self,
         input: &IndexedImport<'_>,
@@ -693,7 +707,7 @@ impl LanguageAdapter for MarkdownOverlay {
             partial.containers.extend(code.containers);
             partial.symbols.extend(code.symbols);
         }
-        indexed::reconcile(input, partial)?;
+        result.semantics.extend(indexed::reconcile(input, partial)?);
         Ok(Some(result))
     }
 

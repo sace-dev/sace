@@ -15,6 +15,7 @@ mod import_batches;
 mod indexed;
 mod relink;
 mod source_revision;
+mod sparse;
 mod sparse_commit;
 mod stable;
 mod topology;
@@ -546,7 +547,25 @@ pub(crate) fn sync_git_sources(
     let checkout = to_sha
         .as_deref()
         .filter(|_| has_changes && pinned_edit.is_none());
-    let (import_root, worktree_guard) = import_source(&repo, checkout, index.is_some())?;
+    let sparse = if index.is_none()
+        && store.supports_delta_commit()
+        && adapter.supports_sparse_indexed_import()
+        && !indexed::source_policy_changed(&changes)
+        && let (Some(revision), Some(prefix)) = (checkout, checkout_prefix.as_deref())
+    {
+        sparse::SparseCheckout::prepare(&repo, revision, prefix, &reimport, adapter)
+    } else {
+        None
+    };
+    let (sparse_checkout, sparse_inventory) = sparse
+        .map_or((None, None), |(checkout, inventory)| {
+            (Some(checkout), Some(inventory))
+        });
+    let (import_root, worktree_guard) = if let Some(sparse) = &sparse_checkout {
+        (sparse.root().to_path_buf(), None)
+    } else {
+        import_source(&repo, checkout, index.is_some())?
+    };
     let early_edit = pinned_edit.is_some();
     let worktree_sources = if !early_edit && !reimport.is_empty() && index.is_none() {
         Some(import_batches::WorktreeSources::new(
@@ -732,13 +751,23 @@ pub(crate) fn sync_git_sources(
             },
             partial,
             report.clone(),
+            sparse_inventory,
         )? {
             return Ok(report);
         }
+        // An adapter can declare its filesystem inputs but still require a full graph rebuild
+        // for this change. Its whole-tree import must run against a complete pinned checkout.
+        let full = sparse_checkout
+            .is_some()
+            .then(|| detached_import_source(&repo, revision))
+            .transpose()?;
+        let reconcile_root = full
+            .as_ref()
+            .map_or(import_root.as_path(), |(root, _)| root);
         return topology::reconcile(
             store,
             adapter,
-            (&repo, &import_root),
+            (&repo, reconcile_root),
             &expected,
             prefix,
             SyncReport {

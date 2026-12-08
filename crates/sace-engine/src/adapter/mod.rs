@@ -425,6 +425,19 @@ macro_rules! __language_adapter_methods {
                     Ok(None)
                 }
 
+                /// Whether this adapter can import changed files and reconcile indexed links using
+                /// a pinned checkout containing only those files and its declared auxiliary files.
+                /// The default requires a complete checkout.
+                fn supports_sparse_indexed_import(&self) -> bool {
+                    false
+                }
+
+                /// An unchanged file needed on disk during sparse import or indexed linking.
+                /// The host also supplies source policy files and pinned path/alias metadata.
+                fn sparse_indexed_import_auxiliary_file(&self, _path: &str) -> bool {
+                    false
+                }
+
                 /// Every native import link for this adapter is determined within its own file.
                 /// The router still reconciles any cross-language links separately.
                 fn import_links_are_file_local(&self) -> bool {

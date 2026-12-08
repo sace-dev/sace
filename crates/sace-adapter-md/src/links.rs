@@ -5,7 +5,7 @@
 use crate::parse::FenceTracker;
 
 /// An explicit inline link (or image) found in a symbol body.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Link {
     /// Destination exactly as written (angle brackets and title removed).
     pub(crate) target: String,
@@ -14,7 +14,7 @@ pub(crate) struct Link {
 }
 
 /// An inline code span.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CodeSpan {
     pub(crate) text: String,
     pub(crate) line: u32,

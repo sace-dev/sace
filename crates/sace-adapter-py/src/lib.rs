@@ -394,6 +394,14 @@ impl LanguageAdapter for PyAdapter {
         Ok(snapshot)
     }
 
+    fn supports_sparse_indexed_import(&self) -> bool {
+        true
+    }
+
+    fn sparse_indexed_import_auxiliary_file(&self, path: &str) -> bool {
+        discover::is_python(path) || path.rsplit('/').next() == Some("pyproject.toml")
+    }
+
     fn import_files(&self, repo_root: &str, paths: &[String]) -> Result<Snapshot, String> {
         let root = Path::new(repo_root);
         let requested: BTreeSet<_> = paths

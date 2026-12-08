@@ -11,6 +11,49 @@ use sace_model::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
+/// Search keys for an exact display name and its `::`- or dot-qualified suffixes.
+pub fn symbol_name_keys(name: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(name).chain(
+        ["::", "."]
+            .into_iter()
+            .filter_map(move |separator| name.rsplit_once(separator).map(|(_, suffix)| suffix)),
+    )
+}
+
+pub(crate) fn visit_matching_symbol_names(
+    store: &(impl ObjectStore + ?Sized),
+    snapshot: &str,
+    keys: &BTreeSet<String>,
+    visit: &mut dyn FnMut(&str, &str, &str),
+) -> Result<(), StoreError> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    store.visit_live_symbol_names(snapshot, &mut |id, name, container| {
+        if symbol_name_keys(name).any(|key| keys.contains(key)) {
+            visit(id, name, container);
+        }
+    })
+}
+
+pub(crate) fn visit_container_symbol_names(
+    store: &(impl ObjectStore + ?Sized),
+    snapshot: &str,
+    containers: &BTreeSet<ContainerId>,
+    visit: &mut dyn FnMut(&str, &str, &str),
+) -> Result<(), StoreError> {
+    for container in containers {
+        for symbol in store.container_members_in_snapshot(snapshot, container)? {
+            visit(
+                &symbol.symbol_id,
+                &symbol.display_name,
+                &symbol.container_id,
+            );
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum StoreError {
     #[error("ref not found: {0}")]

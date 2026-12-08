@@ -25,6 +25,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 mod bridge_cache;
+mod combined_optimization;
 mod indexed_pin;
 
 /// Line-oriented test language over `src/fNNN.txt`: each line `NAME CALLEE_ID...` is symbol
