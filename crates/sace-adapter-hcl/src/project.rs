@@ -2,7 +2,7 @@
 //!
 //! Seam contract used by `lib.rs`:
 //! - [`discover`] lists every HCL file under a root (the shared [`sace_host::WorkspaceDiscovery`]:
-//!   [`SKIP_DIRS`], symlinks and nested repositories never followed).
+//!   symlinks and nested repositories never followed).
 //! - [`build_file`] partitions one file ([`crate::parse::partition`]) into a container plus one
 //!   symbol per chunk. Chunks are contiguous, so every byte (comments, blank lines, CRLF line
 //!   breaks, a BOM, a missing final newline) belongs to exactly one symbol body.
@@ -22,30 +22,11 @@ use sace_model::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Directories never scanned for HCL files.
-pub const SKIP_DIRS: &[&str] = &[
-    ".git",
-    ".terraform",
-    ".terragrunt-cache",
-    "node_modules",
-    "target",
-    "vendor",
-    "dist",
-    "build",
-    ".lake",
-    ".venv",
-    "__pycache__",
-];
-
 /// The shared workspace discovery ([`sace_host::WorkspaceDiscovery`]) for HCL under `root`:
-/// Git's view of the work tree inside one, else a plain walk; [`SKIP_DIRS`], symlinks and nested
+/// Git's view of the work tree inside one, else a plain walk; symlinks and nested
 /// repositories skipped.
 pub(crate) fn discovery(root: &Path) -> sace_host::WorkspaceDiscovery<'static> {
-    sace_host::WorkspaceDiscovery::new(root)
-        .select(is_hcl_path)
-        .skip_dirs(SKIP_DIRS)
-        .filter_ignored(false)
-        .root_gitignore(false)
+    sace_host::WorkspaceDiscovery::new(root).select(is_hcl_path)
 }
 
 /// Sorted repo-relative paths of every HCL file [`discovery`] lists under `root`.

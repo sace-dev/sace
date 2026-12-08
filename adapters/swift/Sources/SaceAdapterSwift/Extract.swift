@@ -50,24 +50,19 @@ import SwiftSyntax
 // MARK: - Service
 
 struct Extract: ExtractService {
-    func importRepo(repoRoot: String) throws -> Snapshot {
+    func importRepo(repoRoot: String, files: [String]? = nil) throws -> Snapshot {
         let root = try ExtractRepo.checkedRoot(repoRoot)
-        let files = ExtractRepo.collectFiles(root: root)
-        return try ExtractSnapshotBuilder(root: root, allFiles: files).build(only: nil)
+        let eligible = files.map { ExtractRepo.selectFiles(root: root, files: $0) }
+            ?? ExtractRepo.collectFiles(root: root)
+        return try ExtractSnapshotBuilder(root: root, allFiles: eligible).build(only: nil)
     }
 
-    func importFiles(repoRoot: String, files: [String]) throws -> Snapshot {
+    func importFiles(repoRoot: String, files: [String], workspaceFiles: [String]? = nil) throws -> Snapshot {
         let root = try ExtractRepo.checkedRoot(repoRoot)
-        var wanted = Set<String>()
-        for f in files {
-            let rel = ExtractRepo.normalizedRelative(f)
-            if rel.hasSuffix(".swift"), ExtractRepo.isFile(root + "/" + rel) {
-                wanted.insert(rel)
-            }
-        }
-        var all = Set(ExtractRepo.collectFiles(root: root))
-        all.formUnion(wanted)
-        return try ExtractSnapshotBuilder(root: root, allFiles: all.sorted(by: utf8Less)).build(only: wanted)
+        let all = workspaceFiles.map { ExtractRepo.selectFiles(root: root, files: $0) }
+            ?? ExtractRepo.collectFiles(root: root)
+        let wanted = Set(ExtractRepo.selectFiles(root: root, files: files))
+        return try ExtractSnapshotBuilder(root: root, allFiles: all).build(only: wanted)
     }
 
     func parseSymbol(body: String) throws -> ParsedSymbol {
@@ -385,51 +380,36 @@ enum ExtractRepo {
         return String(rel[..<slash])
     }
 
-    /// Repo-relative `.swift` paths, byte-wise sorted: `git ls-files` (tracked + untracked,
-    /// ignored files excluded) unless `SACE_RESPECT_GITIGNORE=0`, else a directory walk.
+    /// Standalone importer. Managed imports receive their canonical paths from SACE.
     static func collectFiles(root: String) -> [String] {
-        let extra = (ProcessInfo.processInfo.environment["SACE_EXCLUDE"] ?? "")
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        var files: [String]? = nil
-        if respectGitignore() { files = gitFiles(root: root) }
-        if files == nil {
-            var walked: [String] = []
-            walk(root: root, rel: "", into: &walked)
-            files = walked
-        }
+        if let tracked = gitFiles(root: root) { return selectFiles(root: root, files: tracked) }
+        var walked: [String] = []
+        walk(root: root, rel: "", into: &walked)
+        return selectFiles(root: root, files: walked)
+    }
+
+    static func selectFiles(root: String, files: [String]) -> [String] {
         var out = Set<String>()
-        for f in files ?? [] {
-            let rel = normalizedRelative(f)
-            if rel.hasSuffix(".swift"), !excluded(rel, extra: extra), isFile(root + "/" + rel) {
+        let realRoot = URL(fileURLWithPath: root).resolvingSymlinksInPath().path
+        for file in files {
+            let rel = normalizedRelative(file)
+            guard rel.hasSuffix(".swift"), !rel.contains(":"),
+                  !rel.split(separator: "/", omittingEmptySubsequences: false).contains(where: {
+                      $0.isEmpty || $0 == "." || $0 == ".." || SaceSwift.vcsMetadata.contains($0.lowercased())
+                  }) else { continue }
+            let absolute = realRoot + "/" + rel
+            if isFile(absolute), URL(fileURLWithPath: absolute).resolvingSymlinksInPath().path == absolute {
                 out.insert(rel)
             }
         }
         return out.sorted(by: utf8Less)
     }
 
-    static func excluded(_ rel: String, extra: [String]) -> Bool {
-        let dirs = rel.split(separator: "/").dropLast().map(String.init)
-        for d in dirs where SaceSwift.skippedDirectories.contains(d) || extra.contains(d) { return true }
-        for e in extra {
-            let trimmed = e.hasSuffix("/") ? String(e.dropLast()) : e
-            if rel == trimmed || rel.hasPrefix(trimmed + "/") { return true }
-        }
-        return false
-    }
-
-    private static func respectGitignore() -> Bool {
-        guard let v = ProcessInfo.processInfo.environment["SACE_RESPECT_GITIGNORE"] else { return true }
-        return !["0", "false", "no", "off"].contains(v.trimmingCharacters(in: .whitespaces).lowercased())
-    }
-
     private static func gitFiles(root: String) -> [String]? {
         guard let inside = run(["git", "-C", root, "rev-parse", "--is-inside-work-tree"]),
               String(decoding: inside, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "true"
         else { return nil }
-        guard let out = run(["git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."]),
-              !out.isEmpty
+        guard let out = run(["git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."])
         else { return nil }
         return out.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
     }
@@ -458,12 +438,25 @@ enum ExtractRepo {
             guard FileManager.default.fileExists(atPath: full, isDirectory: &isDir) else { continue }
             if isDir.boolValue {
                 let isLink = (try? FileManager.default.destinationOfSymbolicLink(atPath: full)) != nil
-                if isLink || SaceSwift.skippedDirectories.contains(e) { continue }
+                if isLink || standaloneExcludedDirectory(full, name: e) { continue }
                 walk(root: root, rel: childRel, into: &out)
             } else if e.hasSuffix(".swift") {
                 out.append(childRel)
             }
         }
+    }
+
+    private static func standaloneExcludedDirectory(_ path: String, name: String) -> Bool {
+        if SaceSwift.vcsMetadata.contains(name.lowercased()) || SaceSwift.packageDirectories.contains(name) {
+            return true
+        }
+        let parent = (path as NSString).deletingLastPathComponent
+        var markerIsDirectory: ObjCBool = false
+        if name == ".build" {
+            return (FileManager.default.fileExists(atPath: path + "/checkouts", isDirectory: &markerIsDirectory)
+                && markerIsDirectory.boolValue) || isFile(parent + "/Package.resolved")
+        }
+        return (name == "cache" && (parent as NSString).lastPathComponent == ".yarn") || isFile(path + "/pyvenv.cfg")
     }
 
     static func read(root: String, rel: String) -> String {

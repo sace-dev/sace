@@ -62,6 +62,29 @@ sace status
 
 The live dashboard is at [localhost:8442](http://127.0.0.1:8442) with `sace up`, or [localhost:8443](http://127.0.0.1:8443) when running the standalone server with its default local HTTP bind.
 
+## Index coverage
+
+Git supplies the tracked and non-ignored untracked files. The import also reads a
+repo-level `.saceignore` with Git ignore syntax. Use it to exclude committed generated
+code or vendored source. Tracked files are kept through cache and dependency
+directory rules. VCS metadata and explicitly ignored paths are excluded.
+For a local folder outside Git, setup applies `.gitignore`, `.saceignore`, and the
+structural directory rules directly.
+
+Setup prints the import counts, tracked files missing from the graph, and suggested
+rules for tracked generated output. `sace status` shows the initial import manifest.
+Pass `sace init --add-suggested-ignores` to append the suggested rules before first
+import, or review the rules when setup prompts in an interactive terminal.
+
+- `sace ignore explain path/to/file` shows the rule or marker that applies.
+- `sace ignore sync` previews dropped and restored files and warns about live callers.
+- `sace ignore sync --apply` saves the boundary change as a SACE commit.
+- `sace ignore sync --prune` sweeps reclaimable data. Pruned snapshot contents may be
+  unavailable for recovery.
+- `sgp dep read 'package::Symbol'` reads declarations from a locally installed dependency.
+
+Existing `sace.toml` adapter scopes and explicit repo exclusions still apply.
+
 ## Why No Feature Branches?
 
 Git forces parallel agents into isolated worktrees and long-lived feature branches because Git merges files by text lines. SACE merges at **symbol granularity** with MVCC (`auto_rebase`), so 10–20+ agents can safely work directly on SACE `main` in parallel — even editing different functions in the same file.

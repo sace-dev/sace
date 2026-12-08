@@ -9,37 +9,47 @@ use PhpParser\Node\Stmt;
 /** `import_repo` / `import_files`: PHP files on disk -> SACE snapshot. */
 final class Importer
 {
-    /** Directory names skipped anywhere in the tree. */
-    public const EXCLUDED_DIRS = ['vendor', 'node_modules', '.git', '.phpunit.cache', '.idea', '.vscode', '.fleet', '.svn', '.hg'];
-    /**
-     * Repo-relative paths skipped (directories or files), at the repo root and under every nested
-     * Laravel app root (`apps/api/storage`, see `RoutePrefixes::appRoots`).
-     */
-    public const EXCLUDED_PATHS = ['storage', 'bootstrap/cache', 'public/build', 'public/hot', 'public/vendor'];
+    /** Metadata directories are never source, including when explicitly named in an import. */
+    private const VCS_METADATA = ['.git', '.svn', '.hg'];
 
-    /** @return list<string> repo-relative `.php` paths (no `*.blade.php`), sorted byte-wise */
-    public static function collectFiles(string $root): array
+    /** @return list<string> repo-relative PHP paths in the host manifest or standalone checkout */
+    public static function collectFiles(string $root, ?array $manifest = null): array
     {
-        $root = rtrim($root, '/');
-        $extra = array_filter(array_map('trim', explode(',', (string) getenv('SACE_EXCLUDE'))));
-        $files = null;
-        if (self::respectGitignore()) {
-            $files = self::gitFiles($root);
-        }
+        return self::selectPaths($root, $manifest, self::isPhpSource(...));
+    }
+
+    /** @return list<string> repo-relative Blade templates, used for move advisories */
+    public static function collectBladeFiles(string $root): array
+    {
+        return self::selectPaths($root, null, static fn (string $rel): bool => str_ends_with($rel, '.blade.php'));
+    }
+
+    /** @return list<string> */
+    private static function selectPaths(string $root, ?array $manifest, callable $accepts): array
+    {
+        $root = rtrim((string) (realpath($root) ?: $root), '/');
+        $files = $manifest ?? self::gitFiles($root);
         if ($files === null) {
             $files = [];
             self::walk($root, '', $files);
         }
-        $apps = RoutePrefixes::appRoots($files);
         $out = [];
         foreach ($files as $rel) {
-            if (self::isPhpSource($rel) && !self::excluded($rel, $extra, $apps) && is_file($root . '/' . $rel)) {
-                $out[] = $rel;
+            if (!is_string($rel) || !$accepts($rel) || str_contains($rel, '\\') || str_contains($rel, ':')) {
+                continue;
+            }
+            $parts = explode('/', $rel);
+            if (array_intersect(array_map('strtolower', $parts), ['', '.', '..', ...self::VCS_METADATA]) !== []) {
+                continue;
+            }
+            $absolute = $root . '/' . $rel;
+            if (is_file($absolute) && !is_link($absolute) && realpath($absolute) === $absolute) {
+                $out[$rel] = true;
             }
         }
-        $out = array_values(array_unique($out));
-        sort($out, SORT_STRING);
-        return $out;
+        $paths = array_keys($out);
+        sort($paths, SORT_STRING);
+        return $paths;
     }
 
     /** IDE metadata that is never executed and redeclares framework classes (laravel-ide-helper, PhpStorm). */
@@ -54,48 +64,12 @@ final class Importer
         return !in_array($base, self::EXCLUDED_FILES, true);
     }
 
-    private static function respectGitignore(): bool
-    {
-        $v = getenv('SACE_RESPECT_GITIGNORE');
-        return $v === false || !in_array(strtolower(trim($v)), ['0', 'false', 'no', 'off'], true);
-    }
-
-    /** @param list<string> $apps app roots whose `EXCLUDED_PATHS` apply (`RoutePrefixes::appRoots`) */
-    public static function excluded(string $rel, array $extra = [], array $apps = ['']): bool
-    {
-        foreach ($apps as $app) {
-            if ($app !== '' && !str_starts_with($rel, $app)) {
-                continue;
-            }
-            foreach (self::EXCLUDED_PATHS as $p) {
-                if ($rel === $app . $p || str_starts_with($rel, $app . $p . '/')) {
-                    return true;
-                }
-            }
-        }
-        $parts = explode('/', $rel);
-        array_pop($parts);
-        foreach ($parts as $dir) {
-            if (in_array($dir, self::EXCLUDED_DIRS, true) || in_array($dir, $extra, true) || $dir === '.phpstorm.meta.php') {
-                return true;
-            }
-        }
-        foreach ($extra as $e) {
-            if ($e !== '' && ($rel === $e || str_starts_with($rel, rtrim($e, '/') . '/'))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private static function gitFiles(string $root): ?array
     {
-        if (!is_dir($root . '/.git') && !is_file($root . '/.git')) {
-            // Only trust git when `root` is a work tree root or inside one.
-            $probe = @shell_exec('git -C ' . escapeshellarg($root) . ' rev-parse --is-inside-work-tree 2>/dev/null');
-            if (trim((string) $probe) !== 'true') {
-                return null;
-            }
+        // Standalone operation also accepts fixture roots ignored by an enclosing repo.
+        $probe = @shell_exec('git -C ' . escapeshellarg($root) . ' rev-parse --is-inside-work-tree 2>/dev/null');
+        if (trim((string) $probe) !== 'true') {
+            return null;
         }
         $cmd = 'git -C ' . escapeshellarg($root) . ' ls-files -z --cached --others --exclude-standard -- . 2>/dev/null';
         $out = @shell_exec($cmd);
@@ -119,7 +93,7 @@ final class Importer
             $childRel = $rel === '' ? $e : $rel . '/' . $e;
             $path = $root . '/' . $childRel;
             if (is_dir($path) && !is_link($path)) {
-                if (in_array($e, self::EXCLUDED_DIRS, true) || in_array($childRel, self::EXCLUDED_PATHS, true)) {
+                if (in_array(strtolower($e), self::VCS_METADATA, true) || self::standaloneDependencyDirectory($path, $e)) {
                     continue;
                 }
                 self::walk($root, $childRel, $out);
@@ -127,6 +101,14 @@ final class Importer
                 $out[] = $childRel;
             }
         }
+    }
+
+    private static function standaloneDependencyDirectory(string $path, string $name): bool
+    {
+        return in_array($name, ['node_modules', '.pnpm-store', '__pycache__', '.terraform', '.terragrunt-cache'], true)
+            || ($name === 'vendor' && (is_file($path . '/composer/installed.json') || is_file($path . '/modules.txt')))
+            || ($name === 'cache' && basename(dirname($path)) === '.yarn')
+            || is_file($path . '/pyvenv.cfg');
     }
 
     public static function readSource(string $path): string
@@ -145,11 +127,11 @@ final class Importer
      * @param ?list<array> $routes when given, filled with the static route table (rows of
      *   `Server::extractRoutes`) while the files are analysed, so no second pass is needed
      */
-    public static function importRepo(string $repoRoot, ?array &$routes = null): array
+    public static function importRepo(string $repoRoot, ?array &$routes = null, ?array $manifest = null): array
     {
         $root = rtrim((string) (realpath($repoRoot) ?: $repoRoot), '/');
         Composer::forget($root);
-        $files = self::collectFiles($root);
+        $files = self::collectFiles($root, $manifest);
         $bare = !is_file($root . '/composer.json');
         $sources = [];
         foreach ($files as $rel) {
@@ -160,9 +142,10 @@ final class Importer
     }
 
     /** @param list<string> $files repo-relative paths */
-    public static function importFiles(string $repoRoot, array $files): array
+    public static function importFiles(string $repoRoot, array $files, ?array $manifest = null): array
     {
-        $full = self::importRepo($repoRoot);
+        $routes = null;
+        $full = self::importRepo($repoRoot, $routes, $manifest);
         $wanted = [];
         foreach ($files as $f) {
             $rel = str_replace('\\', '/', (string) $f);

@@ -163,6 +163,8 @@ pub struct RepoSummary {
     pub repo_root: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_sync: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_manifest: Option<crate::import_manifest::ImportManifest>,
 }
 
 /// `POST /v1/repos` body.

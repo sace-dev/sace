@@ -318,9 +318,14 @@ impl<'a> Ctx<'a> {
         }
         let loaded = self
             .root
-            .and_then(|r| std::fs::read(r.join(rel)).ok())
+            .filter(|root| {
+                sace_host::WorkspaceDiscovery::new(*root)
+                    .check_path(rel)
+                    .is_ok()
+            })
+            .and_then(|root| std::fs::read(root.join(rel)).ok())
             .and_then(|bytes| String::from_utf8(bytes).ok())
-            .map(|t| DiskDoc::load(rel, &t));
+            .map(|text| DiskDoc::load(rel, &text));
         self.disk_docs
             .borrow_mut()
             .insert(rel.to_string(), loaded.clone());
@@ -417,7 +422,7 @@ impl<'a> Ctx<'a> {
         if !full.exists() {
             return Self::missing_on_disk(path, self.suggest_path(path));
         }
-        if !is_markdown_path(path) || crate::discover::skipped_path(path) {
+        if !is_markdown_path(path) {
             return LinkCheck::Ok(None);
         }
         let Some(doc) = self.disk_doc(path) else {

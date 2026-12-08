@@ -133,6 +133,7 @@ impl RestBackend for MockRestBackend {
             }
             let repo = RepoSummary {
                 auto_sync: None,
+                import_manifest: None,
                 repo_id: request.repo_id.clone(),
                 db_path: request.db_path.as_ref().map_or_else(
                     || format!("{}.sace.db", request.repo_id),

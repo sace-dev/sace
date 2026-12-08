@@ -28,6 +28,7 @@ use crate::plumbing::{SliceIndex, phase, phase_start};
 use crate::pr_template::discover_git_pr_template;
 use crate::{
     GitBridgeError, GitRefName, GitRemote, checkout_matches_commit, ensure_plan_valid, git_ok,
+    source_export_snapshots,
 };
 use publish::{BridgeRunner, ForgeRoute, PrText, publish_prs, route_entry, same_repository};
 use sace_engine::slice::{
@@ -654,6 +655,12 @@ fn load_and_plan_pr(
         };
         (base, target, false)
     };
+    source_export_snapshots(
+        store,
+        (&base_commit_id, target_commit_id),
+        &mut base,
+        &mut target,
+    )?;
     phase("load", start);
     let start = phase_start();
     let hints = ValidationHints {
@@ -697,13 +704,19 @@ fn load_and_plan_pr(
     // validation to a scratch tree), re-validate against the full snapshots so a stub never
     // triggers a spurious failure or false excuse and real errors report authoritative diagnostics.
     if used_scoped && !plan.all_valid() {
-        let full_base = store.get_snapshot(&base_snap_id)?;
-        let full_target = pr_target(
+        let mut full_base = store.get_snapshot(&base_snap_id)?;
+        let mut full_target = pr_target(
             store,
             adapter,
             &base_commit_id,
             target_commit_id,
             &full_base,
+        )?;
+        source_export_snapshots(
+            store,
+            (&base_commit_id, target_commit_id),
+            &mut full_base,
+            &mut full_target,
         )?;
         plan = plan_for(&full_base, &full_target)?;
         base = full_base;

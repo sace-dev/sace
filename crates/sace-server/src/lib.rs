@@ -17,6 +17,7 @@ pub mod heavy_lane;
 pub(crate) mod history_api;
 pub mod hot_swap;
 pub mod http_client;
+pub mod import_manifest;
 pub mod in_process;
 pub mod metrics;
 pub mod pressure;

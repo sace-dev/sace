@@ -346,14 +346,9 @@ impl TsAdapter {
     /// root has no `node_modules` and no JSON configuration, so resolution reads no disk either
     /// (`link_snapshot` without a root never touches the file system).
     fn import_in_memory(&self, path: &str, content: &str) -> Result<Snapshot, String> {
-        /// `project::import`'s per-file byte cap.
-        const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
         // `project::source_type` already refuses every skipped directory.
         let loaded = sace_host::WorkspaceDiscovery::new(Path::new(""))
             .select(|relative| project::source_type(relative).is_some())
-            .filter_ignored(false)
-            .root_gitignore(false)
-            .max_file_bytes(MAX_FILE_BYTES)
             .load_in_memory(path, content);
         loaded.report("sace-adapter-ts");
         let mut snapshot = Snapshot::default();

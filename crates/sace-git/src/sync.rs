@@ -11,8 +11,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+mod ignore;
 mod relink;
 
+pub(crate) use ignore::is_ignore_sync;
+pub use ignore::{
+    IgnorePaths, IgnoreSyncPlan, IgnoreSyncReport, ignore_policy_message, read_ignore_policy,
+};
 use relink::{Importers, link_without_deleted};
 
 pub fn git_changed_files(
@@ -155,7 +160,7 @@ fn commit_rewrite(
     containers: &BTreeMap<ContainerId, Container>,
     removed_containers: &BTreeSet<ContainerId>,
     restored: &BTreeMap<SymbolId, ExportProvenance>,
-    agent: &str,
+    (agent, message): (&str, Option<String>),
     git_sha: Option<&str>,
 ) -> Result<Commit, GitBridgeError> {
     let mut base = head_snap.clone();
@@ -193,7 +198,8 @@ fn commit_rewrite(
     // Only the id is still needed: free the provisional copy before building the final one.
     let provisional_id = std::mem::take(&mut provisional.snapshot_id);
     drop(provisional);
-    let provisional_commit = Commit::new(parents, provisional_id, agent, next_seq, written);
+    let provisional_commit =
+        Commit::new(parents, provisional_id, agent, next_seq, written).with_meta(message, None);
     let mut final_snap = apply_overlay(
         &base,
         writes,
@@ -607,7 +613,7 @@ pub(crate) fn sync_git_sources(
         &containers,
         &removed_containers,
         &restored,
-        &agent,
+        (&agent, None),
         to_sha.as_deref(),
     )?;
     report.provenance_restored = restored.into_keys().collect();

@@ -3,16 +3,12 @@ package extract
 import (
 	"io/fs"
 	"os"
+	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 )
-
-// DefaultExcludedDirs are directory names never descended into (in addition to any directory
-// whose name starts with `.` or `_`, which the go tool ignores too).
-var DefaultExcludedDirs = []string{
-	"vendor", "node_modules", "testdata", "target", "dist",
-}
 
 // WalkOptions configures WalkGoFiles.
 type WalkOptions struct {
@@ -21,13 +17,70 @@ type WalkOptions struct {
 	ExtraExcludes []string
 }
 
-// WalkGoFiles returns the repo-relative, slash-separated paths of every regular `.go` file under
-// root, sorted. Symlinks and excluded directories are skipped.
+// SelectGoFiles keeps existing regular Go sources from the host's repository-relative manifest.
+func SelectGoFiles(root string, paths []string) []string {
+	return selectRepoFiles(root, paths, func(rel string) bool { return strings.HasSuffix(rel, ".go") })
+}
+
+// SelectModuleFiles keeps go.mod files from the same source universe as SelectGoFiles.
+func SelectModuleFiles(root string, paths []string) []string {
+	return selectRepoFiles(root, paths, func(rel string) bool { return path.Base(rel) == "go.mod" })
+}
+
+func selectRepoFiles(root string, paths []string, accepts func(string) bool) []string {
+	out := make([]string, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
+	for _, rel := range paths {
+		if seen[rel] || !accepts(rel) || strings.ContainsAny(rel, "\\:") || path.IsAbs(rel) {
+			continue
+		}
+		parts := strings.Split(rel, "/")
+		abs := root
+		valid := true
+		for _, part := range parts {
+			if part == "" || part == "." || part == ".." || vcsMetadata(part) {
+				valid = false
+				break
+			}
+			abs = filepath.Join(abs, part)
+			st, err := os.Lstat(abs)
+			if err != nil || st.Mode()&os.ModeSymlink != 0 {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			if st, err := os.Lstat(abs); err == nil && st.Mode().IsRegular() {
+				out = append(out, rel)
+				seen[rel] = true
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func vcsMetadata(dir string) bool {
+	switch strings.ToLower(dir) {
+	case ".git", ".hg", ".svn":
+		return true
+	default:
+		return false
+	}
+}
+
+func standalonePackageDirectory(name string) bool {
+	switch name {
+	case "node_modules", ".pnpm-store", "__pycache__", ".terraform", ".terragrunt-cache":
+		return true
+	default:
+		return false
+	}
+}
+
+// WalkGoFiles is the standalone fallback. The managed sidecar receives paths from SACE.
 func WalkGoFiles(root string, opts WalkOptions) ([]string, error) {
 	excluded := map[string]bool{}
-	for _, d := range DefaultExcludedDirs {
-		excluded[d] = true
-	}
 	extra := opts.ExtraExcludes
 	if extra == nil {
 		extra = strings.Split(os.Getenv("SACE_EXCLUDE"), ",")
@@ -37,6 +90,20 @@ func WalkGoFiles(root string, opts WalkOptions) ([]string, error) {
 			excluded[d] = true
 		}
 	}
+	// Git's tracked paths take precedence over structural directory rules.
+	if list, err := exec.Command("git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").Output(); err == nil {
+		var paths []string
+		for _, rel := range strings.Split(string(list), "\x00") {
+			skip := false
+			for _, dir := range strings.Split(path.Dir(rel), "/") {
+				skip = skip || excluded[dir]
+			}
+			if !skip {
+				paths = append(paths, rel)
+			}
+		}
+		return SelectGoFiles(root, paths), nil
+	}
 	var out []string
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -44,13 +111,12 @@ func WalkGoFiles(root string, opts WalkOptions) ([]string, error) {
 		}
 		name := d.Name()
 		if d.IsDir() {
-			if p != root && (excluded[name] || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
+			if p != root && (excluded[name] || vcsMetadata(name) || standalonePackageDirectory(name)) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if !d.Type().IsRegular() || !strings.HasSuffix(name, ".go") ||
-			strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+		if !d.Type().IsRegular() || !strings.HasSuffix(name, ".go") {
 			return nil
 		}
 		rel, err := filepath.Rel(root, p)

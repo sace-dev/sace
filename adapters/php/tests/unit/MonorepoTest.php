@@ -173,8 +173,8 @@ return [
         T::eq('', Routes::filePrefix('apps/api/routes/web.php', 'apps/api/'));
         T::eq('api', Routes::filePrefix('routes/api.php'));
     },
-    'nested app storage/ and bootstrap/cache/ are not imported, other storage/ dirs are' => function () {
-        $files = Importer::collectFiles(monorepoLayout());
+    'nested storage and cache source paths honor the supplied manifest' => function () {
+        $files = Importer::collectFiles(monorepoLayout(), ['packages/billing/storage/Ledger.php', 'apps/api/bootstrap/app.php']);
         T::true(!in_array('apps/api/storage/framework/views/0a1b2c.php', $files, true), 'nested storage excluded: ' . json_encode($files));
         T::true(!in_array('apps/api/bootstrap/cache/packages.php', $files, true), 'nested bootstrap/cache excluded');
         T::true(in_array('packages/billing/storage/Ledger.php', $files, true), 'non-app storage kept');

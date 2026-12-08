@@ -234,7 +234,7 @@ export class QuintAdapterServer {
         return this.initialize();
       case "import_repo": {
         const importRepo = await this.require(method, "extract", "importRepo");
-        return importRepo(str(params, "repo_root"));
+        return importRepo(str(params, "repo_root"), params["files"] === undefined ? undefined : strList(params, "files"));
       }
       case "import_files": {
         const importFiles = await this.require(method, "extract", "importFiles");

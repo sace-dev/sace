@@ -98,12 +98,14 @@ func TestLargeLine(t *testing.T) {
 
 type fakeExtractor struct{}
 
-func (fakeExtractor) ImportRepo(string) (*protocol.Snapshot, error) {
+func (fakeExtractor) ImportRepo(string, []string) (*protocol.Snapshot, error) {
 	s := &protocol.Snapshot{}
 	s.ComputeID()
 	return s, nil
 }
-func (fakeExtractor) ImportFiles(string, []string) (*protocol.Snapshot, error) { return nil, nil }
+func (fakeExtractor) ImportFiles(string, []string, []string) (*protocol.Snapshot, error) {
+	return nil, nil
+}
 func (fakeExtractor) ParseSymbol(body string) (*protocol.ParsedSymbol, error) {
 	kind := "function"
 	return &protocol.ParsedSymbol{Ok: len(body) > 0, Kind: &kind}, nil

@@ -27,6 +27,7 @@ mod ledger;
 mod materialize;
 mod plumbing;
 mod pull;
+mod source_export;
 mod surgical;
 mod sync;
 
@@ -49,13 +50,15 @@ pub use pull::{
     PullOptions, PullOutcome, PullReport, WorktreeSync, advance_worktree, pull_from_git,
     pull_from_git_advancing_worktree,
 };
+pub use source_export::source_export_snapshots;
 pub use surgical::{
     AnchoredBranchExportReport, SurgicalExportReport, export_branch_anchored, export_full,
     export_receipts, export_surgical, export_surgical_scoped, export_surgical_verified,
     verify_base_dir_git_sha,
 };
 pub use sync::{
-    SyncOptions, SyncReport, git_changed_files, sync_from_git, sync_from_git_with_options,
+    IgnorePaths, IgnoreSyncPlan, IgnoreSyncReport, SyncOptions, SyncReport, git_changed_files,
+    ignore_policy_message, read_ignore_policy, sync_from_git, sync_from_git_with_options,
 };
 
 pub(crate) use materialize::ensure_plan_valid;
@@ -346,32 +349,25 @@ pub fn worktree_file_list(root: &Path) -> Result<Option<Vec<String>>, GitBridgeE
         return Ok(None);
     }
     let tracked = git_bytes(root, &["ls-files", "-z", "--stage", "--", "."])?;
-    let untracked = git_bytes(
-        root,
-        &[
-            "ls-files",
-            "-z",
-            "--others",
-            "--exclude-standard",
-            "--",
-            ".",
-        ],
-    )?;
-    let raw_paths = tracked
+    // The index can say symlink or Gitlink even when a checkout presents it as a regular file.
+    let non_regular: BTreeSet<&str> = tracked
         .split(|byte| *byte == 0)
         .filter_map(|entry| {
             let tab = entry.iter().position(|byte| *byte == b'\t')?;
             let (details, path) = entry.split_at(tab);
-            details.starts_with(b"100").then_some(&path[1..])
+            if details.starts_with(b"100") {
+                return None;
+            }
+            std::str::from_utf8(path.get(1..)?).ok()
         })
-        .chain(untracked.split(|byte| *byte == 0));
-    let mut paths: BTreeSet<String> = raw_paths
-        .filter_map(|path| std::str::from_utf8(path).ok())
-        .map(str::to_owned)
         .collect();
-    let discovery = sace_host::WorkspaceDiscovery::new(root);
-    paths.retain(|relative| discovery.check_path(relative).is_ok());
-    Ok(Some(paths.into_iter().collect()))
+    let mut listing = sace_host::WorkspaceDiscovery::new(root)
+        .discover()
+        .map_err(GitBridgeError::Git)?;
+    listing
+        .paths
+        .retain(|relative| !non_regular.contains(relative.as_str()));
+    Ok(Some(listing.paths))
 }
 
 /// Reject traversal, Git metadata and symlinks before touching a checkout path.

@@ -18,6 +18,7 @@ Read:
   list [--prefix <p>] [--paths-only] [--limit <n>]  List files (containers)
   callers <target>                                  Who references a symbol
   read <target>... [--no-bodies] [--scope file|symbol]
+  dep read <package>[::<symbol>] [--language <name>]   Browse installed dependency declarations
   analyze split <file> [--include-fragments]        Plan a cohesive module split
   analyze orphans [<from>..<to> | <commit>] [--prefix <p>]  Audit orphan symbols & bloat
   cleanup [--id <id>] [--limit <n>] | retire [<id>] | cancel <id> --reason <text>
@@ -212,6 +213,7 @@ const COMMANDS: &[Command] = &[
     command("list", LIST_OPTS, 0, 0),
     command("callers", NO_OPTS, 1, 1),
     command("read", READ_OPTS, 0, usize::MAX),
+    command("dep", &[Opt::value("language")], 2, 2),
     command("split", &[Opt::flag("include-fragments")], 1, 1),
     command("analyze", &[Opt::flag("include-fragments"), PREFIX], 1, 2),
     command(

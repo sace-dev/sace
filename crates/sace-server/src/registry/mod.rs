@@ -51,6 +51,8 @@ pub struct RepoEntry {
     pub repo_root: Option<PathBuf>,
     /// Optional interval for pulling origin/main into the SACE graph.
     pub auto_sync_secs: Option<u64>,
+    /// Coverage at this repository's initial import.
+    pub import_manifest: Option<Arc<crate::import_manifest::ImportManifest>>,
     /// Language adapter sidecars as `(language, [program, args...])`. A pinned sidecar's command
     /// points into its pinned bundle (see [`crate::adapter_pin`]).
     pub adapters: Vec<(String, Vec<String>)>,
@@ -199,6 +201,7 @@ impl RepoRegistry {
             db_path: self.db_path_for(repo_id)?,
             repo_root,
             auto_sync_secs: None,
+            import_manifest: None,
             adapters,
             pins: BTreeMap::new(),
         })

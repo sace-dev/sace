@@ -1,51 +1,23 @@
-//! Repository walk for `.md` / `.mdc` files: standard build / dependency directories skipped,
-//! simple root `.gitignore` patterns respected, symlinks never followed, sorted output (the
-//! shared [`sace_host::WorkspaceDiscovery`]).
+//! Markdown workspace discovery using [`sace_host::WorkspaceDiscovery`].
 
 use crate::model::is_markdown_path;
-use sace_host::{RootGitignore, WorkspaceDiscovery, under_skipped_dir};
+use sace_host::WorkspaceDiscovery;
 use std::fs;
 use std::path::Path;
 
-/// Directories never scanned (VCS metadata, dependencies, build output, framework caches).
-pub const SKIP_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "vendor",
-    "dist",
-    "build",
-    ".next",
-    "storage",
-    "bootstrap/cache",
-    ".lake",
-    ".venv",
-    "__pycache__",
-];
-
 /// The shared workspace discovery ([`sace_host::WorkspaceDiscovery`]) for Markdown under `root`.
 pub(crate) fn discovery(root: &Path) -> WorkspaceDiscovery<'static> {
-    WorkspaceDiscovery::new(root)
-        .select(is_markdown_path)
-        .skip_dirs(SKIP_DIRS)
+    WorkspaceDiscovery::new(root).select(is_markdown_path)
 }
 
 /// Whether [`discover`] under `root` would import repo-relative `rel`: a Markdown regular file
-/// (no symlink on the way, exact-case names), outside skipped and root-`.gitignore`d paths.
+/// with exact-case names, accepted by the workspace policy.
 pub(crate) fn importable(root: &Path, rel: &str) -> bool {
-    if !is_markdown_path(rel) || skipped_path(rel) || discovery(root).check_path(rel).is_err() {
+    if discovery(root).check(&[rel.to_owned()]).paths.is_empty() {
         return false;
     }
-    let ignore = RootGitignore::load(root);
-    let segs: Vec<&str> = rel.split('/').collect();
     let mut dir = root.to_path_buf();
-    let mut prefix = String::new();
-    for (i, seg) in segs.iter().enumerate() {
-        let last = i + 1 == segs.len();
-        if !prefix.is_empty() {
-            prefix.push('/');
-        }
-        prefix.push_str(seg);
+    for seg in rel.split('/') {
         let Ok(entries) = fs::read_dir(&dir) else {
             return false;
         };
@@ -53,7 +25,6 @@ pub(crate) fn importable(root: &Path, rel: &str) -> bool {
         if !entries
             .flatten()
             .any(|e| e.file_name().to_str() == Some(seg))
-            || ignore.ignored(&prefix, !last)
         {
             return false;
         }
@@ -62,13 +33,7 @@ pub(crate) fn importable(root: &Path, rel: &str) -> bool {
     true
 }
 
-/// Whether repo-relative `path` lies under a directory [`discover`] never scans.
-pub(crate) fn skipped_path(path: &str) -> bool {
-    under_skipped_dir(path, SKIP_DIRS)
-}
-
-/// Every Markdown / Cursor rule file under `root`, as sorted `/`-separated relative paths: Git's
-/// view of the work tree inside one, else a walk honouring the root `.gitignore`.
+/// Sorted repo-relative markdown paths accepted by workspace policy.
 pub fn discover(root: &Path) -> Result<Vec<String>, String> {
     discovery(root).discover().map(|listing| listing.paths)
 }
@@ -78,7 +43,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn skips_standard_dirs_and_gitignored_paths() {
+    fn skips_package_dirs_and_gitignored_paths_without_guessing() {
         let base = std::env::temp_dir().join(format!("sace-md-discover-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         for d in [
@@ -108,7 +73,13 @@ mod tests {
         let found = discover(&base).unwrap();
         assert_eq!(
             found,
-            [".cursor/rules/rust.mdc", "README.md", "docs/a/b.md"]
+            [
+                ".cursor/rules/rust.mdc",
+                "README.md",
+                "bootstrap/cache/c.md",
+                "docs/a/b.md",
+                "target/t.md",
+            ]
         );
         let _ = fs::remove_dir_all(&base);
     }

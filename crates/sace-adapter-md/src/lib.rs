@@ -29,7 +29,7 @@ mod parse;
 mod rename;
 mod slug;
 
-pub use discover::{SKIP_DIRS, discover};
+pub use discover::discover;
 pub use model::{BROKEN_LINK_PREFIX, LANGUAGE, OFF_SNAPSHOT_LINK_PREFIX, is_markdown_path};
 pub use overlay::MarkdownOverlay;
 pub use slug::github_slug;

@@ -8,6 +8,7 @@ mod client;
 mod daemon;
 mod deps_cmd;
 mod hook_guard;
+mod ignore;
 mod impacted;
 mod init_skills;
 mod new_cmd;
@@ -53,7 +54,7 @@ pub async fn entry(args: &[String]) -> ExitCode {
         "down" if args.is_empty() => {}
         "doctor" | "status" | "stats" | "up" | "init" | "connect" | "pr" | "diff" | "share"
         | "join" | "service" | "uninstall" | "cache" | "new" | "deps" | "ui" | "dashboard"
-        | "sgp" | "agent" => {}
+        | "sgp" | "agent" | "ignore" => {}
         _ => {
             eprintln!("sace: unknown command or arguments. See sace --help.");
             return ExitCode::from(2);
@@ -87,8 +88,8 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 
 const USAGE: &str = "\
 sace <command> [options]\n\n\
-  up [path-or-url] [--no-agent-md] [--red-team]\n\
-                  Start the daemon and register a Git checkout or remote\n\
+  up [path-or-url] [--no-agent-md] [--red-team] [--add-suggested-ignores]\n\
+                  Start the daemon and register a local workspace or Git remote\n\
   new <name> [--template empty|typescript|react|nextjs|angular|rust|python] [--description <text>]\n\
                   [--init-git] [--url <url>] [--token <tok>] [--json]  Create a zero-Git project\n\
   deps add|remove <pkg>... | deps sync [--dev] [--manager <pm>] [--repo <id>] [--branch <ref>]\n\
@@ -108,6 +109,10 @@ sace <command> [options]\n\n\
                   Narrow each sace.toml test suite to the tests the symbol graph says the\n\
                   changes since the merge base with --base (default origin/main) can reach\n\
   doctor [path] [--json] Detect project adapters and check the daemon\n\
+  ignore sync [--apply] [--prune] [--repo <id>] [--json]\n\
+                  Preview or commit .saceignore changes to the graph\n\
+  ignore explain <path> [--root <dir>] [--json]\n\
+                  Show the rule governing a workspace path\n\
   status [--json] List repositories on the local daemon\n\
   ui [--url <url>] [--data-dir <dir>] [--token <tok>] [--no-open] [--copy] [--json]\n\
                   Open the Swarm Observatory dashboard (alias: dashboard)\n\
@@ -131,10 +136,17 @@ async fn run(command: &str, args: &[String]) -> Result<()> {
         "uninstall" => uninstall::run(&home, args).await?,
         // @sace-calls run
         "cache" => cache::run(&home, args).await?,
+        "ignore" => ignore::run(&home, args).await?,
         "up" | "init" => {
             let options = Options::parse(
                 args,
-                &["prompt", "json", "no-agent-md", "red-team"],
+                &[
+                    "prompt",
+                    "json",
+                    "no-agent-md",
+                    "red-team",
+                    "add-suggested-ignores",
+                ],
                 &["repo", "token", "token-env", "username", "auto-sync-secs"],
                 1,
             )?;

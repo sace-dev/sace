@@ -643,15 +643,6 @@ mod lean_sidecar {
 
         const CHECK_TIMEOUT: Duration = Duration::from_mins(2);
 
-        const SKIP: &[&str] = &[
-            ".git",
-            ".lake",
-            "target",
-            "node_modules",
-            "dist",
-            "build",
-            "vendor",
-        ];
         const CONFIG: &[&str] = &[
             "lakefile.lean",
             "lakefile.toml",
@@ -668,14 +659,10 @@ mod lean_sidecar {
         }
 
         /// Every Lean source and Lake configuration file under `root` (the shared
-        /// `sace_host::WorkspaceDiscovery`: Git's view of the work tree inside one, else a walk;
-        /// [`SKIP`], symlinks and nested repositories never followed), keyed by its relative path.
+        /// `sace_host::WorkspaceDiscovery`), keyed by its relative path.
         pub(crate) fn source_files(root: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
             let listing = sace_host::WorkspaceDiscovery::new(root)
                 .select(|relative| selected(Path::new(relative)))
-                .skip_dirs(SKIP)
-                .filter_ignored(false)
-                .root_gitignore(false)
                 .git_timeout(Duration::from_secs(10))
                 .discover()?;
             Ok(listing
@@ -1048,7 +1035,7 @@ mod lean_sidecar {
 
     mod adapter {
         use super::graph::{LANGUAGE, ReferenceIndex, declaration, extract, project};
-        use super::validation::{Mirror, source_files};
+        use super::validation::Mirror;
         use sace_model::{Contract, Snapshot, SymbolVersion};
         use serde::Deserialize;
         use serde_json::{Value, json};
@@ -1132,31 +1119,30 @@ mod lean_sidecar {
                 let root: PathBuf = field(params, "repo_root")?;
                 let root = sace_host::canonical_plain(&root)
                     .map_err(|e| format!("{}: {e}", root.display()))?;
-                let paths = if method == "import_files" {
-                    if params.get("files").is_some() {
-                        field(params, "files")?
-                    } else if params.get("paths").is_some() {
+                let workspace = sace_host::WorkspaceDiscovery::new(&root).select(|path| {
+                    Path::new(path)
+                        .extension()
+                        .and_then(std::ffi::OsStr::to_str)
+                        == Some("lean")
+                });
+                let loaded = if params.get("files").is_some() {
+                    let files: Vec<String> = field(params, "files")?;
+                    workspace.load_files(&files)?
+                } else if method == "import_files" {
+                    let files: Vec<String> = if params.get("paths").is_some() {
                         field(params, "paths")?
                     } else if params.get("rel_paths").is_some() {
                         field(params, "rel_paths")?
                     } else {
                         return Err("missing files".to_string());
-                    }
+                    };
+                    workspace.load_files(&files)?
                 } else {
-                    source_files(&root)?.into_keys().collect::<Vec<String>>()
+                    workspace.load_repo()?
                 };
+                loaded.report("sace-adapter-lean");
                 let mut snapshot = Snapshot::default();
-                for path in paths {
-                    let full = root.join(relative_path(&path)?);
-                    if full.extension().and_then(std::ffi::OsStr::to_str) != Some("lean") {
-                        continue;
-                    }
-                    let full = sace_host::canonical_plain(&full).map_err(|e| format!("{path}: {e}"))?;
-                    if !full.starts_with(&root) {
-                        return Err(format!("Lean path escapes project root: {path}"));
-                    }
-                    let source =
-                        std::fs::read_to_string(&full).map_err(|e| format!("{path}: {e}"))?;
+                for (path, source) in loaded.files {
                     extract(&mut snapshot, &path, &source)?;
                 }
                 let index = ReferenceIndex::new(&snapshot);

@@ -26,7 +26,7 @@ return [
         }
         T::eq($onDisk, count($paths), 'one container per non-blade .php file');
     },
-    'excluded directories and ide helper files never import' => function () {
+    'standalone collection retains source in ambiguous directories' => function () {
         $dir = T::tempDir('excl');
         T::copyTree(T::FIXTURE, $dir);
         foreach (['vendor/laravel/framework/src/X.php', 'node_modules/pkg/a.php', 'storage/framework/views/abc.php', 'bootstrap/cache/services.php', 'public/build/x.php', '.phpunit.cache/t.php', '.git/hooks/x.php', '_ide_helper.php', '.phpstorm.meta.php', 'app/Ok.php'] as $rel) {
@@ -34,13 +34,14 @@ return [
             file_put_contents($dir . '/' . $rel, "<?php\n\nnamespace App;\n\nclass Ok {}\n");
         }
         $paths = Importer::collectFiles($dir);
-        T::true(in_array('app/Ok.php', $paths, true), 'normal file kept');
-        foreach ($paths as $p) {
-            foreach (['vendor/', 'node_modules/', 'storage/', 'bootstrap/cache/', 'public/build/', '.phpunit.cache/', '.git/'] as $bad) {
-                T::true(!str_starts_with($p, $bad), "excluded {$p}");
-            }
-            T::true(!in_array($p, ['_ide_helper.php', '.phpstorm.meta.php'], true), "ide helper excluded {$p}");
+        foreach (['app/Ok.php', 'vendor/laravel/framework/src/X.php', 'storage/framework/views/abc.php', 'bootstrap/cache/services.php', 'public/build/x.php', '.phpunit.cache/t.php'] as $candidate) {
+            T::true(in_array($candidate, $paths, true), "source kept: {$candidate}");
         }
+        foreach (['node_modules/pkg/a.php', '.git/hooks/x.php', '_ide_helper.php', '.phpstorm.meta.php'] as $excluded) {
+            T::true(!in_array($excluded, $paths, true), "excluded: {$excluded}");
+        }
+        $manifest = ['storage/framework/views/abc.php', 'app/Ok.php', '.git/hooks/x.php'];
+        T::eq(['app/Ok.php', 'storage/framework/views/abc.php'], Importer::collectFiles($dir, $manifest));
     },
     'psr-4 map from autoload and autoload-dev' => function () {
         $map = Composer::psr4(realpath(T::FIXTURE));

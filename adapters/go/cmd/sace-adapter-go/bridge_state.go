@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/brytoncooper/sace/adapters/go/internal/extract"
 	"github.com/brytoncooper/sace/adapters/go/internal/protocol"
 	"github.com/brytoncooper/sace/adapters/go/internal/refs"
 )
@@ -32,7 +33,7 @@ func newState() *state {
 }
 
 // setRoot records root (made absolute) as the repository root and returns it.
-func (s *state) setRoot(root string) (string, error) {
+func (s *state) setRoot(root string, manifest []string) (string, error) {
 	if strings.TrimSpace(root) == "" {
 		return "", fmt.Errorf("repo_root is empty")
 	}
@@ -43,9 +44,20 @@ func (s *state) setRoot(root string) (string, error) {
 	if st, err := os.Stat(abs); err != nil || !st.IsDir() {
 		return "", fmt.Errorf("repo_root %q is not a directory", root)
 	}
+	var modules []refs.Module
+	if manifest != nil {
+		modules, err = refs.ModulesFromFiles(abs, extract.SelectModuleFiles(abs, manifest))
+		if err != nil {
+			return "", err
+		}
+	}
 	s.mu.Lock()
 	s.root = abs
-	delete(s.modules, abs) // go.mod may have changed since the last import
+	if manifest == nil {
+		delete(s.modules, abs) // go.mod may have changed since the last import
+	} else {
+		s.modules[abs] = modules
+	}
 	s.mu.Unlock()
 	return abs, nil
 }

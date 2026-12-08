@@ -43,6 +43,7 @@ An input object contains `steps` and optionally `tx`. Steps execute in the order
 | `cleanup_retire` | Run `cleanup_retire` to remove all completed entries in a commit. Pass an optional `id` to target one completed cleanup. Requires Commit scope. |
 | `cleanup_cancel` | Run `cleanup_cancel` with a cleanup `id` and a non-empty `reason` to cancel early in an audited commit. Requires Admin scope. |
 | `read` | `target` or `targets` for symbols. For `scope: "container"`, use `path` or `paths`, `container_id` or `container_ids`, or `target` or `targets`. Containers return an outline unless you pass `bodies: true`. |
+| `dep_read` | Read an installed dependency using `package` as `name[::Symbol]`. Optional `language` disambiguates package managers. The CLI form is `sgp dep read <package>[::<symbol>]`. Results carry package-relative locations and are read-only. |
 | `neighborhood` | Symbol `target` or `targets` plus the canonical neighborhood options. |
 | `edit` | Symbol `target` with replacement `body` or exact `old` and `new` text. Use `path` with `old` and `new` for file-level routing. |
 | `write_file` | Stage a whole file using `path`, `content`, and optional `overwrite`. |

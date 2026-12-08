@@ -4,10 +4,8 @@ package main
 
 import (
 	"os"
-	"path"
 	"path/filepath"
 	"sort"
-	"strings"
 
 	"github.com/brytoncooper/sace/adapters/go/internal/contract"
 	"github.com/brytoncooper/sace/adapters/go/internal/extract"
@@ -20,49 +18,40 @@ import (
 // dependency edges.
 type extractBridge struct{ st *state }
 
-func (b extractBridge) ImportRepo(repoRoot string) (*protocol.Snapshot, error) {
-	root, err := b.st.setRoot(repoRoot)
+func workspacePaths(root string, manifest []string) ([]string, error) {
+	if manifest != nil {
+		return extract.SelectGoFiles(root, manifest), nil
+	}
+	return extract.WalkGoFiles(root, extract.WalkOptions{})
+}
+
+func (b extractBridge) ImportRepo(repoRoot string, manifest []string) (*protocol.Snapshot, error) {
+	root, err := b.st.setRoot(repoRoot, manifest)
 	if err != nil {
 		return nil, err
 	}
-	paths, err := extract.WalkGoFiles(root, extract.WalkOptions{})
+	paths, err := workspacePaths(root, manifest)
 	if err != nil {
 		return nil, err
 	}
 	return b.build(root, paths), nil
 }
 
-// ImportFiles imports the given repo-relative paths only. Their refs are resolved against the
-// whole workspace (a caller can live in any package), so every Go file is extracted, but only
-// the requested ones are returned. Non-`.go` and missing paths are ignored.
-func (b extractBridge) ImportFiles(repoRoot string, relPaths []string) (*protocol.Snapshot, error) {
-	root, err := b.st.setRoot(repoRoot)
+// ImportFiles resolves references against the entire eligible workspace, while emitting only
+// the requested containers.
+func (b extractBridge) ImportFiles(repoRoot string, relPaths, manifest []string) (*protocol.Snapshot, error) {
+	root, err := b.st.setRoot(repoRoot, manifest)
 	if err != nil {
 		return nil, err
 	}
-	paths, err := extract.WalkGoFiles(root, extract.WalkOptions{})
+	paths, err := workspacePaths(root, manifest)
 	if err != nil {
 		return nil, err
 	}
 	want := map[string]bool{}
-	all := map[string]bool{}
-	for _, p := range paths {
-		all[p] = true
+	for _, p := range extract.SelectGoFiles(root, relPaths) {
+		want[p] = true
 	}
-	for _, p := range relPaths {
-		p = path.Clean(filepath.ToSlash(p))
-		if !strings.HasSuffix(p, ".go") || strings.HasPrefix(p, "../") || path.IsAbs(p) {
-			continue
-		}
-		if st, err := os.Stat(filepath.Join(root, filepath.FromSlash(p))); err == nil && st.Mode().IsRegular() {
-			want[p] = true
-			if !all[p] {
-				all[p] = true
-				paths = append(paths, p) // e.g. a file under an excluded directory
-			}
-		}
-	}
-	sort.Strings(paths)
 	snap := b.build(root, paths)
 	for cid, c := range snap.Containers {
 		if !want[c.PathMeta] {

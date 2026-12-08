@@ -8,7 +8,7 @@
 use super::stack::{PrReceipt, excuse_inherited, pr_target, stack_plan};
 use super::{ExportPrReport, ExportPrRequest, ExportedPr, GitTarget, PrExportHost, PrExportRange};
 use crate::names::is_plain_git_name;
-use crate::{GitBridgeError, ensure_plan_valid, export_receipts};
+use crate::{GitBridgeError, ensure_plan_valid, export_receipts, source_export_snapshots};
 use sace_engine::slice::{
     ExportPlan, MemberIndex, PrSelection, SlicePlan, plan_single_pr_with_hints, select_pr_snapshot,
     strip_banner,
@@ -371,9 +371,9 @@ pub(super) fn load_and_plan_offline(
     let (base_commit_id, base_git_sha) =
         resolve_offline_base(store, target_ref, target_commit_id, git_target)?;
     let base_snap_id = store.get_commit(&base_commit_id)?.snapshot_id;
-    let base = store.get_snapshot(&base_snap_id)?;
+    let mut base = store.get_snapshot(&base_snap_id)?;
     let target = pr_target(store, adapter, &base_commit_id, target_commit_id, &base)?;
-    let target = match selection {
+    let mut target = match selection {
         Some(sel) => select_pr_snapshot(
             store,
             &base_commit_id,
@@ -384,6 +384,12 @@ pub(super) fn load_and_plan_offline(
         )?,
         None => target,
     };
+    source_export_snapshots(
+        store,
+        (&base_commit_id, target_commit_id),
+        &mut base,
+        &mut target,
+    )?;
     let hints = ValidationHints::default();
     let mut plan = if request.stack {
         stack_plan(

@@ -46,8 +46,10 @@ mod scratch;
 mod spawn;
 
 pub use discovery::{
-    DEFAULT_GIT_TIMEOUT, GitListing, Listing, Loaded, Rejection, RootGitignore, WorkspaceDiscovery,
-    git_check_ignore, git_ls_files, under_skipped_dir,
+    DEFAULT_GIT_TIMEOUT, GitListing, IgnoreMatch, Listing, Loaded, PathExplanation, Rejection,
+    RootGitignore, WorkspaceDiscovery, explain_path, git_check_ignore, git_ls_files,
+    is_structural_directory, read_sace_ignore, sace_ignored_paths, sace_ignored_paths_with_rules,
+    structural_directory, under_skipped_dir,
 };
 pub use disk::{available_disk_bytes, parse_df_pk_available_bytes};
 pub use link::{junction, link_any};

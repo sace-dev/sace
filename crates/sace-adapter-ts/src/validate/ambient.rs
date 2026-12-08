@@ -4,7 +4,6 @@
 use super::workspace::{MAX_BACKFILL_BYTES, safe_relative_path};
 use super::{ValidationOverlay, ValidationSource, ValidationWorkspace, is_declaration_file};
 use crate::move_containers::{dir_of, join_and_normalize};
-use crate::project::SKIP_DIRS;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Declaration, Statement, TSModuleReference};
 use oxc_parser::Parser;
@@ -21,16 +20,6 @@ const MAX_EXTENDS_DEPTH: usize = 8;
 
 /// Maximum total `tsconfig` parses allowed while resolving one project's `extends` graph.
 const MAX_EXTENDS_VISITS: usize = 64;
-
-/// Extra transient cache/package directories skipped alongside `crate::project::SKIP_DIRS`.
-const EXTRA_SKIP_DIRS: &[&str] = &[
-    ".cache",
-    ".output",
-    ".turbo",
-    ".vercel",
-    "bower_components",
-    "jspm_packages",
-];
 
 /// Whether `path` has a TypeScript source or declaration extension.
 pub(super) fn is_ts_source(path: &str) -> bool {
@@ -720,7 +709,6 @@ fn walk_scope_dir(
     root: &Path,
     configs: &BTreeMap<String, String>,
     scope: &TsConfigScope,
-    walk_roots: &[String],
     rel_dir: &str,
     abs_dir: &Path,
     out: &mut BTreeSet<String>,
@@ -748,24 +736,16 @@ fn walk_scope_dir(
             continue;
         }
         if file_type.is_dir() {
-            let mut explicit_root = false;
-            for r in walk_roots {
-                if path_is_within(r, &rel) {
-                    explicit_root = true;
-                    break;
-                }
-            }
-            let skip_built_in = matches!(name.as_str(), ".git" | "node_modules")
-                || ((SKIP_DIRS.contains(&name.as_str())
-                    || EXTRA_SKIP_DIRS.contains(&name.as_str()))
-                    && !explicit_root);
-            if skip_built_in
+            if [".git", ".hg", ".svn"]
+                .iter()
+                .any(|metadata| name.eq_ignore_ascii_case(metadata))
+                || sace_host::is_structural_directory(&entry.path(), &rel)
                 || scope_excludes_dir(scope, &rel)
                 || (rel != scope.project_dir && dir_has_tsconfig(&rel, configs, Some(root)))
             {
                 continue;
             }
-            walk_scope_dir(root, configs, scope, walk_roots, &rel, &entry.path(), out)?;
+            walk_scope_dir(root, configs, scope, &rel, &entry.path(), out)?;
         } else if file_type.is_file() && is_ts_source(&rel) && scope_matches_file(scope, &rel) {
             out.insert(rel);
         }
@@ -815,7 +795,7 @@ fn collect_scope_candidates(
             root.join(walk_root)
         };
         if dir_path.is_dir() {
-            walk_scope_dir(root, configs, scope, walk_roots, walk_root, &dir_path, out)?;
+            walk_scope_dir(root, configs, scope, walk_root, &dir_path, out)?;
         }
     }
     Ok(())

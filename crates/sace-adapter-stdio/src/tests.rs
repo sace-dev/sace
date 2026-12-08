@@ -143,6 +143,33 @@ fn logged_requests(log: &std::path::Path) -> Vec<Value> {
 }
 
 #[test]
+fn import_uses_host_scope_even_when_an_older_sidecar_returns_extra_files() {
+    let dir = sace_host::ScratchDir::new("sace-stdio-import-scope").expect("scratch dir");
+    let root = dir.path();
+    std::fs::create_dir(root.join("build")).expect("source directory");
+    std::fs::write(root.join("build/source.rs"), "pub fn source() {}\n").expect("source file");
+    std::fs::write(root.join("generated.rs"), "pub fn generated() {}\n").expect("generated file");
+    std::fs::write(root.join(".saceignore"), "/generated.rs\n").expect("ignore file");
+    let mut unfiltered = Snapshot::default();
+    file(&mut unfiltered, 1, "build/source.rs", "rust");
+    file(&mut unfiltered, 2, "generated.rs", "rust");
+    unfiltered.compute_id();
+    let reply = json!({"id": 1, "ok": true, "result": unfiltered}).to_string();
+    let (adapter, log) = logging_sidecar("import-scope", &reply);
+
+    let result = adapter
+        .import_repo(root.to_str().expect("UTF-8 scratch path"))
+        .expect("import");
+    assert_eq!(result.containers.len(), 1);
+    assert_eq!(result.containers["ctr_1"].path_meta, "build/source.rs");
+    assert!(!result.symbols.contains_key("sym_2"));
+    let files = logged_requests(&log)[0]["params"]["files"].clone();
+    let paths = files.as_array().expect("host paths");
+    assert!(paths.contains(&json!("build/source.rs")));
+    assert!(!paths.contains(&json!("generated.rs")));
+}
+
+#[test]
 fn parse_in_memory_is_answered_by_the_sidecar() {
     let snapshot = Snapshot {
         snapshot_id: "snap_in_memory".into(),

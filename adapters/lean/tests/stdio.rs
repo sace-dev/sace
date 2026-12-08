@@ -69,7 +69,11 @@ mod tests {
             &json!({"repo_root": root, "files": [rel, "README.md"]}),
         );
         let containers = snapshot["containers"].as_object().expect("containers");
-        assert_eq!(containers.len(), 1, "expected only the requested .lean file");
+        assert_eq!(
+            containers.len(),
+            1,
+            "expected only the requested .lean file"
+        );
         let container = containers.values().next().expect("container");
         assert_eq!(container["path_meta"], rel);
         let symbols = snapshot["symbols"].as_object().expect("symbols");
@@ -79,16 +83,16 @@ mod tests {
         );
 
         // Backward-compatibility fallbacks still work.
-        let by_paths = adapter.call(
-            "import_files",
-            &json!({"repo_root": root, "paths": [rel]}),
-        );
+        let by_paths = adapter.call("import_files", &json!({"repo_root": root, "paths": [rel]}));
         let by_rel_paths = adapter.call(
             "import_files",
             &json!({"repo_root": root, "rel_paths": [rel]}),
         );
         assert_eq!(snapshot["snapshot_id"], by_paths["snapshot_id"]);
         assert_eq!(snapshot["snapshot_id"], by_rel_paths["snapshot_id"]);
+
+        let full_scope = adapter.call("import_repo", &json!({"repo_root": root, "files": [rel]}));
+        assert_eq!(snapshot["snapshot_id"], full_scope["snapshot_id"]);
     }
 
     #[test]
@@ -97,16 +101,25 @@ mod tests {
         let root = proofs_root();
         let snapshot = adapter.call("import_repo", &json!({"repo_root": root}));
         let containers = snapshot["containers"].as_object().expect("containers");
-        let expected = fs::read_dir(root.join("SACE"))
-            .expect("SACE proofs")
-            .filter_map(Result::ok)
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "lean"))
-            .count()
-            + fs::read_dir(&root)
-                .expect("proof root")
+        let count_lean = |dir: &Path| {
+            fs::read_dir(dir)
+                .expect("proof directory")
                 .filter_map(Result::ok)
                 .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "lean"))
-                .count();
+                .count()
+        };
+        let mut pending = vec![root.join("SACE")];
+        let mut expected = count_lean(&root);
+        while let Some(dir) = pending.pop() {
+            expected += count_lean(&dir);
+            pending.extend(
+                fs::read_dir(dir)
+                    .expect("SACE proofs")
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir()),
+            );
+        }
         assert!(expected >= 30);
         assert_eq!(containers.len(), expected);
         let symbols = snapshot["symbols"].as_object().expect("symbols");

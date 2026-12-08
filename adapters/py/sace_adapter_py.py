@@ -39,10 +39,8 @@ LANGUAGE = "python"
 GENERATED_MARKER = "# " + " ".join(("GENERATED", "BY", "SACE"))
 
 
-DEFAULT_EXCLUDED_DIRS = {
-    "__pycache__", ".venv", "venv", "node_modules", "site-packages",
-    "dist", "target", "cdk.out", "coverage", ".next", ".turbo", ".git",
-}
+VCS_METADATA = {".git", ".hg", ".svn"}
+PACKAGE_DIRS = {"__pycache__", "node_modules", ".pnpm-store", ".terraform", ".terragrunt-cache"}
 
 
 CODING_COOKIE_RE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*[-\w.]+")
@@ -1352,7 +1350,7 @@ def respect_gitignore() -> bool:
 def git_list_files(root: Path) -> list[str] | None:
     """Repo-relative paths git tracks or would track under `root` (honours every `.gitignore`,
     `.git/info/exclude` and global excludes), or None when not in a git worktree / git fails /
-    gitignore support is off / git lists nothing (e.g. `root` itself is ignored)."""
+    gitignore support is off."""
     if not respect_gitignore():
         return None
     try:
@@ -1367,34 +1365,44 @@ def git_list_files(root: Path) -> list[str] | None:
     if proc.returncode != 0:
         return None
     names = sorted({n for n in proc.stdout.decode("utf-8", errors="surrogateescape").split("\0") if n})
-    return names or None
+    return names
+
+
+def select_py_files(root: Path, manifest: list[str]) -> list[Path]:
+    out = set()
+    real_root = root.resolve()
+    for rel in manifest:
+        if not isinstance(rel, str) or not rel.endswith(".py") or "\\" in rel or ":" in rel:
+            continue
+        if any(part in ("", ".", "..") or part.lower() in VCS_METADATA for part in rel.split("/")):
+            continue
+        path = root / rel
+        try:
+            if path.is_file() and path.resolve() == real_root / rel:
+                out.add(path)
+        except OSError:
+            continue
+    return sorted(out)
 
 
 def collect_py_files(root: Path) -> list[Path]:
+    """Standalone fallback. A managed import uses the host's approved file manifest."""
     extra = {s.strip() for s in os.environ.get("SACE_EXCLUDE", "").split(",") if s.strip()}
-    excluded = DEFAULT_EXCLUDED_DIRS | extra
-    out: list[Path] = []
     listed = git_list_files(root)
     if listed is not None:
-        # Same exclusion rule as the walk below, so git mode is always a subset of walk mode.
-        for rel in listed:
-            parts = rel.split("/")
-            if not parts[-1].endswith(".py") or any(p.startswith(".") for p in parts):
-                continue
-            if any(p in excluded for p in parts[:-1]):
-                continue
-            path = root / rel
-            if path.is_file() and not path.is_symlink():  # `--cached` lists working-tree deletions too
-                out.append(path)
-        out.sort(key=lambda p: p.relative_to(root).as_posix())
-        return out
+        return select_py_files(root, [rel for rel in listed if not extra.intersection(rel.split("/")[:-1])])
+
+    candidates = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in excluded)
-        for f in sorted(filenames):
-            if f.endswith(".py") and not f.startswith("."):
-                out.append(Path(dirpath) / f)
-    out.sort(key=lambda p: p.relative_to(root).as_posix())
-    return out
+        parent = Path(dirpath)
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in extra and d.lower() not in VCS_METADATA and d not in PACKAGE_DIRS
+            and not (parent.name == ".yarn" and d == "cache")
+            and not (parent / d / "pyvenv.cfg").is_file()
+        )
+        candidates.extend((parent / f).relative_to(root).as_posix() for f in filenames if f.endswith(".py"))
+    return select_py_files(root, candidates)
 
 
 def split_module(source: str):
@@ -1496,9 +1504,9 @@ def split_module(source: str):
     return header, imports, decls
 
 
-def import_repo(repo_root: str) -> dict:
+def import_repo(repo_root: str, manifest: list[str] | None = None) -> dict:
     root = Path(repo_root).resolve()
-    files = collect_py_files(root)
+    files = collect_py_files(root) if manifest is None else select_py_files(root, manifest)
 
     prov_symbols: dict = {}
     prov_containers: dict = {}
@@ -2257,13 +2265,13 @@ def compute_derived_writes(snapshot: dict, writes: dict) -> dict:
     return {}
 
 
-def import_files(repo_root: str, files: list) -> dict:
+def import_files(repo_root: str, files: list, manifest: list[str] | None = None) -> dict:
     """Incremental import (`sync_from_git`, `create_*` id derivation): only `files` (repo-relative).
 
     Ids are derived from paths and names only, so they equal a full import of the same root; refs
     resolve against the whole tree on disk.
     """
-    full = import_repo(repo_root)
+    full = import_repo(repo_root, manifest)
     wanted = set()
     for f in files:
         rel = str(f).replace("\\", "/")
@@ -2462,9 +2470,9 @@ def handle_request(req: dict) -> dict:
     params = req.get("params") or {}
     try:
         if method == "import_repo":
-            result = import_repo(str(params.get("repo_root", "")))
+            result = import_repo(str(params.get("repo_root", "")), params.get("files"))
         elif method == "import_files":
-            result = import_files(str(params.get("repo_root", "")), list(params.get("files") or []))
+            result = import_files(str(params.get("repo_root", "")), list(params.get("files") or []), params.get("workspace_files"))
         elif method == "project_container":
             result = project_container(params.get("snapshot") or {}, str(params.get("container_id", "")))
         elif method == "validate_scoped":

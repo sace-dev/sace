@@ -159,46 +159,57 @@ func ParseModulePath(gomod []byte) (string, error) {
 	return "", errors.New("go.mod: no module directive")
 }
 
-// ModulesFromFS finds every go.mod under root (skipping vendor, testdata, node_modules and
-// hidden directories) and returns the workspace modules sorted by directory.
-func ModulesFromFS(root string) ([]Module, error) {
+// ModulesFromFiles resolves workspace imports using go.mod files selected by the host.
+func ModulesFromFiles(root string, paths []string) ([]Module, error) {
 	var mods []Module
+	for _, rel := range paths {
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		if err != nil {
+			return nil, err
+		}
+		mp, err := ParseModulePath(data)
+		if err != nil {
+			continue // A broken go.mod declares no module.
+		}
+		dir := filepath.ToSlash(filepath.Dir(rel))
+		if dir == "." {
+			dir = ""
+		}
+		mods = append(mods, Module{Path: mp, Dir: dir})
+	}
+	sort.Slice(mods, func(i, j int) bool { return mods[i].Dir < mods[j].Dir })
+	return mods, nil
+}
+
+// ModulesFromFS discovers manifest files when the adapter runs without a host manifest.
+func ModulesFromFS(root string) ([]Module, error) {
+	var paths []string
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
-			name := d.Name()
-			if p != root && (name == "vendor" || name == "testdata" || name == "node_modules" ||
-				strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
-				return filepath.SkipDir
+			switch d.Name() {
+			case ".git", ".hg", ".svn", "node_modules":
+				if p != root {
+					return filepath.SkipDir
+				}
 			}
 			return nil
 		}
-		if d.Name() != "go.mod" {
-			return nil
+		if d.Type().IsRegular() && d.Name() == "go.mod" {
+			rel, err := filepath.Rel(root, p)
+			if err != nil {
+				return err
+			}
+			paths = append(paths, filepath.ToSlash(rel))
 		}
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		mp, err := ParseModulePath(data)
-		if err != nil {
-			return nil // a broken go.mod declares no module; resolution falls back
-		}
-		rel, err := filepath.Rel(root, filepath.Dir(p))
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		if rel == "." {
-			rel = ""
-		}
-		mods = append(mods, Module{Path: mp, Dir: rel})
 		return nil
 	})
-	sort.Slice(mods, func(i, j int) bool { return mods[i].Dir < mods[j].Dir })
-	return mods, err
+	if err != nil {
+		return nil, err
+	}
+	return ModulesFromFiles(root, paths)
 }
 
 // SortEdges sorts edges in `sace_model::DependencyEdge` order (by `to`, then kind) and removes

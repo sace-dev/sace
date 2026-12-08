@@ -1,10 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::ops::Range;
 use std::path::{Component, Path};
 
 use sace_adapter_css::scan;
-use sace_adapter_html::discover::SKIP_DIRS;
 use sace_adapter_html::{Dialect, Facts, lexer::Lexed};
 use sace_model::{Container, Contract, Snapshot, SymbolVersion, sha256_hex};
 
@@ -229,69 +227,41 @@ fn attributes_surface(block: &SfcBlock) -> String {
         .join("\n")
 }
 
-/// Every SFC under `root` (the shared [`sace_host::WorkspaceDiscovery`]: Git's view of the work
-/// tree inside one, else a walk honouring the root `.gitignore`), skipping the HTML adapter's
-/// directories and every dot-directory.
-pub(crate) fn discover(root: &Path) -> Result<Vec<String>, String> {
-    let listing = sace_host::WorkspaceDiscovery::new(root)
-        .select(crate::is_sfc_path)
-        .skip_dirs(SKIP_DIRS)
-        .skip_hidden_dirs(true)
-        .discover()?;
-    Ok(listing.paths)
-}
-
-/// [`import_paths`] of a root holding only `source` at `path`, read from memory.
+/// Import a fresh root holding only `source` at `path`, read from memory.
 pub(crate) fn import_in_memory(path: &str, source: &str) -> Result<Snapshot, String> {
-    let mut symbols = BTreeMap::new();
-    let mut containers = BTreeMap::new();
-    if let Some(dialect) = SfcDialect::from_path(path) {
-        if !Path::new(path)
+    if crate::is_sfc_path(path)
+        && !Path::new(path)
             .components()
             .all(|segment| matches!(segment, Component::Normal(_)))
-        {
-            return Err(format!("unsafe SFC import path `{path}`"));
-        }
-        let (container, members) = build_file(path, source, dialect);
-        symbols.extend(
-            members
-                .into_iter()
-                .map(|symbol| (symbol.symbol_id.clone(), symbol)),
-        );
-        containers.insert(container.container_id.clone(), container);
+    {
+        return Err(format!("unsafe SFC import path `{path}`"));
     }
-    Ok(Snapshot::from_maps(symbols, containers))
+    let loaded = sace_host::WorkspaceDiscovery::new(Path::new(""))
+        .select(crate::is_sfc_path)
+        .load_in_memory(path, source);
+    import_loaded(&loaded)
 }
 
-pub(crate) fn import_paths<'a>(
+/// Import the selected SFC paths through the same workspace policy as every other adapter.
+pub(crate) fn import_disk(
     root: &Path,
-    paths: impl Iterator<Item = &'a str>,
+    paths: Option<&[String]>,
+    owns: impl Fn(&str) -> bool,
 ) -> Result<Snapshot, String> {
-    let root = sace_host::canonical_plain(root)
-        .map_err(|error| format!("cannot open `{}`: {error}", root.display()))?;
+    let workspace = sace_host::WorkspaceDiscovery::new(root).select(owns);
+    let loaded = match paths {
+        Some(paths) => workspace.load_files(paths)?,
+        None => workspace.load_repo()?,
+    };
+    import_loaded(&loaded)
+}
+
+fn import_loaded(loaded: &sace_host::Loaded) -> Result<Snapshot, String> {
+    loaded.report("sace-adapter-sfc");
     let mut symbols = BTreeMap::new();
     let mut containers = BTreeMap::new();
-    let paths: Vec<_> = paths.collect::<BTreeSet<_>>().into_iter().collect();
-    let extracted = sace_host::parallel_try_map(&paths, |&path| {
-        let Some(dialect) = SfcDialect::from_path(path) else {
-            return Ok(None);
-        };
-        if !Path::new(path)
-            .components()
-            .all(|segment| matches!(segment, Component::Normal(_)))
-        {
-            return Err(format!("unsafe SFC import path `{path}`"));
-        }
-        let absolute = root.join(path);
-        if !absolute.is_file() {
-            return Ok(None);
-        }
-        if !sace_host::canonical_plain(&absolute).is_ok_and(|file| file.starts_with(&root)) {
-            return Err(format!("SFC import path escapes root: `{path}`"));
-        }
-        let source = fs::read_to_string(&absolute)
-            .map_err(|error| format!("cannot read `{path}`: {error}"))?;
-        Ok(Some(build_file(path, &source, dialect)))
+    let extracted = sace_host::parallel_map(&loaded.files, |(path, source)| {
+        SfcDialect::from_path(path).map(|dialect| build_file(path, source, dialect))
     })?;
     for (container, members) in extracted.into_iter().flatten() {
         symbols.extend(

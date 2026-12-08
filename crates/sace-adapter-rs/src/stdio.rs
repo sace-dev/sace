@@ -142,7 +142,15 @@ fn resolve_and_extract(adapter: &RustAdapter, params: &Value) -> Result<Value, S
 
 pub(crate) fn handle(adapter: &RustAdapter, method: &str, params: &Value) -> Result<Value, String> {
     match method {
-        "import_repo" => to_value(&adapter.import_repo(&str_param(params, "repo_root"))?),
+        "import_repo" => {
+            let root = str_param(params, "repo_root");
+            let files: Option<Vec<String>> = if params.get("files").is_some() {
+                Some(decode(params, "files")?)
+            } else {
+                None
+            };
+            to_value(&adapter.import_repo_paths(&root, files.as_deref())?)
+        }
         "import_files" => {
             let files: Vec<String> = decode(params, "files")?;
             to_value(&adapter.import_files(&str_param(params, "repo_root"), &files)?)

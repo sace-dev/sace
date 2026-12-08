@@ -62,7 +62,7 @@ fn parse_in_memory_matches_a_one_file_import() {
             import_from_disk(&adapter, path, content),
             "{path}"
         );
-        if !path.starts_with("unselected") && !path.starts_with(".hidden") {
+        if !path.starts_with("unselected") {
             assert!(!in_memory.symbols.is_empty(), "{path}");
         }
     }

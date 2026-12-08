@@ -24,11 +24,10 @@ enum SaceSwift {
     static let adapterVersion = "0.1.0"
     /// Source file extensions this adapter imports.
     static let fileExtensions = [".swift"]
-    /// Directories never walked by `import_repo` (SwiftPM / Xcode build output included).
-    static let skippedDirectories: Set<String> = [
-        ".git", ".build", ".swiftpm", "DerivedData", "node_modules", "vendor", "target", "dist",
-        "Pods", "Carthage",
-    ]
+    /// Metadata directories are never importable, including from a supplied manifest.
+    static let vcsMetadata: Set<String> = [".git", ".hg", ".svn"]
+    /// Package directories the standalone walk may prune. Managed imports get their paths from SACE.
+    static let packageDirectories: Set<String> = ["node_modules", ".pnpm-store", "__pycache__", ".terraform", ".terragrunt-cache"]
     /// Which parser this binary was built with (see `Package.swift`).
     static var parserBackend: String {
         #if canImport(SwiftParser) && !SACE_SWIFT_ZERO_DEP
@@ -663,11 +662,10 @@ struct RenameResult: Codable, Sendable {
 /// (`sym_ver: 0`, hashes via `rehash()`), doc comments and import-time refs.
 protocol ExtractService {
     init()
-    /// `import_repo`: walk `repoRoot` (respecting `.gitignore`; skipping
-    /// `SaceSwift.skippedDirectories`) and return the full snapshot (`computeId()` applied).
-    func importRepo(repoRoot: String) throws -> Snapshot
-    /// `import_files`: import only `files` (repo-relative paths) as a partial snapshot.
-    func importFiles(repoRoot: String, files: [String]) throws -> Snapshot
+    /// `import_repo`: return the full snapshot from the host-approved file list.
+    func importRepo(repoRoot: String, files: [String]?) throws -> Snapshot
+    /// `import_files`: import only `files`, using the workspace list for reference resolution.
+    func importFiles(repoRoot: String, files: [String], workspaceFiles: [String]?) throws -> Snapshot
     /// `parse_symbol`: classify exactly one declaration (`ok: false` + `syntaxError` otherwise).
     func parseSymbol(body: String) throws -> ParsedSymbol
 }
@@ -778,15 +776,21 @@ enum AdapterMethod: String, CaseIterable, Sendable {
 
 struct ImportRepoParams: Decodable {
     var repoRoot: String
-    enum CodingKeys: String, CodingKey { case repoRoot = "repo_root" }
+    var files: [String]?
+    enum CodingKeys: String, CodingKey {
+        case repoRoot = "repo_root"
+        case files
+    }
 }
 
 struct ImportFilesParams: Decodable {
     var repoRoot: String
     var files: [String]
+    var workspaceFiles: [String]?
     enum CodingKeys: String, CodingKey {
         case repoRoot = "repo_root"
         case files
+        case workspaceFiles = "workspace_files"
     }
 }
 

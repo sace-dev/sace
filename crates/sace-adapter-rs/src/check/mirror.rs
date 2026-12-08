@@ -17,9 +17,8 @@ use super::engines::{join_prefix, manifest_cache_key};
 use super::manifest::{PackageScope, sync_ancestor_config, synthesize_manifest};
 use super::state::{CheckState, MetaCache};
 
-/// Filesystem walk of `root` (no git): skips `.git`, `node_modules`, dot-dirs other than `.cargo`,
-/// and `target/` directories that are Cargo build output — but NOT a source module directory that
-/// happens to be named `target` (`src/input/target/mod.rs`).
+/// Filesystem walk for the validation mirror, excluding dot-directories other than `.cargo`
+/// and structurally recognized caches and dependencies.
 pub(super) fn walk_tree(root: &Path, out: &mut Vec<String>) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -29,10 +28,13 @@ pub(super) fn walk_tree(root: &Path, out: &mut Vec<String>) {
             let Ok(ft) = ent.file_type() else { continue };
             let p = ent.path();
             if ft.is_dir() {
-                if name == "node_modules"
-                    || name == ".git"
-                    || (name.starts_with('.') && name != ".cargo")
-                    || (name == "target" && import::is_build_output_dir(&p))
+                let relative = p
+                    .strip_prefix(root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if (name.starts_with('.') && name != ".cargo")
+                    || sace_host::is_structural_directory(&p, &relative)
                 {
                     continue;
                 }
@@ -588,8 +590,8 @@ pub(super) fn membership_key(state: &MetaCache, pkg_dir: &Path, ws_root: &Path) 
 
 /// Gitignored, untracked build inputs of `dir` worth mirroring, so a crate that
 /// `include_str!`s / `include_bytes!`s / `include!`s a generated file does not falsely fail.
-/// Never dot-files or dot-dirs (`.env`, `.idea/`), Cargo build output, or the default vendor /
-/// build dirs (`node_modules/`, `dist/`, ...). `SACE_RS_MIRROR_IGNORED`: unset / `smart`: files
+/// Dot-files, dot-dirs, and structurally identified caches and dependencies are excluded.
+/// `SACE_RS_MIRROR_IGNORED`: unset / `smart`: files
 /// up to 1 MiB, and a wholly ignored directory only while its files fit 512 files / 8 MiB
 /// (larger ones are build or data output); `all`: no size limits; `0` / `off`: none.
 pub(super) fn ignored_base_files(dir: &Path) -> Vec<String> {

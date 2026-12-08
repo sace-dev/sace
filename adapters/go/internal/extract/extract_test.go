@@ -401,7 +401,7 @@ func TestWalkAndExtractRepo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"main.go", "pkg/a/a.go", "pkg/a/a_test.go", "pkg/a/bad.go"}
+	want := []string{"_tools/t.go", "dist/d.go", "main.go", "pkg/a/a.go", "pkg/a/a_test.go", "pkg/a/bad.go", "pkg/a/testdata/t.go", "target/t.go", "vendor/v/v.go"}
 	if !reflect.DeepEqual(paths, want) {
 		t.Fatalf("paths = %q", paths)
 	}
@@ -409,11 +409,11 @@ func TestWalkAndExtractRepo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 3 || len(bad) != 1 || bad[0].Path != "pkg/a/bad.go" || bad[0].Line != 3 {
+	if len(files) != len(want)-1 || len(bad) != 1 || bad[0].Path != "pkg/a/bad.go" || bad[0].Line != 3 {
 		t.Fatalf("files=%d bad=%+v", len(files), bad)
 	}
-	if files[2].Symbols[0].TestKind != TestKindTest {
-		t.Fatalf("TestA not tagged: %+v", files[2].Symbols[0])
+	if files[4].Symbols[0].TestKind != TestKindTest {
+		t.Fatalf("TestA not tagged: %+v", files[4].Symbols[0])
 	}
 }
 

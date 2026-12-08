@@ -25,24 +25,6 @@ use std::ops::Range;
 use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
-pub(crate) const SKIP_DIRS: &[&str] = &[
-    ".git",
-    ".next",
-    ".nx",
-    ".svelte-kit",
-    ".terraform",
-    "_build",
-    "_site",
-    "build",
-    "cdk.out",
-    "coverage",
-    "dist",
-    "node_modules",
-    "out",
-    "target",
-    "vendor",
-];
-
 #[derive(Debug)]
 struct ImportedFile<'a> {
     path: &'a str,
@@ -499,7 +481,7 @@ pub(crate) fn source_type(relative: &str) -> Option<SourceType> {
     let path = Path::new(relative);
     if path
         .components()
-        .any(|component| !matches!(component, Component::Normal(name) if !SKIP_DIRS.iter().any(|skip| name == *skip)))
+        .any(|component| !matches!(component, Component::Normal(_)))
     {
         return None;
     }
@@ -512,7 +494,6 @@ pub(crate) fn import(
     paths: Option<&[String]>,
     configured_project: Option<&Path>,
 ) -> Result<Snapshot, String> {
-    const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
     let timings = std::env::var("SACE_IMPORT_TIMINGS").as_deref() == Ok("1");
     let discover_start = timings.then(Instant::now);
     let root = sace_host::canonical_plain(root)
@@ -520,13 +501,9 @@ pub(crate) fn import(
     // The shared workspace walk: Git's view of the work tree, symlinks and nested repositories
     // (submodule / vendored checkouts) refused, non-UTF-8 files and case aliases reported.
     let discovery = sace_host::WorkspaceDiscovery::new(&root)
-        .select(|relative| source_type(relative).is_some())
-        .skip_dirs(SKIP_DIRS)
-        .filter_ignored(false)
-        .root_gitignore(false)
-        .max_file_bytes(MAX_FILE_BYTES);
+        .select(|relative| source_type(relative).is_some());
     let loaded = match paths {
-        Some(paths) => discovery.load(paths)?,
+        Some(paths) => discovery.load_files(paths)?,
         None => discovery.load_repo()?,
     };
     loaded.report("sace-adapter-ts");

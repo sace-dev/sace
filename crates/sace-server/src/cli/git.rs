@@ -17,15 +17,7 @@ pub(super) fn checkout(
     home: &Path,
 ) -> super::Result<(String, PathBuf)> {
     if Path::new(target).exists() {
-        let output = sace_host::command("git")
-            .current_dir(target)
-            .args(["rev-parse", "--show-toplevel"])
-            .output()?;
-        if !output.status.success() {
-            return Err("the selected path is not a Git checkout".into());
-        }
-        let root =
-            sace_host::canonical_plain(Path::new(String::from_utf8(output.stdout)?.trim_end()))?;
+        let root = local_workspace(Path::new(target))?;
         return Ok((
             repo_id(repo, root.file_name().and_then(|name| name.to_str()))?,
             root,
@@ -91,6 +83,49 @@ pub(super) fn checkout(
         }
     }
     Ok((repo, sace_host::canonical_plain(&root)?))
+}
+
+/// Use a checkout's Git root, or the selected directory for a plain workspace.
+fn local_workspace(target: &Path) -> super::Result<PathBuf> {
+    if !target.is_dir() {
+        return Err("the selected workspace path must be a directory".into());
+    }
+    let local = sace_host::canonical_plain(target)?;
+    let no_git_metadata = || {
+        local.ancestors().all(|directory| {
+            directory
+                .join(".git")
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+    };
+    let result = sace_host::command("git")
+        .current_dir(&local)
+        .env("LC_ALL", "C")
+        .args(["rev-parse", "--show-toplevel"])
+        .output();
+    match result {
+        Ok(output) if output.status.success() => {
+            let root = String::from_utf8(output.stdout)?;
+            Ok(sace_host::canonical_plain(Path::new(
+                root.trim_end_matches(['\r', '\n']),
+            ))?)
+        }
+        Ok(output)
+            if output.stderr.starts_with(b"fatal: not a git repository") && no_git_metadata() =>
+        {
+            Ok(local)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && no_git_metadata() => {
+            Ok(local)
+        }
+        Ok(_) => Err(format!(
+            "Git could not resolve the workspace root at {}",
+            local.display()
+        )
+        .into()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn repo_id(explicit: Option<&str>, fallback: Option<&str>) -> super::Result<String> {
@@ -348,7 +383,10 @@ impl sace_git::pr::PrExportHost for RepoGitHost<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{configure_auth, configured_remote, origin_url, save_credential, upstream_remote};
+    use super::{
+        configure_auth, configured_remote, local_workspace, origin_url, save_credential,
+        upstream_remote,
+    };
     use std::fs;
     use std::io::Write;
     use std::path::PathBuf;
@@ -374,6 +412,28 @@ mod tests {
         } else {
             Err(format!("git {args:?} failed").into())
         }
+    }
+
+    #[test]
+    fn local_workspace_supports_non_git_but_retains_git_errors() -> super::super::Result<()> {
+        let workspace = sace_host::ScratchDir::new("cli-local-workspace")?;
+        let nested = workspace.path().join("sub");
+        fs::create_dir_all(&nested)?;
+        assert_eq!(
+            local_workspace(&nested)?,
+            sace_host::canonical_plain(&nested)?
+        );
+
+        fs::write(workspace.path().join(".git"), "gitdir: missing-metadata\n")?;
+        assert!(local_workspace(&nested).is_err());
+        fs::remove_file(workspace.path().join(".git"))?;
+
+        git(workspace.path(), &["init", "--quiet"])?;
+        assert_eq!(
+            local_workspace(&nested)?,
+            sace_host::canonical_plain(workspace.path())?
+        );
+        Ok(())
     }
 
     #[test]

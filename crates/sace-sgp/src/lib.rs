@@ -414,9 +414,9 @@ impl SgpServer {
     ) -> Option<Result<Value, String>> {
         Some(match req.tool.as_str() {
             // External dependency symbols: read-only, never stageable (see `dep_index`).
-            "read_dependency" => self.read_dependency(store, &req.params),
+            "read_dependency" => self.read_dependency(store, adapter, &req.params),
             "read_symbol" if dep_index::is_dep_read(&req.params) => {
-                self.read_dependency(store, &req.params)
+                self.read_dependency(store, adapter, &req.params)
             }
             tool if dep_index::is_dep_write(tool, &req.params) => {
                 Err(dep_index::read_only_error(&req.params))
@@ -806,6 +806,7 @@ impl std::fmt::Debug for ClockHandle {
 
 mod callers_trace;
 mod dep_index;
+mod dependency_sources;
 mod impact_tools;
 
 pub use dep_index::SharedDepCache;

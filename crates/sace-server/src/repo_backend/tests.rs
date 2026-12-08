@@ -2524,6 +2524,7 @@ mod import_tests {
             symbols: 2,
             containers: 1,
             commit_id: commit_id.to_string(),
+            import_manifest: None,
         }
     }
 

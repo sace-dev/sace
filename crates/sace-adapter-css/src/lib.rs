@@ -20,7 +20,7 @@
 //!   structure) with the exact symbol id and 1-based line, and on any edit that would make the
 //!   projection re-import differently.
 
-pub use discover::{SKIP_DIRS, discover};
+pub use discover::discover;
 use model::Facts;
 use resolve::Index;
 use sace_engine::{

@@ -40,6 +40,8 @@ pub struct ImportSummary {
     pub containers: usize,
     /// Root commit now at the repo's `main` ref.
     pub commit_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_manifest: Option<crate::import_manifest::ImportManifest>,
 }
 
 /// One tracked import as reported by `GET /v1/repos/{repo}/import-status`.
@@ -315,5 +317,6 @@ fn import_summary(
         symbols: snapshot.symbols.len(),
         containers: snapshot.containers.len(),
         commit_id: outcome.commit_id.clone(),
+        import_manifest: outcome.entry.import_manifest.as_deref().cloned(),
     })
 }

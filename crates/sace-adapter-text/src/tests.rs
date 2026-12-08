@@ -151,15 +151,8 @@ fn catch_all_imports_unadapted_text_and_skips_unsafe_paths() {
     let adapter = TextAdapter::from_builtin_command(CATCH_ALL_BUILTIN, &[])
         .unwrap()
         .unwrap();
-    for excluded in [
-        ".git",
-        ".git/config",
-        "target/out",
-        "nested/node_modules/a",
-        "../outside",
-    ] {
-        assert!(!adapter.matches(excluded), "{excluded}");
-    }
+    assert!(!adapter.matches("../outside"));
+    assert!(adapter.matches("target/out"));
 
     let oversized = vec![b'x'; usize::try_from(TextAdapter::MAX_FILE_BYTES).unwrap() + 1];
     let root = fixture(
@@ -178,26 +171,20 @@ fn catch_all_imports_unadapted_text_and_skips_unsafe_paths() {
     );
     let repo = root.to_str().unwrap();
     let snapshot = adapter.import_repo(repo).unwrap();
-    assert_eq!(snapshot.containers.len(), 4);
+    assert_eq!(snapshot.containers.len(), 5);
     for path in [
         "Cargo.lock",
         "specs/logic.tla",
         "hw/design.bsv",
         "src/lib.rs",
+        "target/out",
     ] {
         assert_eq!(
             projected(&adapter, &snapshot, path).files[path].as_bytes(),
             fs::read(root.join(path)).unwrap()
         );
     }
-    let excluded = [
-        ".git",
-        "target/out",
-        "assets/binary",
-        "assets/latin1",
-        "assets/large",
-    ]
-    .map(str::to_owned);
+    let excluded = [".git", "assets/binary", "assets/latin1", "assets/large"].map(str::to_owned);
     assert!(
         adapter
             .import_files(repo, &excluded)
@@ -358,8 +345,9 @@ fn import_selects_skips_and_round_trips_byte_exact() {
             "installer/setup.NSI",
             "notes.txt",
             "shell.nix",
+            "target/debug/out.txt",
         ]),
-        "binary / non-UTF-8 / non-text / SKIP_DIRS files must be skipped"
+        "binary, non-UTF-8, non-selected and package files must be skipped"
     );
     assert!(!snap.snapshot_id.is_empty());
     for (path, bytes) in [

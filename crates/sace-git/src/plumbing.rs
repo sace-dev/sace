@@ -5,7 +5,7 @@ mod tree;
 use crate::surgical::scoped_snapshot_for;
 use crate::{
     ExportSource, GitBridgeError, PlannedExportOp, PlannedWriteKind, SurgicalExportReport,
-    export_changed_containers, git_command, identity_args, pr, validate_export_path,
+    export_changed_containers, git_bytes, git_command, identity_args, pr, validate_export_path,
 };
 use sace_engine::{LanguageAdapter, PrSlice};
 use sace_host::ScratchDir;
@@ -712,6 +712,33 @@ impl SliceIndex {
         if files.is_empty() {
             return Ok(Snapshot::default());
         }
+        // A sliced Git base is still an import of tracked files. Preserve their provenance and
+        // read the ignore rules from that base, even when the rules file is outside this slice.
+        if !files.iter().any(|path| path == ".saceignore") {
+            self.copy_import_file(
+                import.path(),
+                ".saceignore",
+                "",
+                &self.git_path(".saceignore")?,
+            )?;
+        }
+        git_bytes(import.path(), &["init", "-q", "--template="])?;
+        let pathspec: Vec<u8> = files
+            .iter()
+            .flat_map(|path| path.bytes().chain([0]))
+            .collect();
+        std::fs::write(import.path().join(".git/sace-import-paths"), pathspec)?;
+        git_bytes(
+            import.path(),
+            &[
+                "--literal-pathspecs",
+                "add",
+                "-N",
+                "-f",
+                "--pathspec-from-file=.git/sace-import-paths",
+                "--pathspec-file-nul",
+            ],
+        )?;
         adapter
             .import_files(&import.path().to_string_lossy(), &files)
             .map_err(GitBridgeError::Adapter)

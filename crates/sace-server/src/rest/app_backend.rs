@@ -415,6 +415,7 @@ pub(super) const MAX_TOOL_WARNINGS: usize = 32;
 pub(super) fn repo_summary(entry: RepoEntry) -> RepoSummary {
     RepoSummary {
         auto_sync: crate::auto_sync::status(&entry),
+        import_manifest: entry.import_manifest.as_deref().cloned(),
         repo_id: entry.repo_id,
         db_path: entry.db_path.display().to_string(),
         repo_root: entry.repo_root.map(|p| p.display().to_string()),

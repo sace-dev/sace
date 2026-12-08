@@ -8,8 +8,10 @@
 
 use crate::GitBridgeError;
 use sace_engine::LanguageAdapter;
-use sace_engine::slice::same_record;
-use sace_model::{ContainerId, DependencyEdge, EdgeKind, Snapshot, SymbolId, SymbolVersion};
+use sace_engine::slice::{container_meta_eq, same_record};
+use sace_model::{
+    Container, ContainerId, DependencyEdge, EdgeKind, Snapshot, SymbolId, SymbolVersion,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -46,6 +48,57 @@ impl Importers {
 
     pub(super) fn is_empty(&self) -> bool {
         self.stale.is_empty()
+    }
+
+    /// A restored target may never have had an edge in this graph. Recheck all surviving
+    /// members so the adapter can resolve references against the newly visible source.
+    pub(super) fn include_all_live(&mut self, head: &Snapshot, replaced: &BTreeSet<ContainerId>) {
+        for container in head
+            .containers
+            .values()
+            .filter(|container| !replaced.contains(&container.container_id))
+        {
+            self.include_container(container);
+        }
+    }
+
+    /// Side-effect imports can depend on a removed file without a symbol-to-symbol reference.
+    pub(super) fn include_dep_order_users(
+        &mut self,
+        head: &Snapshot,
+        removed: &BTreeSet<ContainerId>,
+    ) {
+        for container in head.containers.values().filter(|container| {
+            !removed.contains(&container.container_id)
+                && container
+                    .dep_order
+                    .iter()
+                    .any(|dep| removed.contains(&dep.container_id))
+        }) {
+            self.include_container(container);
+        }
+    }
+
+    fn include_container(&mut self, container: &Container) {
+        self.stale.extend(container.members.iter().cloned());
+        self.containers.insert(container.container_id.clone());
+    }
+
+    /// Preserve linker changes to borrowed containers, and remove stale dependency order entries
+    /// even when an adapter left the imported metadata alone.
+    pub(super) fn linked_containers(
+        &self,
+        head: &Snapshot,
+        partial: &Snapshot,
+    ) -> BTreeMap<ContainerId, Container> {
+        self.containers
+            .iter()
+            .filter_map(|id| {
+                let before = head.containers.get(id)?;
+                let linked = partial.containers.get(id)?;
+                (!container_meta_eq(before, linked)).then(|| (id.clone(), linked.clone()))
+            })
+            .collect()
     }
 
     /// Lend the importers' containers to `partial`, so the adapter links them exactly as it

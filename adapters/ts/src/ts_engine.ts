@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
-import { ConfigWatch, ExportGraph, configuredAdapterLayout, ModuleResolver, collectSourceFiles, containerImportExtStyle, discoverWorkspacePackages, findSiblingDeclaration, getWorkspaceConfig, importBindingsOf, isExcludedName, isJsSourcePath, isRelativeSpecifier, isSourcePath, reexportsOf, readTsconfigChain, refreshWorkspaceConfigIfChanged, repoImportExtStyle, requireBindingsOf, resetWorkspaceConfig, resolveRepoRoot, siblingDeclarationExports, toPosix, unresolvedBindings, usesNodeNextResolution } from "./workspace.js";
+import { ConfigWatch, ExportGraph, configuredAdapterLayout, ModuleResolver, collectSourceFiles, containerImportExtStyle, discoverWorkspacePackages, findSiblingDeclaration, getWorkspaceConfig, importBindingsOf, isJsSourcePath, isRelativeSpecifier, isSourcePath, isTsDeclarationPath, reexportsOf, readTsconfigChain, refreshWorkspaceConfigIfChanged, repoImportExtStyle, requireBindingsOf, resetWorkspaceConfig, resolveRepoRoot, selectSourceFiles, siblingDeclarationExports, toPosix, unresolvedBindings, usesNodeNextResolution } from "./workspace.js";
 import type { Container, Contract, DepOrderEntry, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer, Snapshot, SymbolMapEntry, SymbolVersion } from "./protocol.js";
 import type { ExportTarget, ImportBinding, ImportExtStyle, ModuleExports, ReexportDecl, WorkspaceConfig } from "./workspace.js";
 
@@ -662,8 +662,8 @@ function extractTopLevelDecls(
   return { decls: disambiguateScopeKeys(groupOverloadDecls(decls, sf)), directives, requireImports: prelude.requireImports };
 }
 
-function collectTsFiles(rootDir: string): string[] {
-  return collectSourceFiles(rootDir, isSourcePath);
+function collectTsFiles(rootDir: string, paths?: string[]): string[] {
+  return paths === undefined ? collectSourceFiles(rootDir, isSourcePath) : selectSourceFiles(rootDir, paths, isSourcePath);
 }
 
 function containerIdForRel(relPath: string): string {
@@ -1086,11 +1086,11 @@ function reexportEdges(
   return { resolved: Array.from(resolved.values()), unresolved: Array.from(unresolved.values()) };
 }
 
-export function importRepo(repoRoot: string): Snapshot {
+export function importRepo(repoRoot: string, paths?: string[]): Snapshot {
   const absRoot = resolveRepoRoot(repoRoot);
   configuredRepoRoot = absRoot;
   resetWorkspaceConfig(absRoot);
-  const files = collectTsFiles(absRoot);
+  const files = collectTsFiles(absRoot, paths);
   repoImportExtStyle(getWorkspaceConfig(absRoot), files);
 
   const streaming = files.length > streamingThreshold();
@@ -1101,19 +1101,18 @@ export function importRepo(repoRoot: string): Snapshot {
   return importRepoFullChecker(absRoot, files, files);
 }
 
-export function importFiles(repoRoot: string, relPaths: string[]): Snapshot {
+export function importFiles(repoRoot: string, relPaths: string[], workspacePaths?: string[]): Snapshot {
   const absRoot = resolveRepoRoot(repoRoot);
   refreshRepoConfigIfChanged(absRoot);
-  const wanted = new Set<string>();
-  for (const rel of relPaths) {
-    if (!isSourcePath(rel)) continue;
-    const abs = path.resolve(absRoot, rel);
-    if (fs.existsSync(abs)) wanted.add(abs);
-  }
+  const workspace = workspacePaths === undefined ? undefined : new Set(workspacePaths);
+  const declarations = selectSourceFiles(absRoot, relPaths, (rel) => isTsDeclarationPath(rel) && (workspace?.has(rel) ?? true));
+  const allFiles = [...collectTsFiles(absRoot, workspacePaths), ...declarations].sort();
+  const permitted = new Set(allFiles);
+  const wanted = new Set(selectSourceFiles(absRoot, relPaths, (rel) => isSourcePath(rel) || isTsDeclarationPath(rel))
+    .filter((file) => permitted.has(file)));
   if (wanted.size === 0) return { snapshot_id: computeSnapshotId({}, {}), symbols: {}, containers: {} };
 
   // Mode follows WHOLE-repo size so contracts match what a full `importRepo` would produce.
-  const allFiles = collectTsFiles(absRoot);
   const streaming = allFiles.length > streamingThreshold();
   lastImportUsedSyntacticContracts = streaming;
   if (streaming) {
@@ -1159,19 +1158,13 @@ function importRepoFullChecker(
   // Incremental mode: index every in-repo source file the program loaded (for edge resolution), but
   // emit containers/symbols only for `emitOnly`. Also pull in internal targets of sibling `.d.ts`
   // re-exports (since `installResolverHook` loads the `.js` sibling rather than the `.d.ts`).
-  const extra = new Set(
-    (process.env["SACE_EXCLUDE"] ?? "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean),
-  );
   const programRepoFiles = (prog: ts.Program): string[] =>
     prog
       .getSourceFiles()
-      .map((sf) => path.resolve(sf.fileName))
-      .filter((f) => {
-        const rel = relOfAbs(f);
-        return rel !== null && !rel.split("/").some((seg) => isExcludedName(seg, extra)) && isSourcePath(f);
+      .map((source) => path.resolve(source.fileName))
+      .filter((file) => {
+        const rel = relOfAbs(file);
+        return rel !== null && allRel.has(rel);
       })
       .sort();
 

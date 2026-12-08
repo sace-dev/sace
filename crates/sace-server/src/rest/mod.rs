@@ -13,6 +13,7 @@ mod deps;
 mod diagnostics;
 mod git;
 mod handlers;
+mod ignore;
 
 #[cfg(test)]
 pub(crate) mod mock;
@@ -86,6 +87,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/v1/blobs/status", get(upload_stream::blob_status))
         .route("/v1/blobs/gc", post(upload_stream::collect_blob_garbage))
+        .route("/v1/repos/{repo}/ignore/sync", post(ignore::sync))
         .route(
             "/v1/repos/{repo}/git/resolve",
             post(resolve::resolve_git_conflicts),

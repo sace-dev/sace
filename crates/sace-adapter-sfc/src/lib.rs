@@ -115,19 +115,16 @@ impl LanguageAdapter for SfcAdapter {
     }
 
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
-        let root = Path::new(repo_root);
-        let paths = partition::discover(root)?;
-        self.import_files(repo_root, &paths)
+        let mut snapshot =
+            partition::import_disk(Path::new(repo_root), None, |path| self.serves_path(path))?;
+        graph::relink(self, None, &mut snapshot);
+        Ok(snapshot)
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
-        let mut snapshot = partition::import_paths(
-            Path::new(repo_root),
-            rel_paths
-                .iter()
-                .map(String::as_str)
-                .filter(|path| self.serves_path(path)),
-        )?;
+        let mut snapshot = partition::import_disk(Path::new(repo_root), Some(rel_paths), |path| {
+            self.serves_path(path)
+        })?;
         graph::relink(self, None, &mut snapshot);
         Ok(snapshot)
     }

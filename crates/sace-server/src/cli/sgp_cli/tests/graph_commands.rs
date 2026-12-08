@@ -5,6 +5,24 @@ use super::{
 use serde_json::json;
 
 #[test]
+fn installed_dependency_reads_are_planned_as_read_only_steps() -> TestResult {
+    let argv = [
+        "dep",
+        "read",
+        "@org/demo::format",
+        "--language",
+        "typescript",
+    ];
+    assert_eq!(
+        plan_of(&argv, false)?,
+        json!([{"op": "dep_read", "package": "@org/demo::format", "language": "typescript"}])
+    );
+    assert!(can_retry_after_tx_loss(&parsed(&argv)?));
+    assert!(plan_of(&["dep", "write", "demo"], false).is_err());
+    Ok(())
+}
+
+#[test]
 fn sgp_rename_and_split_parse_plan_and_usage() -> TestResult {
     // Help text advertises both commands under the right sections.
     assert!(USAGE.contains("split <file>"));
