@@ -123,6 +123,8 @@ const REQUIRED_TABLES_V2: &[&str] = &[
     "source_blobs",
     "source_blob_chunks",
     "source_entries",
+    "incremental_semantics_roots",
+    "incremental_semantics_entries",
 ];
 
 /// Required explicit secondary indexes at [`CURRENT_SCHEMA_VERSION`].
@@ -152,6 +154,7 @@ const REQUIRED_COLUMNS_V2: &[(&str, &str)] = &[
     ("snapshot_symbols", "namespace"),
     ("snapshot_sym_deltas", "namespace"),
     ("tx_test_gates", "tested_scope"),
+    ("incremental_semantics_entries", "encoding"),
 ];
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, StoreError> {
@@ -178,6 +181,15 @@ fn apply_v2_additive_schema_in_tx(tx: &Transaction<'_>) -> Result<(), StoreError
     apply_baseline_schema_in_tx(tx)?;
     tx.execute_batch(crate::source_inventory::DDL)
         .map_err(backend)?;
+    tx.execute_batch(crate::incremental_semantics::DDL)
+        .map_err(backend)?;
+    if !table_has_column(tx, "incremental_semantics_entries", "encoding")? {
+        tx.execute_batch(
+            "ALTER TABLE incremental_semantics_entries ADD COLUMN encoding
+             INTEGER NOT NULL DEFAULT 0 CHECK(encoding IN (0, 1))",
+        )
+        .map_err(backend)?;
+    }
     if !table_has_column(tx, "tx_test_gates", "tested_scope")? {
         tx.execute_batch("ALTER TABLE tx_test_gates ADD COLUMN tested_scope TEXT")
             .map_err(backend)?;

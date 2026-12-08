@@ -1212,3 +1212,88 @@ fn malformed_dialects_round_trip_and_keep_errors_in_validation() {
         assert_eq!(CssAdapter.advisories_scoped(&snap, &ids), [], "{path}");
     }
 }
+
+#[test]
+fn indexed_relink_adds_and_retires_native_links_in_untouched_stylesheets() {
+    use sace_engine::{IndexedImport, MemoryStore, ObjectStore};
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    const USES_THEME: &str = "@use \"theme\";\n.consumer { color: var(--brand); }\n";
+    const THEME: &str = ":root { --brand: red; }\n";
+    let consumer = "style/consumer.scss";
+    let provider = "style/_theme.scss";
+    let missing = import(&[(consumer, USES_THEME)]);
+    let resolved = import(&[(consumer, USES_THEME), (provider, THEME)]);
+
+    for (before, after, adding) in [(&missing, &resolved, true), (&resolved, &missing, false)] {
+        let mut store = MemoryStore::new();
+        let base_snapshot = store.put_snapshot(before.clone()).unwrap();
+        let paths = BTreeSet::from([provider.to_string()]);
+        let empty_paths = BTreeSet::new();
+        let replaced = if adding {
+            BTreeSet::new()
+        } else {
+            BTreeSet::from([cid_of(before, provider)])
+        };
+        let aliases = BTreeMap::new();
+        let target_path_exists: sace_engine::PinnedSourceLookup =
+            std::sync::Arc::new(|_: &str| true);
+        let input = IndexedImport {
+            store: &store,
+            base_snapshot: &base_snapshot,
+            baseline: &|| Err("indexed link tried to read the source tree".into()),
+            target_root: Path::new(""),
+            target_path_exists: &target_path_exists,
+            before_source: "before",
+            target_source: "after",
+            changed_paths: if adding { &paths } else { &empty_paths },
+            removed_paths: if adding { &empty_paths } else { &paths },
+            replaced_container_ids: &replaced,
+            aliases: &aliases,
+            excluded_bridge_languages: &BTreeSet::new(),
+            trace: None,
+        };
+        let mut partial = if adding {
+            import(&[(provider, THEME)])
+        } else {
+            Snapshot::default()
+        };
+        if adding {
+            let staged = partial.clone();
+            {
+                let _ceiling = sace_host::sync_memory::scope_batch_limit(|| 1);
+                assert!(
+                    CssAdapter
+                        .reconcile_indexed_import(&input, &mut partial)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            assert_eq!(partial, staged);
+        }
+        assert!(
+            CssAdapter
+                .reconcile_indexed_import(&input, &mut partial)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            partial
+                .containers
+                .values()
+                .all(|ctr| ctr.path_meta == provider)
+        );
+
+        let consumer_id = cid_of(before, consumer);
+        let changed: Vec<_> = partial
+            .symbols
+            .values()
+            .filter(|sv| sv.container_id == consumer_id)
+            .collect();
+        assert_eq!(changed.len(), 2);
+        for symbol in changed {
+            assert_eq!(*symbol, after.symbols[symbol.symbol_id.as_str()]);
+        }
+    }
+}

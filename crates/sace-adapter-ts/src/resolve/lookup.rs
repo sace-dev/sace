@@ -1,8 +1,8 @@
 //! Module, export, inheritance, and class-member target lookup for TypeScript resolution.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::PoisonError;
+use std::sync::{Mutex, PoisonError};
 
 use sace_model::{EdgeKind, Snapshot, SymbolId};
 
@@ -52,19 +52,83 @@ pub(super) fn class_members<'a>(snapshot: &'a Snapshot, container: &str) -> Clas
     members
 }
 
+#[derive(Clone)]
 pub(super) enum ResolvedModule {
     Graph(PathBuf),
     External,
     Missing,
 }
 
+type ModuleRequests = BTreeMap<String, [Option<ResolvedModule>; 2]>;
+pub(super) type ModulePathMemo = BTreeMap<PathBuf, Mutex<ModuleRequests>>;
+
 impl Index<'_> {
+    pub(super) fn memoize_module_paths(&mut self) {
+        self.module_paths = Some(
+            self.paths
+                .keys()
+                .map(|path| (path.clone(), Mutex::default()))
+                .collect(),
+        );
+    }
+
+    pub(super) fn observed_graph_modules(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let relative = |path: &Path| {
+            let path = path.strip_prefix(&self.root).ok()?.to_str()?;
+            Some(if cfg!(windows) {
+                path.replace('\\', "/")
+            } else {
+                path.to_owned()
+            })
+        };
+        let Some(paths) = &self.module_paths else {
+            return BTreeMap::new();
+        };
+        paths
+            .iter()
+            .filter_map(|(from, requests)| {
+                let requests = requests.lock().unwrap_or_else(PoisonError::into_inner);
+                let targets: BTreeSet<_> = requests
+                    .values()
+                    .flat_map(|modes| modes.iter().flatten())
+                    .filter_map(|module| match module {
+                        ResolvedModule::Graph(path) => relative(path),
+                        ResolvedModule::External | ResolvedModule::Missing => None,
+                    })
+                    .collect();
+                if targets.is_empty() {
+                    return None;
+                }
+                Some((relative(from)?, targets))
+            })
+            .collect()
+    }
+
     pub(super) fn module_path(
         &self,
         from: &Path,
         specifier: &str,
         is_type: bool,
     ) -> ResolvedModule {
+        let Some(requests) = self.module_paths.as_ref().and_then(|paths| paths.get(from)) else {
+            return self.resolve_module_path(from, specifier, is_type);
+        };
+        // The same request recurs for each symbol using an import, and through every caller of
+        // a re-export. Resolve it once for this pinned workspace, including failed requests.
+        let mut requests = requests.lock().unwrap_or_else(PoisonError::into_inner);
+        let mode = usize::from(is_type);
+        if let Some(resolved) = requests
+            .get(specifier)
+            .and_then(|modes| modes[mode].as_ref())
+        {
+            return resolved.clone();
+        }
+        let resolved = self.resolve_module_path(from, specifier, is_type);
+        requests.entry(specifier.to_owned()).or_default()[mode] = Some(resolved.clone());
+        resolved
+    }
+
+    fn resolve_module_path(&self, from: &Path, specifier: &str, is_type: bool) -> ResolvedModule {
         let resolver = if is_type {
             &self.type_resolver
         } else {

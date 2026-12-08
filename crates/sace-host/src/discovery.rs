@@ -34,6 +34,7 @@ pub use policy::{
 };
 pub use snapshot_path::{
     PathResolution, SnapshotPath, resolve_filesystem_path, resolve_snapshot_path,
+    workspace_path_exists,
 };
 
 use crate::{SourceDecodeError, SourceEncodings, command, spawn_in_group_with_stdin, wait_bounded};

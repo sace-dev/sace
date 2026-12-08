@@ -19,19 +19,21 @@ impl SqliteStore {
         tx: &rusqlite::Transaction<'_>,
         delta: DeltaCommit<'_>,
     ) -> Result<CommitId, StoreError> {
+        Self::check_delta_ref_in_tx(tx, delta)?;
+        let blob_keys = Self::write_delta_objects_in_tx(tx, delta)?;
+        Self::publish_delta_ref_in_tx(tx, delta, &blob_keys)?;
+        Ok(delta.commit.commit_id.clone())
+    }
+
+    pub(crate) fn check_delta_ref_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        delta: DeltaCommit<'_>,
+    ) -> Result<(), StoreError> {
         let DeltaCommit {
             ref_name,
             expected_parent_commit,
-            parent_snapshot_id,
-            new_snapshot_id,
-            commit,
-            delta_symbols,
-            delta_containers,
-            deleted_containers,
-            pins,
+            ..
         } = delta;
-
-        // 1. Atomic CAS check on `refs`
         let current: Option<String> = tx
             .query_row(
                 "SELECT commit_id FROM refs WHERE name = ?1",
@@ -48,7 +50,24 @@ impl SqliteStore {
             });
         }
 
-        // 1b. The committing tx's own pins go with the landing commit (#284): released inside
+        Ok(())
+    }
+
+    pub(crate) fn write_delta_objects_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        delta: DeltaCommit<'_>,
+    ) -> Result<BTreeMap<SymbolId, String>, StoreError> {
+        let DeltaCommit {
+            parent_snapshot_id,
+            new_snapshot_id,
+            commit,
+            delta_symbols,
+            delta_containers,
+            deleted_containers,
+            pins,
+            ..
+        } = delta;
+        // The committing tx's own pins go with the landing commit (#284): released inside
         //     THIS transaction, so a commit that fails from here on rolls back and keeps them.
         for pin in pins.release {
             tx.prepare_cached("DELETE FROM gc_pins WHERE pin_id = ?1")
@@ -140,7 +159,7 @@ impl SqliteStore {
         )
         .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
 
-        // 3. Persist Commit + CAS ref
+        // Persist the immutable commit.
         let cid = commit.commit_id.clone();
         let cjson = serde_json::to_string(commit).map_err(codec_err)?;
         tx.execute(
@@ -148,13 +167,38 @@ impl SqliteStore {
             params![cid, cjson],
         )
         .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
-        tx.execute(
-            "UPDATE refs SET commit_id = ?2 WHERE name = ?1",
-            params![ref_name, cid],
-        )
-        .map_err(|e| StoreError::RefNotFound(e.to_string()))?;
+        Ok(blob_keys)
+    }
 
-        // 4. Atomically move the HEAD index along (`SACE.Delta.head_index_coherent`) in O(k):
+    pub(crate) fn publish_delta_ref_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        delta: DeltaCommit<'_>,
+        blob_keys: &BTreeMap<SymbolId, String>,
+    ) -> Result<(), StoreError> {
+        let DeltaCommit {
+            ref_name,
+            expected_parent_commit,
+            parent_snapshot_id,
+            new_snapshot_id,
+            commit,
+            delta_symbols,
+            delta_containers,
+            deleted_containers,
+            pins,
+            ..
+        } = delta;
+        let updated = tx
+            .execute(
+                "UPDATE refs SET commit_id = ?2 WHERE name = ?1 AND commit_id = ?3",
+                params![ref_name, commit.commit_id, expected_parent_commit],
+            )
+            .map_err(|e| StoreError::RefNotFound(e.to_string()))?;
+        if updated != 1 {
+            Self::check_delta_ref_in_tx(tx, delta)?;
+            return Err(backend("ref CAS did not update a row"));
+        }
+
+        // Atomically move the HEAD index along (`SACE.Delta.head_index_coherent`) in O(k):
         //    never a full `head_*` copy, whichever refs stay behind (#74, #77).
         //    - The new snapshot is already materialized (another ref sits there): share it.
         //    - Pre-#74 per-ref copies at the parent: take one (the ref's own if any), the rest
@@ -192,7 +236,7 @@ impl SqliteStore {
                 delta_symbols,
                 delta_containers,
                 deleted_containers,
-                &blob_keys,
+                blob_keys,
             )?;
         } else if let [key] = parent_keys.as_slice()
             && !left_behind.contains(PRIMARY_REF)
@@ -223,7 +267,7 @@ impl SqliteStore {
                 delta_symbols,
                 delta_containers,
                 deleted_containers,
-                &blob_keys,
+                blob_keys,
             )?;
         } else if Self::head_idx(tx, new_snapshot_id)?.is_some() {
             // An overlay already serves the new snapshot: shared in O(1).
@@ -247,7 +291,7 @@ impl SqliteStore {
                 delta_symbols,
                 delta_containers,
                 deleted_containers,
-                &blob_keys,
+                blob_keys,
             )?;
             Self::materialize_large_overlay_in_tx(tx, &target, &base, new_snapshot_id)?;
         } else {
@@ -255,7 +299,7 @@ impl SqliteStore {
             Self::rebuild_head_index_in_tx(tx, &key, new_snapshot_id)?;
         }
         Self::prune_head_indexes_in_tx(tx, Dedupe::At(parent_snapshot_id))?;
-        Ok(cid)
+        Ok(())
     }
 
     /// The body of [`ObjectStore::cas_ref`] inside the caller's open `IMMEDIATE` transaction.

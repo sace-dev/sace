@@ -12,6 +12,7 @@ sace-adapter-config.workspace = true
 sace-engine.workspace = true
 sace-host.workspace = true
 sace-model.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 oxc_allocator = "=0.152.0"
 oxc_ast = "=0.152.0"

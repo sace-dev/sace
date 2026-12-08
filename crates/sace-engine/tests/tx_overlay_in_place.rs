@@ -108,6 +108,7 @@ fn in_place_tx_overlay_matches_the_cloning_overlay() {
         container_writes: BTreeMap::from([("ctr_c".to_string(), created)]),
         deleted_containers: BTreeSet::from(["ctr_d".to_string()]),
         container_bases: BTreeMap::new(),
+        staged_source_writes: BTreeMap::new(),
         unresolved_ratchet: UnresolvedRatchet::default(),
     };
     let ids: BTreeSet<String> = ["ctr_a", "ctr_b", "ctr_c", "ctr_d"]

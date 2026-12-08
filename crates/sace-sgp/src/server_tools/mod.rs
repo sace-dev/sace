@@ -92,6 +92,7 @@ mod tx_search_filter_tests {
             container_writes: BTreeMap::from([("ctr_move".into(), moved_ctr)]),
             deleted_containers: BTreeSet::from(["ctr_del".into()]),
             container_bases: BTreeMap::from([("ctr_move".into(), Some(c_move))]),
+            staged_source_writes: BTreeMap::new(),
             unresolved_ratchet: UnresolvedRatchet::default(),
         };
         let filter = SearchFilter {

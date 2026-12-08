@@ -1,8 +1,11 @@
 //! `ObjectStore` container, reverse-caller, scope-collision, and closure query methods.
 
-use crate::codec::{CTR_TOMBSTONE, MASK_CTR, MAX_CHANGED_DELTA_STEPS, decode_blob};
+use super::decode_snapshot_blobs;
+use crate::codec::{
+    CTR_TOMBSTONE, MASK_CTR, MAX_CHANGED_DELTA_STEPS, decode_blob, decoded_blob_bytes,
+};
 use crate::{MASK_SYM, SqliteStore, backend};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sace_engine::{ObjectStore, StoreError};
 use sace_model::{Container, ContainerId, EdgeKind, ScopeKey, Snapshot, SymbolId, SymbolVersion};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,13 +36,47 @@ impl SqliteStore {
             stmt.query(params![index.key])
         }
         .map_err(backend)?;
+        visit_indexed_payloads(&mut rows, visit)
+    }
+
+    pub(crate) fn os_visit_live_symbol_names(
+        &self,
+        snapshot_id: &str,
+        visit: &mut dyn FnMut(&str, &str, &str),
+    ) -> Result<(), StoreError> {
+        let mut conn = self.read_conn();
+        conn.pin_transaction()?;
+        let Some(index) = Self::head_idx(&conn, snapshot_id)? else {
+            drop(conn);
+            return self.os_visit_live_snapshot_symbols(snapshot_id, &mut |symbol| {
+                visit(
+                    &symbol.symbol_id,
+                    &symbol.display_name,
+                    &symbol.container_id,
+                );
+            });
+        };
+        let query = if index.ov.is_some() {
+            VISIT_OVERLAY_SYMBOL_NAMES
+        } else {
+            VISIT_MATERIALIZED_SYMBOL_NAMES
+        };
+        let mut stmt = conn.prepare_cached(query).map_err(backend)?;
+        let mut rows = if let Some(overlay) = index.ov {
+            stmt.query(params![index.key, overlay, MASK_SYM])
+        } else {
+            stmt.query(params![index.key])
+        }
+        .map_err(backend)?;
+
         while let Some(row) = rows.next().map_err(backend)? {
-            let payload = row
-                .get_ref(1)
-                .map_err(backend)?
-                .as_blob()
-                .map_err(backend)?;
-            visit(decode_blob(payload)?);
+            let name = |column| {
+                row.get_ref(column)
+                    .map_err(backend)?
+                    .as_str()
+                    .map_err(backend)
+            };
+            visit(name(0)?, name(1)?, name(2)?);
         }
         Ok(())
     }
@@ -166,7 +203,15 @@ impl SqliteStore {
         prefix: &str,
     ) -> Result<Vec<Container>, StoreError> {
         let conn = self.read_conn();
-        if let Some(idx) = Self::head_idx(&conn, snapshot_id)? {
+        Self::list_containers_at(&conn, snapshot_id, prefix)
+    }
+
+    pub(crate) fn list_containers_at(
+        conn: &Connection,
+        snapshot_id: &str,
+        prefix: &str,
+    ) -> Result<Vec<Container>, StoreError> {
+        if let Some(idx) = Self::head_idx(conn, snapshot_id)? {
             // Full scan, or a true B-tree range scan `[prefix, hi)` on `idx_hc_path` (< 1 ms on
             // 61k containers!), run per layer and merged in `container_id` order.
             let (sql, range) = if prefix.is_empty() {
@@ -197,7 +242,7 @@ impl SqliteStore {
                 Some(ov) => Self::decoded_rows(&mut stmt, args(ov))?,
                 None => Vec::new(),
             };
-            let masked = Self::masked_ids(&conn, &idx, MASK_CTR)?;
+            let masked = Self::masked_ids(conn, &idx, MASK_CTR)?;
             let mut rows = stmt
                 .query(args(&idx.key))
                 .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
@@ -215,7 +260,7 @@ impl SqliteStore {
             return Ok(out);
         }
 
-        Self::historical_containers(&conn, snapshot_id, prefix, usize::MAX)
+        Self::historical_containers(conn, snapshot_id, prefix, usize::MAX)
     }
 
     pub(crate) fn os_container_paths_in_snapshot(
@@ -295,7 +340,15 @@ impl SqliteStore {
         container_id: &str,
     ) -> Result<Vec<SymbolVersion>, StoreError> {
         let conn = self.read_conn();
-        if let Some(idx) = Self::head_idx(&conn, snapshot_id)? {
+        Self::container_members_at(&conn, snapshot_id, container_id)
+    }
+
+    pub(crate) fn container_members_at(
+        conn: &Connection,
+        snapshot_id: &str,
+        container_id: &str,
+    ) -> Result<Vec<SymbolVersion>, StoreError> {
+        if let Some(idx) = Self::head_idx(conn, snapshot_id)? {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT b.payload FROM head_symbols s INDEXED BY idx_hs_ctr \
@@ -306,7 +359,7 @@ impl SqliteStore {
             let mut out: Vec<SymbolVersion> =
                 Self::decoded_rows(&mut stmt, params![idx.key, container_id])?;
             if let Some(ov) = idx.ov.as_deref() {
-                let masked = Self::masked_ids(&conn, &idx, MASK_SYM)?;
+                let masked = Self::masked_ids(conn, &idx, MASK_SYM)?;
                 out.retain(|sv| !masked.contains(&sv.symbol_id));
                 out.extend(Self::decoded_rows::<SymbolVersion>(
                     &mut stmt,
@@ -318,7 +371,7 @@ impl SqliteStore {
         }
 
         // Historical delta snapshot: collect candidate symbol_ids from base + delta layers
-        let chain = Self::delta_chain(&conn, snapshot_id)?;
+        let chain = Self::delta_chain(conn, snapshot_id)?;
         let (base_id, deltas) = chain
             .split_last()
             .ok_or_else(|| StoreError::SnapshotNotFound(snapshot_id.to_string()))?;
@@ -353,8 +406,8 @@ impl SqliteStore {
         }
         let mut out = Vec::new();
         for sid in cand_ids {
-            if let Some(vh) = Self::resolve_sym_hash_on_chain(&conn, &chain, &sid)?
-                && let Ok(sv) = Self::load_sym_blob(&conn, &vh)
+            if let Some(vh) = Self::resolve_sym_hash_on_chain(conn, &chain, &sid)?
+                && let Ok(sv) = Self::load_sym_blob(conn, &vh)
                 && sv.alive
                 && sv.container_id == container_id
             {
@@ -373,10 +426,18 @@ impl SqliteStore {
             return Ok(BTreeMap::new());
         }
         let conn = self.read_conn();
+        Self::containers_at(&conn, snapshot_id, container_ids)
+    }
+
+    pub(crate) fn containers_at(
+        conn: &Connection,
+        snapshot_id: &str,
+        container_ids: &BTreeSet<ContainerId>,
+    ) -> Result<BTreeMap<ContainerId, Container>, StoreError> {
         let mut out = BTreeMap::new();
         for cid in container_ids {
-            if let Some(ch) = Self::resolve_ctr_hash(&conn, snapshot_id, cid)? {
-                out.insert(cid.clone(), Self::load_ctr_blob(&conn, &ch)?);
+            if let Some(ch) = Self::resolve_ctr_hash(conn, snapshot_id, cid)? {
+                out.insert(cid.clone(), Self::load_ctr_blob(conn, &ch)?);
             }
         }
         Ok(out)
@@ -832,6 +893,47 @@ impl SqliteStore {
     }
 }
 
+/// Keep the read view pinned while copying only a small ordered batch out of `SQLite`.
+/// The codec owns per-blob bounds, and a single larger row is decoded without a batch copy.
+fn visit_indexed_payloads(
+    rows: &mut rusqlite::Rows<'_>,
+    visit: &mut dyn FnMut(SymbolVersion),
+) -> Result<(), StoreError> {
+    const BATCH_BYTES: usize = 8 * 1024 * 1024;
+    const BATCH_ROWS: usize = 2_048;
+    let mut batch = Vec::with_capacity(BATCH_ROWS);
+    let mut reserved = 0usize;
+    while let Some(row) = rows.next().map_err(backend)? {
+        let payload = row
+            .get_ref(1)
+            .map_err(backend)?
+            .as_blob()
+            .map_err(backend)?;
+        let bytes = decoded_blob_bytes(payload).max(payload.len());
+        if batch.len() == BATCH_ROWS || reserved.saturating_add(bytes) > BATCH_BYTES {
+            visit_payload_batch(std::mem::take(&mut batch), visit)?;
+            reserved = 0;
+        }
+        if bytes > BATCH_BYTES {
+            visit(decode_blob(payload)?);
+        } else {
+            batch.push((row.get(0).map_err(backend)?, payload.to_vec()));
+            reserved += bytes;
+        }
+    }
+    visit_payload_batch(batch, visit)
+}
+
+fn visit_payload_batch(
+    batch: Vec<(String, Vec<u8>)>,
+    visit: &mut dyn FnMut(SymbolVersion),
+) -> Result<(), StoreError> {
+    for (_, symbol) in decode_snapshot_blobs(batch)? {
+        visit(symbol);
+    }
+    Ok(())
+}
+
 const VISIT_MATERIALIZED_SYMBOLS: &str = "SELECT s.symbol_id, b.payload FROM head_symbols s
      LEFT JOIN symbol_blobs b ON b.version_hash = s.version_hash
      WHERE s.ref_name = ?1 AND s.alive = 1 ORDER BY s.symbol_id";
@@ -847,3 +949,18 @@ const VISIT_OVERLAY_SYMBOLS: &str = "SELECT s.symbol_id, b.payload FROM head_sym
      LEFT JOIN symbol_blobs b ON b.version_hash = s.version_hash
      WHERE s.ref_name = ?2 AND s.alive = 1
      ORDER BY 1";
+
+const VISIT_MATERIALIZED_SYMBOL_NAMES: &str = "
+    SELECT symbol_id, display_name, container_id FROM head_symbols
+    WHERE ref_name = ?1 AND alive = 1 ORDER BY symbol_id";
+
+const VISIT_OVERLAY_SYMBOL_NAMES: &str = "
+    SELECT s.symbol_id, s.display_name, s.container_id FROM head_symbols s
+    WHERE s.ref_name = ?1 AND s.alive = 1 AND NOT EXISTS (
+        SELECT 1 FROM head_overlay_masks m
+        WHERE m.ov_key = ?2 AND m.kind = ?3 AND m.id = s.symbol_id
+    )
+    UNION ALL
+    SELECT symbol_id, display_name, container_id FROM head_symbols
+    WHERE ref_name = ?2 AND alive = 1
+    ORDER BY 1";

@@ -28,6 +28,7 @@ pub mod durable_tx;
 mod graph_health;
 mod head_index;
 mod head_lifecycle;
+mod incremental_semantics;
 pub mod migrations;
 mod object_store;
 mod read_pool;
@@ -547,6 +548,63 @@ impl ObjectStore for SqliteStore {
         self.os_list_containers_in_snapshot(snapshot_id, prefix)
     }
 
+    fn load_incremental_semantics(
+        &self,
+        source: &str,
+        adapter: &str,
+    ) -> Result<Option<BTreeMap<String, Vec<u8>>>, StoreError> {
+        self.os_load_incremental_semantics(source, adapter)
+    }
+
+    fn record_incremental_semantics(
+        &mut self,
+        source: &str,
+        adapter: &str,
+        entries: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<(), StoreError> {
+        self.os_record_incremental_semantics(source, adapter, entries)
+    }
+
+    fn record_incremental_semantics_delta(
+        &mut self,
+        source: &str,
+        parent_source: &str,
+        adapter: &str,
+        entries: &BTreeMap<String, Option<Vec<u8>>>,
+    ) -> Result<(), StoreError> {
+        self.os_record_incremental_semantics_delta(
+            source,
+            parent_source,
+            adapter,
+            entries,
+            incremental_semantics::ExistingFacts::VerifyBytes,
+        )
+    }
+
+    fn record_incremental_semantics_delta_if_missing(
+        &mut self,
+        source: &str,
+        parent_source: &str,
+        adapter: &str,
+        entries: &BTreeMap<String, Option<Vec<u8>>>,
+    ) -> Result<(), StoreError> {
+        self.os_record_incremental_semantics_delta(
+            source,
+            parent_source,
+            adapter,
+            entries,
+            incremental_semantics::ExistingFacts::KeepEquivalent,
+        )
+    }
+
+    fn inherit_incremental_semantics(
+        &mut self,
+        source: &str,
+        parent_source: &str,
+    ) -> Result<(), StoreError> {
+        self.os_inherit_incremental_semantics(source, parent_source)
+    }
+
     fn container_paths_in_snapshot(
         &self,
         snapshot_id: &str,
@@ -572,6 +630,38 @@ impl ObjectStore for SqliteStore {
         visit: &mut dyn FnMut(SymbolVersion),
     ) -> Result<(), StoreError> {
         self.os_visit_live_snapshot_symbols(snapshot_id, visit)
+    }
+
+    fn visit_live_symbol_names(
+        &self,
+        snapshot_id: &str,
+        visit: &mut dyn FnMut(&str, &str, &str),
+    ) -> Result<(), StoreError> {
+        self.os_visit_live_symbol_names(snapshot_id, visit)
+    }
+
+    fn get_container_slice(
+        &self,
+        snapshot_id: &str,
+        container_ids: &BTreeSet<ContainerId>,
+    ) -> Result<Snapshot, StoreError> {
+        self.os_get_container_slice(snapshot_id, container_ids)
+    }
+
+    fn reverse_calling_containers_in_snapshot(
+        &self,
+        snapshot_id: &str,
+        target_ids: &BTreeSet<SymbolId>,
+    ) -> Result<BTreeSet<ContainerId>, StoreError> {
+        self.os_reverse_calling_containers_in_snapshot(snapshot_id, target_ids)
+    }
+
+    fn container_ids_for_paths_in_snapshot(
+        &self,
+        snapshot_id: &str,
+        paths: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, BTreeSet<ContainerId>>, StoreError> {
+        self.os_container_ids_for_paths_in_snapshot(snapshot_id, paths)
     }
 
     fn get_containers_in_snapshot(
@@ -782,6 +872,36 @@ impl ObjectStore for SqliteStore {
 
     fn commit_delta_full(&mut self, delta: DeltaCommit<'_>) -> Result<CommitId, StoreError> {
         self.os_commit_delta_full(delta)
+    }
+
+    fn has_source_revision(&self, commit_id: &str) -> Result<bool, StoreError> {
+        Self::has_source_revision(self, commit_id)
+    }
+
+    fn source_text_matches(
+        &self,
+        commit_id: &str,
+        path: &str,
+        text: &str,
+    ) -> Result<bool, StoreError> {
+        self.os_source_text_matches(commit_id, path, text)
+    }
+
+    fn commit_projected_delta(
+        &mut self,
+        delta: DeltaCommit<'_>,
+        adapter: &dyn sace_engine::LanguageAdapter,
+        tx: &sace_engine::TxHandle,
+    ) -> Result<CommitId, StoreError> {
+        self.os_commit_projected_delta_chain(&[(delta, tx)], adapter)
+    }
+
+    fn commit_projected_delta_chain(
+        &mut self,
+        steps: &[(DeltaCommit<'_>, &sace_engine::TxHandle)],
+        adapter: &dyn sace_engine::LanguageAdapter,
+    ) -> Result<CommitId, StoreError> {
+        self.os_commit_projected_delta_chain(steps, adapter)
     }
 
     fn commit_git_sync(

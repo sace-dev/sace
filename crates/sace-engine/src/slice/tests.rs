@@ -533,6 +533,10 @@ fn splice_matches_crlf_members_in_both_checkout_styles() {
         .collect::<Vec<_>>()
     };
     assert_eq!(
+        splice_projection(&text, &base, &crlf(&after)),
+        Some(expected.clone())
+    );
+    assert_eq!(
         splice_projection(&text, &crlf(before), &crlf(&after)),
         Some(expected)
     );

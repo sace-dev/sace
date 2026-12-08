@@ -90,4 +90,105 @@ theorem planted_torn_publication_is_unpaired :
   have witness := h.1 0
   simp at witness
 
+/-- Two graph-addressable regions separated by original, unmatched source bytes. -/
+structure NativeFile (Bytes : Type) where
+  leadingBytes : Bytes
+  first : Bytes
+  separator : Bytes
+  second : Bytes
+  trailingBytes : Bytes
+
+inductive Region where
+  | first
+  | second
+
+def selected {B : Type} (region : Region) (source : NativeFile B) : B :=
+  match region with
+  | .first => source.first
+  | .second => source.second
+
+def other {B : Type} (region : Region) (source : NativeFile B) : B :=
+  match region with
+  | .first => source.second
+  | .second => source.first
+
+def splice {B : Type} (region : Region) (source : NativeFile B) (replacement : B) :
+    NativeFile B :=
+  match region with
+  | .first => { source with first := replacement }
+  | .second => { source with second := replacement }
+
+def rebaseSplice {B : Type} [DecidableEq B] (region : Region)
+    (staged current : NativeFile B) (replacement : B) : Option (NativeFile B) :=
+  if selected region staged = selected region current then
+    some (splice region current replacement)
+  else none
+
+theorem rebased_splice_retains_current_bytes {B : Type} [DecidableEq B]
+    (region : Region) (staged current landed : NativeFile B) (replacement : B)
+    (h : rebaseSplice region staged current replacement = some landed) :
+    selected region landed = replacement ∧ other region landed = other region current ∧
+      landed.leadingBytes = current.leadingBytes ∧ landed.separator = current.separator ∧
+      landed.trailingBytes = current.trailingBytes := by
+  unfold rebaseSplice at h
+  split at h
+  · have heq := Option.some.inj h
+    subst landed
+    cases region <;> simp [splice, selected, other]
+  · contradiction
+
+theorem stale_splice_of_same_region_refuses {B : Type} [DecidableEq B]
+    (region : Region) (staged current : NativeFile B) (replacement : B)
+    (h : selected region staged ≠ selected region current) :
+    rebaseSplice region staged current replacement = none := by
+  simp [rebaseSplice, h]
+
+def prepareLanding {R G S : Type} [DecidableEq R] (db : Store R G S)
+    (job : Landing R G S) : Option (Store R G S) :=
+  if db.head = job.expected ∧ (db.graphs job.id).isNone ∧
+      (db.sources job.id).isNone ∧ job.sources.isSome then
+    some (apply db job)
+  else none
+
+def publishGroup {R G S : Type} [DecidableEq R] (db : Store R G S)
+    (jobs : List (Landing R G S)) : Store R G S :=
+  (jobs.foldlM prepareLanding db).getD db
+
+theorem rejected_group_restores_head_and_history {R G S : Type} [DecidableEq R]
+    (db : Store R G S) (jobs : List (Landing R G S))
+    (refused : jobs.foldlM prepareLanding db = none) :
+    publishGroup db jobs = db := by
+  simp [publishGroup, refused]
+
+theorem prepared_group_preserves_pairing {R G S : Type} [DecidableEq R]
+    (db result : Store R G S) (jobs : List (Landing R G S)) (h : paired db)
+    (prepared : jobs.foldlM prepareLanding db = some result) : paired result := by
+  induction jobs generalizing db with
+  | nil =>
+    simp at prepared
+    subst result
+    exact h
+  | cons job rest ih =>
+    simp only [List.foldlM_cons] at prepared
+    cases hstep : prepareLanding db job with
+    | none => simp [hstep] at prepared
+    | some next =>
+      have hnext : paired next := by
+        unfold prepareLanding at hstep
+        split at hstep
+        · have heq := Option.some.inj hstep
+          subst next
+          exact paired_apply db job h
+        · contradiction
+      exact ih next hnext (by simpa [hstep] using prepared)
+
+theorem published_groups_keep_every_graph_paired {R G S : Type} [DecidableEq R]
+    (db : Store R G S) (jobs : List (Landing R G S)) (h : paired db) :
+    paired (publishGroup db jobs) := by
+  cases prepared : jobs.foldlM prepareLanding db with
+  | none => simpa [publishGroup, prepared] using h
+  | some result =>
+    simp [publishGroup, prepared]
+    exact prepared_group_preserves_pairing db result jobs h prepared
+
 end SACE.SourceInventory

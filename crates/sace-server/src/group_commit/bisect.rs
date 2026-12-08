@@ -138,6 +138,10 @@ fn union_delta_tx(target_ref: &str, head: (&CommitId, &Commit), batch: &[Prepare
         container_writes: BTreeMap::new(),
         deleted_containers: BTreeSet::new(),
         container_bases: BTreeMap::new(),
+        staged_source_writes: batch
+            .iter()
+            .flat_map(|prepared| prepared.tx.staged_source_writes.clone())
+            .collect(),
         unresolved_ratchet: sace_engine::UnresolvedRatchet::Off,
     }
 }
@@ -274,11 +278,7 @@ impl GroupCommitter {
             pending
                 .iter()
                 .map(|p| {
-                    if p.tx.writes.is_empty()
-                        && p.tx.container_writes.is_empty()
-                        && p.tx.deleted_containers.is_empty()
-                        && p.tx.order_touched.is_empty()
-                    {
+                    if p.tx.staged_len() == 0 && p.tx.order_touched.is_empty() {
                         return crate::scheduler::CompileClass::Express;
                     }
                     match crate::scheduler::tx_touched_paths(s, &p.tx) {
@@ -295,7 +295,7 @@ impl GroupCommitter {
         for (index, (p, class)) in pending.iter().zip(classes).enumerate() {
             if let Some(reason) = ineligible_reason(&p.tx, class) {
                 run.decide(index, GroupTxOutcome::Ineligible { reason });
-            } else if p.tx.writes.is_empty() {
+            } else if p.tx.staged_len() == 0 {
                 run.decide(
                     index,
                     GroupTxOutcome::Rejected(CommitError::EmptyTransaction(p.tx.tx_id)),
@@ -942,7 +942,15 @@ impl GroupCommitter {
         };
         Ok(self
             .with_store(|s| {
-                build_and_commit_delta_chain(s, target_ref, head_cid, head_commit, batch, &per_tx)
+                build_and_commit_delta_chain(
+                    s,
+                    adapter,
+                    target_ref,
+                    head_cid,
+                    head_commit,
+                    batch,
+                    &per_tx,
+                )
             })?
             .map_err(CommitError::from)?)
     }

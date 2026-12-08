@@ -208,6 +208,7 @@ fn tx_on_head(store: &Mutex<MemoryStore>, tx_id: u64, writes: Vec<SymbolVersion>
         container_writes: BTreeMap::new(),
         deleted_containers: BTreeSet::new(),
         container_bases: BTreeMap::new(),
+        staged_source_writes: BTreeMap::new(),
         unresolved_ratchet: UnresolvedRatchet::Off,
     }
 }
@@ -775,6 +776,7 @@ fn tx_on_head_store<S: ObjectStore>(
         container_writes: BTreeMap::new(),
         deleted_containers: BTreeSet::new(),
         container_bases: BTreeMap::new(),
+        staged_source_writes: BTreeMap::new(),
         unresolved_ratchet: UnresolvedRatchet::Off,
     }
 }

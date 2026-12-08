@@ -44,17 +44,13 @@ impl<'a> Stylesheets<'a> {
                 .entry(container.path_meta.as_str())
                 .or_default();
             for symbol in snapshot.live_symbols_in_container(&container.container_id) {
-                if sheet.anchor.is_none_or(|anchor| {
-                    (symbol.order_rank, &symbol.symbol_id) < (anchor.order_rank, &anchor.symbol_id)
-                }) {
+                if sheet
+                    .anchor
+                    .is_none_or(|anchor| anchor_order(symbol) < anchor_order(anchor))
+                {
                     sheet.anchor = Some(symbol);
                 }
-                for class in symbol
-                    .contract
-                    .surface
-                    .lines()
-                    .filter_map(|line| line.strip_prefix("class ."))
-                {
+                for class in stylesheet_classes(symbol) {
                     sheet
                         .classes
                         .entry(class)
@@ -95,6 +91,18 @@ impl<'a> Stylesheets<'a> {
     pub(super) fn is_empty(&self) -> bool {
         self.by_path.is_empty()
     }
+}
+
+pub(super) fn anchor_order(symbol: &SymbolVersion) -> (u64, &str) {
+    (symbol.order_rank, &symbol.symbol_id)
+}
+
+pub(super) fn stylesheet_classes(symbol: &SymbolVersion) -> impl Iterator<Item = &str> {
+    symbol
+        .contract
+        .surface
+        .lines()
+        .filter_map(|line| line.strip_prefix("class ."))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -237,11 +245,20 @@ pub fn has_script_stylesheet_imports(snapshot: &Snapshot, container_id: &str) ->
     let Some(container) = snapshot.containers.get(container_id) else {
         return false;
     };
-    let members = snapshot.live_symbols_in_container(container_id);
-    !Imports::scan(&container.path_meta, members.iter().copied())
+    snapshot
+        .live_symbols_in_container(container_id)
+        .into_iter()
+        .any(|symbol| requests_stylesheet(&container.path_meta, symbol))
+}
+
+pub(super) fn requests_stylesheet(path: &str, symbol: &SymbolVersion) -> bool {
+    if !symbol.body.contains("import") {
+        return false;
+    }
+    !Imports::scan(path, std::iter::once(symbol))
         .bindings
         .is_empty()
-        || members.into_iter().any(|symbol| {
+        || {
             let mut stream = tokens(&symbol.body).peekable();
             while let Some(token) = stream.next() {
                 if token == Token::Word("import")
@@ -251,7 +268,7 @@ pub fn has_script_stylesheet_imports(snapshot: &Snapshot, container_id: &str) ->
                 }
             }
             false
-        })
+        }
 }
 
 fn is_style(path: &str, module: bool) -> bool {

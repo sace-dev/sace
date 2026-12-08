@@ -1,6 +1,8 @@
 //! Commit-keyed filesystem inventories and deduplicated raw source bytes.
 
 mod census;
+mod projected_chain;
+mod projection;
 mod queries;
 
 #[cfg(test)]
@@ -9,7 +11,7 @@ mod tests;
 use crate::{SqliteStore, backend};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sace_engine::{DeltaCommit, ObjectStore, StoreError};
-use sace_model::CommitId;
+use sace_model::{Commit, CommitId};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
 
@@ -200,39 +202,54 @@ impl SqliteStore {
         changes: impl IntoIterator<Item = Result<SourceChange, StoreError>>,
     ) -> Result<CommitId, StoreError> {
         sace_engine::dag::check_commit_seq(self, delta.commit)?;
-        if delta.commit.parents.first().map(String::as_str) != Some(delta.expected_parent_commit) {
-            return Err(backend("source delta requires the expected first parent"));
-        }
         let parent = self.get_commit(delta.expected_parent_commit)?;
-        if parent.snapshot_id != delta.parent_snapshot_id
-            || delta.commit.snapshot_id != delta.new_snapshot_id
-            || delta.new_snapshot_id == delta.parent_snapshot_id
-        {
-            return Err(backend("invalid graph snapshot identity for source delta"));
-        }
         let mut conn = self.conn();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(backend)?;
-        let destination_exists: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM snapshots WHERE snapshot_id = ?1)
-                 OR EXISTS(SELECT 1 FROM commits WHERE commit_id = ?2)",
-                params![delta.new_snapshot_id, delta.commit.commit_id],
-                |row| row.get(0),
-            )
-            .map_err(backend)?;
-        let commit_id = Self::commit_delta_in_tx(&tx, delta)?;
-        if destination_exists {
-            return Err(backend(
-                "source delta would overwrite an immutable revision",
-            ));
-        }
+        Self::check_delta_ref_in_tx(&tx, delta)?;
+        check_source_delta_identity(&tx, delta, &parent)?;
         require_revision(&tx, delta.expected_parent_commit)?;
+        let blob_keys = Self::write_delta_objects_in_tx(&tx, delta)?;
+        let commit_id = delta.commit.commit_id.clone();
         insert_revision(&tx, &commit_id, Some(delta.expected_parent_commit), changes)?;
+        Self::publish_delta_ref_in_tx(&tx, delta, &blob_keys)?;
         tx.commit().map_err(backend)?;
         Ok(commit_id)
     }
+}
+
+fn check_source_delta_identity(
+    conn: &Connection,
+    delta: DeltaCommit<'_>,
+    parent: &Commit,
+) -> Result<(), StoreError> {
+    if parent.commit_id != delta.expected_parent_commit
+        || delta.commit.parents.first() != Some(&parent.commit_id)
+    {
+        return Err(backend("source delta requires the expected first parent"));
+    }
+    if parent.seq >= delta.commit.seq
+        || parent.snapshot_id != delta.parent_snapshot_id
+        || delta.commit.snapshot_id != delta.new_snapshot_id
+        || delta.new_snapshot_id == delta.parent_snapshot_id
+    {
+        return Err(backend("invalid graph snapshot identity for source delta"));
+    }
+    let destination_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM snapshots WHERE snapshot_id = ?1)
+             OR EXISTS(SELECT 1 FROM commits WHERE commit_id = ?2)",
+            params![delta.new_snapshot_id, delta.commit.commit_id],
+            |row| row.get(0),
+        )
+        .map_err(backend)?;
+    if destination_exists {
+        return Err(backend(
+            "source delta would overwrite an immutable revision",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn record_initial_in_tx(

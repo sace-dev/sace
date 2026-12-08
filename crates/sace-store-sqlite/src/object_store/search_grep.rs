@@ -3,7 +3,7 @@
 use crate::codec::{decode_blob, sql_limit, trigram_and_query};
 use crate::head_index::HeadIdx;
 use crate::{MASK_SYM, SqliteStore, backend};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sace_engine::{ObjectStore, ScoredSymbol, SearchFilter, StoreError};
 use sace_model::{EdgeKind, SymbolId, SymbolVersion, VersionHash};
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,10 +31,18 @@ impl SqliteStore {
             return Ok(BTreeMap::new());
         }
         let conn = self.read_conn();
+        Self::symbols_at(&conn, snapshot_id, symbol_ids)
+    }
+
+    pub(crate) fn symbols_at(
+        conn: &Connection,
+        snapshot_id: &str,
+        symbol_ids: &BTreeSet<SymbolId>,
+    ) -> Result<BTreeMap<SymbolId, SymbolVersion>, StoreError> {
         let mut out = BTreeMap::new();
         for sid in symbol_ids {
-            if let Some(vh) = Self::resolve_sym_hash(&conn, snapshot_id, sid)? {
-                out.insert(sid.clone(), Self::load_sym_blob(&conn, &vh)?);
+            if let Some(vh) = Self::resolve_sym_hash(conn, snapshot_id, sid)? {
+                out.insert(sid.clone(), Self::load_sym_blob(conn, &vh)?);
             }
         }
         Ok(out)

@@ -680,6 +680,16 @@ impl LanguageAdapter for RemoteCompilerAdapter {
     fn module_requests(&self, symbol: &SymbolVersion) -> Vec<String> {
         self.local.module_requests(symbol)
     }
+    fn import_links_are_file_local(&self) -> bool {
+        self.local.import_links_are_file_local()
+    }
+    fn reconcile_indexed_import(
+        &self,
+        input: &sace_engine::IndexedImport<'_>,
+        partial: &mut Snapshot,
+    ) -> Result<Option<sace_engine::IndexedImportResult>, String> {
+        self.local.reconcile_indexed_import(input, partial)
+    }
     fn is_import_resolution_input(&self, path: &str) -> bool {
         self.local.is_import_resolution_input(path)
     }

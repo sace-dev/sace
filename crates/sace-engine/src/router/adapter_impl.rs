@@ -671,6 +671,14 @@ impl LanguageAdapter for RouterAdapter {
         self.link_partial_import_at(context, partial, None)
     }
 
+    fn reconcile_indexed_import(
+        &self,
+        input: &crate::IndexedImport<'_>,
+        partial: &mut Snapshot,
+    ) -> Result<Option<crate::IndexedImportResult>, String> {
+        self.reconcile_indexed_routes(input, partial)
+    }
+
     fn is_import_resolution_input(&self, path: &str) -> bool {
         path == crate::bridges::RULES_PATH
             || self

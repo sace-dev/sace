@@ -49,7 +49,10 @@ pub use plan::{
     plan_slices_with_hints, plan_slices_with_options, slice_pr, slice_pr_with_hints,
 };
 pub use single::{changed_text_containers, plan_single_pr, plan_single_pr_with_hints};
-pub use splice::{ProjectedSegment, projected_segments, splice_projection, strip_banner};
+pub use splice::{
+    ProjectedSegment, native_projected_segments, projected_segments, splice_projection,
+    strip_banner,
+};
 
 /// Marker line emitted by full projections; surgical/PR exports never write it.
 ///

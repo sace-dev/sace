@@ -99,6 +99,9 @@ indexing status. `sace files read <path> --ref <revision>` writes the original b
 stdout. Add `--follow` to resolve an internal symlink within that revision.
 `sace files refresh` imports changes in a registered plain folder and publishes its
 source inventory and symbol graph in one SACE commit.
+An ordinary symbol commit against a captured native revision also publishes its
+file changes in that revision. It preserves untouched bytes, including line
+endings and the declared encoding, while earlier revisions remain readable.
 
 Existing `sace.toml` adapter scopes and explicit repo exclusions still apply.
 

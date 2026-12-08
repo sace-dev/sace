@@ -50,8 +50,11 @@ pub mod angular;
 mod assets;
 pub(crate) mod comment_scan;
 pub mod http;
+mod incremental;
 mod inline_template;
 mod linker;
+
+pub use incremental::relink_indexed;
 mod schema;
 
 #[cfg(test)]

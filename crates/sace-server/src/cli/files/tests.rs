@@ -5,6 +5,8 @@ use sace_store_sqlite::SqliteStore;
 use std::fs;
 use std::path::Path;
 
+mod native_commit;
+
 fn import(registry: &RepoRegistry, root: &Path) -> crate::registry::ImportOutcome {
     registry
         .import_repo_with_adapters(

@@ -231,6 +231,7 @@ impl RanInstall {
             container_writes: containers,
             deleted_containers: removed,
             container_bases: BTreeMap::new(),
+            staged_source_writes: BTreeMap::new(),
             unresolved_ratchet: sace_engine::graph_audit::UnresolvedRatchet::Off,
         };
         let derived = BTreeMap::new();

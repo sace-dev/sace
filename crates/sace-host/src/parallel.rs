@@ -19,6 +19,10 @@ pub fn worker_count() -> usize {
     if crate::sync_memory::is_scoped() {
         return 1;
     }
+    preferred_worker_count()
+}
+
+fn preferred_worker_count() -> usize {
     if let Ok(raw) = std::env::var("SACE_IMPORT_JOBS")
         && let Ok(parsed) = raw.trim().parse::<usize>()
         && parsed >= 1
@@ -80,6 +84,26 @@ where
     F: Fn(&T) -> Result<R, E> + Sync,
 {
     parallel_try_map_impl(items, None, f)
+}
+
+/// Apply `f` over an admitted batch with a caller-supplied worker ceiling. The caller accounts
+/// for the complete batch and recalculates its limit as memory pressure changes.
+pub fn parallel_try_map_with_limit<T, R, E, F>(
+    items: &[T],
+    worker_limit: usize,
+    f: F,
+) -> Result<Vec<R>, E>
+where
+    T: Sync,
+    R: Send,
+    E: Send + From<String>,
+    F: Fn(&T) -> Result<R, E> + Sync,
+{
+    let workers = preferred_worker_count().min(worker_limit).min(items.len());
+    if items.len() < DEFAULT_MIN_PARALLEL_ITEMS || workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    parallel_try_map_with_workers(items, workers, None, f)
 }
 
 /// Apply fallible `f` to every element of `items` in parallel using worker threads configured

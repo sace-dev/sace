@@ -2,7 +2,7 @@
 //! Parse the target once and compare it against the prior graph in bounded record slices.
 
 use super::{SyncReport, commit_rewrite, fresh_delta, restorable_provenance, source_revision};
-use crate::{GitBridgeError, git_source_aliases};
+use crate::{GitBridgeError, GitRev, GitSourceInventory};
 use sace_engine::{LanguageAdapter, ObjectStore};
 use sace_model::Commit;
 use std::path::Path;
@@ -15,10 +15,14 @@ pub(super) fn reconcile(
     prefix: &str,
     mut report: SyncReport,
 ) -> Result<SyncReport, GitBridgeError> {
-    let aliases = git_source_aliases(repo, &report.git_to, import_root)?.into_links();
-    let fresh = adapter
-        .import_with_source_aliases(&import_root.to_string_lossy(), None, &aliases)
-        .map_err(GitBridgeError::Adapter)?;
+    let inventory = GitSourceInventory::read(repo, &GitRev::new(&report.git_to)?)?;
+    let aliases =
+        crate::source_inventory::inventory_aliases(&inventory, repo, import_root)?.into_links();
+    let paths = inventory.path_lookup(repo)?;
+    let fresh = sace_host::with_pinned_source_paths(paths, || {
+        adapter.import_with_source_aliases(&import_root.to_string_lossy(), None, &aliases)
+    })
+    .map_err(GitBridgeError::Adapter)?;
     let fresh_delta::FreshDelta {
         previous,
         writes,

@@ -16,8 +16,10 @@
 
 pub use adapter::{
     Clock, CompatClass, ContainerMoveRequest, ContainerRename, DynamicStringWarning,
-    ExternalFileEdit, FileRewrite, InMemoryParseError, LanguageAdapter, LocalAnalysis, MovePlan,
-    ParsedSymbol, RuntimePersistenceWarning, SimClock, SoundnessMode, SplicePolicy, SymbolAnalysis,
+    ExternalFileEdit, FileRewrite, InMemoryParseError, IncrementalSemanticsPublication,
+    IndexedImport, IndexedImportBaseline, IndexedImportResult, IndexedImportSemantics,
+    LanguageAdapter, LocalAnalysis, MovePlan, ParsedSymbol, PinnedSourceLookup,
+    RuntimePersistenceWarning, SimClock, SoundnessMode, SplicePolicy, SymbolAnalysis,
     SymbolRewrite, SyntaxError, ValidationHints, count_markers, reverse_dependents,
     visibility_is_one_of,
 };

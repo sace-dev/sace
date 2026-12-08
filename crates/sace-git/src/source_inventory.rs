@@ -196,6 +196,28 @@ impl GitSourceInventory {
         self.read_selected_link_targets(repo, max_bytes, |_| true)
     }
 
+    pub(crate) fn path_lookup(
+        self,
+        repo: &Path,
+    ) -> Result<sace_host::PinnedSourceLookup, GitBridgeError> {
+        let targets = self.read_link_targets(repo, sync_memory::batch_limit_bytes())?;
+        Ok(std::sync::Arc::new(move |path| {
+            path.is_empty()
+                || match self.entries.get(path.as_bytes()).map(|entry| entry.mode) {
+                    Some(
+                        GitSourceMode::File { .. }
+                        | GitSourceMode::Directory
+                        | GitSourceMode::Gitlink,
+                    ) => true,
+                    Some(GitSourceMode::Other(_)) => false,
+                    Some(GitSourceMode::Symlink) | None => matches!(
+                        self.resolve_path(path, &targets),
+                        PathResolution::File(_) | PathResolution::Directory(_)
+                    ),
+                }
+        }))
+    }
+
     fn read_selected_link_targets(
         &self,
         repo: &Path,
@@ -272,14 +294,20 @@ pub fn git_source_aliases(
     revision: &str,
     discovery_root: &Path,
 ) -> Result<SourceAliases, GitBridgeError> {
-    let mut inventory = GitSourceInventory::read(repo, &GitRev::new(revision)?)?;
-    inventory
-        .entries
-        .retain(|_, entry| entry.mode == GitSourceMode::Symlink);
+    let inventory = GitSourceInventory::read(repo, &GitRev::new(revision)?)?;
+    inventory_aliases(&inventory, repo, discovery_root)
+}
+
+pub(crate) fn inventory_aliases(
+    inventory: &GitSourceInventory,
+    repo: &Path,
+    discovery_root: &Path,
+) -> Result<SourceAliases, GitBridgeError> {
     let paths: Vec<String> = inventory
         .entries
-        .keys()
-        .filter_map(|path| std::str::from_utf8(path).ok().map(str::to_owned))
+        .iter()
+        .filter(|(_, entry)| entry.mode == GitSourceMode::Symlink)
+        .filter_map(|(path, _)| std::str::from_utf8(path).ok().map(str::to_owned))
         .collect();
     let ignored = sace_ignored_paths(discovery_root, &paths).map_err(GitBridgeError::Invalid)?;
     let discovery = WorkspaceDiscovery::new(discovery_root);

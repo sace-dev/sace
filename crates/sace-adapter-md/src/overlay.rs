@@ -8,7 +8,9 @@
 //! `@sace-contract` directive scan (prose mentioning the directive is not a contract binding).
 
 use crate::MarkdownAdapter;
+use crate::indexed;
 use crate::model::{LANGUAGE, is_markdown_path};
+use sace_engine::adapter::{IndexedImport, IndexedImportResult};
 use sace_engine::{
     CompatClass, ContainerMoveRequest, LanguageAdapter, MovePlan, ParsedSymbol, PathFilter,
     SoundnessMode, SplicePolicy, SymbolAnalysis, scope_snapshot,
@@ -654,6 +656,45 @@ impl LanguageAdapter for MarkdownOverlay {
         self.inner.as_deref().map_or(Ok(false), |inner| {
             inner.preserve_import_links(previous, partial)
         })
+    }
+
+    fn reconcile_indexed_import(
+        &self,
+        input: &IndexedImport<'_>,
+        partial: &mut Snapshot,
+    ) -> Result<Option<IndexedImportResult>, String> {
+        let mut result = IndexedImportResult::default();
+        if let Some(inner) = self.inner.as_deref() {
+            let mut code = Snapshot {
+                containers: partial
+                    .containers
+                    .iter()
+                    .filter(|(_, container)| container.language != LANGUAGE)
+                    .map(|(id, container)| (id.clone(), container.clone()))
+                    .collect(),
+                symbols: partial
+                    .symbols
+                    .iter()
+                    .filter(|(_, symbol)| symbol.language != LANGUAGE)
+                    .map(|(id, symbol)| (id.clone(), symbol.clone()))
+                    .collect(),
+                ..Snapshot::default()
+            };
+            let mut excluded = input.excluded_bridge_languages.clone();
+            excluded.insert(LANGUAGE.to_owned());
+            let code_input = IndexedImport {
+                excluded_bridge_languages: &excluded,
+                ..*input
+            };
+            let Some(linked) = inner.reconcile_indexed_import(&code_input, &mut code)? else {
+                return Ok(None);
+            };
+            result = linked;
+            partial.containers.extend(code.containers);
+            partial.symbols.extend(code.symbols);
+        }
+        indexed::reconcile(input, partial)?;
+        Ok(Some(result))
     }
 
     fn link_partial_import(

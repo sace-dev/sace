@@ -13,7 +13,7 @@
 //! - Interactive `rebase_tx`: two-step pin-new-before-unpin-old rebase advancing `tx.base` to `HEAD`.
 
 pub use baseline::PREEXISTING_BASE_DIAGNOSTIC_CODE;
-pub use delta::{OwnedDeltaStep, build_delta_step};
+pub use delta::{OwnedDeltaStep, build_authored_delta_step, build_delta_step};
 
 mod analysis;
 mod baseline;
@@ -155,6 +155,15 @@ pub struct RebaseReport {
     pub merged_containers: Vec<ContainerId>,
 }
 
+/// An explicit whole-file write and the staged projection it was parsed into.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StagedSourceWrite {
+    pub container_id: ContainerId,
+    pub base_commit: CommitId,
+    pub content: String,
+    pub projection_hash: String,
+}
+
 /// Handle-only open transaction (`proofs/SACE/Memory.lean` `ram_strictly_bounded`):
 /// Stores ONLY `base_snapshot_id` (hash) + staged `writes` (O(k) RAM — NEVER clones the
 /// full repository `Snapshot` per open transaction!).
@@ -169,6 +178,8 @@ pub struct TxHandle {
     pub base_commit: CommitId,
     pub base_snapshot_id: String,
     pub writes: BTreeMap<SymbolId, SymbolVersion>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub staged_source_writes: BTreeMap<String, StagedSourceWrite>,
     pub order_touched: BTreeSet<ContainerId>,
     /// Explicit `contract_surface` overrides, re-applied whenever a staged write is re-analysed.
     pub contract_overrides: BTreeMap<SymbolId, Contract>,
@@ -197,9 +208,12 @@ impl TxHandle {
         }
     }
 
-    /// Total staged items (symbol writes + container writes + container deletes).
+    /// Total staged graph changes and exact source writes.
     pub fn staged_len(&self) -> usize {
-        self.writes.len() + self.container_writes.len() + self.deleted_containers.len()
+        self.writes.len()
+            + self.container_writes.len()
+            + self.deleted_containers.len()
+            + self.staged_source_writes.len()
     }
 }
 

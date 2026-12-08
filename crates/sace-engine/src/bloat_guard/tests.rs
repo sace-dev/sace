@@ -867,6 +867,7 @@ fn check_tx_bloat_policy_suppresses_unresolved_member_call_before_truncation() {
         container_writes: BTreeMap::from([(ctr_session.container_id.clone(), ctr_session)]),
         deleted_containers: BTreeSet::new(),
         container_bases: BTreeMap::new(),
+        staged_source_writes: BTreeMap::new(),
         unresolved_ratchet: crate::UnresolvedRatchet::default(),
     };
     let policy = RepoPolicy {

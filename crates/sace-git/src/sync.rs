@@ -1,9 +1,7 @@
 //! Incremental Git → SACE sync, changed-file discovery, provenance restoration, and landed export
 //! commit detection.
 
-use crate::{
-    GitBridgeError, GitRev, TempWorktree, git_ok, plumbing, pr, rev_parse_commit, rev_parse_str,
-};
+use crate::{GitBridgeError, GitRev, TempWorktree, plumbing, pr, rev_parse_commit, rev_parse_str};
 use sace_engine::slice::{GitChanges, container_meta_eq, parse_name_status_z, same_record};
 use sace_engine::{ExportProvenance, LanguageAdapter, ObjectStore, StoreError};
 use sace_model::{Commit, CommitId, Container, ContainerId, Snapshot, SymbolId, SymbolVersion};
@@ -14,6 +12,7 @@ use std::path::{Path, PathBuf};
 mod fresh_delta;
 mod ignore;
 mod import_batches;
+mod indexed;
 mod relink;
 mod source_revision;
 mod sparse_commit;
@@ -104,6 +103,8 @@ pub struct SyncReport {
     /// The adapter needed a clean-tree reconciliation of resolver state.
     #[serde(default)]
     pub reconciled_entire_tree: bool,
+    #[serde(default)]
+    pub indexed_reconciliation: bool,
     pub containers_written: BTreeSet<ContainerId>,
     pub containers_removed: BTreeSet<ContainerId>,
     pub symbols_written: BTreeSet<SymbolId>,
@@ -226,9 +227,7 @@ fn clobber_guard(
     )))
 }
 
-/// Where to read `to` file contents from: the repo itself when it already sits at `to` with a
-/// clean tree under the import root (or sources come from a slice index), else a temporary
-/// detached worktree.
+/// A sync to a Git commit reads from an isolated checkout or a Git slice index.
 fn import_source(
     repo: &Path,
     to_sha: Option<&str>,
@@ -237,10 +236,6 @@ fn import_source(
     let Some(sha) = to_sha.filter(|_| !has_index) else {
         return Ok((repo.to_path_buf(), None));
     };
-    let head = rev_parse_str(repo, "HEAD").ok();
-    if head.as_deref() == Some(sha) && git_ok(repo, &["diff", "--quiet", "HEAD", "--", "."]) {
-        return Ok((repo.to_path_buf(), None));
-    }
     let (root, guard) = detached_import_source(repo, sha)?;
     Ok((root, Some(guard)))
 }
@@ -251,13 +246,42 @@ fn detached_import_source(
 ) -> Result<(PathBuf, TempWorktree), GitBridgeError> {
     let prefix = pr::git_line(repo, &["rev-parse", "--show-prefix"])?;
     // Match the registered checkout's conversion, including worktree-local config.
-    let worktree = TempWorktree::add(
-        repo,
-        "sync",
-        &["--detach", sha],
-        &pr::line_ending_config(repo),
-    )?;
+    // Checkout discovery must use the same filesystem rules as the registered directory.
+    let workspace = sace_host::ScratchDir::create_in(repo, ".sace-sync")?;
+    let mut conversion = pr::line_ending_config(repo);
+    conversion.extend([
+        format!("core.hooksPath={}", workspace.path().display()),
+        "core.sparseCheckout=false".to_owned(),
+    ]);
+    let worktree = TempWorktree::add_in(repo, workspace, &["--detach", sha], &conversion)?;
     Ok((worktree.dir.join(prefix), worktree))
+}
+
+fn import_pinned_local_edit(
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    repo: &Path,
+    revision: &str,
+    prefix: &str,
+    snapshot: &str,
+    paths: &[String],
+) -> Result<Option<(Snapshot, Snapshot)>, GitBridgeError> {
+    let import = || {
+        let index = plumbing::SliceIndex::new(repo, prefix, revision)?;
+        if !index.ignored_import_paths(paths)?.is_empty() {
+            return Ok(Snapshot::default());
+        }
+        import_batches::import_batches(
+            paths,
+            |path| index.import_source_len(path),
+            |paths, source_bytes| index.import_files(adapter, paths, source_bytes),
+        )
+    };
+    let Ok(mut partial) = import() else {
+        return Ok(None);
+    };
+    let previous = previous_with_preserved_links(store, adapter, snapshot, paths, &mut partial)?;
+    Ok(previous.map(|previous| (previous, partial)))
 }
 
 /// The SACE head to sync onto, forking `target_ref` from `parent_ref` when it does not exist.
@@ -459,7 +483,6 @@ pub(crate) fn sync_git_sources(
     }
     let changes = git_changed_files(&repo, &from_sha, to_sha.as_deref())?;
 
-    let (import_root, worktree_guard) = import_source(&repo, to_sha.as_deref(), index.is_some())?;
     let expected = sync_head(store, target_ref, parent_ref)?;
     let source_prefix = if let Some(index) = index {
         to_sha
@@ -491,14 +514,41 @@ pub(crate) fn sync_git_sources(
         .chain(&changes.deleted)
         .any(|path| path == sace_host::SOURCE_ENCODINGS_PATH);
     let encoding_changed = if touches_encoding {
-        source_revision::encoding_changes(&repo, &import_root, &from_sha, to_sha.as_deref())?
+        source_revision::encoding_changes(&repo, &repo, &from_sha, to_sha.as_deref())?
     } else {
         BTreeSet::new()
     };
     reimport.extend(encoding_changed.iter().cloned());
     reimport.sort();
     reimport.dedup();
-    let worktree_sources = if !reimport.is_empty() && index.is_none() {
+    let pinned_edit = if index.is_none()
+        && reimport.len() == 1
+        && changes.added.is_empty()
+        && changes.deleted.is_empty()
+        && !touches_encoding
+        && !indexed::source_policy_changed(&changes)
+        && store.supports_delta_commit()
+        && let (Some(revision), Some(prefix)) = (&to_sha, &checkout_prefix)
+    {
+        import_pinned_local_edit(
+            store,
+            adapter,
+            &repo,
+            revision,
+            prefix,
+            &expected.snapshot_id,
+            &reimport,
+        )?
+    } else {
+        None
+    };
+    let has_changes = !reimport.is_empty() || !changes.deleted.is_empty();
+    let checkout = to_sha
+        .as_deref()
+        .filter(|_| has_changes && pinned_edit.is_none());
+    let (import_root, worktree_guard) = import_source(&repo, checkout, index.is_some())?;
+    let early_edit = pinned_edit.is_some();
+    let worktree_sources = if !early_edit && !reimport.is_empty() && index.is_none() {
         Some(import_batches::WorktreeSources::new(
             &import_root,
             &reimport,
@@ -511,32 +561,39 @@ pub(crate) fn sync_git_sources(
         .transpose()?
         .unwrap_or_default();
     let mut skipped = BTreeSet::new();
-    let mut partial = import_batches::import_batches(
-        &reimport,
-        |path| {
-            let size = if let Some(index) = index {
-                if index_ignored.contains(path) {
-                    None
-                } else {
-                    index.import_source_len(path)?
-                }
-            } else if let Some(sources) = &worktree_sources {
-                sources.source_len(path)?
-            } else {
-                None
-            };
-            if size.is_none() {
-                skipped.insert(path.to_owned());
-            }
-            Ok(size)
-        },
-        |paths, source_bytes| match index {
-            Some(index) => index.import_files(adapter, paths, source_bytes),
-            None => adapter
-                .import_files(&import_root.to_string_lossy(), paths)
-                .map_err(GitBridgeError::Adapter),
-        },
-    )?;
+    let (early_previous, mut partial) = if let Some((previous, partial)) = pinned_edit {
+        (Some(previous), partial)
+    } else {
+        (
+            None,
+            import_batches::import_batches(
+                &reimport,
+                |path| {
+                    let size = if let Some(index) = index {
+                        if index_ignored.contains(path) {
+                            None
+                        } else {
+                            index.import_source_len(path)?
+                        }
+                    } else if let Some(sources) = &worktree_sources {
+                        sources.source_len(path)?
+                    } else {
+                        None
+                    };
+                    if size.is_none() {
+                        skipped.insert(path.to_owned());
+                    }
+                    Ok(size)
+                },
+                |paths, source_bytes| match index {
+                    Some(index) => index.import_files(adapter, paths, source_bytes),
+                    None => adapter
+                        .import_files(&import_root.to_string_lossy(), paths)
+                        .map_err(GitBridgeError::Adapter),
+                },
+            )?,
+        )
+    };
     let mut retired_paths = BTreeSet::new();
     for path in &skipped {
         if (index_ignored.contains(path)
@@ -548,7 +605,9 @@ pub(crate) fn sync_git_sources(
             retired_paths.insert(path.clone());
         }
     }
-    let previous = if changes.added.is_empty() && changes.deleted.is_empty() && !touches_encoding {
+    let previous = if early_previous.is_some() {
+        early_previous
+    } else if changes.added.is_empty() && changes.deleted.is_empty() && !touches_encoding {
         previous_with_preserved_links(
             store,
             adapter,
@@ -566,15 +625,17 @@ pub(crate) fn sync_git_sources(
         source_revision::LinkChanges::default()
     };
     let resolver_changed = previous.is_none()
-        && (link_changes.changed
+        && (indexed::source_policy_changed(&changes)
+            || link_changes.changed
             || reimport
                 .iter()
                 .chain(&changes.deleted)
                 .any(|path| adapter.is_import_resolution_input(path)));
 
-    // A raw-only Git revision can advance without hydrating any graph records.
+    // A new tracked path can resolve a previously broken Markdown link.
     if partial.containers.is_empty()
         && partial.symbols.is_empty()
+        && (changes.added.is_empty() || checkout_prefix.is_none())
         && changes.deleted.is_empty()
         && !resolver_changed
         && encoding_changed.is_empty()
@@ -588,6 +649,11 @@ pub(crate) fn sync_git_sources(
             to_sha.as_deref(),
             checkout_prefix.as_deref(),
         )?;
+        if let (Some(revision), Some(prefix)) = (&to_sha, &checkout_prefix)
+            && revision != &from_sha
+        {
+            indexed::inherit_semantics(store, revision, &from_sha, prefix);
+        }
         return Ok(SyncReport {
             git_from: from_sha,
             git_to: to_sha.unwrap_or_else(|| "WORKTREE".into()),
@@ -595,6 +661,7 @@ pub(crate) fn sync_git_sources(
             changes,
             reimported_files: reimport,
             reconciled_entire_tree: false,
+            indexed_reconciliation: false,
             containers_written: BTreeSet::new(),
             containers_removed: BTreeSet::new(),
             symbols_written: BTreeSet::new(),
@@ -607,51 +674,6 @@ pub(crate) fn sync_git_sources(
             snapshot_id: expected.snapshot_id,
         });
     }
-    if previous.is_none()
-        && (resolver_changed || !changes.added.is_empty())
-        && index.is_none()
-        && let Some(revision) = &to_sha
-        && store.supports_delta_commit()
-        && let Some(prefix) = checkout_prefix.as_deref()
-    {
-        drop(partial);
-        let detached;
-        let reconcile_root = if worktree_guard.is_some() {
-            &import_root
-        } else {
-            // A tracked-clean local checkout can still have untracked or sparse paths.
-            // Reconciliation enumerates the whole tree, so use an isolated pinned checkout.
-            detached = detached_import_source(&repo, revision)?;
-            &detached.0
-        };
-        return topology::reconcile(
-            store,
-            adapter,
-            (&repo, reconcile_root),
-            &expected,
-            prefix,
-            SyncReport {
-                git_from: from_sha,
-                git_to: revision.clone(),
-                target_ref: target_ref.to_string(),
-                changes,
-                reimported_files: reimport,
-                reconciled_entire_tree: true,
-                containers_written: BTreeSet::new(),
-                containers_removed: BTreeSet::new(),
-                symbols_written: BTreeSet::new(),
-                provenance_restored: BTreeSet::new(),
-                commit: None,
-                head_commit_id: expected.commit_id.clone(),
-                snapshot_id: expected.snapshot_id.clone(),
-            },
-        );
-    }
-    let full_previous = previous.is_none();
-    let mut head_snap = match previous {
-        Some(previous) => previous,
-        None => store.get_snapshot(&expected.snapshot_id)?,
-    };
     let mut graph_changes = changes.clone();
     graph_changes.deleted.extend(retired_paths);
     if !link_changes.replacements.is_empty() {
@@ -676,6 +698,68 @@ pub(crate) fn sync_git_sources(
     );
     graph_changes.deleted.sort();
     graph_changes.deleted.dedup();
+    if previous.is_none()
+        && index.is_none()
+        && let Some(revision) = &to_sha
+        && store.supports_delta_commit()
+        && let Some(prefix) = checkout_prefix.as_deref()
+    {
+        let report = SyncReport {
+            git_from: from_sha.clone(),
+            git_to: revision.clone(),
+            target_ref: target_ref.to_string(),
+            changes: changes.clone(),
+            reimported_files: reimport.clone(),
+            reconciled_entire_tree: false,
+            indexed_reconciliation: false,
+            containers_written: BTreeSet::new(),
+            containers_removed: BTreeSet::new(),
+            symbols_written: BTreeSet::new(),
+            provenance_restored: BTreeSet::new(),
+            commit: None,
+            head_commit_id: expected.commit_id.clone(),
+            snapshot_id: expected.snapshot_id.clone(),
+        };
+        if let Some(report) = indexed::reconcile(
+            store,
+            adapter,
+            indexed::IndexedSync {
+                repo: &repo,
+                target_root: &import_root,
+                expected: &expected,
+                prefix,
+                graph_changes: &graph_changes,
+            },
+            partial,
+            report.clone(),
+        )? {
+            return Ok(report);
+        }
+        return topology::reconcile(
+            store,
+            adapter,
+            (&repo, &import_root),
+            &expected,
+            prefix,
+            SyncReport {
+                reconciled_entire_tree: true,
+                ..report
+            },
+        );
+    }
+    let full_previous = previous.is_none();
+    let mut head_snap = match previous {
+        Some(previous) => previous,
+        None => store.get_snapshot(&expected.snapshot_id)?,
+    };
+    let inherit = |store: &mut dyn ObjectStore| {
+        if !full_previous
+            && let (Some(revision), Some(prefix)) = (&to_sha, &checkout_prefix)
+            && revision != &from_sha
+        {
+            indexed::inherit_semantics(store, revision, &from_sha, prefix);
+        }
+    };
     check_container_owners(&head_snap, &partial, &graph_changes)?;
     let (old_ctrs, removed_containers) = replaced_containers(&head_snap, &partial, &graph_changes);
     let retired = retired_symbols(&head_snap, &old_ctrs, &partial);
@@ -725,6 +809,7 @@ pub(crate) fn sync_git_sources(
         changes,
         reimported_files: reimport,
         reconciled_entire_tree: false,
+        indexed_reconciliation: false,
         containers_written: containers.keys().cloned().collect(),
         containers_removed: removed_containers.clone(),
         symbols_written: writes.keys().cloned().collect(),
@@ -749,6 +834,7 @@ pub(crate) fn sync_git_sources(
         if let Some(commit) = &report.commit {
             report.head_commit_id.clone_from(&commit.commit_id);
         }
+        inherit(store);
         return Ok(report);
     }
     // Restore provenance BEFORE adding re-linked symbols: their canonical version still matches
@@ -775,6 +861,7 @@ pub(crate) fn sync_git_sources(
         },
     )?;
     report.provenance_restored = restored.into_keys().collect();
+    inherit(store);
     report.snapshot_id.clone_from(&commit.snapshot_id);
     report.head_commit_id.clone_from(&commit.commit_id);
     report.commit = Some(commit);

@@ -668,6 +668,7 @@ const REGISTER_ADAPTER: &str =
 
 mod adapter_impl;
 mod import_links;
+mod indexed_import;
 
 pub use adapter_impl::{DiscoverImportPaths, move_language};
 

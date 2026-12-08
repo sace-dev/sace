@@ -700,6 +700,7 @@ terms = ["DEPRECATED_TOKEN"]
         container_writes: std::collections::BTreeMap::new(),
         deleted_containers: std::collections::BTreeSet::new(),
         container_bases: std::collections::BTreeMap::new(),
+        staged_source_writes: std::collections::BTreeMap::new(),
         unresolved_ratchet: sace_engine::graph_audit::UnresolvedRatchet::Off,
     };
     let err = sace_engine::CommitEngine::check_commit_policy_with_derived(

@@ -192,6 +192,7 @@ fn scratch_dir(tag: &str) -> PathBuf {
 pub(crate) struct TempWorktree {
     repo: PathBuf,
     pub(crate) dir: PathBuf,
+    _workspace: Option<sace_host::ScratchDir>,
 }
 
 impl TempWorktree {
@@ -201,7 +202,31 @@ impl TempWorktree {
         extra: &[&str],
         conversion: &[String],
     ) -> Result<Self, GitBridgeError> {
-        let dir = scratch_dir(tag);
+        Self::add_at(repo, scratch_dir(tag), extra, conversion, None)
+    }
+
+    pub(crate) fn add_in(
+        repo: &Path,
+        workspace: sace_host::ScratchDir,
+        extra: &[&str],
+        conversion: &[String],
+    ) -> Result<Self, GitBridgeError> {
+        Self::add_at(
+            repo,
+            workspace.path().join("tree"),
+            extra,
+            conversion,
+            Some(workspace),
+        )
+    }
+
+    fn add_at(
+        repo: &Path,
+        dir: PathBuf,
+        extra: &[&str],
+        conversion: &[String],
+        workspace: Option<sace_host::ScratchDir>,
+    ) -> Result<Self, GitBridgeError> {
         if dir.exists() {
             let _ = git(
                 repo,
@@ -230,6 +255,7 @@ impl TempWorktree {
         Ok(Self {
             repo: repo.to_path_buf(),
             dir,
+            _workspace: workspace,
         })
     }
 }

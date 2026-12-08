@@ -54,7 +54,7 @@ pub use discovery::{
     PathResolution, Rejection, RootGitignore, SnapshotPath, WorkspaceDiscovery, explain_path,
     git_check_ignore, git_ls_files, is_structural_directory, read_sace_ignore,
     resolve_filesystem_path, resolve_snapshot_path, sace_ignored_paths,
-    sace_ignored_paths_with_rules, structural_directory, under_skipped_dir,
+    sace_ignored_paths_with_rules, structural_directory, under_skipped_dir, workspace_path_exists,
 };
 pub use disk::{available_disk_bytes, parse_df_pk_available_bytes};
 pub use link::{junction, link_any};
@@ -62,8 +62,8 @@ pub use member_slots::{
     Cut, MemberLayout, SLOT_RANK_FLAG, cut_children, is_slot_rank, place_children, slot_separator,
 };
 pub use parallel::{
-    parallel_map, parallel_map_with_stack, parallel_try_map, parallel_try_map_with_stack,
-    worker_count,
+    parallel_map, parallel_map_with_stack, parallel_try_map, parallel_try_map_with_limit,
+    parallel_try_map_with_stack, worker_count,
 };
 pub use path::{
     canonical_plain, home_dir, home_dir_from, path_text_to_uri, path_to_uri, plain_path,
@@ -72,7 +72,10 @@ pub use path::{
 pub use process::{PidLiveness, pid_alive, pid_liveness};
 pub use program::{ProjectBins, command, find_program, program_command, resolve_program};
 pub use scratch::ScratchDir;
-pub use source_aliases::{SourceAliases, source_aliases, with_source_aliases};
+pub use source_aliases::{
+    PinnedSourceLookup, SourceAliases, pinned_source_path_exists, source_aliases,
+    with_pinned_source_paths, with_source_aliases,
+};
 pub use source_encoding::{
     SOURCE_ENCODINGS_MAX_BYTES, SOURCE_ENCODINGS_PATH, SourceDecodeError, SourceEncodeError,
     SourceEncoding, SourceEncodings,

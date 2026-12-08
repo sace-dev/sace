@@ -389,6 +389,9 @@ pub(crate) fn check_tx(
     if !is_active(policy, caller) {
         return Ok(());
     }
+    for path in tx.staged_source_writes.keys() {
+        check_path(policy, caller, path)?;
+    }
     let has_import_rules = super::boundaries::has_import_boundary_rules(policy);
     let writes: BTreeMap<_, _> = derived.iter().chain(&tx.writes).collect();
     let mut symbol_ids: BTreeSet<_> = writes.keys().map(|id| (*id).clone()).collect();

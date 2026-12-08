@@ -21,6 +21,8 @@ pub enum StoreError {
     SnapshotNotFound(String),
     #[error("snapshot address is already occupied: {0}")]
     SnapshotAddressConflict(String),
+    #[error("cannot preserve exact native source bytes for {path:?}: {reason}")]
+    SourceProjection { path: String, reason: String },
     /// The storage backend itself failed (I/O, SQL, codec). Never silently swallowed.
     #[error("storage backend error: {0}")]
     Backend(String),
@@ -139,6 +141,21 @@ pub fn normalized_git_sha(git_sha: &str) -> Result<String, StoreError> {
     Ok(sha)
 }
 
+fn needs_checkout_binding(
+    store: &(impl ObjectStore + ?Sized),
+    commit_id: &str,
+    sha: &str,
+    prefix: &str,
+) -> Result<bool, StoreError> {
+    match store.git_checkout_provenance(commit_id)? {
+        None => Ok(true),
+        Some((old_sha, old_prefix)) if old_sha == sha && old_prefix == prefix => Ok(false),
+        Some(_) => Err(StoreError::Backend(format!(
+            "commit {commit_id} already has a different Git checkout binding"
+        ))),
+    }
+}
+
 /// Export receipt (#56): the provenance a symbol version carried in the SACE snapshot that was
 /// exported to Git (`export_git`, `slice_pr` materialize). When that exact
 /// `(symbol_id, version_hash)` comes back through `sync_from_git` (e.g. a GitHub squash / rebase
@@ -206,7 +223,24 @@ pub fn check_cacheable_test_result(entry: &CachedTestResult) -> Result<(), Store
     Ok(())
 }
 
-pub use trait_def::{ObjectStore, delegate_prelude};
+pub use trait_def::ObjectStore;
+
+/// The types [`ObjectStore`](crate::ObjectStore) signatures name, imported by every
+/// [`delegate_object_store!`](crate::delegate_object_store) expansion.
+#[doc(hidden)]
+pub mod delegate_prelude {
+    pub use super::{
+        CachedTestResult, DeltaCommit, ExportProvenance, GitSyncLanding, SnapshotDelta, StoreError,
+    };
+    pub use crate::graph_audit::{ContainerTally, UnresolvedEdge};
+    pub use crate::{LanguageAdapter, TxHandle};
+    pub use sace_model::{
+        Commit, CommitId, Container, ContainerId, RefName, RuntimeEdge, ScopeKey, Snapshot,
+        SnapshotId, SymbolId, SymbolVersion, VersionHash,
+    };
+    pub use std::collections::{BTreeMap, BTreeSet};
+    pub use std::sync::Arc;
+}
 
 /// Deterministic in-memory MVCC store for DST, property tests, and fast unit tests.
 #[derive(Debug, Default, Clone)]

@@ -142,7 +142,7 @@ pub(super) fn tx_touched_paths(
     store: &dyn ObjectStore,
     tx: &TxHandle,
 ) -> Result<Vec<String>, StoreError> {
-    let mut paths: Vec<String> = Vec::new();
+    let mut paths: Vec<String> = tx.staged_source_writes.keys().cloned().collect();
     for ctr in tx
         .container_writes
         .values()

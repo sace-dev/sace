@@ -1,14 +1,18 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use oxc_resolver::{
     FileMetadata, FileSystem, FileSystemOs, ResolveError, ResolveOptions, ResolverGeneric,
     TsconfigDiscovery,
 };
+use sace_engine::PinnedSourceLookup;
 use sace_host::{PathResolution, SnapshotPath, SourceAliases, resolve_snapshot_path};
+use serde::{Deserialize, Serialize};
 
 /// Resolve against the live source paths and projected configuration of one graph view.
 #[derive(Clone, Default)]
@@ -17,48 +21,129 @@ pub(super) struct GraphFiles(Arc<GraphPaths>);
 #[derive(Default)]
 struct GraphPaths {
     root: Option<PathBuf>,
-    files: BTreeSet<PathBuf>,
-    directories: BTreeSet<PathBuf>,
+    entries: BTreeMap<MetadataPath, FileMetadata>,
     configs: BTreeMap<PathBuf, String>,
     aliases: Option<Arc<SourceAliases>>,
+    checkout_paths: Option<PinnedSourceLookup>,
+    observed: Option<Mutex<ResolutionInputs>>,
+}
+
+/// Workspace paths that provided content or affected lookup precedence. The probe set includes
+/// absent paths, including directory candidates, because their later creation can select a
+/// different module even when no existing file changed.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct ResolutionInputs {
+    pub(super) reads: BTreeSet<String>,
+    pub(super) probes: BTreeSet<String>,
+}
+
+impl ResolutionInputs {
+    pub(super) fn has_new_paths(&self, prior: &Self) -> bool {
+        !self.reads.is_subset(&prior.reads) || !self.probes.is_subset(&prior.probes)
+    }
+
+    pub(super) fn extend(&mut self, mut other: Self) {
+        self.reads.append(&mut other.reads);
+        self.probes.append(&mut other.probes);
+    }
+}
+
+#[cfg(unix)]
+type MetadataPath = OsString;
+#[cfg(not(unix))]
+type MetadataPath = PathBuf;
+
+// Unix resolver paths are normally already normalized. Compare raw keys in that case to avoid
+// walking all shared path components on each metadata lookup; normalize alternate spellings.
+#[cfg(unix)]
+fn metadata_path(path: &Path) -> Cow<'_, OsStr> {
+    let spelling = path.as_os_str();
+    let bytes = spelling.as_encoded_bytes();
+    if bytes.len() > 1
+        && (bytes.ends_with(b"/")
+            || bytes.ends_with(b"/.")
+            || bytes.windows(2).any(|pair| pair == b"//")
+            || bytes.windows(3).any(|window| window == b"/./"))
+    {
+        Cow::Owned(path.components().collect::<PathBuf>().into_os_string())
+    } else {
+        Cow::Borrowed(spelling)
+    }
+}
+
+#[cfg(not(unix))]
+fn metadata_path(path: &Path) -> Cow<'_, Path> {
+    Cow::Borrowed(path)
+}
+
+fn add_directories(entries: &mut BTreeMap<MetadataPath, FileMetadata>, path: &Path) {
+    for parent in path.ancestors().skip(1) {
+        let key = metadata_path(parent);
+        if entries.contains_key(&*key) {
+            break;
+        }
+        entries.insert(key.into_owned(), FileMetadata::new(false, true, false));
+    }
 }
 
 impl GraphFiles {
     pub(super) fn new(
         root: Option<PathBuf>,
-        files: BTreeSet<PathBuf>,
+        files: &BTreeSet<PathBuf>,
         configs: BTreeMap<PathBuf, String>,
+        checkout_paths: Option<PinnedSourceLookup>,
+        capture_inputs: bool,
     ) -> Self {
         let aliases =
             sace_host::source_aliases().filter(|aliases| aliases.paths().next().is_some());
-        let mut directories: BTreeSet<_> = files
-            .iter()
-            .chain(configs.keys())
-            .flat_map(|file| file.ancestors().skip(1))
-            .map(Path::to_path_buf)
-            .collect();
+        let mut entries = BTreeMap::new();
+        for file in files.iter().chain(configs.keys()) {
+            add_directories(&mut entries, file);
+            entries.insert(
+                metadata_path(file).into_owned(),
+                FileMetadata::new(true, false, false),
+            );
+        }
         if let (Some(root), Some(aliases)) = (&root, &aliases) {
             for path in aliases.paths() {
-                directories.extend(root.join(path).ancestors().skip(1).map(Path::to_path_buf));
+                add_directories(&mut entries, &root.join(path));
             }
         }
         Self(Arc::new(GraphPaths {
             root,
-            files,
-            directories,
+            entries,
             configs,
             aliases,
+            checkout_paths,
+            observed: capture_inputs.then(Mutex::default),
         }))
     }
 
-    fn virtual_metadata(&self, path: &Path) -> Option<FileMetadata> {
-        if self.0.files.contains(path) || self.0.configs.contains_key(path) {
-            Some(FileMetadata::new(true, false, false))
-        } else if self.0.directories.contains(path) {
-            Some(FileMetadata::new(false, true, false))
-        } else {
-            None
+    pub(super) fn take_observed_inputs(&self) -> ResolutionInputs {
+        let Some(observed) = &self.0.observed else {
+            return ResolutionInputs::default();
+        };
+        std::mem::take(&mut *observed.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn record_input(
+        &self,
+        path: &Path,
+        select: impl FnOnce(&mut ResolutionInputs) -> &mut BTreeSet<String>,
+    ) {
+        if let Some(observed) = &self.0.observed
+            && let Some(root) = &self.0.root
+            && let Ok(path) = path.strip_prefix(root)
+            && let Some(path) = slash_path(path)
+        {
+            let mut observed = observed.lock().unwrap_or_else(PoisonError::into_inner);
+            select(&mut observed).insert(path.into_owned());
         }
+    }
+
+    fn virtual_metadata(&self, path: &Path) -> Option<FileMetadata> {
+        self.record_input(path, |inputs| &mut inputs.probes);
+        self.0.entries.get(&*metadata_path(path)).copied()
     }
 
     /// Resolve only paths with a tracked alias component. A failed expansion is authoritative:
@@ -107,17 +192,24 @@ impl GraphFiles {
     fn disk_allowed(&self, path: &Path) -> bool {
         self.0.root.as_ref().is_some_and(|root| {
             path.strip_prefix(root).is_ok_and(|relative| {
-                !relative
-                    .components()
-                    .any(|part| matches!(part, std::path::Component::ParentDir))
-                    && (relative
-                        .components()
-                        .any(|part| part.as_os_str() == "node_modules")
-                        || relative
-                            .extension()
-                            .is_some_and(|extension| extension == "json"))
+                Self::is_disk_resolution_input(relative)
+                    && self.0.checkout_paths.as_ref().is_none_or(|contains| {
+                        slash_path(relative).is_some_and(|path| contains(&path))
+                    })
             })
         })
+    }
+
+    pub(super) fn is_disk_resolution_input(relative: &Path) -> bool {
+        !relative
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+            && (relative
+                .components()
+                .any(|part| part.as_os_str() == "node_modules")
+                || relative
+                    .extension()
+                    .is_some_and(|extension| extension == "json"))
     }
 }
 
@@ -140,11 +232,14 @@ impl FileSystem for GraphFiles {
     }
 
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
+        self.record_input(path, |inputs| &mut inputs.reads);
         if let Some(alias) = self.pinned_alias(path) {
+            let alias = alias?;
+            self.record_input(&alias, |inputs| &mut inputs.reads);
             return self
                 .0
                 .configs
-                .get(&alias?)
+                .get(&alias)
                 .cloned()
                 .ok_or_else(|| io::ErrorKind::NotFound.into());
         }
@@ -191,6 +286,7 @@ impl FileSystem for GraphFiles {
     }
 
     fn read_link(&self, path: &Path) -> Result<PathBuf, ResolveError> {
+        self.record_input(path, |inputs| &mut inputs.probes);
         if let Some(alias) = self.pinned_alias(path) {
             return alias.map_err(ResolveError::from);
         }
@@ -357,12 +453,60 @@ mod tests {
             ("nested".into(), b"nested".to_vec()),
         ]));
         with_source_aliases(aliases, || {
-            let fs = GraphFiles::new(Some(root.into()), BTreeSet::new(), BTreeMap::new());
+            let fs = GraphFiles::new(
+                Some(root.into()),
+                &BTreeSet::new(),
+                BTreeMap::new(),
+                None,
+                false,
+            );
             assert!(fs.read_to_string(&direct).is_err());
             assert!(fs.metadata(&direct).is_err());
             assert!(fs.read_to_string(&nested).is_err());
             assert!(fs.metadata(&nested).is_err());
         });
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_checkout_reads_only_pinned_inputs() -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = ScratchDir::new("ts-pinned-checkout")?;
+        let root = workspace.path();
+        let package_dir = root.join("node_modules/local-package");
+        let project = root.join("tsconfig.json");
+        let package = package_dir.join("package.json");
+        std::fs::create_dir_all(&package_dir)?;
+        std::fs::write(&project, "{}")?;
+        std::fs::write(&package, "{}")?;
+        let files = GraphFiles::new(
+            Some(root.into()),
+            &BTreeSet::new(),
+            BTreeMap::new(),
+            Some(std::sync::Arc::new(|path| path == "tsconfig.json")),
+            false,
+        );
+        assert_eq!(files.read_to_string(&project)?, "{}");
+        assert!(files.metadata(&project)?.is_file());
+        assert!(files.metadata(&package_dir).is_err());
+        assert!(files.read_to_string(&package).is_err());
+        assert!(files.canonicalize(&package).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn virtual_metadata_resolves_equivalent_component_spellings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = Path::new("/virtual-workspace");
+        let files = GraphFiles::new(
+            Some(root.into()),
+            &BTreeSet::from([root.join("src/main.ts")]),
+            BTreeMap::new(),
+            None,
+            false,
+        );
+        assert!(files.metadata(&root.join("src//./main.ts/"))?.is_file());
+        assert!(files.metadata(&root.join("src/./"))?.is_dir());
         Ok(())
     }
 }
