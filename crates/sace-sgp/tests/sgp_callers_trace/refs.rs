@@ -6,7 +6,7 @@ use sace_engine::{LanguageAdapter, MemoryStore, ObjectStore, StoreError};
 use sace_model::{Commit, Snapshot};
 use sace_sgp::{SgpServer, ToolRequest};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -586,7 +586,7 @@ fn references_follow_the_main_snapshot_across_aliases_and_skip_diverged_refs() {
         snapshot,
         "test",
         main.seq + 1,
-        Default::default(),
+        BTreeSet::new(),
     );
     let diverged = store.0.put_commit(diverged).unwrap();
     store.0.cas_ref("feature", None, diverged).unwrap();
