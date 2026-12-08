@@ -78,6 +78,12 @@ impl Repo {
             fs::write(p, text).unwrap();
         }
         // Files the adapter must ignore.
+        fs::create_dir_all(dir.join("vendor/composer")).unwrap();
+        fs::write(
+            dir.join("vendor/composer/installed.json"),
+            "{\"packages\": []}",
+        )
+        .unwrap();
         fs::create_dir_all(dir.join("vendor/pkg")).unwrap();
         fs::write(dir.join("vendor/pkg/x.html"), "<p>").unwrap();
         fs::write(dir.join("app.php"), "<?php echo 1;").unwrap();
