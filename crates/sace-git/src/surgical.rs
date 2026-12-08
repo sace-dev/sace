@@ -370,7 +370,7 @@ impl ExportSource for DiskExportSource<'_> {
             SourceEncoding::Utf8 => {
                 git_clean_blob_matches_head(self.base_dir, path, projected.as_bytes())
             }
-            encoding => encoding
+            encoding @ SourceEncoding::Latin1 => encoding
                 .encode(projected.to_owned())
                 .is_ok_and(|bytes| git_clean_blob_matches_head(self.base_dir, path, &bytes)),
         }

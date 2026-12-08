@@ -360,7 +360,7 @@ pub(super) fn materialize_with_adapter(
     for (rel, text) in files {
         match encodings.for_path(rel) {
             SourceEncoding::Utf8 => overlay.write_projected(ws, rel, text.as_bytes())?,
-            encoding => {
+            encoding @ SourceEncoding::Latin1 => {
                 let bytes = encoding
                     .encode(text.clone())
                     .map_err(|error| format!("cannot encode {rel:?}: {error}"))?;

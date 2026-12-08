@@ -21,10 +21,10 @@ pub(super) fn previous_with_preserved_links(
         let Some(container) = store.find_container_by_path_in_snapshot(snapshot_id, path)? else {
             return Ok(None);
         };
-        if !partial
+        if partial
             .containers
             .get(&container)
-            .is_some_and(|candidate| candidate.path_meta == *path)
+            .is_none_or(|candidate| candidate.path_meta != *path)
         {
             return Ok(None);
         }

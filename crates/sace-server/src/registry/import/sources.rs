@@ -97,7 +97,7 @@ impl NativeSourceImport {
                     oversized: oversized.contains(&path),
                     encoding: encodings.for_path(&path),
                 };
-                source_input(&workspace, path, entry, file)
+                source_input(&workspace, &path, entry, file)
             })
             .chain(inventory.non_utf8.into_iter().map(|(path, entry)| {
                 let kind = source_kind(&entry.kind);
@@ -129,6 +129,7 @@ fn observe(root: &Path, worktree: bool) -> Result<FilesystemInventory, String> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct FileClassification {
     indexed: bool,
     oversized: bool,
@@ -149,7 +150,7 @@ fn source_kind(kind: &FilesystemKind) -> SourceKind {
 
 fn source_input(
     workspace: &WorkspaceDiscovery<'_>,
-    path: String,
+    path: &str,
     entry: FilesystemEntry,
     file: FileClassification,
 ) -> Result<SourceInput, StoreError> {
@@ -182,7 +183,7 @@ fn source_input(
                 None | Some(SourceStatus::Opaque | SourceStatus::Oversized)
             ) =>
         {
-            set_file_content(&mut input, workspace, &path, &entry, file)?;
+            set_file_content(&mut input, workspace, path, &entry, file)?;
         }
         FilesystemKind::Symlink { target } if rejected.is_none() => {
             input.status = SourceStatus::Alias;

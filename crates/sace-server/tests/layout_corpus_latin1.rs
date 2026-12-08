@@ -9,19 +9,18 @@ use std::{fs, path::Path, sync::Arc};
 const FIXTURE: &str = "fixtures/tickets-out-agris-fil.golden.FIL";
 const BODY: &[u8] = b"# caf\xe9\r\nGLI;Poids net;41\r\n";
 
-fn git(root: &Path, args: &[&str]) -> Vec<u8> {
+fn git(root: &Path, args: &[&str]) -> std::io::Result<Vec<u8>> {
     let output = sace_host::command("git")
         .args(["-c", "color.ui=false"])
         .args(args)
         .current_dir(root)
-        .output()
-        .unwrap();
+        .output()?;
     assert!(
         output.status.success(),
         "git {args:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    output.stdout
+    Ok(output.stdout)
 }
 
 #[test]
@@ -37,8 +36,8 @@ fn legacy_fixture_round_trips_through_import_commit_and_export() {
     fs::write(checkout.join(FIXTURE), BODY).unwrap();
     fs::write(checkout.join(".gitattributes"), "*.FIL -text diff\n").unwrap();
     fs::write(checkout.join("fixtures/opaque.FIL"), b"\xff\0\xff").unwrap();
-    git(&checkout, &["init", "-q", "--template="]);
-    git(&checkout, &["add", "--all"]);
+    git(&checkout, &["init", "-q", "--template="]).unwrap();
+    git(&checkout, &["add", "--all"]).unwrap();
     git(
         &checkout,
         &[
@@ -52,7 +51,8 @@ fn legacy_fixture_round_trips_through_import_commit_and_export() {
             "-qm",
             "fixture",
         ],
-    );
+    )
+    .unwrap();
 
     let registry = RepoRegistry::open(
         RegistryConfig::new(scratch.path().join("data")),
@@ -101,7 +101,7 @@ fn legacy_fixture_round_trips_through_import_commit_and_export() {
         }),
     );
     assert_eq!(check["passed"], true, "{check}");
-    let hash = git(&checkout, &["hash-object", "--no-filters", FIXTURE]);
+    let hash = git(&checkout, &["hash-object", "--no-filters", FIXTURE]).unwrap();
     assert_eq!(check["stdout"], String::from_utf8(hash).unwrap());
 
     let tx = tool("begin_tx", json!({}))["tx_id"].clone();
@@ -140,7 +140,8 @@ fn legacy_fixture_round_trips_through_import_commit_and_export() {
             "--",
             FIXTURE,
         ],
-    );
+    )
+    .unwrap();
     let hunk = diff
         .split_inclusive(|byte| *byte == b'\n')
         .position(|line| line.starts_with(b"@@"))
