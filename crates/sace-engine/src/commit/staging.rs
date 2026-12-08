@@ -10,7 +10,7 @@ use super::staging_batch::{
 };
 use super::{CommitEngine, CommitError, StageMode, TxHandle, TxId};
 use crate::adapter::{LanguageAdapter, ValidationHints};
-use crate::store::ObjectStore;
+use crate::store::{ObjectStore, StoreError};
 use sace_model::{
     AgentId, Container, ContainerId, Contract, Diagnostic, RefName, Snapshot, SymbolId,
     SymbolVersion,
@@ -52,10 +52,63 @@ impl CommitEngine {
                 container_writes: BTreeMap::new(),
                 deleted_containers: BTreeSet::new(),
                 container_bases: BTreeMap::new(),
+                staged_source_writes: BTreeMap::new(),
                 unresolved_ratchet: self.unresolved_ratchet,
             },
         );
         Ok(tx_id)
+    }
+
+    /// Bind the original file input to the staged projection that it produced.
+    pub fn stage_source_write(
+        &mut self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx_id: TxId,
+        path: &str,
+        container_id: &ContainerId,
+        content: String,
+    ) -> Result<bool, CommitError> {
+        let tx = self.txs.get(&tx_id).ok_or(CommitError::TxNotFound(tx_id))?;
+        if !store.has_source_revision(&tx.base_commit)? {
+            return Ok(false);
+        }
+        if store.source_text_matches(&tx.base_commit, path, &content)? {
+            self.txs
+                .get_mut(&tx_id)
+                .ok_or(CommitError::TxNotFound(tx_id))?
+                .staged_source_writes
+                .remove(path);
+            return Ok(false);
+        }
+        let added = usize::from(!tx.staged_source_writes.contains_key(path));
+        self.check_stage_limit(tx, added)?;
+        let seed = BTreeSet::from([container_id.clone()]);
+        let overlay = self.tx_overlay_closure(store, tx_id, &seed)?;
+        let projected = crate::slice::MemberIndex::new(&overlay)
+            .project(adapter, container_id)
+            .map_err(StoreError::Backend)?;
+        let text = projected
+            .files
+            .get(path)
+            .filter(|_| projected.files.len() == 1)
+            .ok_or_else(|| {
+                CommitError::Store(StoreError::Backend(format!(
+                    "adapter did not project one file at {path:?}"
+                )))
+            })?;
+        let write = super::StagedSourceWrite {
+            container_id: container_id.clone(),
+            base_commit: tx.base_commit.clone(),
+            content,
+            projection_hash: sace_model::sha256_hex(text.as_bytes()),
+        };
+        self.txs
+            .get_mut(&tx_id)
+            .ok_or(CommitError::TxNotFound(tx_id))?
+            .staged_source_writes
+            .insert(path.to_owned(), write);
+        Ok(true)
     }
 
     /// Stage a symbol write (enforcing `max_staged_per_tx` RAM bound) and return

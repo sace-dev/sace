@@ -136,6 +136,42 @@ fn encode_blob_with_scratch<T: Serialize>(
     Ok(out)
 }
 
+/// Decoded JSON bytes counted toward a streaming visitor's in-flight payload limit.
+/// Unknown-size frames use the per-blob codec ceiling so they are decoded alone.
+pub(crate) fn decoded_blob_bytes(payload: &[u8]) -> usize {
+    payload
+        .strip_prefix(ZSTD_MAGIC)
+        .map_or(payload.len(), |frame| {
+            usize::try_from(
+                zstd::zstd_safe::get_frame_content_size(frame)
+                    .ok()
+                    .flatten()
+                    .map_or(MAX_BLOB_BYTES, |size| size.min(MAX_BLOB_BYTES)),
+            )
+            .unwrap_or(usize::MAX)
+        })
+}
+
+/// Opaque payloads use an explicit storage encoding. Keep small, incompressible,
+/// and oversized values as raw bytes.
+pub(crate) fn compress_opaque(payload: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+    if payload.len() < 256 || u64::try_from(payload.len()).unwrap_or(u64::MAX) > MAX_BLOB_BYTES {
+        return Ok(None);
+    }
+    ZSTD_ENCODE.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        if scratch.compressor.is_none() {
+            scratch.compressor = Some(zstd::bulk::Compressor::new(ZSTD_LEVEL).map_err(codec_err)?);
+        }
+        let compressor = scratch
+            .compressor
+            .as_mut()
+            .ok_or_else(|| codec_err("zstd compressor unavailable"))?;
+        let encoded = compressor.compress(payload).map_err(codec_err)?;
+        Ok((encoded.len() < payload.len()).then_some(encoded))
+    })
+}
+
 /// Serialize to raw JSON for small values or a `ZSTD`-prefixed frame for larger values.
 // @sace-calls encode_blob_with_scratch
 pub(crate) fn encode_blob<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
@@ -236,12 +272,14 @@ pub(crate) fn decode_blob<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreE
     let Some(frame) = bytes.strip_prefix(ZSTD_MAGIC.as_slice()) else {
         return serde_json::from_slice(bytes).map_err(codec_err);
     };
-    let json = match zstd::zstd_safe::get_frame_content_size(frame) {
-        Ok(Some(size)) if size > MAX_BLOB_BYTES => {
-            return Err(codec_err(format!(
-                "zstd frame declares {size} bytes, exceeding {MAX_BLOB_BYTES}-byte limit"
-            )));
-        }
+    serde_json::from_slice(&decompress_opaque(frame)?).map_err(codec_err)
+}
+
+pub(crate) fn decompress_opaque(frame: &[u8]) -> Result<Vec<u8>, StoreError> {
+    match zstd::zstd_safe::get_frame_content_size(frame) {
+        Ok(Some(size)) if size > MAX_BLOB_BYTES => Err(codec_err(format!(
+            "zstd frame declares {size} bytes, exceeding {MAX_BLOB_BYTES}-byte limit"
+        ))),
         Ok(Some(size)) => {
             let capacity = usize::try_from(size).map_err(codec_err)?;
             ZSTD_DECOMPRESSOR.with(|cell| {
@@ -253,7 +291,7 @@ pub(crate) fn decode_blob<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreE
                     Some(d) => d.decompress(frame, capacity).map_err(codec_err),
                     None => Err(codec_err("zstd decompressor unavailable")),
                 }
-            })?
+            })
         }
         _ => {
             let decoder = zstd::stream::read::Decoder::new(frame).map_err(codec_err)?;
@@ -267,10 +305,9 @@ pub(crate) fn decode_blob<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreE
                     "streaming zstd blob exceeded {MAX_BLOB_BYTES}-byte limit"
                 )));
             }
-            out
+            Ok(out)
         }
-    };
-    serde_json::from_slice(&json).map_err(codec_err)
+    }
 }
 
 /// Merge a legacy JSON manifest (`{"id": "hash", ...}`) into `out`. `"{}"` is the common case.

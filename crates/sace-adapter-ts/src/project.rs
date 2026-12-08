@@ -654,6 +654,14 @@ mod tests {
                 .status()?
                 .success()
         );
+        let before = super::import(root, None, None)?;
+        assert!(
+            before
+                .containers
+                .values()
+                .any(|container| container.path_meta == generated)
+        );
+        std::fs::write(root.join(".saceignore"), "/libs/command/api/_site/\n")?;
         let explicit = [site_module, caller_module, generated].map(str::to_owned);
         for paths in [None, Some(explicit.as_slice())] {
             let snapshot = super::import(root, paths, None)?;

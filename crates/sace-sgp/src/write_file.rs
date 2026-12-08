@@ -356,7 +356,22 @@ impl SgpServer {
             .map_err(|error| error.to_string())?;
         let staged = self
             .plan_write_file(store, tx_id, current.as_ref(), imported, &symbols)
-            .and_then(|plan| self.stage_write_file(store, adapter, tx_id, plan));
+            .and_then(|plan| {
+                let container_id = plan.container_id.clone();
+                let mut report = self.stage_write_file(store, adapter, tx_id, plan)?;
+                if self.commit_engine.stage_source_write(
+                    store,
+                    adapter,
+                    tx_id,
+                    &request.path,
+                    &container_id,
+                    request.content,
+                )? {
+                    report["staged"] = json!(true);
+                    report["no_op"] = json!(false);
+                }
+                Ok(report)
+            });
         let (failure, restored) = match staged {
             Ok(mut report) => {
                 // `finish_deferred` restores the tx itself when it refuses.

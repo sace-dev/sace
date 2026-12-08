@@ -1205,6 +1205,12 @@ check_source_inventory() {
   tlc "$f" "source and graph revisions are atomic" source_inventory_real "invPaired" ok
   tlc "$f" "bug: publish graph before source failure" source_inventory_torn "invPaired" violation
   tlc "$f" "reachable: three source revisions publish" source_inventory_real "not(obsPublished)" violation
+  tlc "$f" "native splices retain the other current span" native_splice_real "invNativeSplice" ok
+  tlc "$f" "bug: splice from stale source after orthogonal graph edit" native_splice_stale "invNativeSplice" violation
+  tlc "$f" "reachable: same-file orthogonal graph edit" native_splice_real "not(obsOrthogonal)" violation
+  tlc "$f" "source groups publish both history positions or roll back" source_group_real "invAtomicGroup" ok
+  tlc "$f" "bug: second source failure leaks prefix" source_group_prefix "invAtomicGroup" violation
+  tlc "$f" "reachable: accepted and refused source groups" source_group_real "not(obsAcceptedAndRefused)" violation
 }
 check_test_cache() { local f=test_cache.qnt; source ./check_test_cache.sh; }
 check_test_cache_eviction() { local f=test_cache_eviction.qnt; source ./check_test_cache_eviction.sh; }

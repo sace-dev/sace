@@ -1,13 +1,12 @@
 //!
 //! Validates per-tx derived-write decomposition, sequential write conflicts, sequential scope
 //! collisions (including derived writes and symbols not yet deleted at step `i`), and live
-//! container existence BEFORE calling [`ObjectStore::commit_delta_chain_cas`] once. Nothing is
-//! written until the full chain is verified, WAL readers never observe an unvalidated intermediate
-//! commit, and any lost CAS maps cleanly to [`Landing::RefMoved`].
+//! container existence before publication. WAL readers never observe an unvalidated
+//! intermediate commit, and any lost CAS maps cleanly to [`Landing::RefMoved`].
 //! Atomic `SQLite` delta-chain preparation and single-transaction publication for [`GroupCommitter`].
 
 use super::{Landing, Prepared, derived_matches};
-use sace_engine::commit::{apply_overlay_full, build_delta_step};
+use sace_engine::commit::{apply_overlay_full, build_authored_delta_step};
 use sace_engine::{
     CommitEngine, CommitError, CommitPins, DeltaCommit, LanguageAdapter, ObjectStore, StoreError,
 };
@@ -149,11 +148,11 @@ fn check_step_guards(
     Ok(None)
 }
 
-/// Build the full linear delta chain in memory, verify every sequential Phase 2 guard, and commit
-/// the entire chain in ONE atomic `SQLite` `IMMEDIATE` transaction via `commit_delta_chain_cas`.
+/// Verify each sequential Phase 2 guard before atomically publishing the delta chain.
 // @sace-calls build_and_commit_delta_chain
 pub(super) fn build_and_commit_delta_chain(
     store: &mut dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
     target_ref: &str,
     head_cid: &CommitId,
     head_commit: &Commit,
@@ -169,6 +168,7 @@ pub(super) fn build_and_commit_delta_chain(
             head_commit: actual_cid,
         });
     }
+    let source_backed = store.has_source_revision(head_cid)?;
     let head_snap_id = &head_commit.snapshot_id;
     let mut all_syms: BTreeSet<SymbolId> = BTreeSet::new();
     for (p, step) in batch.iter().zip(per_tx) {
@@ -233,15 +233,14 @@ pub(super) fn build_and_commit_delta_chain(
             .iter()
             .filter_map(|cid| overlay_ctrs.get(cid).map(|c| (cid.clone(), c.clone())))
             .collect();
-        let owned = build_delta_step(
+        let owned = build_authored_delta_step(
             &p.tx,
             &step.derived,
             &p.meta,
-            &cur_cid,
-            &cur_snap_id,
-            cur_seq,
+            (&cur_cid, &cur_snap_id, cur_seq),
             &prev_written,
             &prev_ctrs,
+            source_backed,
         );
         for (id, sv) in &owned.delta_symbols {
             overlay_syms.insert(id.clone(), sv.clone());
@@ -256,11 +255,12 @@ pub(super) fn build_and_commit_delta_chain(
         owned_steps.push(owned);
     }
 
-    let deltas: Vec<DeltaCommit<'_>> = owned_steps
+    let projected: Vec<(DeltaCommit<'_>, _)> = owned_steps
         .iter()
-        .map(|step| step.as_delta_commit(CommitPins::NONE))
+        .zip(batch)
+        .map(|(step, prepared)| (step.as_delta_commit(CommitPins::NONE), &prepared.tx))
         .collect();
-    match store.commit_delta_chain_cas(&deltas) {
+    match store.commit_projected_delta_chain(&projected, adapter) {
         Ok(tip) => {
             let commits = owned_steps.into_iter().map(|s| s.commit).collect();
             Ok(Landing::Published { commits, tip })
@@ -268,6 +268,7 @@ pub(super) fn build_and_commit_delta_chain(
         Err(StoreError::CasFailed { actual, .. }) => Ok(Landing::RefMoved {
             head_commit: actual.unwrap_or_default(),
         }),
+        Err(e @ StoreError::SourceProjection { .. }) => Ok(Landing::Rejected(e.into())),
         Err(e) => Err(e),
     }
 }

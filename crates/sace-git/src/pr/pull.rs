@@ -301,19 +301,24 @@ pub fn with_import_baseline<T>(
     let Some(head) = clean_head_sha(repo) else {
         return Ok(import(repo, None));
     };
+    let import_pinned = |root: &Path, revision: &str| {
+        let paths =
+            crate::GitSourceInventory::read(repo, &GitRev::new(revision)?)?.path_lookup(repo)?;
+        Ok(sace_host::with_pinned_source_paths(paths, || {
+            import(root, Some(revision))
+        }))
+    };
     let Some(base) = import_merge_base(repo, target, &head) else {
-        return Ok(import(repo, Some(&head)));
+        return import_pinned(repo, &head);
     };
     if base == head {
-        return Ok(import(repo, Some(&base)));
+        return import_pinned(repo, &base);
     }
     let prefix = git_line(repo, &["rev-parse", "--show-prefix"])?;
-    let checkout = TempWorktree::add(
-        repo,
-        "import",
-        &["--detach", &base],
-        &line_ending_config(repo),
-    )?;
+    let workspace = sace_host::ScratchDir::create_in(repo, ".sace-import")?;
+    let mut conversion = line_ending_config(repo);
+    conversion.push("core.sparseCheckout=false".to_owned());
+    let checkout = TempWorktree::add_in(repo, workspace, &["--detach", &base], &conversion)?;
     let import_root = detached_import_root(&checkout.dir, &prefix)?;
     let source = sace_host::read_sace_ignore(repo)?;
     let destination = import_root.join(".saceignore");
@@ -332,7 +337,7 @@ pub fn with_import_baseline<T>(
     if let Some(rules) = source {
         std::fs::write(destination, rules)?;
     }
-    Ok(import(&import_root, Some(&base)))
+    import_pinned(&import_root, &base)
 }
 
 fn detached_import_root(checkout: &Path, prefix: &str) -> Result<PathBuf, GitBridgeError> {

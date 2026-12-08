@@ -477,6 +477,7 @@ fn tx_touched_paths_fails_closed_and_includes_prior_containers() {
         container_writes: BTreeMap::new(),
         deleted_containers: BTreeSet::new(),
         container_bases: BTreeMap::new(),
+        staged_source_writes: BTreeMap::new(),
         unresolved_ratchet: UnresolvedRatchet::default(),
     };
 

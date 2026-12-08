@@ -17,21 +17,22 @@ use oxc_parser::Parser;
 use oxc_semantic::{NodeId, Semantic, SemanticBuilder, SymbolId as BindingId};
 use oxc_span::{GetSpan, SourceType, Span};
 use sace_model::{EdgeKind, SymbolId, SymbolMapEntry};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) struct Request {
     pub(super) specifier: String,
     /// Empty for a namespace. Subsequent names navigate static members of that namespace.
     pub(super) names: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) enum Target {
     Symbol(SymbolId),
     Import(Request),
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) struct Usage {
     pub(super) members: Vec<String>,
     pub(super) access: MemberAccess,
@@ -39,7 +40,7 @@ pub(super) struct Usage {
     pub(super) kind: EdgeKind,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) enum MemberAccess {
     #[default]
     Static,
@@ -48,7 +49,7 @@ pub(super) enum MemberAccess {
     Typed,
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Module {
     pub(super) fatal_parse_error: bool,
     pub(super) exports: BTreeMap<String, Target>,
@@ -56,6 +57,7 @@ pub(super) struct Module {
     pub(super) uses: BTreeMap<SymbolId, BTreeSet<Usage>>,
     pub(super) relations: interfaces::ModuleRelations,
     pub(super) unresolved_member_calls: BTreeMap<SymbolId, BTreeSet<(String, usize)>>,
+    #[serde(with = "arity_rows")]
     pub(super) usage_call_arities: BTreeMap<SymbolId, MemberCallArities>,
 }
 
@@ -585,3 +587,33 @@ fn record_module_use(module: &mut Module, owner: Option<&SymbolId>, target: Targ
 }
 
 pub(super) type MemberCallArities = BTreeMap<(Target, Vec<String>), BTreeSet<usize>>;
+
+// JSON object keys cannot contain the (resolved target, member path) composite.
+mod arity_rows {
+    use super::{MemberCallArities, Target};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    type ArityRows = BTreeMap<String, Vec<((Target, Vec<String>), BTreeSet<usize>)>>;
+
+    pub(super) fn serialize<S: Serializer>(
+        arities: &BTreeMap<String, MemberCallArities>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let rows: BTreeMap<_, Vec<_>> = arities
+            .iter()
+            .map(|(owner, sites)| (owner, sites.iter().collect()))
+            .collect();
+        rows.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<String, MemberCallArities>, D::Error> {
+        let rows = ArityRows::deserialize(deserializer)?;
+        Ok(rows
+            .into_iter()
+            .map(|(owner, sites)| (owner, sites.into_iter().collect()))
+            .collect())
+    }
+}

@@ -23,6 +23,22 @@ pub struct ProjectedSegment {
 /// right after a leading banner dropped. `None` when `path` is not projected, or its map overlaps
 /// itself or leaves the text (the caller falls back to a full projection).
 pub fn projected_segments(proj: &ProjectedContainer, path: &str) -> Option<Vec<ProjectedSegment>> {
+    segments(proj, path, true)
+}
+
+/// Segment a native source projection, including comments that resemble export banners.
+pub fn native_projected_segments(
+    proj: &ProjectedContainer,
+    path: &str,
+) -> Option<Vec<ProjectedSegment>> {
+    segments(proj, path, false)
+}
+
+fn segments(
+    proj: &ProjectedContainer,
+    path: &str,
+    strip_banners: bool,
+) -> Option<Vec<ProjectedSegment>> {
     let text = proj.files.get(path)?;
     let mut entries: Vec<&SymbolMapEntry> = proj
         .maps
@@ -54,7 +70,7 @@ pub fn projected_segments(proj: &ProjectedContainer, path: &str) -> Option<Vec<P
         for piece in chunk.split_inclusive('\n') {
             let line_start = at_line_start;
             at_line_start = piece.ends_with('\n');
-            if line_start && is_banner_line(piece) {
+            if strip_banners && line_start && is_banner_line(piece) {
                 skipping_leading_blanks = !emitted && kept.is_empty();
                 continue;
             }
@@ -480,7 +496,8 @@ pub fn splice_projection(
         {
             return None;
         }
-        return splice_projection(&normalized, base, target).map(|out| out.replace('\n', "\r\n"));
+        return splice_projection(&normalized, base, target)
+            .map(|out| out.replace("\r\n", "\n").replace('\n', "\r\n"));
     }
     let regions = align_segments(base_text, base);
     // At least one non-blank segment must be found verbatim to anchor the splice.

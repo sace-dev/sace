@@ -1,29 +1,15 @@
 use super::{
     CachedTestResult, DeltaCommit, ExportProvenance, GitSyncLanding, SnapshotDelta, StoreError,
-    check_cacheable_test_result, normalized_git_sha,
+    check_cacheable_test_result, needs_checkout_binding, normalized_git_sha,
 };
 use crate::graph_audit::{ContainerTally, UnresolvedEdge};
+use crate::{LanguageAdapter, TxHandle};
 use sace_model::{
     Commit, CommitId, Container, ContainerId, RefName, RuntimeEdge, ScopeKey, Snapshot, SnapshotId,
     SymbolId, SymbolVersion, VersionHash,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-
-pub(super) fn needs_checkout_binding(
-    store: &(impl ObjectStore + ?Sized),
-    commit_id: &str,
-    sha: &str,
-    prefix: &str,
-) -> Result<bool, StoreError> {
-    match store.git_checkout_provenance(commit_id)? {
-        None => Ok(true),
-        Some((old_sha, old_prefix)) if old_sha == sha && old_prefix == prefix => Ok(false),
-        Some(_) => Err(StoreError::Backend(format!(
-            "commit {commit_id} already has a different Git checkout binding"
-        ))),
-    }
-}
 
 /// Every [`ObjectStore`] method, written ONCE (#296). The trait below and
 /// [`delegate_object_store!`](crate::delegate_object_store) both expand this list, so a wrapper
@@ -58,6 +44,18 @@ macro_rules! __object_store_methods {
                     fn ancestors(&self, commit_id: &str) -> Result<BTreeSet<CommitId>, StoreError>;
                 }
                 provided {
+                    /// Whether an immutable byte revision is attached to the commit.
+                    fn has_source_revision(&self, _commit_id: &str) -> Result<bool, StoreError> {
+                        Ok(false)
+                    }
+
+                    /// Whether this authored text already encodes to the exact recorded bytes.
+                    fn source_text_matches(
+                        &self, _commit_id: &str, _path: &str, _text: &str,
+                    ) -> Result<bool, StoreError> {
+                        Ok(false)
+                    }
+
                     /// Read an immutable snapshot, sharing its backing allocation when the store caches it.
                     fn get_snapshot_shared(&self, id: &str) -> Result<Arc<Snapshot>, StoreError> {
                         self.get_snapshot(id).map(Arc::new)
@@ -179,6 +177,28 @@ macro_rules! __object_store_methods {
                         Ok(())
                     }
 
+                    /// Visit live symbol ID, display name, and container ID without requiring
+                    /// source payloads on indexed stores. The visitor must not reenter this store.
+                    fn visit_live_symbol_names(
+                        &self,
+                        snapshot_id: &str,
+                        visit: &mut dyn FnMut(&str, &str, &str),
+                    ) -> Result<(), StoreError> {
+                        self.visit_live_snapshot_symbols(snapshot_id, &mut |symbol| {
+                            visit(&symbol.symbol_id, &symbol.display_name, &symbol.container_id);
+                        })
+                    }
+
+                    /// Complete opaque per-path analysis facts for an immutable source identity and
+                    /// versioned adapter key. A missing cache is distinct from an empty repository.
+                    fn load_incremental_semantics(
+                        &self,
+                        _source: &str,
+                        _adapter: &str,
+                    ) -> Result<Option<BTreeMap<String, Vec<u8>>>, StoreError> {
+                        Ok(None)
+                    }
+
                     /// Every container `path_meta` of `snapshot_id` (`SqliteStore`: one indexed column scan on a
                     /// synced HEAD, no blob decoding).
                     fn container_paths_in_snapshot(
@@ -265,6 +285,28 @@ macro_rules! __object_store_methods {
                             .collect())
                     }
 
+                    /// Live caller containers from the reverse-edge index, including structural parents.
+                    fn reverse_calling_containers_in_snapshot(
+                        &self,
+                        snapshot_id: &str,
+                        target_ids: &BTreeSet<SymbolId>,
+                    ) -> Result<BTreeSet<ContainerId>, StoreError> {
+                        let mut containers = BTreeSet::new();
+                        if target_ids.is_empty() {
+                            return Ok(containers);
+                        }
+                        self.visit_live_snapshot_symbols(snapshot_id, &mut |symbol| {
+                            if symbol.parent_id.as_ref().is_some_and(|id| target_ids.contains(id))
+                                || symbol.refs.iter().any(|edge| {
+                                    edge.kind != sace_model::EdgeKind::Unresolved && target_ids.contains(&edge.to)
+                                })
+                            {
+                                containers.insert(symbol.container_id);
+                            }
+                        })?;
+                        Ok(containers)
+                    }
+
                     /// O(1) namespace-aware scope collision check against live symbols in `snapshot_id`.
                     /// Returns any live `symbol_id` matching `(container_id, parent_id, namespace, display_name)` other than `exclude`.
                     fn find_scope_collision_in_snapshot(
@@ -294,6 +336,24 @@ macro_rules! __object_store_methods {
                             .into_iter()
                             .find(|c| c.path_meta == path)
                             .map(|c| c.container_id))
+                    }
+
+                    /// All live container IDs at the given exact paths. One file can own more
+                    /// than one container (for example an embedded language block).
+                    fn container_ids_for_paths_in_snapshot(
+                        &self,
+                        snapshot_id: &str,
+                        paths: &BTreeSet<String>,
+                    ) -> Result<BTreeMap<String, BTreeSet<ContainerId>>, StoreError> {
+                        let mut containers = BTreeMap::<String, BTreeSet<ContainerId>>::new();
+                        for path in paths {
+                            for container in self.list_containers_in_snapshot(snapshot_id, path)? {
+                                if container.path_meta == *path {
+                                    containers.entry(path.clone()).or_default().insert(container.container_id);
+                                }
+                            }
+                        }
+                        Ok(containers)
                     }
 
                     /// One container under a path prefix, used to check directory existence.
@@ -574,6 +634,51 @@ macro_rules! __object_store_methods {
                         ))
                     }
 
+                    /// Publish derived analysis facts as an immutable complete image. This cache
+                    /// does not publish a Git cursor, graph commit, or branch ref.
+                    fn record_incremental_semantics(
+                        &mut self,
+                        _source: &str,
+                        _adapter: &str,
+                        _entries: &BTreeMap<String, Vec<u8>>,
+                    ) -> Result<(), StoreError> {
+                        Ok(())
+                    }
+
+                    /// Publish changed analysis facts over a complete cached parent. A null value
+                    /// removes that path. The effective child facts must be immutable.
+                    fn record_incremental_semantics_delta(
+                        &mut self,
+                        _source: &str,
+                        _parent_source: &str,
+                        _adapter: &str,
+                        _entries: &BTreeMap<String, Option<Vec<u8>>>,
+                    ) -> Result<(), StoreError> {
+                        Ok(())
+                    }
+
+                    /// Publish an overlay that has multiple byte encodings for the same facts.
+                    /// If that source already has facts, keep its original representation.
+                    fn record_incremental_semantics_delta_if_missing(
+                        &mut self,
+                        source: &str,
+                        parent_source: &str,
+                        adapter: &str,
+                        entries: &BTreeMap<String, Option<Vec<u8>>>,
+                    ) -> Result<(), StoreError> {
+                        self.record_incremental_semantics_delta(source, parent_source, adapter, entries)
+                    }
+
+                    /// Share existing analysis facts with a source whose adapter has certified
+                    /// that every resolution input is unchanged.
+                    fn inherit_incremental_semantics(
+                        &mut self,
+                        _source: &str,
+                        _parent_source: &str,
+                    ) -> Result<(), StoreError> {
+                        Ok(())
+                    }
+
                     /// Record that Git commit `git_sha` (full lowercase hex SHA) is the source of SACE commit
                     /// `commit_id` (`--import`, `sync_from_git`), so every `ref` parameter also accepts the Git
                     /// SHA. Re-recording a SHA re-points it. Default: not persisted (no-op).
@@ -651,6 +756,28 @@ macro_rules! __object_store_methods {
                         )?;
                         for pin in delta.pins.release { self.unpin(pin); }
                         Ok(cid)
+                    }
+
+                    /// Land an authored delta, including exact source changes on stores that
+                    /// retain bytes for the CAS parent. Graph-only stores use ordinary landing.
+                    fn commit_projected_delta(
+                        &mut self,
+                        delta: DeltaCommit<'_>,
+                        _adapter: &dyn LanguageAdapter,
+                        _tx: &TxHandle,
+                    ) -> Result<CommitId, StoreError> {
+                        self.commit_delta_full(delta)
+                    }
+
+                    /// Publish an authored chain atomically, including exact source for each
+                    /// step when the store retains bytes for the first parent.
+                    fn commit_projected_delta_chain(
+                        &mut self,
+                        steps: &[(DeltaCommit<'_>, &TxHandle)],
+                        _adapter: &dyn LanguageAdapter,
+                    ) -> Result<CommitId, StoreError> {
+                        let deltas: Vec<_> = steps.iter().map(|(delta, _)| *delta).collect();
+                        self.commit_delta_chain_cas(&deltas)
                     }
 
                     /// Atomically commit a linear delta chain and advance `refs/<ref>` `head -> tip` (#102).
@@ -755,22 +882,6 @@ macro_rules! __object_store_trait_items {
 /// hand.
 pub trait ObjectStore: Send + Sync {
     crate::__object_store_methods!(__object_store_trait_items {});
-}
-
-/// The types [`ObjectStore`] signatures name, imported by every
-/// [`delegate_object_store!`](crate::delegate_object_store) expansion.
-#[doc(hidden)]
-pub mod delegate_prelude {
-    pub use super::super::{
-        CachedTestResult, DeltaCommit, ExportProvenance, GitSyncLanding, SnapshotDelta, StoreError,
-    };
-    pub use crate::graph_audit::{ContainerTally, UnresolvedEdge};
-    pub use sace_model::{
-        Commit, CommitId, Container, ContainerId, RefName, RuntimeEdge, ScopeKey, Snapshot,
-        SnapshotId, SymbolId, SymbolVersion, VersionHash,
-    };
-    pub use std::collections::{BTreeMap, BTreeSet};
-    pub use std::sync::Arc;
 }
 
 /// Implement [`ObjectStore`] for a READ-ONLY wrapper store: every `&self` read is forwarded to

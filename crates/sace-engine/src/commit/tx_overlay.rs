@@ -71,6 +71,11 @@ impl CommitEngine {
         for sv in tx.writes.values() {
             seeds.insert(sv.container_id.clone());
         }
+        seeds.extend(
+            tx.staged_source_writes
+                .values()
+                .map(|write| write.container_id.clone()),
+        );
         seeds.extend(extra.iter().map(|s| (*s).to_string()));
         seeds
     }

@@ -205,6 +205,7 @@ fn tx_on_head(store: &Mutex<SqliteStore>, tx_id: u64, writes: Vec<SymbolVersion>
         container_writes: BTreeMap::new(),
         deleted_containers: BTreeSet::new(),
         container_bases: BTreeMap::new(),
+        staged_source_writes: BTreeMap::new(),
         unresolved_ratchet: sace_engine::UnresolvedRatchet::Off,
     }
 }

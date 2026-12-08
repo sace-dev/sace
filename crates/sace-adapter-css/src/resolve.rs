@@ -11,8 +11,9 @@
 use crate::LANGUAGE;
 use crate::model::{Cat, Facts, Import, parse_surface};
 use crate::scan::Dialect;
-use sace_model::{DependencyEdge, EdgeKind, Snapshot, SymbolId, SymbolVersion};
+use sace_model::{Container, DependencyEdge, EdgeKind, Snapshot, SymbolVersion};
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem::size_of;
 
 /// Upper bound on edges created for one used name (a token defined in many themes).
 const MAX_DEFINERS: usize = 16;
@@ -21,12 +22,13 @@ const MAX_DEFINERS: usize = 16;
 const MAX_CLOSURE: usize = 256;
 
 /// Name / path index over the live stylesheet symbols of a snapshot (built from contracts).
-#[derive(Debug)]
-pub(crate) struct Index<'a> {
-    snap: &'a Snapshot,
-    defs: BTreeMap<(Cat, String), BTreeSet<(&'a str, &'a str)>>,
-    paths: BTreeMap<&'a str, &'a str>,
-    imports: BTreeMap<&'a str, Vec<Import>>,
+#[derive(Debug, Default)]
+pub(crate) struct Index {
+    defs: BTreeMap<(Cat, String), BTreeSet<(String, String)>>,
+    paths: BTreeMap<String, String>,
+    targets: BTreeMap<String, (String, Option<String>)>,
+    imports: BTreeMap<String, Vec<Import>>,
+    pub(crate) retained_bytes: u64,
 }
 
 /// `a/./b/../c` -> `a/c`; `None` when `..` climbs above the repository root.
@@ -44,63 +46,92 @@ fn normalize_path(p: &str) -> Option<String> {
     Some(out.join("/"))
 }
 
-impl<'a> Index<'a> {
-    pub(crate) fn new(snap: &'a Snapshot) -> Self {
-        let mut paths = BTreeMap::new();
+impl Index {
+    pub(crate) fn new(snap: &Snapshot) -> Self {
+        let mut index = Self::default();
         for (cid, c) in &snap.containers {
             if c.language == LANGUAGE {
-                paths.insert(c.path_meta.as_str(), cid.as_str());
+                index.add_container(
+                    c,
+                    c.members.iter().filter_map(|id| snap.symbols.get(id)),
+                    cid,
+                );
             }
         }
-        let mut defs: BTreeMap<(Cat, String), BTreeSet<(&str, &str)>> = BTreeMap::new();
-        let mut imports: BTreeMap<&str, Vec<Import>> = BTreeMap::new();
         for (sid, sv) in snap.live_symbols() {
-            if sv.language != LANGUAGE {
-                continue;
-            }
-            let (d, imps) = parse_surface(&sv.contract.surface);
-            for key in d {
-                defs.entry(key)
-                    .or_default()
-                    .insert((sv.container_id.as_str(), sid.as_str()));
-            }
-            if !imps.is_empty() {
-                imports
-                    .entry(sv.container_id.as_str())
-                    .or_default()
-                    .extend(imps);
+            if sv.language == LANGUAGE {
+                index.add_symbol(sid, sv);
             }
         }
-        Self {
-            snap,
-            defs,
-            paths,
-            imports,
+        index
+    }
+
+    pub(crate) fn add_container<'a>(
+        &mut self,
+        container: &Container,
+        members: impl Iterator<Item = &'a SymbolVersion>,
+        cid: &str,
+    ) {
+        let first = members
+            .filter(|sv| sv.alive && sv.container_id == cid)
+            .min_by(|a, b| (a.order_rank, &a.symbol_id).cmp(&(b.order_rank, &b.symbol_id)))
+            .map(|sv| sv.symbol_id.clone());
+        let bytes = 12 * size_of::<String>()
+            + 2 * (cid.len() + container.path_meta.len())
+            + first.as_ref().map_or(0, String::len);
+        self.retained_bytes = self.retained_bytes.saturating_add(bytes as u64);
+        if self
+            .paths
+            .get(&container.path_meta)
+            .is_none_or(|old| old.as_str() < cid)
+        {
+            self.paths
+                .insert(container.path_meta.clone(), cid.to_owned());
+        }
+        self.targets
+            .insert(cid.to_owned(), (container.path_meta.clone(), first));
+    }
+
+    pub(crate) fn add_symbol(&mut self, sid: &str, symbol: &SymbolVersion) {
+        let cid = &symbol.container_id;
+        let (defs, imports) = parse_surface(&symbol.contract.surface);
+        for key in defs {
+            let bytes = 8 * size_of::<String>() + key.1.len() + sid.len() + cid.len();
+            self.retained_bytes = self.retained_bytes.saturating_add(bytes as u64);
+            self.defs
+                .entry(key)
+                .or_default()
+                .insert((cid.clone(), sid.to_owned()));
+        }
+        if !imports.is_empty() {
+            let bytes = 4 * size_of::<String>()
+                + cid.len()
+                + imports
+                    .iter()
+                    .map(|imp| {
+                        2 * size_of::<Import>()
+                            + imp.target.len()
+                            + imp.alias.as_ref().map_or(0, String::len)
+                    })
+                    .sum::<usize>();
+            self.retained_bytes = self.retained_bytes.saturating_add(bytes as u64);
+            self.imports.entry(cid.clone()).or_default().extend(imports);
         }
     }
 
-    fn path_of(&self, cid: &str) -> &'a str {
-        self.snap
-            .containers
-            .get(cid)
-            .map_or("", |c| c.path_meta.as_str())
+    fn path_of(&self, cid: &str) -> &str {
+        self.targets.get(cid).map_or("", |(path, _)| path.as_str())
     }
 
     /// First live member (by `(order_rank, symbol_id)`) of container `cid`.
-    fn first_member(&self, cid: &str) -> Option<&'a SymbolId> {
-        let ctr = self.snap.containers.get(cid)?;
-        ctr.members
-            .iter()
-            .filter_map(|id| self.snap.symbols.get(id))
-            .filter(|sv| sv.alive && sv.container_id == cid)
-            .min_by(|a, b| (a.order_rank, &a.symbol_id).cmp(&(b.order_rank, &b.symbol_id)))
-            .map(|sv| &sv.symbol_id)
+    fn first_member(&self, cid: &str) -> Option<&str> {
+        self.targets.get(cid)?.1.as_deref()
     }
 
     /// Container an `@use` / `@forward` / `@import` `target` written in `from_path` loads:
     /// relative to the importing file first, then to the repository root, trying Sass partials
     /// (`_name`), every stylesheet extension and `_index` / `index` files.
-    pub(crate) fn resolve_path(&self, from_path: &str, target: &str) -> Option<&'a str> {
+    pub(crate) fn resolve_path(&self, from_path: &str, target: &str) -> Option<&str> {
         let t = target.trim().split(['?', '#']).next().unwrap_or_default();
         let external = t.is_empty()
             || t.starts_with("sass:")
@@ -137,14 +168,14 @@ impl<'a> Index<'a> {
                 }
             }
             if let Some(cid) = cands.iter().find_map(|c| self.paths.get(c.as_str())) {
-                return Some(cid);
+                return Some(cid.as_str());
             }
         }
         None
     }
 
     /// Containers transitively imported by `roots` (excluding nothing; bounded).
-    fn closure(&self, roots: &[&'a str]) -> BTreeSet<&'a str> {
+    fn closure<'a>(&'a self, roots: &[&'a str]) -> BTreeSet<&'a str> {
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         let mut todo: Vec<&str> = roots.to_vec();
         while let Some(cid) = todo.pop() {
@@ -167,16 +198,16 @@ impl<'a> Index<'a> {
         name.split('.').next().unwrap_or(name).to_string()
     }
 
-    fn composition_container(&self, from: &str, target: &str) -> Option<&'a str> {
+    fn composition_container(&self, from: &str, target: &str) -> Option<&str> {
         if target.starts_with('/') {
             return None;
         }
         let dir = from.rsplit_once('/').map_or("", |(dir, _)| dir);
         let path = normalize_path(&format!("{dir}/{target}"))?;
-        self.paths.get(path.as_str()).copied()
+        self.paths.get(path.as_str()).map(String::as_str)
     }
 
-    fn namespace_target(&self, from: &str, imports: &[&Import], ns: &str) -> Option<&'a str> {
+    fn namespace_target(&self, from: &str, imports: &[&Import], ns: &str) -> Option<&str> {
         let module = imports
             .iter()
             .find(|imp| imp.alias.as_deref() == Some(ns))
@@ -230,7 +261,7 @@ impl<'a> Index<'a> {
                 .map_or(Some(cid), |path| self.composition_container(from, path));
             if let Some(definers) = self.defs.get(&(Cat::Class, class.clone())) {
                 for (container, symbol) in definers {
-                    if Some(*container) == scope {
+                    if Some(container.as_str()) == scope {
                         edge(symbol);
                     }
                 }
@@ -248,10 +279,11 @@ impl<'a> Index<'a> {
                 _ => (None, name.as_str()),
             };
             let definers = self.defs.get(&(*cat, bare.to_string()));
-            let others: Vec<&(&str, &str)> = definers
+            let others: Vec<_> = definers
                 .into_iter()
                 .flatten()
                 .filter(|(_, s)| *s != sv.symbol_id)
+                .map(|(container, symbol)| (container.as_str(), symbol.as_str()))
                 .collect();
             let mut pick: Vec<&str> = Vec::new();
             if let Some(target) = ns.and_then(|ns| self.namespace_target(from, &file_imports, ns)) {

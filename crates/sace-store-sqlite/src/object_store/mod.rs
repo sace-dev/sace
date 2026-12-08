@@ -1,5 +1,6 @@
 //! `ObjectStore` snapshot, commit, ref, pin, and GC implementations for [`SqliteStore`].
 
+mod bulk_reads;
 mod commit_ops;
 mod graph_queries;
 mod search_grep;
@@ -280,34 +281,61 @@ impl SqliteStore {
             None => (cold_deltas, None, chain.as_slice()),
         };
 
-        let snapshot = if has_legacy_manifest(&conn, manifest_chain)? {
-            Self::load_legacy_snapshot(&conn, id, &chain)?
-        } else {
-            Snapshot {
-                snapshot_id: id.to_string(),
-                symbols: load_snapshot_objects(
-                    &conn,
-                    base_id,
-                    delta_ids,
-                    cached_base.map(|snap| &snap.symbols),
-                    SYMBOL_BLOB_QUERIES,
-                    None,
-                )?,
-                containers: load_snapshot_objects(
-                    &conn,
-                    base_id,
-                    delta_ids,
-                    cached_base.map(|snap| &snap.containers),
-                    CONTAINER_BLOB_QUERIES,
-                    Some(CTR_TOMBSTONE),
-                )?,
-            }
-        };
+        let snapshot = Self::load_snapshot_from_chain(
+            &conn,
+            id,
+            &chain,
+            base_id,
+            delta_ids,
+            cached_base,
+            manifest_chain,
+        )?;
         drop(conn);
         drop(ancestor);
         let snapshot = Arc::new(snapshot);
         self.cache().insert(id.to_string(), Arc::clone(&snapshot));
         Ok(snapshot)
+    }
+
+    pub(crate) fn load_snapshot_at(conn: &Connection, id: &str) -> Result<Snapshot, StoreError> {
+        let chain = Self::delta_chain(conn, id)?;
+        let (base_id, deltas) = chain
+            .split_last()
+            .ok_or_else(|| StoreError::SnapshotNotFound(id.to_owned()))?;
+        Self::load_snapshot_from_chain(conn, id, &chain, base_id, deltas, None, &chain)
+    }
+
+    fn load_snapshot_from_chain(
+        conn: &Connection,
+        id: &str,
+        chain: &[SnapshotId],
+        base_id: &str,
+        delta_ids: &[SnapshotId],
+        cached_base: Option<&Snapshot>,
+        manifest_chain: &[SnapshotId],
+    ) -> Result<Snapshot, StoreError> {
+        if has_legacy_manifest(conn, manifest_chain)? {
+            return Self::load_legacy_snapshot(conn, id, chain);
+        }
+        Ok(Snapshot {
+            snapshot_id: id.to_owned(),
+            symbols: load_snapshot_objects(
+                conn,
+                base_id,
+                delta_ids,
+                cached_base.map(|snap| &snap.symbols),
+                SYMBOL_BLOB_QUERIES,
+                None,
+            )?,
+            containers: load_snapshot_objects(
+                conn,
+                base_id,
+                delta_ids,
+                cached_base.map(|snap| &snap.containers),
+                CONTAINER_BLOB_QUERIES,
+                Some(CTR_TOMBSTONE),
+            )?,
+        })
     }
 
     // Old stores can still have hashes in the JSON manifests alongside indexed rows.
@@ -385,6 +413,10 @@ impl SqliteStore {
 
     pub(crate) fn os_get_commit(&self, id: &str) -> Result<Commit, StoreError> {
         let conn = self.read_conn();
+        Self::commit_at(&conn, id)
+    }
+
+    pub(crate) fn commit_at(conn: &Connection, id: &str) -> Result<Commit, StoreError> {
         let json: Option<String> = conn
             .query_row(
                 "SELECT payload FROM commits WHERE commit_id = ?1",

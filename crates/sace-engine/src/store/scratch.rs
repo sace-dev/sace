@@ -147,8 +147,7 @@ impl<'a> ScratchStore<'a> {
         };
         let sha = crate::store::normalized_git_sha(git_sha)?;
         let binding = if let Some(prefix) = checkout_prefix {
-            super::trait_def::needs_checkout_binding(self, commit_id, &sha, prefix)?
-                .then_some(prefix)
+            super::needs_checkout_binding(self, commit_id, &sha, prefix)?.then_some(prefix)
         } else {
             None
         };
@@ -228,6 +227,12 @@ crate::delegate_object_store! {
     fn visit_live_snapshot_symbols(&self, snapshot_id: &str, visit: &mut dyn FnMut(SymbolVersion)) -> Result<(), StoreError> {
         self.holding(snapshot_id).visit_live_snapshot_symbols(snapshot_id, visit)
     }
+    fn visit_live_symbol_names(&self, snapshot_id: &str, visit: &mut dyn FnMut(&str, &str, &str)) -> Result<(), StoreError> {
+        self.holding(snapshot_id).visit_live_symbol_names(snapshot_id, visit)
+    }
+    fn load_incremental_semantics(&self, source: &str, adapter: &str) -> Result<Option<BTreeMap<String, Vec<u8>>>, StoreError> {
+        self.base.load_incremental_semantics(source, adapter)
+    }
     fn container_paths_in_snapshot(&self, snapshot_id: &str) -> Result<BTreeSet<String>, StoreError> {
         self.holding(snapshot_id).container_paths_in_snapshot(snapshot_id)
     }
@@ -245,6 +250,12 @@ crate::delegate_object_store! {
     }
     fn reverse_callers_in_snapshot(&self, snapshot_id: &str, target_id: &str) -> Result<BTreeSet<SymbolId>, StoreError> {
         self.holding(snapshot_id).reverse_callers_in_snapshot(snapshot_id, target_id)
+    }
+    fn reverse_calling_containers_in_snapshot(&self, snapshot_id: &str, target_ids: &BTreeSet<SymbolId>) -> Result<BTreeSet<ContainerId>, StoreError> {
+        self.holding(snapshot_id).reverse_calling_containers_in_snapshot(snapshot_id, target_ids)
+    }
+    fn container_ids_for_paths_in_snapshot(&self, snapshot_id: &str, paths: &BTreeSet<String>) -> Result<BTreeMap<String, BTreeSet<ContainerId>>, StoreError> {
+        self.holding(snapshot_id).container_ids_for_paths_in_snapshot(snapshot_id, paths)
     }
     fn find_scope_collision_in_snapshot(&self, snapshot_id: &str, key: &ScopeKey, exclude: &BTreeSet<SymbolId>) -> Result<Option<SymbolId>, StoreError> {
         self.holding(snapshot_id).find_scope_collision_in_snapshot(snapshot_id, key, exclude)
@@ -311,6 +322,15 @@ crate::delegate_object_store! {
     }
     fn cas_ref(&mut self, name: &str, expected: Option<&str>, new_commit: CommitId) -> Result<(), StoreError> {
         self.swap_ref(name, expected, new_commit)
+    }
+    fn record_incremental_semantics(&mut self, _source: &str, _adapter: &str, _entries: &BTreeMap<String, Vec<u8>>) -> Result<(), StoreError> {
+        Ok(())
+    }
+    fn record_incremental_semantics_delta(&mut self, _source: &str, _parent_source: &str, _adapter: &str, _entries: &BTreeMap<String, Option<Vec<u8>>>) -> Result<(), StoreError> {
+        Ok(())
+    }
+    fn inherit_incremental_semantics(&mut self, _source: &str, _parent_source: &str) -> Result<(), StoreError> {
+        Ok(())
     }
     fn record_git_sha(&mut self, git_sha: &str, commit_id: &str) -> Result<(), StoreError> {
         self.scratch.objects.record_git_sha(git_sha, commit_id)

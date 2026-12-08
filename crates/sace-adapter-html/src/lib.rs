@@ -648,6 +648,20 @@ impl LanguageAdapter for HtmlAdapter {
         out
     }
 
+    fn reconcile_indexed_import(
+        &self,
+        input: &sace_engine::IndexedImport<'_>,
+        partial: &mut Snapshot,
+    ) -> Result<Option<sace_engine::IndexedImportResult>, String> {
+        input.relink_indexed_language(
+            partial,
+            LANGUAGE,
+            is_html_path,
+            sace_host::sync_memory::batch_limit_bytes,
+            |view| Self::relink(view, None),
+        )
+    }
+
     fn link_partial_import(
         &self,
         context: &Snapshot,
@@ -683,6 +697,93 @@ impl LanguageAdapter for HtmlAdapter {
 #[cfg(test)]
 mod import_tests {
     use super::HtmlAdapter;
+
+    #[test]
+    fn indexed_relink_resolves_a_new_target_from_an_untouched_document() {
+        use sace_engine::{IndexedImport, LanguageAdapter, MemoryStore, ObjectStore};
+        use sace_model::{Container, EdgeKind};
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::path::Path;
+
+        let adapter = HtmlAdapter::new();
+        let consumer = "site/index.html";
+        let provider = "site/detail.html";
+        let before = adapter
+            .parse_in_memory(consumer, "<main><a href='detail.html'>Visit</a></main>\n")
+            .unwrap();
+        let mut partial = adapter
+            .parse_in_memory(provider, "<article>Detail</article>\n")
+            .unwrap();
+        let original_source = before
+            .symbols
+            .values()
+            .find(|symbol| {
+                symbol
+                    .refs
+                    .iter()
+                    .any(|edge| edge.kind == EdgeKind::Unresolved)
+            })
+            .unwrap();
+        let mut fresh = before.clone();
+        fresh.containers.extend(partial.containers.clone());
+        fresh.symbols.extend(partial.symbols.clone());
+        HtmlAdapter::relink(&mut fresh, None);
+
+        let mut store = MemoryStore::new();
+        let base_snapshot = store.put_snapshot(before.clone()).unwrap();
+        let mut mixed = before.clone();
+        mixed.containers.insert(
+            "other".into(),
+            Container::new("other", "css", "stylesheet", "site/style.css", true),
+        );
+        mixed.compute_id();
+        let mixed_base = store.put_snapshot(mixed).unwrap();
+        let changed = BTreeSet::from([provider.to_string()]);
+        let removed = BTreeSet::new();
+        let replaced = BTreeSet::new();
+        let aliases = BTreeMap::new();
+        let target_path_exists: sace_engine::PinnedSourceLookup =
+            std::sync::Arc::new(|_: &str| true);
+        let mut input = IndexedImport {
+            store: &store,
+            base_snapshot: &base_snapshot,
+            baseline: &|| Err("indexed link tried to read the source tree".into()),
+            target_root: Path::new(""),
+            target_path_exists: &target_path_exists,
+            before_source: "before",
+            target_source: "after",
+            changed_paths: &changed,
+            removed_paths: &removed,
+            replaced_container_ids: &replaced,
+            aliases: &aliases,
+            excluded_bridge_languages: &BTreeSet::new(),
+            trace: None,
+        };
+        let staged = partial.clone();
+        assert!(
+            adapter
+                .reconcile_indexed_import(&input, &mut partial)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(partial, staged);
+        input.base_snapshot = &mixed_base;
+        assert!(
+            adapter
+                .reconcile_indexed_import(&input, &mut partial)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(partial.containers.len(), 1);
+        let linked = &partial.symbols[original_source.symbol_id.as_str()];
+        assert_eq!(*linked, fresh.symbols[original_source.symbol_id.as_str()]);
+        assert!(
+            linked
+                .refs
+                .iter()
+                .any(|edge| edge.kind == EdgeKind::References)
+        );
+    }
 
     #[test]
     fn import_is_identical_across_worker_counts() {

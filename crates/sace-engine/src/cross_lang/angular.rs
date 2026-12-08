@@ -31,10 +31,12 @@ pub struct ComponentMeta {
 
 /// Whether `refs` hold any Angular template key.
 pub fn has_template_refs(refs: &BTreeSet<DependencyEdge>) -> bool {
-    refs.iter().any(|e| {
-        e.kind == EdgeKind::Unresolved
-            && (e.to.starts_with(MEMBER_PREFIX) || e.to.starts_with(SELECTOR_PREFIX))
-    })
+    refs.iter().any(is_template_ref)
+}
+
+pub(super) fn is_template_ref(edge: &DependencyEdge) -> bool {
+    edge.kind == EdgeKind::Unresolved
+        && (edge.to.starts_with(MEMBER_PREFIX) || edge.to.starts_with(SELECTOR_PREFIX))
 }
 
 /// Byte index of the bracket closing the one at `open`; `'`, `"` and `` ` `` strings skipped.
@@ -220,15 +222,9 @@ impl ComponentIndex {
         let mut idx = Self::default();
         let mut components = BTreeSet::new();
         for (sid, sv) in snapshot.live_symbols() {
-            if !script(sv) || sv.parent_id.is_some() || !sv.body.contains('@') {
-                continue;
-            }
-            let Some(kind) = decorator(&sv.body) else {
+            let Some(kind) = indexed_decorator(sv) else {
                 continue;
             };
-            if !matches!(kind, "Component" | "Directive" | "Pipe") {
-                continue;
-            }
             let file = snapshot
                 .containers
                 .get(&sv.container_id)
@@ -315,6 +311,13 @@ impl ComponentIndex {
         }
         out
     }
+}
+
+pub(super) fn indexed_decorator(symbol: &SymbolVersion) -> Option<&str> {
+    if !script(symbol) || symbol.parent_id.is_some() || !symbol.body.contains('@') {
+        return None;
+    }
+    decorator(&symbol.body).filter(|kind| matches!(*kind, "Component" | "Directive" | "Pipe"))
 }
 
 fn edge(id: &SymbolId) -> DependencyEdge {

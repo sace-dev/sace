@@ -37,6 +37,7 @@ mod first_parent_pull_tests {
                 changes: GitChanges::default(),
                 reimported_files: Vec::new(),
                 reconciled_entire_tree: false,
+                indexed_reconciliation: false,
                 containers_written: BTreeSet::new(),
                 containers_removed: BTreeSet::new(),
                 symbols_written: BTreeSet::new(),

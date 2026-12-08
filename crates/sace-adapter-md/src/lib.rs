@@ -21,6 +21,7 @@
 
 mod discover;
 mod frontmatter;
+mod indexed;
 mod links;
 mod model;
 mod move_containers;

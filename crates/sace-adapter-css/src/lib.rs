@@ -37,6 +37,7 @@ use std::path::Path;
 mod advisory;
 mod check;
 mod discover;
+mod indexed;
 mod mdn_data;
 mod model;
 mod resolve;
@@ -196,16 +197,22 @@ impl CssAdapter {
         };
         for (sid, a) in updates {
             if let Some(sv) = snapshot.symbols.get_mut(&sid) {
-                let doc = a.doc.unwrap_or_default();
-                if sv.refs != a.refs || sv.contract != a.contract || sv.doc != doc {
-                    sv.refs = a.refs;
-                    sv.contract = a.contract;
-                    sv.doc = doc;
-                    sv.rehash();
-                }
+                Self::apply_analysis(sv, a);
             }
         }
         snapshot.compute_id();
+    }
+
+    fn apply_analysis(sv: &mut SymbolVersion, analysis: SymbolAnalysis) -> bool {
+        let doc = analysis.doc.unwrap_or_default();
+        if sv.refs == analysis.refs && sv.contract == analysis.contract && sv.doc == doc {
+            return false;
+        }
+        sv.refs = analysis.refs;
+        sv.contract = analysis.contract;
+        sv.doc = doc;
+        sv.rehash();
+        true
     }
 
     /// Import the files [`sace_host::WorkspaceDiscovery`] loaded (a non-UTF-8 stylesheet cannot
@@ -266,13 +273,17 @@ impl CssAdapter {
         (text, map)
     }
 
-    fn analyze_with(index: &Index<'_>, view: &Snapshot, sv: &SymbolVersion) -> SymbolAnalysis {
+    fn analyze_with(index: &Index, view: &Snapshot, sv: &SymbolVersion) -> SymbolAnalysis {
         let d = if view.containers.contains_key(&sv.container_id) {
             Self::dialect_of(view, &sv.container_id)
         } else {
             Dialect::guess(&sv.body)
         };
-        let facts = Facts::of(&sv.body, d);
+        Self::analyze_dialect(index, sv, d)
+    }
+
+    fn analyze_dialect(index: &Index, sv: &SymbolVersion, dialect: Dialect) -> SymbolAnalysis {
+        let facts = Facts::of(&sv.body, dialect);
         SymbolAnalysis {
             refs: index.edges(sv, &facts),
             contract: Contract::new(LANGUAGE, facts.surface),
@@ -728,6 +739,14 @@ impl LanguageAdapter for CssAdapter {
             out.insert(class.clone());
         }
         out.into_iter().collect()
+    }
+
+    fn reconcile_indexed_import(
+        &self,
+        input: &sace_engine::IndexedImport<'_>,
+        partial: &mut Snapshot,
+    ) -> Result<Option<sace_engine::IndexedImportResult>, String> {
+        indexed::reconcile(input, partial)
     }
 
     fn link_partial_import(

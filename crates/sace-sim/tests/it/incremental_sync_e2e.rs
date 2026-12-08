@@ -24,6 +24,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod bridge_cache;
+mod indexed_pin;
+
 /// Line-oriented test language over `src/fNNN.txt`: each line `NAME CALLEE_ID...` is symbol
 /// `fNNN::NAME` of container `fNNN` with one `Calls` edge per callee id. Everything except
 /// importing delegates to the DST `MockAdapter`.
@@ -794,6 +797,44 @@ sace_engine::delegate_object_store! {
     ) -> Result<CommitId, StoreError> {
         self.0.commit_git_sync_with_checkout(landing, git_sha, checkout_prefix)
     }
+    fn record_incremental_semantics(
+        &mut self,
+        source: &str,
+        adapter: &str,
+        entries: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<(), StoreError> {
+        self.0.record_incremental_semantics(source, adapter, entries)
+    }
+    fn record_incremental_semantics_delta(
+        &mut self,
+        source: &str,
+        parent_source: &str,
+        adapter: &str,
+        entries: &BTreeMap<String, Option<Vec<u8>>>,
+    ) -> Result<(), StoreError> {
+        self.0.record_incremental_semantics_delta(source, parent_source, adapter, entries)
+    }
+    fn record_incremental_semantics_delta_if_missing(
+        &mut self,
+        source: &str,
+        parent_source: &str,
+        adapter: &str,
+        entries: &BTreeMap<String, Option<Vec<u8>>>,
+    ) -> Result<(), StoreError> {
+        self.0.record_incremental_semantics_delta_if_missing(
+            source,
+            parent_source,
+            adapter,
+            entries,
+        )
+    }
+    fn inherit_incremental_semantics(
+        &mut self,
+        source: &str,
+        parent_source: &str,
+    ) -> Result<(), StoreError> {
+        self.0.inherit_incremental_semantics(source, parent_source)
+    }
     fn unpin(&mut self, pin: &str) {
         self.0.unpin(pin);
     }
@@ -866,4 +907,58 @@ fn body_only_git_sync_publishes_from_sqlite_without_reading_the_global_graph() {
         store.git_checkout_provenance(&landed.commit_id).unwrap(),
         Some((report.git_to, String::new()))
     );
+}
+
+#[test]
+fn structural_git_sync_relinks_from_indexed_facts_without_hydrating_the_graph() {
+    let scratch = sace_host::ScratchDir::new("indexed-ts-sync").unwrap();
+    let repo = scratch.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["config", "user.name", "SACE Test"]);
+    git(repo, &["config", "user.email", "sace-test@localhost"]);
+    git(repo, &["config", "commit.gpgsign", "false"]);
+    let caller = "import {first} from './first';\nimport {second} from './second';\nexport function callBoth() { return first() + second() }\n";
+    fs::write(repo.join("caller.ts"), caller).unwrap();
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-qm", "baseline"]);
+
+    let adapter = sace_adapter_ts::TsAdapter::default();
+    let imported = adapter.import_repo(&repo.to_string_lossy()).unwrap();
+    let mut sql = SqliteStore::open_in_memory(4).unwrap();
+    let root = sql.ensure_root(imported, "main").unwrap();
+    let base = git_output(repo, &["rev-parse", "HEAD"]);
+    sql.record_git_checkout_provenance(&root, &base, "")
+        .unwrap();
+    sql.record_git_sha(&base, &root).unwrap();
+    sql.record_git_ref_cursor("main", &base, &root).unwrap();
+    let mut store = DeniesFullSnapshotReads(sql);
+    for name in ["first", "second"] {
+        fs::write(
+            repo.join(format!("{name}.ts")),
+            format!("export function {name}() {{ return 7; }}\n"),
+        )
+        .unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-qm", name]);
+        let report = sace_git::sync_from_git(
+            &mut store,
+            &adapter,
+            repo,
+            "HEAD~1",
+            Some("HEAD"),
+            "main",
+            None,
+        )
+        .unwrap();
+        assert!(report.indexed_reconciliation);
+        assert!(!report.reconciled_entire_tree);
+        let fresh = adapter.import_repo(&repo.to_string_lossy()).unwrap();
+        let stored = store.0.get_snapshot(&report.snapshot_id).unwrap();
+        assert_eq!(stored.live_symbols().count(), fresh.live_symbols().count());
+        for (id, expected) in fresh.live_symbols() {
+            let actual = &stored.symbols[id];
+            assert!(sace_engine::slice::same_record(actual, expected), "{id}");
+            assert_eq!(actual.source_line, expected.source_line, "{id}");
+        }
+    }
 }

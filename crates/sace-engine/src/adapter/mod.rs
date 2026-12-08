@@ -9,6 +9,71 @@ use sace_model::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod indexed_language;
+
+/// Test a normalized path against the pinned source tree, including its directory prefixes.
+pub type PinnedSourceLookup = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// A pinned, Git-backed reconciliation. Adapters may ask for the source at the
+/// baseline only while building their semantic cache for an existing database.
+#[derive(Clone, Copy)]
+pub struct IndexedImport<'a> {
+    pub store: &'a dyn crate::ObjectStore,
+    pub base_snapshot: &'a str,
+    pub baseline: &'a dyn Fn() -> Result<IndexedImportBaseline, String>,
+    pub target_root: &'a std::path::Path,
+    pub target_path_exists: &'a PinnedSourceLookup,
+    pub before_source: &'a str,
+    pub target_source: &'a str,
+    pub changed_paths: &'a BTreeSet<String>,
+    pub removed_paths: &'a BTreeSet<String>,
+    pub replaced_container_ids: &'a BTreeSet<ContainerId>,
+    pub aliases: &'a BTreeMap<String, Vec<u8>>,
+    pub excluded_bridge_languages: &'a BTreeSet<String>,
+    pub trace: Option<&'a dyn Fn(&str)>,
+}
+
+#[derive(Debug)]
+pub struct IndexedImportBaseline {
+    pub root: std::path::PathBuf,
+    pub aliases: BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(Debug, Default)]
+pub struct IndexedImportResult {
+    pub semantics: Vec<IndexedImportSemantics>,
+}
+
+#[derive(Debug)]
+pub struct IndexedImportSemantics {
+    pub source: Option<String>,
+    pub adapter: String,
+    pub parent_source: Option<String>,
+    pub entries: BTreeMap<String, Option<Vec<u8>>>,
+    pub publication: IncrementalSemanticsPublication,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IncrementalSemanticsPublication {
+    #[default]
+    RequireIdentical,
+    /// A delta over certified link-stable inputs can reuse a valid cache from another traversal
+    /// of the same pinned source even when its retained source fragments differ.
+    KeepExisting,
+}
+
+impl std::fmt::Debug for IndexedImport<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexedImport")
+            .field("base_snapshot", &self.base_snapshot)
+            .field("before_source", &self.before_source)
+            .field("target_source", &self.target_source)
+            .field("changed_paths", &self.changed_paths)
+            .field("removed_paths", &self.removed_paths)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Injectable deterministic clock (no `SystemTime::now()` inside `sace-engine`).
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
@@ -349,6 +414,23 @@ macro_rules! __language_adapter_methods {
                     }
                 }
 
+                /// Reconcile adapter links using only indexed records and explicit affected
+                /// sources. A returned snapshot can include extra relinked existing records.
+                /// `None` leaves the existing reconciliation path available to the caller.
+                fn reconcile_indexed_import(
+                    &self,
+                    _input: &IndexedImport<'_>,
+                    _partial: &mut Snapshot,
+                ) -> Result<Option<IndexedImportResult>, String> {
+                    Ok(None)
+                }
+
+                /// Every native import link for this adapter is determined within its own file.
+                /// The router still reconciles any cross-language links separately.
+                fn import_links_are_file_local(&self) -> bool {
+                    false
+                }
+
                 /// Whether a path is an input to resolution outside its own container.
                 fn is_import_resolution_input(&self, _path: &str) -> bool {
                     false
@@ -509,8 +591,9 @@ pub trait LanguageAdapter: Send + Sync {
 #[doc(hidden)]
 pub mod delegate_prelude {
     pub use super::{
-        CompatClass, ContainerMoveRequest, InMemoryParseError, LocalAnalysis, MovePlan,
-        ParsedSymbol, SoundnessMode, SplicePolicy, SymbolAnalysis, ValidationHints,
+        CompatClass, ContainerMoveRequest, InMemoryParseError, IndexedImport, IndexedImportResult,
+        LocalAnalysis, MovePlan, ParsedSymbol, SoundnessMode, SplicePolicy, SymbolAnalysis,
+        ValidationHints,
     };
     pub use sace_model::{
         AdapterAdvisory, Container, ContainerId, Contract, DependencyEdge, Diagnostic,

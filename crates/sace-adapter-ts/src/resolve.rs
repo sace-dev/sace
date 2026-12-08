@@ -1,8 +1,10 @@
+mod cached;
 mod files;
 mod lookup;
 mod semantic;
 mod stable_links;
 
+pub(crate) use cached::reconcile as reconcile_indexed_import;
 pub(crate) use stable_links::preserve_import_links;
 
 #[cfg(test)]
@@ -14,15 +16,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use oxc_resolver::ResolverGeneric;
-use sace_engine::CompatClass;
-use sace_host::parallel_try_map;
+use sace_engine::{CompatClass, PinnedSourceLookup};
+use sace_host::{parallel_try_map, parallel_try_map_with_limit};
 use sace_model::{
     ContainerId, Contract, DependencyEdge, EdgeKind, ProjectedContainer, Snapshot, SymbolId,
     SymbolVersion,
 };
 
 use self::files::{GraphFiles, module_resolver};
-use self::lookup::{ResolvedModule, class_members, without_occurrence};
+use self::lookup::{ModulePathMemo, ResolvedModule, class_members, without_occurrence};
 use self::semantic::interfaces::{self, MemberLookup, TypeHierarchy};
 use self::semantic::{MemberAccess, Module, Request, Target, Usage, analyze_module};
 
@@ -52,6 +54,7 @@ struct Index<'a> {
     type_resolver: ResolverGeneric<GraphFiles>,
     files: GraphFiles,
     root: PathBuf,
+    module_paths: Option<ModulePathMemo>,
 }
 
 #[cfg(windows)]
@@ -86,6 +89,24 @@ impl<'a> Index<'a> {
         configured_project: Option<&Path>,
         project: &'a Projection<'a>,
     ) -> Result<Self, String> {
+        Self::with_checkout_paths(
+            snapshot,
+            repo_root,
+            configured_project,
+            project,
+            None,
+            false,
+        )
+    }
+
+    fn with_checkout_paths(
+        snapshot: &'a Snapshot,
+        repo_root: Option<&Path>,
+        configured_project: Option<&Path>,
+        project: &'a Projection<'a>,
+        checkout_paths: Option<PinnedSourceLookup>,
+        capture_inputs: bool,
+    ) -> Result<Self, String> {
         let root = std::path::absolute(repo_root.unwrap_or_else(|| Path::new(".")))
             .map_err(|error| format!("Cannot resolve TypeScript workspace root: {error}"))?;
         #[cfg(windows)]
@@ -115,7 +136,13 @@ impl<'a> Index<'a> {
                 configs.insert(root.join(path), source);
             }
         }
-        let files = GraphFiles::new(repo_root.map(|_| root.clone()), known_files, configs);
+        let files = GraphFiles::new(
+            repo_root.map(|_| root.clone()),
+            &known_files,
+            configs,
+            checkout_paths,
+            capture_inputs,
+        );
         let configured_project = configured_project.map(|path| root.join(path));
         let (value_resolver, type_resolver) = module_resolver(files.clone(), configured_project);
         Ok(Self {
@@ -131,6 +158,7 @@ impl<'a> Index<'a> {
             type_resolver,
             files,
             root,
+            module_paths: None,
         })
     }
 
@@ -313,6 +341,64 @@ impl<'a> Index<'a> {
         Ok(())
     }
 
+    fn resolve_relation(
+        &self,
+        from: &Path,
+        target: &Target,
+        is_type: bool,
+    ) -> Result<BTreeSet<SymbolId>, String> {
+        match target {
+            Target::Symbol(symbol) => Ok(BTreeSet::from([symbol.clone()])),
+            Target::Import(Request { specifier, names }) => {
+                let ResolvedModule::Graph(path) = self.module_path(from, specifier, is_type) else {
+                    return Ok(BTreeSet::new());
+                };
+                let usage = Usage {
+                    members: Vec::new(),
+                    access: if is_type {
+                        MemberAccess::Typed
+                    } else {
+                        MemberAccess::Static
+                    },
+                    target: target.clone(),
+                    kind: if is_type {
+                        EdgeKind::TypeRef
+                    } else {
+                        EdgeKind::References
+                    },
+                };
+                let (resolved, _) = self.targets(None, path, names.clone(), &usage)?;
+                Ok(resolved.into_iter().map(|(id, _)| id).collect())
+            }
+        }
+    }
+
+    fn prepared_hierarchy(&self, worker_limit: usize) -> Result<TypeHierarchy, String> {
+        let Lookup::Prepared { modules, .. } = &self.lookup else {
+            return Err("TypeScript import index was not prepared".into());
+        };
+        let relations: Vec<_> = modules
+            .iter()
+            .map(|(path, module)| (path.as_path(), module.as_ref()))
+            .collect();
+        let build = |relations: &[(&Path, &Module)]| {
+            interfaces::build_hierarchy(self.snapshot, None, relations, &|path, target, is_type| {
+                self.resolve_relation(path, target, is_type)
+            })
+        };
+        if worker_limit <= 1 {
+            return build(&relations);
+        }
+        let groups: Vec<_> = relations.chunks(64).collect();
+        let mut hierarchy = TypeHierarchy::default();
+        for group in
+            parallel_try_map_with_limit(&groups, worker_limit, |relations| build(relations))?
+        {
+            hierarchy.extend(group);
+        }
+        Ok(hierarchy)
+    }
+
     fn edges(&self, path: &Path, owner: &SymbolId) -> Result<BTreeSet<DependencyEdge>, String> {
         let mut edges = BTreeSet::new();
         if let Some(module) = self.module(path)? {
@@ -429,45 +515,7 @@ pub(crate) fn link_import(
     let project = &crate::project::project;
     let mut index = Index::new(snapshot, Some(root), configured_project, project)?;
     index.prepare(prepared)?;
-    index.hierarchy = if let Lookup::Prepared { modules, .. } = &index.lookup {
-        let refs: Vec<(&Path, &Module)> = modules
-            .iter()
-            .map(|(p, m)| (p.as_path(), m.as_ref()))
-            .collect();
-        let resolve_target = |from: &Path, target: &Target, is_type: bool| {
-            let mut out = BTreeSet::new();
-            match target {
-                Target::Symbol(symbol) => {
-                    out.insert(symbol.clone());
-                }
-                Target::Import(Request { specifier, names }) => {
-                    if let ResolvedModule::Graph(next) = index.module_path(from, specifier, is_type)
-                    {
-                        let usage = Usage {
-                            members: Vec::new(),
-                            access: if is_type {
-                                MemberAccess::Typed
-                            } else {
-                                MemberAccess::Static
-                            },
-                            target: target.clone(),
-                            kind: if is_type {
-                                EdgeKind::TypeRef
-                            } else {
-                                EdgeKind::References
-                            },
-                        };
-                        let (resolved, _) = index.targets(None, next, names.clone(), &usage)?;
-                        out.extend(resolved.into_iter().map(|(id, _)| id));
-                    }
-                }
-            }
-            Ok(out)
-        };
-        interfaces::build_hierarchy(index.snapshot, None, &refs, &resolve_target)?
-    } else {
-        return Err("TypeScript import index was not prepared".into());
-    };
+    index.hierarchy = index.prepared_hierarchy(1)?;
     let analyze = analyze_start.map_or(Duration::ZERO, |start| start.elapsed());
 
     let link_start = timings.then(Instant::now);

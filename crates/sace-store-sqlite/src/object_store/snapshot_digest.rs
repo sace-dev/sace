@@ -323,6 +323,32 @@ mod tests {
     }
 
     #[test]
+    fn ordered_symbol_visit_preserves_records_across_bounded_decode_batches()
+    -> Result<(), StoreError> {
+        let mut store = SqliteStore::open_in_memory(8)?;
+        let mut container = Container::new("file", "text", "file", "file.txt", false);
+        let mut symbols = BTreeMap::new();
+        for index in 0..4_211 {
+            let id = format!("symbol-{index:04}");
+            let mut version = symbol(&id, "file");
+            version.body = format!("{index} {}", "payload ".repeat(250));
+            version.rehash();
+            container.members.push(id.clone());
+            symbols.insert(id, version);
+        }
+        container.rehash();
+        let snapshot = Snapshot::from_maps(
+            symbols,
+            BTreeMap::from([(container.container_id.clone(), container)]),
+        );
+        store.ensure_root(snapshot.clone(), "main")?;
+        store.cache().clear();
+        assert_symbol_visit(&store, &snapshot)?;
+        assert_eq!(store.stats().ram_cache_entries, 0);
+        Ok(())
+    }
+
+    #[test]
     fn digest_matches_full_snapshot_on_materialized_overlay_and_historical_reads()
     -> Result<(), StoreError> {
         let mut store = SqliteStore::open_in_memory(8)?;

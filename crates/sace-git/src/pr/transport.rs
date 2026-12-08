@@ -193,6 +193,7 @@ pub(crate) fn checkout_command(dir: &Path) -> Command {
         .env_remove("GIT_CURL_VERBOSE")
         .env_remove("GIT_ASKPASS")
         .env_remove("SSH_ASKPASS")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .stdin(Stdio::null());

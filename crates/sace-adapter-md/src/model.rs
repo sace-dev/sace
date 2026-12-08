@@ -3,7 +3,7 @@
 //! per-symbol contract / doc extraction shared by import, `analyze_symbol` and validation.
 
 use crate::frontmatter;
-use crate::links::{self, Target};
+use crate::links::{self, CodeSpan, Link, Target};
 use crate::parse::{self, PartKind};
 use crate::slug::{self, AnchorDeduper};
 use sace_model::{
@@ -104,7 +104,7 @@ pub(crate) struct Anchors {
 }
 
 impl Anchors {
-    fn build(members: &[&SymbolVersion]) -> Self {
+    pub(crate) fn build(members: &[&SymbolVersion]) -> Self {
         let mut dedup = AnchorDeduper::default();
         let mut out = Self::default();
         for sv in members {
@@ -248,11 +248,20 @@ pub(crate) struct Ctx<'a> {
     anchors: RefCell<BTreeMap<ContainerId, Anchors>>,
     disk_docs: RefCell<BTreeMap<String, Option<DiskDoc>>>,
     code: OnceCell<CodeIndex<'a>>,
+    indexed_targets: Option<&'a LinkTargets>,
+    indexed_path_exists: Option<&'a dyn Fn(&str) -> bool>,
     /// Emit speculative edges for off-snapshot targets (`false` while importing).
     speculate: bool,
     /// The disk under the (virtual) root holds nothing but the snapshot's own files: an
     /// in-memory import, exactly like importing from a scratch root holding only them.
     empty_disk: bool,
+}
+
+/// Link targets derived separately from the Markdown bodies being checked.
+#[derive(Debug, Default)]
+pub(crate) struct LinkTargets {
+    pub(crate) anchors: BTreeMap<ContainerId, Anchors>,
+    pub(crate) first_members: BTreeMap<ContainerId, SymbolId>,
 }
 
 impl<'a> Ctx<'a> {
@@ -269,6 +278,8 @@ impl<'a> Ctx<'a> {
             anchors: RefCell::new(BTreeMap::new()),
             disk_docs: RefCell::new(BTreeMap::new()),
             code: OnceCell::new(),
+            indexed_targets: None,
+            indexed_path_exists: None,
             speculate: true,
             empty_disk: false,
         }
@@ -279,6 +290,21 @@ impl<'a> Ctx<'a> {
         Self {
             speculate: false,
             ..Self::new(snap, root)
+        }
+    }
+
+    /// Resolve import edges with a path catalogue, pre-extracted document targets, and
+    /// only the code declarations a document can name.
+    pub(crate) fn for_indexed_import(
+        snap: &'a Snapshot,
+        root: &'a Path,
+        targets: &'a LinkTargets,
+        path_exists: &'a dyn Fn(&str) -> bool,
+    ) -> Self {
+        Self {
+            indexed_targets: Some(targets),
+            indexed_path_exists: Some(path_exists),
+            ..Self::for_import(snap, Some(root))
         }
     }
 
@@ -296,6 +322,9 @@ impl<'a> Ctx<'a> {
     }
 
     pub(crate) fn anchors(&self, cid: &str) -> Anchors {
+        if let Some(targets) = self.indexed_targets {
+            return targets.anchors.get(cid).cloned().unwrap_or_default();
+        }
         if let Some(a) = self.anchors.borrow().get(cid) {
             return a.clone();
         }
@@ -307,6 +336,9 @@ impl<'a> Ctx<'a> {
     }
 
     fn first_member(&self, cid: &str) -> Option<SymbolId> {
+        if let Some(targets) = self.indexed_targets {
+            return targets.first_members.get(cid).cloned();
+        }
         members(self.snap, cid)
             .first()
             .map(|sv| sv.symbol_id.clone())
@@ -418,8 +450,14 @@ impl<'a> Ctx<'a> {
                 LinkCheck::Ok(None)
             };
         };
-        let full = root.join(path);
-        if !full.exists() {
+        let exists = self.indexed_path_exists.map_or_else(
+            || {
+                sace_host::pinned_source_path_exists(path)
+                    .unwrap_or_else(|| sace_host::workspace_path_exists(root, path))
+            },
+            |exists| path.is_empty() || exists(path),
+        );
+        if !exists {
             return Self::missing_on_disk(path, self.suggest_path(path));
         }
         if !is_markdown_path(path) {
@@ -460,6 +498,10 @@ impl<'a> Ctx<'a> {
     }
 
     fn suggest_path(&self, path: &str) -> String {
+        // Indexed import stores only the unresolved target, never a diagnostic suggestion.
+        if self.indexed_targets.is_some() {
+            return String::new();
+        }
         let name = path.rsplit('/').next().unwrap_or(path);
         let same_name: Vec<&str> = self
             .by_path
@@ -560,17 +602,28 @@ impl<'a> Ctx<'a> {
 
     /// Edges and broken links of `sv` (a member of `sv.container_id`).
     pub(crate) fn link_report(&self, sv: &SymbolVersion) -> LinkReport {
-        let mut report = LinkReport::default();
         if sv.kind == PartKind::Frontmatter.as_str() {
-            return report;
+            return LinkReport::default();
         }
         let (found, spans) = links::scan(&sv.body);
-        let known_off = prefixed_keys(&sv.refs, OFF_SNAPSHOT_LINK_PREFIX);
+        self.link_inputs(&sv.container_id, &sv.symbol_id, &sv.refs, &found, &spans)
+    }
+
+    pub(crate) fn link_inputs(
+        &self,
+        container: &str,
+        symbol: &str,
+        prior: &BTreeSet<DependencyEdge>,
+        found: &[Link],
+        spans: &[CodeSpan],
+    ) -> LinkReport {
+        let mut report = LinkReport::default();
+        let known_off = prefixed_keys(prior, OFF_SNAPSHOT_LINK_PREFIX);
         for link in found {
-            match self.check_link(&sv.container_id, &link.target) {
+            match self.check_link(container, &link.target) {
                 LinkCheck::Ignored | LinkCheck::Ok(None) => {}
                 LinkCheck::Ok(Some(to)) => {
-                    if to != sv.symbol_id {
+                    if to != symbol {
                         report.edges.insert(DependencyEdge {
                             to,
                             kind: EdgeKind::DocLink,
@@ -600,8 +653,8 @@ impl<'a> Ctx<'a> {
             }
         }
         for span in spans {
-            if let Some(to) = self.resolve_code_span(&sv.container_id, &span.text, &sv.refs)
-                && to != sv.symbol_id
+            if let Some(to) = self.resolve_code_span(container, &span.text, prior)
+                && to != symbol
             {
                 report.edges.insert(DependencyEdge {
                     to,

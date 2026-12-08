@@ -303,6 +303,7 @@ pub(super) fn tx_on_head(
         container_writes: BTreeMap::new(),
         deleted_containers: BTreeSet::new(),
         container_bases: BTreeMap::new(),
+        staged_source_writes: BTreeMap::new(),
         unresolved_ratchet: UnresolvedRatchet::Off,
     }
 }

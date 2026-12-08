@@ -50,9 +50,7 @@ impl SqliteStore {
         path: &[u8],
         max_bytes: u64,
     ) -> Result<Vec<u8>, StoreError> {
-        let mut bytes = Vec::new();
-        self.write_source(commit_id, path, max_bytes, &mut bytes)?;
-        Ok(bytes)
+        read_source_in(&self.read_conn(), commit_id, path, max_bytes)
     }
 
     /// Stream the exact bytes of a file or link target to `destination`, including non-text
@@ -65,47 +63,68 @@ impl SqliteStore {
         destination: &mut dyn Write,
     ) -> Result<(), StoreError> {
         let conn = self.read_conn();
-        require_revision(&conn, commit_id)?;
-        let record = record_at(&conn, commit_id, path)?
-            .ok_or_else(|| backend("source path is absent from this revision"))?;
-        let blob_id = record
-            .blob_id
-            .ok_or_else(|| backend("raw bytes were not captured for this source path"))?;
-        let size = record
-            .size
-            .ok_or_else(|| backend("stored source blob is missing its size"))?;
-        if size > max_bytes {
-            return Err(backend(format!(
-                "source size {size} exceeds read limit {max_bytes}"
-            )));
-        }
+        write_source_in(&conn, commit_id, path, max_bytes, destination)
+    }
+}
 
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT c.payload FROM source_blob_chunks b
+pub(super) fn read_source_in(
+    conn: &Connection,
+    commit_id: &str,
+    path: &[u8],
+    max_bytes: u64,
+) -> Result<Vec<u8>, StoreError> {
+    let mut bytes = Vec::new();
+    write_source_in(conn, commit_id, path, max_bytes, &mut bytes)?;
+    Ok(bytes)
+}
+
+fn write_source_in(
+    conn: &Connection,
+    commit_id: &str,
+    path: &[u8],
+    max_bytes: u64,
+    destination: &mut dyn Write,
+) -> Result<(), StoreError> {
+    require_revision(conn, commit_id)?;
+    let record = record_at(conn, commit_id, path)?
+        .ok_or_else(|| backend("source path is absent from this revision"))?;
+    let blob_id = record
+        .blob_id
+        .ok_or_else(|| backend("raw bytes were not captured for this source path"))?;
+    let size = record
+        .size
+        .ok_or_else(|| backend("stored source blob is missing its size"))?;
+    if size > max_bytes {
+        return Err(backend(format!(
+            "source size {size} exceeds read limit {max_bytes}"
+        )));
+    }
+
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT c.payload FROM source_blob_chunks b
              JOIN source_chunks c ON c.chunk_id = b.chunk_id
              WHERE b.blob_id = ?1 ORDER BY b.ordinal",
-            )
+        )
+        .map_err(backend)?;
+    let mut rows = stmt.query(params![blob_id]).map_err(backend)?;
+    let mut written = 0_u64;
+    while let Some(row) = rows.next().map_err(backend)? {
+        let bytes = row
+            .get_ref(0)
+            .map_err(backend)?
+            .as_blob()
             .map_err(backend)?;
-        let mut rows = stmt.query(params![blob_id]).map_err(backend)?;
-        let mut written = 0_u64;
-        while let Some(row) = rows.next().map_err(backend)? {
-            let bytes = row
-                .get_ref(0)
-                .map_err(backend)?
-                .as_blob()
-                .map_err(backend)?;
-            written = written
-                .checked_add(bytes.len() as u64)
-                .filter(|written| *written <= size)
-                .ok_or_else(|| backend("source payload is larger than its manifest"))?;
-            destination.write_all(bytes).map_err(backend)?;
-        }
-        if written != size {
-            return Err(backend("source payload is shorter than its manifest"));
-        }
-        Ok(())
+        written = written
+            .checked_add(bytes.len() as u64)
+            .filter(|written| *written <= size)
+            .ok_or_else(|| backend("source payload is larger than its manifest"))?;
+        destination.write_all(bytes).map_err(backend)?;
     }
+    if written != size {
+        return Err(backend("source payload is shorter than its manifest"));
+    }
+    Ok(())
 }
 
 pub(super) fn records_at(
@@ -132,7 +151,7 @@ pub(super) fn records_at(
     .collect::<Result<Vec<_>, _>>()
 }
 
-fn record_at(
+pub(super) fn record_at(
     conn: &Connection,
     commit_id: &str,
     path: &[u8],

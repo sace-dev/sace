@@ -544,17 +544,17 @@ pub fn phase2_cas_delta_with_advisories(
         ctr_ids.remove(cid);
     }
     let head_ctrs = store.get_containers_in_snapshot(&head_snap_id, &ctr_ids)?;
-    let step = build_delta_step(
+    let source_parent = store.has_source_revision(&head_cid)?;
+    let step = build_authored_delta_step(
         tx,
         &checked.derived_writes,
         meta,
-        &head_cid,
-        &head_snap_id,
-        head_commit.seq,
+        (&head_cid, &head_snap_id, head_commit.seq),
         &head_written,
         &head_ctrs,
+        source_parent,
     );
-    store.commit_delta_full(step.as_delta_commit(pins))?;
+    store.commit_projected_delta(step.as_delta_commit(pins), adapter, tx)?;
     Ok((
         Phase2DeltaOutcome::Landed {
             commit: step.commit,
@@ -613,6 +613,27 @@ pub fn build_delta_step(
     prev_written: &BTreeMap<SymbolId, SymbolVersion>,
     prev_ctrs: &BTreeMap<ContainerId, Container>,
 ) -> OwnedDeltaStep {
+    build_authored_delta_step(
+        tx,
+        derived_writes,
+        meta,
+        (parent_cid, parent_snap_id, parent_seq),
+        prev_written,
+        prev_ctrs,
+        false,
+    )
+}
+
+#[doc(hidden)]
+pub fn build_authored_delta_step(
+    tx: &TxHandle,
+    derived_writes: &BTreeMap<SymbolId, SymbolVersion>,
+    meta: &CommitMeta,
+    (parent_cid, parent_snap_id, parent_seq): (&CommitId, &str, u64),
+    prev_written: &BTreeMap<SymbolId, SymbolVersion>,
+    prev_ctrs: &BTreeMap<ContainerId, Container>,
+    source_parent: bool,
+) -> OwnedDeltaStep {
     let ops = tx.container_ops();
     let all_written: BTreeSet<SymbolId> = tx
         .writes
@@ -653,8 +674,27 @@ pub fn build_delta_step(
         })
         .collect();
     let deleted_vec: Vec<&ContainerId> = ops.deleted.iter().collect();
+    let source_roots: Vec<_> = tx
+        .staged_source_writes
+        .iter()
+        .map(|(path, source)| (path, sace_model::sha256_hex(source.content.as_bytes())))
+        .collect();
     let delta_snap_id = |sym_roots: &[(&String, &String)], ctr_roots: &[(&String, &String)]| {
-        if deleted_vec.is_empty() {
+        if source_parent || !source_roots.is_empty() {
+            sace_model::content_hash(&(
+                "source-delta",
+                parent_cid,
+                parent_snap_id,
+                &tx.target_ref,
+                &tx.agent_id,
+                &meta.message,
+                meta.timestamp_ms,
+                sym_roots,
+                ctr_roots,
+                &deleted_vec,
+                &source_roots,
+            ))
+        } else if deleted_vec.is_empty() {
             sace_model::content_hash(&("delta", parent_snap_id, sym_roots, ctr_roots))
         } else {
             sace_model::content_hash(&("delta", parent_snap_id, sym_roots, ctr_roots, &deleted_vec))

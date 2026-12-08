@@ -315,15 +315,17 @@ impl SqliteStore {
         symbol_id: &str,
         body: &str,
     ) -> Result<(), StoreError> {
-        let id = match Self::drop_body_row(tx, ref_name, symbol_id)? {
-            Some(id) => id,
-            None => tx
-                .prepare_cached(
-                    "INSERT INTO head_bodies_fts_ids(ref_name, symbol_id) VALUES (?1, ?2) RETURNING id",
-                )
-                .map_err(backend)?
-                .query_row(params![ref_name, symbol_id], |r| r.get(0))
-                .map_err(backend)?,
+        let id = if let Some(id) = Self::drop_body_row(tx, ref_name, symbol_id)? {
+            id
+        } else {
+            tx.prepare_cached(
+                "INSERT INTO head_bodies_fts_ids(ref_name, symbol_id) VALUES (?1, ?2)",
+            )
+            .map_err(backend)?
+            .execute(params![ref_name, symbol_id])
+            .map_err(backend)?;
+            // RETURNING opens a statement savepoint and can flush pending FTS5 writes.
+            tx.last_insert_rowid()
         };
         tx.prepare_cached("INSERT INTO head_bodies_fts(rowid, body) VALUES (?1, ?2)")
             .map_err(backend)?
@@ -503,17 +505,14 @@ impl SqliteStore {
         sv: &SymbolVersion,
         path: &str,
     ) -> Result<(), StoreError> {
-        let id: i64 = tx
-            .prepare_cached(
-                "INSERT INTO head_search_fts_ids(ref_name, symbol_id, container_id, kind) \
-                 VALUES (?1, ?2, ?3, ?4) RETURNING id",
-            )
-            .map_err(backend)?
-            .query_row(
-                params![ref_name, sv.symbol_id, sv.container_id, sv.kind],
-                |r| r.get(0),
-            )
-            .map_err(backend)?;
+        tx.prepare_cached(
+            "INSERT INTO head_search_fts_ids(ref_name, symbol_id, container_id, kind) \
+             VALUES (?1, ?2, ?3, ?4)",
+        )
+        .map_err(backend)?
+        .execute(params![ref_name, sv.symbol_id, sv.container_id, sv.kind])
+        .map_err(backend)?;
+        let id = tx.last_insert_rowid();
         let [name, path_toks, contract, doc] = sace_engine::search::symbol_columns(sv, path);
         tx.prepare_cached(
             "INSERT INTO head_search_fts(rowid, name_tokens, path_tokens, contract_tokens, doc_tokens) \

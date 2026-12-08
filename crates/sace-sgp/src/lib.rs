@@ -380,6 +380,7 @@ impl SgpServer {
                 container_writes: BTreeMap::new(),
                 deleted_containers: BTreeSet::new(),
                 container_bases: BTreeMap::new(),
+                staged_source_writes: BTreeMap::new(),
                 unresolved_ratchet: self.commit_engine.unresolved_ratchet(),
             },
         )

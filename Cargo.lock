@@ -2198,6 +2198,7 @@ dependencies = [
  "sace-host",
  "sace-model",
  "sace-sgp",
+ "serde",
  "serde_json",
 ]
 
@@ -2207,6 +2208,7 @@ version = "0.1.0"
 dependencies = [
  "sace-model",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -2338,6 +2340,7 @@ version = "0.1.0"
 dependencies = [
  "rusqlite",
  "sace-engine",
+ "sace-host",
  "sace-model",
  "serde",
  "serde_json",

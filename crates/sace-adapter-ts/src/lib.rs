@@ -601,6 +601,14 @@ impl LanguageAdapter for TsAdapter {
             || Path::new(path).extension().is_some_and(|ext| ext == "json")
     }
 
+    fn reconcile_indexed_import(
+        &self,
+        input: &sace_engine::IndexedImport<'_>,
+        partial: &mut Snapshot,
+    ) -> Result<Option<sace_engine::IndexedImportResult>, String> {
+        resolve::reconcile_indexed_import(input, partial, self.layout_project())
+    }
+
     fn preserve_import_links(
         &self,
         previous: &Snapshot,
