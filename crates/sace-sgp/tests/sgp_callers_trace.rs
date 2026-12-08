@@ -789,17 +789,21 @@ fn callers_on_main_skips_lsp_when_disk_differs_from_snapshot() {
     store
         .record_git_checkout_provenance(&main, &sha, "")
         .unwrap();
-    // Hide these file changes from Git to exercise per-file parity after checkout verification.
-    refs::git(
-        dir.path(),
-        &[
-            "update-index",
-            "--assume-unchanged",
-            "src/session.ts",
-            "src/c1.ts",
-            "src/door.ts",
-        ],
-    );
+    let set_index_flag = |flag| {
+        refs::git(
+            dir.path(),
+            &[
+                "update-index",
+                flag,
+                "--",
+                "src/session.ts",
+                "src/c1.ts",
+                "src/door.ts",
+            ],
+        )
+    };
+    // The checkout must stay unverified when Git can hide tracked endpoint changes.
+    set_index_flag("--assume-unchanged");
     let mut server = SgpServer::new(2, 32).with_repo_root(dir.path());
     let req = ToolRequest {
         session_id: "t".into(),
@@ -828,8 +832,9 @@ fn callers_on_main_skips_lsp_when_disk_differs_from_snapshot() {
     assert!(r.ok && r.result["callers"].as_array().unwrap().is_empty());
     assert_eq!(r.result["candidate_callers"].as_array().unwrap().len(), 2);
 
-    // 3. All files match committed main snapshot -> confirms c1, discards doorCaller.
+    // 3. All files match and Git reports their changes -> confirms c1, discards doorCaller.
     write_all(&[], "");
+    set_index_flag("--no-assume-unchanged");
     let r = server.handle(&mut store, &adapter, &req);
     assert!(r.ok && r.result["candidate_callers"].as_array().unwrap().is_empty());
     assert_eq!(r.result["callers"][0]["symbol_id"], "confirmedCaller");
