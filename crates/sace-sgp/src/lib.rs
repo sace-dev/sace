@@ -412,7 +412,6 @@ impl SgpServer {
         ref_name: &str,
         returned_reads: &mut BTreeSet<SymbolId>,
     ) -> Option<Result<Value, String>> {
-        let on_main = str_param(&req.params, "ref").unwrap_or("main") == "main";
         Some(match req.tool.as_str() {
             // External dependency symbols: read-only, never stageable (see `dep_index`).
             "read_dependency" => self.read_dependency(store, &req.params),
@@ -465,14 +464,7 @@ impl SgpServer {
                 })
             }),
 
-            "callers" => self.callers_at_ref(
-                store,
-                adapter,
-                &req.params,
-                ref_name,
-                on_main,
-                returned_reads,
-            ),
+            "callers" => self.callers_at_ref(store, adapter, &req.params, ref_name, returned_reads),
 
             _ => return None,
         })
