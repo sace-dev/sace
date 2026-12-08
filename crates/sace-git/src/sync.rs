@@ -334,25 +334,24 @@ fn check_container_owners(
     Ok(())
 }
 
-/// `(head containers this sync replaces or retires, those it retires)`. A modified file may be
-/// absent from a sparse checkout or unsupported by its adapter: only a Git deletion or a
-/// successfully imported replacement retires the old container.
+/// `(head containers this sync replaces or retires, those it retires)`. Graph deletions include
+/// paths explicitly excluded by policy and paths the pinned import can no longer represent.
 fn replaced_containers(
     head: &Snapshot,
     partial: &Snapshot,
     changes: &GitChanges,
 ) -> (BTreeSet<ContainerId>, BTreeSet<ContainerId>) {
-    let path_to_ctr: BTreeMap<&str, &ContainerId> = head
-        .containers
-        .values()
-        .map(|c| (c.path_meta.as_str(), &c.container_id))
-        .collect();
-    let replaced: BTreeSet<ContainerId> = changes
+    let paths: BTreeSet<&str> = changes
         .deleted
         .iter()
         .map(String::as_str)
         .chain(partial.containers.values().map(|c| c.path_meta.as_str()))
-        .filter_map(|path| path_to_ctr.get(path).map(|id| (*id).clone()))
+        .collect();
+    let replaced: BTreeSet<ContainerId> = head
+        .containers
+        .values()
+        .filter(|container| paths.contains(container.path_meta.as_str()))
+        .map(|container| container.container_id.clone())
         .collect();
     let removed = replaced
         .iter()
@@ -608,18 +607,36 @@ pub(crate) fn sync_git_sources(
             )?,
         )
     };
-    let mut retired_paths = BTreeSet::new();
-    let worktree_ignored = worktree_sources
-        .iter()
-        .flat_map(import_batches::WorktreeSources::excluded_by_policy);
-    for path in index_ignored.iter().chain(worktree_ignored) {
-        if store
-            .find_container_by_path_in_snapshot(&expected.snapshot_id, path)?
-            .is_some()
-        {
-            retired_paths.insert(path.clone());
-        }
+    let mut retirement_candidates = index_ignored;
+    retirement_candidates.extend(
+        worktree_sources
+            .iter()
+            .flat_map(import_batches::WorktreeSources::excluded_by_policy)
+            .cloned(),
+    );
+    if checkout_prefix.is_some() && !changes.modified.is_empty() {
+        // A snapshot bound to a pinned Git revision must match a fresh import.
+        let imported: BTreeSet<_> = partial
+            .containers
+            .values()
+            .map(|container| container.path_meta.as_str())
+            .collect();
+        retirement_candidates.extend(
+            changes
+                .modified
+                .iter()
+                .filter(|path| !imported.contains(path.as_str()))
+                .cloned(),
+        );
     }
+    let retired_paths = if retirement_candidates.is_empty() {
+        BTreeSet::new()
+    } else {
+        store
+            .container_ids_for_paths_in_snapshot(&expected.snapshot_id, &retirement_candidates)?
+            .into_keys()
+            .collect()
+    };
     let previous = if early_previous.is_some() {
         early_previous
     } else if changes.added.is_empty() && changes.deleted.is_empty() && !touches_encoding {

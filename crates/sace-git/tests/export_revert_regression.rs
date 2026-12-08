@@ -1178,6 +1178,65 @@ fn sync_preserves_skipped_files_but_retires_git_deletions() {
 }
 
 #[test]
+fn pinned_sync_matches_a_fresh_import_when_a_text_file_becomes_opaque() {
+    use sace_engine::{MemoryStore, ObjectStore};
+
+    let checkout = Checkout::new("sync-pinned-opaque");
+    let from = git(&checkout.repo, &["rev-parse", "HEAD"]);
+    let mut store = MemoryStore::new();
+    let snapshot = store.put_snapshot(checkout.base.clone()).unwrap();
+    let commit = sace_model::Commit::new(vec![], snapshot, "seed", 0, BTreeSet::new());
+    let commit_id = store.put_commit(commit).unwrap();
+    store.record_git_sha(&from, &commit_id).unwrap();
+    store
+        .record_git_checkout_provenance(&commit_id, &from, "")
+        .unwrap();
+    store.cas_ref("main", None, commit_id).unwrap();
+
+    fs::write(checkout.repo.join("a.txt"), [0xff]).unwrap();
+    git(&checkout.repo, &["add", "a.txt"]);
+    git(
+        &checkout.repo,
+        &["commit", "-qm", "replace text with opaque bytes"],
+    );
+    let to = git(&checkout.repo, &["rev-parse", "HEAD"]);
+    let fresh = checkout
+        .adapter
+        .import_files(
+            checkout.repo.to_str().unwrap(),
+            &["a.txt".into(), "c.txt".into(), "d.txt".into()],
+        )
+        .unwrap();
+
+    let report = sace_git::sync_from_git(
+        &mut store,
+        &checkout.adapter,
+        &checkout.repo,
+        from.trim(),
+        Some(to.trim()),
+        "main",
+        None,
+    )
+    .unwrap();
+    let synced = store.get_snapshot(&report.snapshot_id).unwrap();
+    assert_eq!(
+        report.containers_removed,
+        BTreeSet::from(["ctr_wf_a_txt".into()])
+    );
+    assert_eq!(synced.containers, fresh.containers);
+    assert_eq!(
+        synced.live_symbols().collect::<Vec<_>>(),
+        fresh.live_symbols().collect::<Vec<_>>()
+    );
+    assert!(sace_git::checkout_matches_commit(
+        &checkout.repo,
+        &store,
+        &report.head_commit_id,
+        Some(to.trim()),
+    ));
+}
+
+#[test]
 fn clean_head_ignores_untracked_files_outside_registration_only() {
     let checkout = Checkout::new("clean-head");
     let registered = checkout.repo.join("project");
