@@ -9,10 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 /// BFS safety cap: beyond this many visited symbols the plan falls back to the full suite.
 pub const MAX_IMPACT_VISITED: usize = 20_000;
 
-/// At most this many distinct visited names are checked against unresolved edges; beyond it
-/// (on an adapter that reports unresolved edges) the plan falls back to the full suite.
-pub const MAX_COVERAGE_NAMES: usize = 512;
-
 /// Hits per marker when probing whether a snapshot holds any test symbol at all.
 const TEST_PROBE_LIMIT: usize = 64;
 
@@ -505,57 +501,32 @@ fn coverage_gap(
     names: &BTreeMap<String, BTreeSet<String>>,
     policy: &dyn ImpactPolicy,
 ) -> Result<Option<String>, StoreError> {
-    let mut checked = 0usize;
-    let mut snapshot_edges: Option<Vec<crate::graph_audit::UnresolvedEdge>> = None;
-    for (name, target_languages) in names {
-        let (total, matching) = store.unresolved_edge_stats_in_snapshot(snapshot_id, name)?;
-        if total == 0 {
-            // The adapter reports no unresolved edges at all: nothing more to learn.
-            return Ok(None);
-        }
-        if matching > 0 {
-            let all_edges = match &snapshot_edges {
-                Some(edges) => edges,
-                None => snapshot_edges.insert(store.unresolved_edges_in_snapshot(snapshot_id, "")?),
-            };
-            let matching_any: Vec<&crate::graph_audit::UnresolvedEdge> = all_edges
-                .iter()
-                .filter(|edge| {
-                    !crate::graph_audit::is_marker_key(&edge.to_name)
-                        && crate::search::unresolved_names_target(&edge.to_name, name)
-                })
-                .collect();
-            if matching_any.is_empty() {
-                return Ok(Some(format!(
-                    "{matching} unresolved edge(s) name `{name}`: callers may be hidden from the graph"
-                )));
-            }
-            let compatible: Vec<&crate::graph_audit::UnresolvedEdge> = matching_any
-                .iter()
-                .copied()
-                .filter(|edge| {
-                    policy.unresolved_edge_compatible(
-                        &edge.language,
-                        &edge.to_name,
-                        target_languages,
-                    )
-                })
-                .collect();
-            if let Some(sample) = compatible.first() {
-                return Ok(Some(format!(
-                    "{} unresolved edge(s) name `{name}` (e.g. {} -> `{}`): callers may be hidden from the graph",
-                    compatible.len(),
-                    sample.path,
-                    sample.to_name,
-                )));
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let edges = store.unresolved_edges_in_snapshot(snapshot_id, "")?;
+    let mut matches = BTreeMap::new();
+    for edge in &edges {
+        let targets: BTreeSet<_> = crate::search::unresolved_target_names(&edge.to_name).collect();
+        for target in targets {
+            if let Some((name, languages)) = names.get_key_value(target)
+                && (edge.path.is_empty()
+                    || policy.unresolved_edge_compatible(&edge.language, &edge.to_name, languages))
+            {
+                matches.entry(name).or_insert((0, edge)).0 += 1;
             }
         }
-        checked += 1;
-        if checked >= MAX_COVERAGE_NAMES {
-            return Ok(Some(format!(
-                "more than {MAX_COVERAGE_NAMES} impacted names to check against unresolved edges"
-            )));
-        }
+    }
+    if let Some((name, (count, sample))) = matches.into_iter().next() {
+        let source = if sample.path.is_empty() {
+            sample.from_id.as_str()
+        } else {
+            sample.path.as_str()
+        };
+        return Ok(Some(format!(
+            "{count} unresolved edge(s) name `{name}` (e.g. {source} -> `{}`): callers may be hidden from the graph",
+            sample.to_name,
+        )));
     }
     Ok(None)
 }

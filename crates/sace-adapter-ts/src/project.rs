@@ -39,7 +39,6 @@ pub(crate) const SKIP_DIRS: &[&str] = &[
     "dist",
     "node_modules",
     "out",
-    "site",
     "target",
     "vendor",
 ];
@@ -639,6 +638,75 @@ mod tests {
     use std::path::Path;
 
     use sace_model::{EdgeKind, Snapshot};
+
+    #[test]
+    fn imports_nested_site_sources_without_indexing_site_build_output()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = sace_host::ScratchDir::new("sace-ts-site-sources")?;
+        let root = scratch.path();
+        let site_module = "libs/command/api/src/lib/site/runtime.ts";
+        let caller_module = "libs/command/api/src/lib/compose.ts";
+        let generated = "libs/command/api/_site/output.ts";
+        let ignored = "site/output.ts";
+        let files = [
+            (site_module, "export function startSite() {}\n"),
+            (
+                caller_module,
+                "import { startSite } from './site/runtime';\nexport function compose() { startSite(); }\n",
+            ),
+            (generated, "export function generated() {}\n"),
+            (ignored, "export function ignored() {}\n"),
+        ];
+        for (path, source) in files {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().ok_or("fixture parent missing")?)?;
+            std::fs::write(file, source)?;
+        }
+        std::fs::write(root.join(".gitignore"), "/site/\n")?;
+        assert!(
+            sace_host::program_command("git", None)
+                .current_dir(root)
+                .args(["init", "-q"])
+                .status()?
+                .success()
+        );
+        assert!(
+            sace_host::program_command("git", None)
+                .current_dir(root)
+                .args(["add", "--", site_module, caller_module, generated])
+                .status()?
+                .success()
+        );
+        let explicit = [site_module, caller_module, generated].map(str::to_owned);
+        for paths in [None, Some(explicit.as_slice())] {
+            let snapshot = super::import(root, paths, None)?;
+            let imported: Vec<_> = snapshot
+                .containers
+                .values()
+                .map(|container| container.path_meta.as_str())
+                .collect();
+            assert_eq!(imported.len(), 2, "{imported:?}");
+            assert!(imported.contains(&site_module), "{imported:?}");
+            assert!(imported.contains(&caller_module), "{imported:?}");
+            let target = snapshot
+                .symbols
+                .values()
+                .find(|symbol| symbol.display_name == "startSite")
+                .ok_or("site source symbol missing")?;
+            let caller = snapshot
+                .symbols
+                .values()
+                .find(|symbol| symbol.display_name == "compose")
+                .ok_or("caller symbol missing")?;
+            assert!(
+                caller
+                    .refs
+                    .iter()
+                    .any(|edge| { edge.kind == EdgeKind::Calls && edge.to == target.symbol_id })
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn import_worker_snapshot() -> Result<(), Box<dyn std::error::Error>> {

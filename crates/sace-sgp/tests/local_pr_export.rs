@@ -100,6 +100,71 @@ fn fixture_store() -> (MemoryStore, MarkdownAdapter, String, String) {
 }
 
 #[test]
+fn git_backed_pr_rejects_a_dangling_base_and_honors_explicit_release() {
+    let (mut store, adapter, _, _) = fixture_store();
+    let tmp = TempDir::new("dangling-remote-head");
+    let git = |args: &[&str]| {
+        let output = sace_host::command("git")
+            .current_dir(&tmp.0)
+            .args([
+                "-c",
+                "user.name=SACE Test",
+                "-c",
+                "user.email=sace@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
+    };
+    git(&["init", "-b", "main"]);
+    git(&["commit", "--allow-empty", "-m", "initial"]);
+    // The checkout has a cached branch. The remote is unusable, so a remote error indicates
+    // the request made it past preflight.
+    git(&["remote", "add", "origin", "./no-such-upstream.git"]);
+    git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/feature/deleted",
+    ]);
+
+    let mut server = SgpServer::new(2, 10).with_repo_root(&tmp.0);
+    let request = ToolRequest {
+        session_id: "pr-preflight".into(),
+        tool: "export_pr".into(),
+        params: json!({ "dry_run": true }),
+    };
+    let refusal = server.handle(&mut store, &adapter, &request);
+    assert!(!refusal.ok);
+    assert!(
+        refusal
+            .result
+            .to_string()
+            .contains("git remote set-head origin -a"),
+        "{}",
+        refusal.result,
+    );
+
+    let config =
+        sace_sgp::repo_config::RepoConfig::parse("[bridges.git]\nbranch = \"release/1\"\n")
+            .expect("release branch config");
+    let explicit = config
+        .git
+        .export_target_for_pr(&tmp.0, false)
+        .expect("explicit configuration");
+    assert_eq!(explicit.branch, "release/1");
+    assert_eq!(explicit.tracking_ref, "origin-release/1");
+    let auto = sace_sgp::repo_config::GitBridge::default();
+    let offline = auto
+        .export_target_for_pr(&tmp.0, true)
+        .expect("offline selection");
+    assert_eq!(offline.tracking_ref, "origin-main");
+}
+
+#[test]
 fn export_pr_local_dir_enforces_admin_and_works_without_repo_root() {
     // @sace-calls fixture_store
     let (mut store, adapter, _c1, c2) = fixture_store();

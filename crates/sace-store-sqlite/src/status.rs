@@ -16,9 +16,20 @@ impl SqliteStore {
         // Pin one WAL read snapshot for the lifetime of this short-lived reader.
         conn.execute_batch("BEGIN DEFERRED").map_err(backend)?;
         check_schema_version(&conn)?;
+        let has_directive_seed = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'initial_caller_directives' AND type = 'table')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(backend)?;
         Ok(Self {
             conn: Mutex::new(conn),
             cache: Mutex::new(BoundedSnapshotCache::new(1)),
+            caller_directive_cache: Mutex::new(
+                crate::caller_directives::CallerDirectiveCache::new(has_directive_seed),
+            ),
+            unresolved_container_languages: Mutex::default(),
             readers: ReadPool::disabled(),
             test_cache: Mutex::new(crate::test_cache::TestCacheSidecar::open_in_memory(
                 sace_engine::TestCacheConfig::default(),

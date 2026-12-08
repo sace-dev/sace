@@ -460,6 +460,14 @@ impl LanguageAdapter for MarkdownOverlay {
             .analyze_symbols_with_doc(&Self::code_view(overlay_snapshot), symbols)
     }
 
+    fn move_advisory_candidate(&self, language: &str) -> Option<fn(&str) -> bool> {
+        if language == LANGUAGE {
+            self.md.move_advisory_candidate(language)
+        } else {
+            self.inner.as_deref()?.move_advisory_candidate(language)
+        }
+    }
+
     fn plan_move_containers(
         &self,
         snapshot: &Snapshot,

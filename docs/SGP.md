@@ -37,7 +37,7 @@ An input object contains `steps` and optionally `tx`. Steps execute in the order
 | `list` | Canonical `list_containers` filters such as `prefix` and `paths_only`. Use `limit` to cap the returned entries. |
 | `search` | Canonical `search_symbols` filters, including `query`. |
 | `grep` | Canonical `grep_graph` pattern and filters. Use `prefix` to narrow by path. |
-| `callers` | Symbol `target` plus canonical caller options such as `depth`. |
+| `callers` | Symbol `target` plus canonical caller options such as `depth`. On a committed TypeScript ref, `coverage.compiler_checkout_verified` reports whether the local checkout can be used for compiler confirmation. |
 | `split` | Plan a cohesive split for one container (`suggest_split`) via `target` (path or `container_id`). Separates tests, clusters connected symbol groups, and lists cross-cluster visibility boundaries. |
 | `cleanup` | Run `cleanup_status` on the selected snapshot. Optional `id` filters to one cleanup. `limit` defaults to 200. Pass `0` for counts only. |
 | `cleanup_retire` | Run `cleanup_retire` to remove all completed entries in a commit. Pass an optional `id` to target one completed cleanup. Requires Commit scope. |

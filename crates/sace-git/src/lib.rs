@@ -39,8 +39,9 @@ pub mod pr;
 pub mod pr_template;
 
 pub use default_branch::{
-    detect_default_branch, detect_default_remote, detect_remote_default_branch,
-    detect_remote_head_symref, is_missing_remote_ref_error, parse_ls_remote_symref_head,
+    detect_default_branch, detect_default_remote, detect_pr_base_branch,
+    detect_remote_default_branch, detect_remote_head_symref, is_missing_remote_ref_error,
+    parse_ls_remote_symref_head,
 };
 pub use materialize::{MaterializedSlice, materialize_slices_dir, materialize_slices_git};
 pub use names::{GitRefName, GitRemote, GitRev};

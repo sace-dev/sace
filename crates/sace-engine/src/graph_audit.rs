@@ -121,9 +121,42 @@ pub fn declared_targets(text: &str) -> BTreeSet<&str> {
 
 /// Directive targets declared in `sv`'s body comments or doc comment text.
 pub fn symbol_declared_targets(sv: &SymbolVersion) -> BTreeSet<&str> {
-    let mut out = declared_targets(&sv.body);
-    out.extend(declared_targets_in_comment(&sv.doc));
+    caller_directive_targets(&sv.body, &sv.doc)
+}
+
+/// Caller directives in body comments and separately stored documentation.
+pub fn caller_directive_targets<'a>(body: &'a str, doc: &'a str) -> BTreeSet<&'a str> {
+    let mut out = BTreeSet::new();
+    if body.contains("@sace-") {
+        out.extend(declared_targets(body));
+    }
+    if doc.contains("@sace-") {
+        out.extend(declared_targets_in_comment(doc));
+    }
     out
+}
+
+/// Directive targets grouped by the live symbol that actually declares them.
+pub type CallerDirectives = BTreeMap<SymbolId, BTreeSet<String>>;
+
+/// Collect caller directives without parsing comments in symbols that cannot contain one.
+pub fn collect_caller_directives<'a>(
+    symbols: impl IntoIterator<Item = &'a SymbolVersion>,
+) -> CallerDirectives {
+    let mut declarations = CallerDirectives::new();
+    for symbol in symbols {
+        if !symbol.alive {
+            continue;
+        }
+        let targets = symbol_declared_targets(symbol);
+        if !targets.is_empty() {
+            declarations.insert(
+                symbol.symbol_id.clone(),
+                targets.into_iter().map(str::to_owned).collect(),
+            );
+        }
+    }
+    declarations
 }
 
 /// The last identifier segment of a name, path or specifier (`./a.js#Foo` -> `Foo`,
@@ -435,15 +468,15 @@ pub struct UnresolvedEdge {
     pub language: String,
 }
 
-/// Every non-marker unresolved edge of `snap` in containers under `path_prefix`, sorted by
-/// `(path, from_id, to_name)` (the `ObjectStore` default).
+/// Every non-marker unresolved edge of `snap` under `path_prefix`, sorted by
+/// `(path, from_id, to_name)`. An unscoped read includes an edge whose source has no
+/// container metadata, so coverage checks can still account for it.
 pub fn snapshot_unresolved(snap: &Snapshot, path_prefix: &str) -> Vec<UnresolvedEdge> {
     let mut out = Vec::new();
     for (_, sv) in snap.live_symbols() {
-        let Some(c) = snap.containers.get(&sv.container_id) else {
-            continue;
-        };
-        if !c.path_meta.starts_with(path_prefix) {
+        let container = snap.containers.get(&sv.container_id);
+        let path = container.map_or("", |c| c.path_meta.as_str());
+        if !path.starts_with(path_prefix) {
             continue;
         }
         let names: BTreeSet<&str> = sv
@@ -454,12 +487,12 @@ pub fn snapshot_unresolved(snap: &Snapshot, path_prefix: &str) -> Vec<Unresolved
             .collect();
         for to in names {
             out.push(UnresolvedEdge {
-                path: c.path_meta.clone(),
+                path: path.to_owned(),
                 from_id: sv.symbol_id.clone(),
                 to_name: to.to_string(),
                 from_name: sv.display_name.clone(),
-                container_id: c.container_id.clone(),
-                language: c.language.clone(),
+                container_id: sv.container_id.clone(),
+                language: container.map_or(String::new(), |c| c.language.clone()),
             });
         }
     }
@@ -590,10 +623,7 @@ pub fn declared_callers(
     Ok(DirectiveIndex::load(store, snapshot_id)?.callers_of(target))
 }
 
-/// Every live directive-bearing symbol of one snapshot with the targets it declares: the two
-/// snapshot-wide body greps of [`declared_callers`] done ONCE, then answering
-/// [`Self::callers_of`] for any number of targets (an impact walk asks for every symbol it
-/// visits).
+/// The directive-bearing symbols of one snapshot, reused for every target of an impact walk.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DirectiveIndex {
     declarers: BTreeMap<SymbolId, BTreeSet<String>>,
@@ -601,18 +631,9 @@ pub struct DirectiveIndex {
 
 impl DirectiveIndex {
     pub fn load(store: &dyn ObjectStore, snapshot_id: &str) -> Result<Self, StoreError> {
-        let mut declarers: BTreeMap<SymbolId, BTreeSet<String>> = BTreeMap::new();
-        for keyword in [CALLS_DIRECTIVE, DYNAMIC_DIRECTIVE] {
-            for sv in store.grep_in_snapshot(snapshot_id, keyword, usize::MAX)? {
-                if sv.alive {
-                    declarers
-                        .entry(sv.symbol_id.clone())
-                        .or_default()
-                        .extend(symbol_declared_targets(&sv).into_iter().map(str::to_owned));
-                }
-            }
-        }
-        Ok(Self { declarers })
+        Ok(Self {
+            declarers: store.caller_directives_in_snapshot(snapshot_id)?,
+        })
     }
 
     /// Declarers (other than `target` itself) naming `target`, as [`declared_callers`].
@@ -684,6 +705,24 @@ mod tests {
 
     fn kw(keyword: &str, target: &str) -> String {
         format!("# {keyword} {target}")
+    }
+
+    #[test]
+    fn caller_lookup_includes_directives_stored_only_in_docs() {
+        let target = sym("target", "c", "", &[], &[]);
+        let mut caller = sym("caller", "c", "fn caller() {}", &[], &[]);
+        caller.doc = kw(DYNAMIC_DIRECTIVE, "crate::target");
+        let mut snapshot = Snapshot::default();
+        snapshot
+            .symbols
+            .insert(target.symbol_id.clone(), target.clone());
+        snapshot.symbols.insert(caller.symbol_id.clone(), caller);
+        let mut store = crate::MemoryStore::default();
+        let id = store.put_snapshot(snapshot).expect("store snapshot");
+        assert_eq!(
+            declared_callers(&store, &id, &target).expect("read directives"),
+            BTreeSet::from(["caller".into()])
+        );
     }
 
     #[test]

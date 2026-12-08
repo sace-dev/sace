@@ -149,9 +149,8 @@ fn next_fn_name(text: &str) -> Option<String> {
     }
 }
 
-/// `Some({name})` for a top-level `test(` / `it(` / `describe(` / `suite(` call (optionally
-/// `await` / `void` prefixed, or a `.only` / `.skip` variant) whose first argument is a string
-/// literal; `Some({})` for such a call without a literal name; `None` for anything else.
+/// `Some({name})` for a top-level test registration with a literal name, including Vitest's
+/// conditional registrations. An unproven name yields `Some({})`.
 pub(super) fn js_test_name(body: &str) -> Option<BTreeSet<String>> {
     let mut text = body.trim_start();
     for prefix in ["await ", "void "] {
@@ -169,6 +168,15 @@ pub(super) fn js_test_name(body: &str) -> Option<BTreeSet<String>> {
         .trim_start()
         .strip_prefix('(')?
         .trim_start();
+    let args = if matches!(callee.rsplit('.').next(), Some("skipIf" | "runIf")) {
+        // Vitest takes the condition in a separate call before the name and body.
+        let Some(args) = conditional_test_arguments(args) else {
+            return Some(BTreeSet::new());
+        };
+        args
+    } else {
+        args
+    };
     let mut names = BTreeSet::new();
     if let Some(quote) = args
         .chars()
@@ -178,12 +186,65 @@ pub(super) fn js_test_name(body: &str) -> Option<BTreeSet<String>> {
         let lit = &args[quote.len_utf8()..];
         if let Some(end) = lit.find(quote) {
             let name = &lit[..end];
-            if !name.is_empty() && !name.contains("${") {
+            let after = lit[end + quote.len_utf8()..].trim_start();
+            if !name.is_empty()
+                && !name.contains(['\\', '\n', '\r'])
+                && !name.contains("${")
+                && after.starts_with([',', ')'])
+            {
                 names.insert(name.to_string());
             }
         }
     }
     Some(names)
+}
+
+/// Skip the condition's balanced call. Unsupported lexical forms leave the name unproven.
+fn conditional_test_arguments(mut condition: &str) -> Option<&str> {
+    let mut depth = 1usize;
+    while let Some(ch) = condition.chars().next() {
+        let tail = &condition[ch.len_utf8()..];
+        condition = match ch {
+            '(' => {
+                depth += 1;
+                tail
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return tail.trim_start().strip_prefix('(').map(str::trim_start);
+                }
+                tail
+            }
+            '\'' | '"' => after_quoted_condition_text(tail, ch)?,
+            '/' => {
+                if let Some(comment) = tail.strip_prefix('*') {
+                    comment.split_once("*/")?.1
+                } else {
+                    tail.strip_prefix('/')?
+                        .split_once(['\n', '\r', '\u{2028}', '\u{2029}'])?
+                        .1
+                }
+            }
+            // Template substitutions or JSX text may contain unmatched parentheses.
+            '`' | '<' => return None,
+            _ => tail,
+        };
+    }
+    None
+}
+
+fn after_quoted_condition_text(text: &str, quote: char) -> Option<&str> {
+    let mut chars = text.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        if ch == quote {
+            return Some(&text[index + ch.len_utf8()..]);
+        }
+        if ch == '\\' {
+            chars.next()?;
+        }
+    }
+    None
 }
 
 /// The `go test -run` name of Go symbol `sv` (in a `*_test.go` file) when it is a function `go

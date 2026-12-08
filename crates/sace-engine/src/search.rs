@@ -338,24 +338,24 @@ pub fn reciprocal_rank_fusion(lists: &[Vec<SymbolId>]) -> Vec<(SymbolId, f64)> {
 /// `../architecture/foo.md#bootstrap-the-first-operator`) so documentation links never masquerade
 /// as executable code identifiers.
 pub fn unresolved_names_target(to: &str, target_name: &str) -> bool {
-    if target_name.is_empty()
-        || crate::graph_audit::is_marker_key(to)
-        || to.contains("://")
-        || to.starts_with('#')
-    {
-        return false;
-    }
-    if let Some((_, fragment)) = to.split_once('#')
-        && fragment.contains('-')
-    {
-        return false;
-    }
-    to.split("->")
+    unresolved_target_names(to).any(|seg| seg == target_name)
+}
+
+pub(crate) fn unresolved_target_names(to: &str) -> impl Iterator<Item = &str> {
+    let searchable = !crate::graph_audit::is_marker_key(to)
+        && !to.contains("://")
+        && !to.starts_with('#')
+        && !to
+            .split_once('#')
+            .is_some_and(|(_, fragment)| fragment.contains('-'));
+    searchable
+        .then_some(to)
+        .into_iter()
+        .flat_map(|target| target.split("->"))
         .flat_map(|part| {
             part.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '-'))
                 .filter(|seg| !seg.is_empty())
         })
-        .any(|seg| seg == target_name)
 }
 
 /// Display-name prefix of the synthetic statement pseudo-symbols adapters create for loose

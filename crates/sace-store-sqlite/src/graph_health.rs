@@ -8,7 +8,8 @@
 //!   observed_by)` and created lazily on the first write: symbol blobs, hashes and snapshots are
 //!   never touched, and databases that never recorded an edge carry no extra table.
 
-use crate::{SqliteStore, backend, lock};
+use crate::codec::{MASK_CTR, decode_blob};
+use crate::{MASK_SYM, SqliteStore, backend, lock};
 use rusqlite::{Connection, OptionalExtension, params};
 use sace_engine::StoreError;
 use sace_engine::graph_audit::{
@@ -27,6 +28,13 @@ const RUNTIME_SCHEMA: &str = "
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS idx_runtime_edges_to ON runtime_edges(to_id, from_id);
 ";
+
+#[derive(serde::Deserialize)]
+struct ContainerLanguage {
+    language: String,
+}
+
+const MAX_CACHED_CONTAINER_LANGUAGES: usize = 8192;
 
 fn has_runtime_table(conn: &Connection) -> Result<bool, StoreError> {
     conn.query_row(
@@ -227,48 +235,73 @@ impl SqliteStore {
         snapshot_id: &str,
         path_prefix: &str,
     ) -> Result<Vec<UnresolvedEdge>, StoreError> {
-        let Some((conn, key)) = self.leased_search_ref(snapshot_id)? else {
+        let Some((conn, idx)) = self.leased_head_idx(snapshot_id)? else {
             return Ok(snapshot_unresolved(
                 &sace_engine::ObjectStore::get_snapshot(self, snapshot_id)?,
                 path_prefix,
             ));
         };
-        let meta = container_meta(&conn, &key)?;
+        let masked = Self::masked_ids(&conn, &idx, MASK_SYM)?;
         let mut stmt = conn
             .prepare_cached(
-                "SELECT u.from_id, u.to_name, s.display_name, s.container_id \
+                "SELECT u.from_id, u.to_name, s.display_name, s.container_id, \
+                        COALESCE(c.path_meta, ''), c.container_hash \
                  FROM head_unresolved_edges u \
                  JOIN head_symbols s ON s.ref_name = u.ref_name AND s.symbol_id = u.from_id \
+                 LEFT JOIN head_overlay_masks k ON k.ov_key = ?2 AND k.kind = ?4 AND k.id = s.container_id \
+                 LEFT JOIN head_containers c ON c.container_id = s.container_id \
+                    AND c.ref_name = CASE WHEN k.id IS NULL THEN ?3 ELSE ?2 END \
                  WHERE u.ref_name = ?1 AND s.alive = 1",
             )
             .map_err(backend)?;
-        let rows = stmt
-            .query_map(params![key], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })
+        // Container hashes are immutable across ref and overlay changes.
+        let mut languages = lock(&self.unresolved_container_languages);
+        let mut container_blob = conn
+            .prepare_cached("SELECT payload FROM container_blobs WHERE container_hash = ?1")
             .map_err(backend)?;
         let mut out = Vec::new();
-        for row in rows {
-            let (from_id, to_name, from_name, container_id) = row.map_err(backend)?;
-            let Some((path, language)) = meta.get(&container_id) else {
-                continue;
-            };
-            if is_marker_key(&to_name) || !path.starts_with(path_prefix) {
-                continue;
+        for (key, is_base) in
+            std::iter::once((idx.key.as_str(), true)).chain(idx.ov.as_deref().map(|ov| (ov, false)))
+        {
+            let mut rows = stmt
+                .query(params![key, idx.ov, idx.key, MASK_CTR])
+                .map_err(backend)?;
+            while let Some(row) = rows.next().map_err(backend)? {
+                let from_id: String = row.get(0).map_err(backend)?;
+                let to_name: String = row.get(1).map_err(backend)?;
+                let path: String = row.get(4).map_err(backend)?;
+                if (is_base && masked.contains(&from_id))
+                    || is_marker_key(&to_name)
+                    || !path.starts_with(path_prefix)
+                {
+                    continue;
+                }
+                let hash: Option<String> = row.get(5).map_err(backend)?;
+                let language = if let Some(hash) = hash {
+                    if let Some(language) = languages.get(&hash) {
+                        language.clone()
+                    } else {
+                        let payload: Vec<u8> = container_blob
+                            .query_row([&hash], |row| row.get(0))
+                            .map_err(backend)?;
+                        let container: ContainerLanguage = decode_blob(&payload)?;
+                        if languages.len() < MAX_CACHED_CONTAINER_LANGUAGES {
+                            languages.insert(hash, container.language.clone());
+                        }
+                        container.language
+                    }
+                } else {
+                    String::new()
+                };
+                out.push(UnresolvedEdge {
+                    path,
+                    from_id,
+                    to_name,
+                    from_name: row.get(2).map_err(backend)?,
+                    container_id: row.get(3).map_err(backend)?,
+                    language,
+                });
             }
-            out.push(UnresolvedEdge {
-                path: path.clone(),
-                from_id,
-                to_name,
-                from_name,
-                container_id,
-                language: language.clone(),
-            });
         }
         out.sort();
         Ok(out)
@@ -414,6 +447,98 @@ mod tests {
             best < std::time::Duration::from_millis(20),
             "graph audit took {best:?}"
         );
+    }
+
+    #[test]
+    fn indexed_unresolved_edges_use_the_source_containers_actual_language() {
+        let mut snap = repo();
+        let second = snap.containers.get_mut("c_1").unwrap();
+        second.path_meta = "pkg0/adapted.py".into();
+        second.rehash();
+        snap.compute_id();
+        let mut store = SqliteStore::open_in_memory(2).unwrap();
+        store.ensure_root(snap.clone(), "main").unwrap();
+        let expected = snapshot_unresolved(&snap, "pkg0/");
+        let actual = store
+            .unresolved_edges_in_snapshot(&snap.snapshot_id, "pkg0/")
+            .unwrap();
+        assert!(expected.iter().any(|edge| edge.language == "rust"));
+        assert_eq!(
+            actual.iter().map(|edge| &edge.language).collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|edge| &edge.language)
+                .collect::<Vec<_>>(),
+            "a file's extension does not determine its configured adapter"
+        );
+    }
+
+    #[test]
+    fn indexed_unresolved_edges_merge_branch_masks_and_moved_paths() {
+        use sace_engine::{CommitPins, DeltaCommit};
+        use sace_model::Commit;
+
+        let mut base = repo();
+        let mut recovered = base.containers.remove("c_2").unwrap();
+        base.compute_id();
+        let mut head = base.clone();
+        let ctr = head.containers.get_mut("c_0").unwrap();
+        ctr.path_meta = "branch/moved.py".into();
+        ctr.rehash();
+        let symbol = head.symbols.get_mut("s_0_0").unwrap();
+        symbol.refs.retain(|e| e.kind != EdgeKind::Unresolved);
+        symbol.refs.insert(DependencyEdge {
+            to: "only_on_branch".into(),
+            kind: EdgeKind::Unresolved,
+        });
+        symbol.rehash();
+        let moved = ctr.clone();
+        recovered.path_meta = "branch/recovered.py".into();
+        recovered.rehash();
+        head.containers.insert("c_2".into(), recovered.clone());
+        let containers = BTreeMap::from([("c_0".into(), moved), ("c_2".into(), recovered)]);
+        let symbols = BTreeMap::from([("s_0_0".into(), symbol.clone())]);
+        head.compute_id();
+        let mut store = SqliteStore::open_in_memory(2).unwrap();
+        let root = store.ensure_root(base.clone(), "main").unwrap();
+        store.cas_ref("feature", None, root.clone()).unwrap();
+        let commit = Commit::new(
+            vec![root.clone()],
+            head.snapshot_id.clone(),
+            "fixture",
+            1,
+            symbols.keys().cloned().collect(),
+        );
+        store
+            .commit_delta_full(DeltaCommit {
+                ref_name: "feature",
+                expected_parent_commit: &root,
+                parent_snapshot_id: &base.snapshot_id,
+                new_snapshot_id: &head.snapshot_id,
+                commit: &commit,
+                delta_symbols: &symbols,
+                delta_containers: &containers,
+                deleted_containers: &BTreeSet::new(),
+                pins: CommitPins::NONE,
+            })
+            .unwrap();
+        assert!(
+            store
+                .leased_head_idx(&head.snapshot_id)
+                .unwrap()
+                .unwrap()
+                .1
+                .ov
+                .is_some()
+        );
+        for prefix in ["", "branch/", "pkg0/"] {
+            assert_eq!(
+                store
+                    .unresolved_edges_in_snapshot(&head.snapshot_id, prefix)
+                    .unwrap(),
+                snapshot_unresolved(&head, prefix)
+            );
+        }
     }
 
     #[test]

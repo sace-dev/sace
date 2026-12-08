@@ -1,7 +1,7 @@
 //! Honest `callers` coverage and bounded multi-hop caller tracing (issue #61).
 //!
-//! `callers` lists resolved index and bridge edges, plus compiler-confirmed callers for the
-//! `main` snapshot when a verified repository checkout matches it. Its `coverage.status` says how far
+//! `callers` lists resolved index and bridge edges, plus compiler-confirmed callers when the
+//! checkout is proven to match the requested snapshot. Its `coverage.status` says how far
 //! that static answer can be trusted for the target's language: `incomplete` (an unresolved
 //! edge names the target), `partial_dynamic` (dynamic / indirect dispatch the index cannot
 //! observe), `static_complete` (statically typed, no unresolved edge names the target),
@@ -18,8 +18,7 @@ use crate::graph_audit::{
     find_unresolved_member_callers, first_member_call_position, target_member_signature,
 };
 use sace_engine::{LanguageAdapter, ObjectStore, SoundnessMode};
-use sace_model::EdgeKind;
-use sace_model::{SymbolId, SymbolVersion};
+use sace_model::{Commit, EdgeKind, SymbolId, SymbolVersion};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -282,25 +281,26 @@ impl SgpServer {
         reads: &mut BTreeSet<SymbolId>,
     ) -> Result<Value, String> {
         let depth = callers_depth(params)?;
-        let snap_id = Self::head_snapshot_id(store, ref_name)?;
-        let sid = crate::sgp::resolve_caller_name(store, &snap_id, None, params)?;
-        let directives = self.cached_directive_index(store, &snap_id)?;
+        let commit = Self::resolve_commit(store, ref_name)?;
+        let snap_id = commit.snapshot_id.as_str();
+        let sid = crate::sgp::resolve_caller_name(store, snap_id, None, params)?;
+        let directives = self.cached_directive_index(store, snap_id)?;
         let mut observed: BTreeMap<SymbolId, BTreeMap<SymbolId, BTreeSet<&'static str>>> =
             BTreeMap::new();
         let (traced, truncated) = trace_callers(&sid, depth, |callee| {
             let mut ids = store
-                .reverse_callers_in_snapshot(&snap_id, callee)
+                .reverse_callers_in_snapshot(snap_id, callee)
                 .map_err(|e| e.to_string())?;
-            let extra = Self::observed_callers_with_index(store, &snap_id, callee, &directives)?;
+            let extra = Self::observed_callers_with_index(store, snap_id, callee, &directives)?;
             ids.extend(extra.keys().cloned());
             observed.insert(callee.to_string(), extra);
             let syms = store
-                .get_symbols_in_snapshot(&snap_id, &ids)
+                .get_symbols_in_snapshot(snap_id, &ids)
                 .map_err(|e| e.to_string())?;
             Ok(ids.iter().filter_map(|id| syms.get(id).cloned()).collect())
         })?;
         let target = store
-            .get_symbol_in_snapshot(&snap_id, &sid)
+            .get_symbol_in_snapshot(snap_id, &sid)
             .map_err(|e| e.to_string())?;
         let mut names: BTreeMap<&str, &str> = BTreeMap::new();
         if let Some(t) = &target {
@@ -310,7 +310,7 @@ impl SgpServer {
             names.insert(&t.sv.symbol_id, &t.sv.display_name);
         }
         let refs: Vec<&SymbolVersion> = traced.iter().map(|t| &t.sv).collect();
-        let locs = Self::hit_locations(store, adapter, &snap_id, &refs)?;
+        let locs = Self::hit_locations(store, adapter, snap_id, &refs)?;
         let mut list: Vec<Value> = traced
             .iter()
             .map(|t| {
@@ -338,19 +338,18 @@ impl SgpServer {
         let mut confirmed_ids: BTreeSet<SymbolId> =
             traced.iter().map(|t| t.sv.symbol_id.clone()).collect();
         confirmed_ids.insert(sid.clone());
+        let checkout_verified = target.is_some()
+            && self
+                .repo_root
+                .as_deref()
+                .is_some_and(|root| verified_caller_checkout(root, store, &commit));
         let candidate_list = if let Some(t) = &target {
-            let use_lsp = Self::resolve_commit(store, "main").is_ok_and(|main| {
-                main.snapshot_id == snap_id
-                    && self.repo_root.as_deref().is_some_and(|root| {
-                        sace_git::checkout_matches_commit(root, store, &main.commit_id, None)
-                    })
-            });
             append_ref_member_candidates(
                 store,
                 adapter,
-                &snap_id,
+                snap_id,
                 self.repo_root.as_deref(),
-                use_lsp,
+                checkout_verified,
                 t,
                 &confirmed_ids,
                 reads,
@@ -364,27 +363,57 @@ impl SgpServer {
             .map(|sv| sv.display_name.clone())
             .unwrap_or_default();
         let target_stats = store
-            .unresolved_edge_stats_in_snapshot(&snap_id, &target_name)
+            .unresolved_edge_stats_in_snapshot(snap_id, &target_name)
             .map_err(|e| e.to_string())?;
         let expanded = expanded_hops(&traced, &sid, depth);
-        let expanded_stats = expanded_unresolved(store, &snap_id, &expanded)?;
+        let expanded_stats = expanded_unresolved(store, snap_id, &expanded)?;
+        let mut coverage = callers_coverage(
+            adapter,
+            target.as_ref(),
+            &expanded,
+            target_stats,
+            expanded_stats,
+            depth,
+            "the requested ref",
+        );
+        if target
+            .as_ref()
+            .is_some_and(|target| target.language == "typescript")
+        {
+            coverage["compiler_checkout_verified"] = json!(checkout_verified);
+            if !checkout_verified {
+                coverage["compiler_note"] = json!(
+                    "Compiler confirmation skipped because the checkout could not be verified \
+                     against the requested snapshot. Callers may be missing from the graph."
+                );
+            }
+        }
         Ok(json!({
             "symbol_id": sid,
             "depth": depth,
             "callers": list,
             "candidate_callers": candidate_list,
             "truncated": truncated,
-            "coverage": callers_coverage(
-                adapter,
-                target.as_ref(),
-                &expanded,
-                target_stats,
-                expanded_stats,
-                depth,
-                "the requested ref",
-            ),
+            "coverage": coverage,
         }))
     }
+}
+
+fn verified_caller_checkout(
+    root: &std::path::Path,
+    store: &dyn ObjectStore,
+    commit: &Commit,
+) -> bool {
+    let matches = |id: &str| {
+        store.git_checkout_provenance(id).ok().flatten().is_some()
+            && sace_git::checkout_matches_commit(root, store, id, None)
+    };
+    matches(&commit.commit_id)
+        || SgpServer::resolve_commit(store, "main").is_ok_and(|main| {
+            main.commit_id != commit.commit_id
+                && main.snapshot_id == commit.snapshot_id
+                && matches(&main.commit_id)
+        })
 }
 
 /// Serialize a confirmed-by-LSP or unconfirmed `UnresolvedMemberCall` caller entry.

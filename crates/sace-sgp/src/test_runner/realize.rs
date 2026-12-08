@@ -3,7 +3,7 @@
 //! would run from `repo_root`, ignoring the workspace and every edit in it.
 
 use super::cache::{
-    ClosureDigest, is_js_ts_command, is_unindexed_module, is_unloaded, join_repo_path,
+    ClosureDigest, ModuleScans, is_js_ts_command, is_unindexed_module, is_unloaded, join_repo_path,
     load_closure_slice,
 };
 use super::{Materialization, TestRunSpec, package_root};
@@ -62,8 +62,10 @@ pub(super) fn plan_load_set(
                 .cloned(),
         );
     }
-    let walk = |slice: &Snapshot| ClosureDigest::module_closure(slice, repo_root, &named);
-    let slice = load_closure_slice(plan.snapshot.clone(), &plan.source_paths, load, &|slice| {
+    let mut scans = ModuleScans::default();
+    let mut walk =
+        |slice: &Snapshot| ClosureDigest::module_closure(slice, repo_root, &named, &mut scans);
+    let slice = load_closure_slice(plan.snapshot.clone(), &plan.source_paths, load, |slice| {
         walk(slice).members
     })?;
     let closure = walk(&slice);

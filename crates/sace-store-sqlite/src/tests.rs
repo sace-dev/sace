@@ -243,6 +243,196 @@ mod read_pool_tests {
     }
 
     #[test]
+    fn caller_directive_cache_handles_bulk_import_legacy_and_overlay_edits() {
+        let mut base = snapshot_at(0);
+        let removed = "sym_c0_f0";
+        let replaced = "sym_c0_f1";
+        let added = "sym_c0_f2";
+        for id in [removed, replaced] {
+            let symbol = base.symbols.get_mut(id).unwrap();
+            symbol.doc = "@sace-calls target".into();
+            symbol.rehash();
+        }
+        base.compute_id();
+        let base_expected = BTreeMap::from([
+            (removed.into(), BTreeSet::from(["target".into()])),
+            (replaced.into(), BTreeSet::from(["target".into()])),
+        ]);
+        let root = Commit::new(
+            vec![],
+            base.snapshot_id.clone(),
+            "bulk-test",
+            0,
+            BTreeSet::new(),
+        );
+        let path = temp_db("caller-directives.db");
+        let mut store = SqliteStore::open(&path, 0).unwrap();
+        let (_, root_id) = store
+            .bulk_initial_import(base.clone(), root, "main")
+            .unwrap();
+        let initial: String = store
+            .conn()
+            .query_row(
+                "SELECT payload FROM initial_caller_directives WHERE snapshot_id = ?1",
+                [&base.snapshot_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<sace_engine::graph_audit::CallerDirectives>(&initial).unwrap(),
+            base_expected
+        );
+
+        // A read-only open can still answer from a database with no derived table.
+        store
+            .conn()
+            .execute_batch(
+                "DROP TABLE initial_caller_directives; DELETE FROM head_bodies_fts_synced;",
+            )
+            .unwrap();
+        drop(store);
+        let reader = SqliteStore::open_status_reader(&path).unwrap();
+        assert_eq!(
+            reader
+                .caller_directives_in_snapshot(&base.snapshot_id)
+                .unwrap(),
+            base_expected
+        );
+        drop(reader);
+
+        // A normal open repairs the table; the immutable base result is cached from one scan.
+        let mut store = SqliteStore::open(&path, 0).unwrap();
+        assert_eq!(
+            store
+                .caller_directives_in_snapshot(&base.snapshot_id)
+                .unwrap(),
+            base_expected
+        );
+
+        store.cas_ref("feature", None, root_id.clone()).unwrap();
+        let mut branch = base.clone();
+        let removed_symbol = branch.symbols.get_mut(removed).unwrap();
+        removed_symbol.alive = false;
+        removed_symbol.rehash();
+        let replaced_symbol = branch.symbols.get_mut(replaced).unwrap();
+        replaced_symbol.doc.clear();
+        replaced_symbol.rehash();
+        let added_symbol = branch.symbols.get_mut(added).unwrap();
+        added_symbol.body.push_str("\n// @sace-dynamic new_target");
+        added_symbol.rehash();
+        branch.compute_id();
+        let updates = [removed, replaced, added]
+            .into_iter()
+            .map(|id| (id.to_string(), branch.symbols[id].clone()))
+            .collect();
+        let commit = Commit::new(
+            vec![root_id.clone()],
+            branch.snapshot_id.clone(),
+            "writer",
+            1,
+            BTreeSet::new(),
+        );
+        store
+            .commit_delta_full(DeltaCommit {
+                ref_name: "feature",
+                expected_parent_commit: &root_id,
+                parent_snapshot_id: &base.snapshot_id,
+                new_snapshot_id: &branch.snapshot_id,
+                commit: &commit,
+                delta_symbols: &updates,
+                delta_containers: &BTreeMap::new(),
+                deleted_containers: &BTreeSet::new(),
+                pins: CommitPins::NONE,
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .caller_directives_in_snapshot(&branch.snapshot_id)
+                .unwrap(),
+            BTreeMap::from([(added.into(), BTreeSet::from(["new_target".into()]))])
+        );
+        assert_eq!(
+            store
+                .caller_directives_in_snapshot(&base.snapshot_id)
+                .unwrap(),
+            base_expected
+        );
+    }
+
+    #[test]
+    fn caller_directives_resolve_legacy_manifest_deltas() {
+        let base = snapshot_at(0);
+        let mut edited = base.clone();
+        let id = "sym_c0_f0";
+        let symbol = edited.symbols.get_mut(id).unwrap();
+        symbol.doc = "@sace-calls target".into();
+        symbol.rehash();
+        edited.compute_id();
+        let snapshots = [base, edited, snapshot_at(2)];
+        let root = Commit::new(
+            vec![],
+            snapshots[0].snapshot_id.clone(),
+            "bulk-test",
+            0,
+            BTreeSet::new(),
+        );
+        let path = temp_db("legacy-directive-delta.db");
+        let mut store = SqliteStore::open(&path, 0).unwrap();
+        let (_, root_id) = store
+            .bulk_initial_import(snapshots[0].clone(), root, "main")
+            .unwrap();
+        let edit_commit = commit_step(&mut store, &snapshots, 1, &root_id);
+        commit_step(&mut store, &snapshots, 2, &edit_commit);
+
+        let edited_id = &snapshots[1].snapshot_id;
+        let conn = store.conn();
+        conn.execute(
+            "UPDATE snapshots SET sym_hashes = json_object(?2, (
+                SELECT version_hash FROM snapshot_sym_deltas WHERE snapshot_id = ?1 AND symbol_id = ?2
+             )) WHERE snapshot_id = ?1",
+            params![edited_id, id],
+        )
+        .unwrap();
+        assert_eq!(
+            conn.execute(
+                "DELETE FROM snapshot_sym_deltas WHERE snapshot_id = ?1 AND symbol_id = ?2",
+                params![edited_id, id],
+            )
+            .unwrap(),
+            1
+        );
+        drop(conn);
+
+        let reader = SqliteStore::open_status_reader(&path).unwrap();
+        assert_eq!(
+            reader.caller_directives_in_snapshot(edited_id).unwrap(),
+            BTreeMap::from([(id.into(), BTreeSet::from(["target".into()]))])
+        );
+    }
+
+    #[test]
+    fn caller_directive_unpooled_reads_can_pin_a_wal_view() {
+        let path = temp_db("directive-pinned.db");
+        let snapshots = [snapshot_at(0), snapshot_at(1)];
+        let mut writer = SqliteStore::open_with_pool(&path, 0, 0).unwrap();
+        let root = writer.ensure_root(snapshots[0].clone(), "main").unwrap();
+        let reader = SqliteStore::open_with_pool(&path, 0, 0).unwrap();
+        let mut conn = reader.read_conn();
+        assert!(conn.is_autocommit());
+        conn.pin_transaction().unwrap();
+        assert!(!conn.is_autocommit());
+        let indexed_snapshot =
+            |conn: &Connection| SqliteStore::index_snapshot(conn, "main").unwrap().unwrap();
+        assert_eq!(indexed_snapshot(&conn), snapshots[0].snapshot_id);
+        commit_step(&mut writer, &snapshots, 1, &root);
+        assert_eq!(indexed_snapshot(&conn), snapshots[0].snapshot_id);
+        drop(conn);
+        let conn = reader.read_conn();
+        assert!(conn.is_autocommit());
+        assert_eq!(indexed_snapshot(&conn), snapshots[1].snapshot_id);
+    }
+
+    #[test]
     fn bulk_initial_import_matches_legacy_tables_and_queries() {
         let mut snapshot = snapshot_at(2);
         let dead = snapshot.symbols.get_mut("sym_c0_f1").unwrap();

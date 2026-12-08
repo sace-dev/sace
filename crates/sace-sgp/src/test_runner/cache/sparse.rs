@@ -2,6 +2,7 @@
 //! but only the containers a closure walk reaches are read from the store.
 
 use super::ClosureDigest;
+use super::ModuleScans;
 use sace_engine::ObjectStore;
 use sace_model::{Container, ContainerId, Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,7 +32,7 @@ pub(crate) fn load_closure_slice(
     mut slice: Snapshot,
     paths: &BTreeSet<String>,
     load: &dyn Fn(&BTreeSet<String>) -> Result<Snapshot, String>,
-    members: &dyn Fn(&Snapshot) -> BTreeSet<ContainerId>,
+    mut members: impl FnMut(&Snapshot) -> BTreeSet<ContainerId>,
 ) -> Result<Snapshot, String> {
     let loaded: BTreeSet<String> = slice
         .containers
@@ -127,12 +128,13 @@ pub(crate) fn vitest_slice(
         containers: BTreeMap::new(),
         symbols: BTreeMap::new(),
     };
+    let mut scans = ModuleScans::default();
     load_closure_slice(
         empty,
         &paths,
         &|wanted| load_paths(store, snapshot_id, wanted),
-        &|slice| {
-            ClosureDigest::scoped_vitest_members(slice, repo_root, command, args)
+        |slice| {
+            ClosureDigest::scoped_vitest_members(slice, repo_root, command, args, &mut scans)
                 .unwrap_or_default()
         },
     )

@@ -7,6 +7,62 @@ use sace_model::{Commit, Container, Contract, DependencyEdge, EdgeKind, Snapshot
 use serde_json::json;
 use std::collections::BTreeSet;
 
+#[test]
+fn large_impact_can_check_every_visited_name_for_unresolved_edges() {
+    let mut fixture = base_doclink_fixture();
+    let seeds: BTreeSet<String> = (0..600).map(|i| format!("independent_{i:03}")).collect();
+    fixture.base_syms.extend(seeds.iter().map(|id| {
+        sym(
+            id,
+            "c_pickup",
+            "typescript",
+            id,
+            "export const value = 1;",
+            &[],
+        )
+    }));
+    let unrelated_edge = sym(
+        "dynamic",
+        "c_pickup",
+        "typescript",
+        "dynamicSource",
+        "export function dynamicSource() { missing(); }",
+        &[("missing", EdgeKind::Unresolved)],
+    );
+    fixture.base_syms.push(unrelated_edge);
+    let baseline = snap(&fixture.ctrs, fixture.base_syms.clone());
+    let (store, _) = MemoryStore::init_with_root(baseline.clone(), "main");
+    let check = |store: &MemoryStore, snapshot: &Snapshot| {
+        crate::runner_impact::find_impacted_tests(
+            store,
+            &crate::runner_impact::SidecarConventions,
+            &snapshot.snapshot_id,
+            &seeds,
+            &BTreeSet::new(),
+        )
+        .unwrap()
+    };
+    let plan = check(&store, &baseline);
+    assert!(!plan.fallback_to_full, "{plan:?}");
+    fixture
+        .base_syms
+        .last_mut()
+        .unwrap()
+        .refs
+        .insert(DependencyEdge {
+            to: "independent_599".into(),
+            kind: EdgeKind::Unresolved,
+        });
+    fixture.base_syms.last_mut().unwrap().rehash();
+    let with_gap = snap(&fixture.ctrs, fixture.base_syms);
+    let (store, _) = MemoryStore::init_with_root(with_gap.clone(), "main");
+    assert!(
+        check(&store, &with_gap)
+            .fallback_reason
+            .is_some_and(|reason| reason.contains("independent_599"))
+    );
+}
+
 struct DoclinkFixture {
     ctrs: Vec<(&'static str, &'static str, &'static str)>,
     base_syms: Vec<SymbolVersion>,

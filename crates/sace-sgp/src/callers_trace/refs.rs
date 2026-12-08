@@ -1,5 +1,5 @@
-//! `callers` on a snapshot matching `main`, using the language server's reference oracle: where the target's
-//! identifiers are declared in the committed file, which symbol encloses each reference, and
+//! `callers` on a snapshot matching the verified checkout, using the language server's reference
+//! oracle: where the target's identifiers are declared, which symbol encloses each reference, and
 //! exact file lines for both (a symbol body starts at its doc comment, above its declaration).
 
 use super::disk_matches_snapshot_path;
@@ -484,7 +484,7 @@ fn resolves_elsewhere(
         })
 }
 
-/// Callers of `ctx.target` found by the adapter's `main` reference oracle, one per enclosing
+/// Callers of `ctx.target` found by the adapter's checkout reference oracle, one per enclosing
 /// symbol (the target itself only for references off its declaration lines). Empty when there is
 /// no oracle or disk differs from the snapshot, leaving the candidate path to answer.
 fn reference_callers(ctx: &LspConfirmContext<'_>) -> Result<Vec<ReferenceCaller>, String> {

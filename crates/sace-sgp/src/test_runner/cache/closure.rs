@@ -1,7 +1,7 @@
 //! Proven `effective_closure` computation for SACE's content-addressed test result cache
 //! (`models/test_cache.qnt`, `proofs/SACE/TestCache.lean`).
 
-use super::modules::{ModuleGraph, Walk, is_js_module_path};
+use super::modules::{ModuleGraph, ModuleScans, Walk, is_js_module_path};
 use super::{
     ContainerDigest, DISK_ROOT_CANDIDATES, ExecContext, TestRunSpec, ToolchainVersionCache,
 };
@@ -423,8 +423,13 @@ impl ClosureDigest {
         git_head: Option<&str>,
     ) -> Result<(Self, Vec<String>), String> {
         let mut closure_containers = BTreeSet::new();
-        let (resolved_targets, mut extra_disk_files) =
-            Self::collect_scoped_closure(snapshot, scoped, repo_root, &mut closure_containers)?;
+        let (resolved_targets, mut extra_disk_files) = Self::collect_scoped_closure(
+            snapshot,
+            scoped,
+            repo_root,
+            &mut closure_containers,
+            None,
+        )?;
         extra_disk_files.sort();
         extra_disk_files.dedup();
         let extra_disk_paths = extra_disk_files
@@ -455,6 +460,7 @@ impl ClosureDigest {
         scoped: &ScopedPathSpec,
         repo_root: Option<&Path>,
         closure_containers: &mut BTreeSet<ContainerId>,
+        scans: Option<&mut ModuleScans>,
     ) -> Result<ScopedInputs, String> {
         let mut pending_containers = VecDeque::new();
         let mut extra_disk_files: Vec<(String, String)> = Vec::new();
@@ -506,6 +512,7 @@ impl ClosureDigest {
             repo_root,
             closure_containers,
             &mut pending_containers,
+            scans,
         );
         Self::insert_global_roots(snapshot, closure_containers);
         if let Some(reason) = walk.unproven {
@@ -538,6 +545,7 @@ impl ClosureDigest {
         repo_root: Option<&Path>,
         command: &str,
         args: &[String],
+        scans: &mut ModuleScans,
     ) -> Option<BTreeSet<ContainerId>> {
         let scoped = Self::parse_scoped_path_spec(command, args)
             .ok()
@@ -545,7 +553,8 @@ impl ClosureDigest {
             .filter(|scoped| scoped.kind == PathScopeKind::Vitest)?;
         let mut closure = BTreeSet::new();
         // An incomplete closure still names what to load; the digest reports why.
-        let _ = Self::collect_scoped_closure(snapshot, &scoped, repo_root, &mut closure);
+        let _ =
+            Self::collect_scoped_closure(snapshot, &scoped, repo_root, &mut closure, Some(scans));
         Some(closure)
     }
 
@@ -558,6 +567,7 @@ impl ClosureDigest {
         repo_root: Option<&Path>,
         closure_containers: &mut BTreeSet<ContainerId>,
         pending_containers: &mut VecDeque<ContainerId>,
+        mut scans: Option<&mut ModuleScans>,
     ) -> Walk {
         let mut by_dir: BTreeMap<&str, Vec<&Container>> = BTreeMap::new();
         let mut testdata_by_dir: BTreeMap<&str, Vec<&Container>> = BTreeMap::new();
@@ -605,7 +615,8 @@ impl ClosureDigest {
                     continue;
                 };
                 let bodies = container_symbols.get(cid.as_str()).into_iter().flatten();
-                let imports = modules.imports_of(&ctr.path_meta, bodies.map(|s| s.body.as_str()));
+                let imports =
+                    modules.imports_of(&ctr.path_meta, bodies.copied(), scans.as_deref_mut());
                 for target in imports.containers {
                     if closure_containers.insert(target.clone()) {
                         pending_containers.push_back(target);

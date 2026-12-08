@@ -796,6 +796,11 @@ impl LanguageAdapter for RouterAdapter {
             .collect()
     }
 
+    fn move_advisory_candidate(&self, language: &str) -> Option<fn(&str) -> bool> {
+        self.adapter_for(language)?
+            .move_advisory_candidate(language)
+    }
+
     /// Routed by the language of the moved containers (a directory `from_path` counts every
     /// container under it): one bulk move never spans languages, and the child sees its whole
     /// language slice, since callers anywhere in that language may need rewriting.

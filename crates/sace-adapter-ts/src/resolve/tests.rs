@@ -467,6 +467,123 @@ export function unknown() {
 }
 
 #[test]
+fn links_members_of_lexically_known_iterable_elements() -> Result<(), String> {
+    let mesh = "export class MeshSession {\n    isOpen(): boolean { return true; }\n}\n";
+    let hub = r"
+import { MeshSession } from './mesh';
+
+class Other extends MeshSession {
+    override isOpen() { return false; }
+}
+function areOthers(sessions: ReadonlySet<MeshSession>): sessions is ReadonlySet<Other> {
+    return [...sessions].every(session => session instanceof Other);
+}
+
+export class Hub {
+    private readonly sessions = new Set<MeshSession>();
+    fromField() {
+        for (const session of this.sessions) session.isOpen();
+    }
+    fromParameter(sessions: ReadonlySet<MeshSession>) {
+        for (const session of sessions) session.isOpen();
+    }
+    fromArray(sessions: readonly MeshSession[]) {
+        for (const session of sessions) session.isOpen();
+    }
+    fromLocal() {
+        const sessions = new Set<MeshSession>();
+        for (const session of sessions) session.isOpen();
+    }
+    fromShadowed<Set>(sessions: Set) {
+        for (const session of sessions) session.isOpen();
+    }
+    mutated(sessions: Set<MeshSession>, other: unknown) {
+        for (let session of sessions) {
+            session = other;
+            session.isOpen();
+        }
+    }
+    narrowedElement(sessions: ReadonlySet<MeshSession>) {
+        for (const session of sessions) {
+            if (session instanceof Other) session.isOpen();
+        }
+    }
+    narrowedParameter(sessions: ReadonlySet<MeshSession>) {
+        if (!areOthers(sessions)) return;
+        for (const session of sessions) session.isOpen();
+    }
+    narrowedField() {
+        if (!areOthers(this.sessions)) return;
+        for (const session of this.sessions) session.isOpen();
+    }
+}
+export class PublicHub {
+    readonly sessions = new Set<MeshSession>();
+    explicitThis(this: OtherHub) {
+        for (const session of this.sessions) session.isOpen();
+    }
+}
+class OtherHub extends PublicHub {
+    override readonly sessions = new Set<Other>();
+}
+";
+    let mut snapshot = Snapshot::default();
+    for (path, source) in [("mesh.ts", mesh), ("hub.ts", hub)] {
+        let (container, symbols) =
+            crate::project::build_file(path, source, oxc_span::SourceType::ts());
+        snapshot
+            .containers
+            .insert(container.container_id.clone(), container);
+        snapshot
+            .symbols
+            .extend(symbols.into_iter().map(|s| (s.symbol_id.clone(), s)));
+    }
+    link_snapshot(&mut snapshot, None, None, &crate::project::project)?;
+
+    let target = snapshot
+        .live_symbols()
+        .find(|(_, s)| s.display_name == "MeshSession.isOpen")
+        .unwrap()
+        .0;
+    for (name, expected) in [
+        ("Hub.fromField", true),
+        ("Hub.fromParameter", true),
+        ("Hub.fromArray", true),
+        ("Hub.fromLocal", true),
+        ("Hub.fromShadowed", false),
+        ("Hub.mutated", false),
+        ("Hub.narrowedElement", false),
+        ("Hub.narrowedParameter", false),
+        ("Hub.narrowedField", false),
+        ("PublicHub.explicitThis", false),
+    ] {
+        let (_, symbol) = snapshot
+            .live_symbols()
+            .find(|(_, s)| s.display_name == name)
+            .unwrap();
+        assert_eq!(
+            symbol
+                .refs
+                .iter()
+                .any(|edge| edge.kind == EdgeKind::Calls && edge.to == *target),
+            expected,
+            "{name}: {:?}",
+            symbol.refs
+        );
+        assert_eq!(
+            symbol
+                .refs
+                .iter()
+                .any(|edge| edge.kind == EdgeKind::UnresolvedMemberCall && edge.to == "isOpen/0"),
+            !expected,
+            "{name}: {:?}",
+            symbol.refs
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn emits_unresolved_member_calls_for_unknown_receivers_and_skips_noise() -> Result<(), String> {
     let mesh = r"
 export class MeshSession {
@@ -491,7 +608,7 @@ function withSession(cb: (s: unknown) => void) { cb(null); }
 
 export class Hub {
     private dialerFor(_peer: string): unknown { return {}; }
-    probeSet(sessions: Set<MeshSession>, peer: string) {
+    probeSet(sessions: Iterable<unknown>, peer: string) {
         for (const session of sessions) {
             if (session?.isOpen()) {
                 session.speaks('en');

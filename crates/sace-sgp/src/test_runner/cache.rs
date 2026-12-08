@@ -26,7 +26,7 @@ mod tests;
 mod vitest_tests;
 
 pub use closure::{ClosureDigest, ClosureOutcome};
-pub(crate) use modules::{is_unindexed_module, join_repo_path};
+pub(crate) use modules::{ModuleScans, is_unindexed_module, join_repo_path};
 pub(crate) use sparse::{
     container_ids_at, is_fully_loaded, is_unloaded, load_closure_slice, load_paths, vitest_slice,
 };

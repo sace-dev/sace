@@ -10,7 +10,7 @@ use super::vitest::{
     container_text, quoted_literal_byte_len, regex_literal_len, resolve_relative_config_ref,
     scan_quoted_after_ws, strip_js_comments_preserving_strings, word_at,
 };
-use sace_model::{Container, ContainerId, Snapshot};
+use sace_model::{Container, ContainerId, Snapshot, SymbolVersion};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -79,6 +79,7 @@ impl ClosureDigest {
         snapshot: &Snapshot,
         repo_root: Option<&Path>,
         paths: &BTreeSet<String>,
+        scans: &mut ModuleScans,
     ) -> ModuleClosure {
         let mut members = BTreeSet::new();
         // Seeded before the walk, so what the root configs import is followed too.
@@ -97,6 +98,7 @@ impl ClosureDigest {
             repo_root,
             &mut members,
             &mut pending,
+            Some(scans),
         );
         ModuleClosure {
             members,
@@ -113,6 +115,59 @@ struct Specifiers {
     computed: bool,
     /// Every quoted string: setup files, fixtures and the like are named by path, not imported.
     quoted: Vec<String>,
+    vite_alias: bool,
+}
+
+#[derive(Debug, Default)]
+struct ScannedModule {
+    body_hashes: Vec<String>,
+    specifiers: Specifiers,
+}
+
+/// Lexical scans shared by the repeated walks of one sparse closure. Only text-derived data
+/// is retained. Each walk resolves it against the aliases, files and stubs of its own slice.
+#[derive(Debug, Default)]
+pub(crate) struct ModuleScans {
+    files: BTreeMap<String, ScannedModule>,
+    #[cfg(test)]
+    misses: usize,
+}
+
+impl ModuleScans {
+    fn scan<'a>(
+        &mut self,
+        path: &str,
+        bodies: impl Iterator<Item = &'a SymbolVersion> + Clone,
+        vite_config: bool,
+    ) -> &Specifiers {
+        let cached = self.files.entry(path.to_owned()).or_default();
+        if !bodies.clone().map(|s| &s.body_hash).eq(&cached.body_hashes) {
+            #[cfg(test)]
+            {
+                self.misses += 1;
+            }
+            cached.body_hashes = bodies.clone().map(|s| s.body_hash.clone()).collect();
+            cached.specifiers = scan_bodies(bodies, vite_config);
+        }
+        &cached.specifiers
+    }
+}
+
+fn scan_bodies<'a>(
+    bodies: impl Iterator<Item = &'a SymbolVersion>,
+    vite_config: bool,
+) -> Specifiers {
+    let mut specs = Specifiers::default();
+    for symbol in bodies {
+        let body = &symbol.body;
+        scan_specifiers(body, &mut specs);
+        // A `resolve.alias` renames bare specifiers in ways only Vite can evaluate.
+        specs.vite_alias |= vite_config
+            && body
+                .match_indices("alias")
+                .any(|(at, _)| word_at(body, at, "alias"));
+    }
+    specs
 }
 
 fn scan_specifiers(source: &str, out: &mut Specifiers) {
@@ -299,7 +354,8 @@ impl<'a> ModuleGraph<'a> {
     pub(super) fn imports_of<'b>(
         &self,
         path: &str,
-        bodies: impl Iterator<Item = &'b str>,
+        bodies: impl Iterator<Item = &'b SymbolVersion> + Clone,
+        scans: Option<&mut ModuleScans>,
     ) -> Imports {
         let mut out = Imports::default();
         let path = path.strip_prefix("./").unwrap_or(path);
@@ -311,17 +367,18 @@ impl<'a> ModuleGraph<'a> {
         }
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
         let vite_config = name.starts_with("vite.") || name.starts_with("vitest.");
-        let mut specs = Specifiers::default();
-        for body in bodies {
-            scan_specifiers(body, &mut specs);
-            // A `resolve.alias` renames bare specifiers in ways only Vite can evaluate.
-            if vite_config
-                && body
-                    .match_indices("alias")
-                    .any(|(at, _)| word_at(body, at, "alias"))
-            {
-                out.error = Some(format!("vite_alias:{path}"));
+        let scanned;
+        let specs = match scans {
+            Some(scans) if bodies.clone().all(|s| !s.body_hash.is_empty()) => {
+                scans.scan(path, bodies, vite_config)
             }
+            _ => {
+                scanned = scan_bodies(bodies, vite_config);
+                &scanned
+            }
+        };
+        if specs.vite_alias {
+            out.error = Some(format!("vite_alias:{path}"));
         }
         if specs.computed {
             out.error = Some(format!("computed_import:{path}"));
@@ -518,7 +575,69 @@ fn parse_jsonc(text: &str) -> Option<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Specifiers, scan_specifiers};
+    use super::{ModuleGraph, ModuleScans, Specifiers, scan_specifiers};
+    use sace_engine::LanguageAdapter;
+    use sace_model::{Container, Snapshot};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn lexical_scan_reuse_still_resolves_against_each_slice_and_invalidates_changed_text() {
+        let parser = sace_adapter_ts::TsAdapter::default();
+        let source = parser
+            .parse_in_memory(
+                "src/case.ts",
+                "export const pull = () => import('./dep');\nexport const fixture = './seed.json';\n",
+            )
+            .unwrap();
+        let bodies: Vec<_> = source.live_symbols().map(|(_, v)| v).collect();
+        let slice = |dependency: &str| {
+            Snapshot::from_maps(
+                BTreeMap::new(),
+                BTreeMap::from([
+                    (
+                        dependency.to_owned(),
+                        Container::new(dependency, "typescript", "file", "src/dep.ts", false),
+                    ),
+                    (
+                        "fixture".to_owned(),
+                        Container::new("fixture", "config", "file", "src/seed.json", false),
+                    ),
+                ]),
+            )
+        };
+        let mut scans = ModuleScans::default();
+        for dependency in ["unloaded:src/dep.ts", "dep"] {
+            let graph = slice(dependency);
+            let observed = ModuleGraph::new(&graph, None).imports_of(
+                "src/case.ts",
+                bodies.iter().copied(),
+                Some(&mut scans),
+            );
+            assert_eq!(
+                observed.containers,
+                BTreeSet::from([dependency.to_owned(), "fixture".to_owned()])
+            );
+            assert_eq!(observed.error, None);
+        }
+        assert_eq!(scans.misses, 1);
+
+        let changed = parser
+            .parse_in_memory("src/case.ts", "export const pull = (path) => import(path);")
+            .unwrap();
+        let changed: Vec<_> = changed.live_symbols().map(|(_, v)| v).collect();
+        let graph = slice("dep");
+        let observed = ModuleGraph::new(&graph, None).imports_of(
+            "src/case.ts",
+            changed.iter().copied(),
+            Some(&mut scans),
+        );
+        assert!(observed.containers.is_empty());
+        assert_eq!(
+            observed.error.as_deref(),
+            Some("computed_import:src/case.ts")
+        );
+        assert_eq!(scans.misses, 2);
+    }
 
     /// A missed specifier narrows the test workspace past a file the run loads; a spurious
     /// computed one mirrors every source.

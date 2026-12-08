@@ -6,7 +6,7 @@ use oxc_ast::{
     AstKind,
     ast::{
         Class, ClassElement, Expression, IdentifierReference, MethodDefinitionKind, PropertyKey,
-        TSType, TSTypeName,
+        TSType, TSTypeName, TSTypeOperatorOperator,
     },
 };
 use oxc_semantic::{AstNode, NodeId, Semantic};
@@ -24,8 +24,21 @@ const MAX_LOCAL_INHERITANCE_DEPTH: usize = 64;
 
 #[derive(Default)]
 pub(super) struct Receivers {
-    locals: BTreeMap<BindingId, Option<Target>>,
+    locals: BTreeMap<BindingId, Option<LocalReceiver>>,
     fields: BTreeMap<NodeId, BTreeMap<(bool, String), Target>>,
+}
+
+struct LocalReceiver {
+    target: Target,
+    only_at: Option<NodeId>,
+}
+
+impl LocalReceiver {
+    fn at(&self, node: NodeId) -> Option<&Target> {
+        self.only_at
+            .is_none_or(|first| first == node)
+            .then_some(&self.target)
+    }
 }
 
 impl Receivers {
@@ -46,6 +59,8 @@ impl Receivers {
                         .locals
                         .entry(binding)
                         .or_insert_with(|| local_target(semantic, binding, bindings))
+                        .as_ref()
+                        .and_then(|receiver| receiver.at(node.id()))
                 {
                     let (mut usage, call_site) =
                         reference_use_call(semantic, node.id(), id.span, target.clone(), false);
@@ -260,9 +275,14 @@ fn lookup_field<'a>(
     None
 }
 
-fn local_target(semantic: &Semantic<'_>, id: BindingId, bindings: &Bindings) -> Option<Target> {
+fn local_target(
+    semantic: &Semantic<'_>,
+    id: BindingId,
+    bindings: &Bindings,
+) -> Option<LocalReceiver> {
     let scoping = semantic.scoping();
-    let annotation = match semantic.nodes().kind(scoping.symbol_declaration(id)) {
+    let declaration = scoping.symbol_declaration(id);
+    let annotation = match semantic.nodes().kind(declaration) {
         AstKind::FormalParameter(param) if param.pattern.get_binding_identifier().is_some() => {
             param.type_annotation.as_ref()?
         }
@@ -272,14 +292,219 @@ fn local_target(semantic: &Semantic<'_>, id: BindingId, bindings: &Bindings) -> 
             } else if let Some(Expression::NewExpression(init)) = &var.init
                 && !scoping.symbol_is_mutated(id)
             {
-                return expression_target(semantic, &init.callee, bindings);
+                return Some(LocalReceiver {
+                    target: expression_target(semantic, &init.callee, bindings)?,
+                    only_at: None,
+                });
+            } else if var.init.is_none() && !scoping.symbol_is_mutated(id) {
+                // An earlier use can narrow the receiver to a subtype or an override.
+                // Without control-flow analysis, infer only at its first value read.
+                return Some(LocalReceiver {
+                    target: loop_element_target(semantic, declaration, bindings)?,
+                    only_at: Some(first_binding_read(semantic, id)?),
+                });
             } else {
                 return None;
             }
         }
         _ => return None,
     };
-    type_target(semantic, &annotation.type_annotation, bindings)
+    Some(LocalReceiver {
+        target: type_target(semantic, &annotation.type_annotation, bindings)?,
+        only_at: None,
+    })
+}
+
+fn first_binding_read(semantic: &Semantic<'_>, binding: BindingId) -> Option<NodeId> {
+    semantic
+        .scoping()
+        .get_resolved_references(binding)
+        .filter_map(|reference| reference.is_read().then_some(reference.node_id()))
+        .min_by_key(|&node| semantic.nodes().kind(node).span().start)
+}
+
+/// The receiver type introduced by a plain `for ... of` binding over a known built-in iterable.
+fn loop_element_target(
+    semantic: &Semantic<'_>,
+    declaration: NodeId,
+    bindings: &Bindings,
+) -> Option<Target> {
+    let nodes = semantic.nodes();
+    let list = nodes.parent_id(declaration);
+    let AstKind::VariableDeclaration(vars) = nodes.kind(list) else {
+        return None;
+    };
+    let loop_node = nodes.parent_id(list);
+    let AstKind::ForOfStatement(iteration) = nodes.kind(loop_node) else {
+        return None;
+    };
+    if vars.kind.is_var() || iteration.r#await || iteration.left.span() != vars.span {
+        return None;
+    }
+    match iteration.right.without_parentheses() {
+        Expression::Identifier(name) => {
+            let scoping = semantic.scoping();
+            let id = scoping
+                .get_reference(name.reference_id.get()?)
+                .symbol_id()?;
+            if first_binding_read(semantic, id) != Some(name.node_id.get()) {
+                return None;
+            }
+            match nodes.kind(scoping.symbol_declaration(id)) {
+                AstKind::FormalParameter(param) => iterable_element_from_type(
+                    semantic,
+                    &param.type_annotation.as_ref()?.type_annotation,
+                    bindings,
+                ),
+                AstKind::VariableDeclarator(var) => {
+                    if let Some(annotation) = &var.type_annotation {
+                        iterable_element_from_type(semantic, &annotation.type_annotation, bindings)
+                    } else if !scoping.symbol_is_mutated(id) {
+                        iterable_element_from_new(semantic, var.init.as_ref()?, bindings)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        Expression::StaticMemberExpression(member)
+            if matches!(
+                member.object.without_parentheses(),
+                Expression::ThisExpression(_)
+            ) =>
+        {
+            iterable_field_element(semantic, loop_node, &member.property.name, bindings)
+        }
+        Expression::PrivateFieldExpression(member)
+            if matches!(
+                member.object.without_parentheses(),
+                Expression::ThisExpression(_)
+            ) =>
+        {
+            let name = format!("#{}", member.field.name);
+            iterable_field_element(semantic, loop_node, &name, bindings)
+        }
+        expr => iterable_element_from_new(semantic, expr, bindings),
+    }
+}
+
+fn iterable_field_element(
+    semantic: &Semantic<'_>,
+    node: NodeId,
+    name: &str,
+    bindings: &Bindings,
+) -> Option<Target> {
+    let nodes = semantic.nodes();
+    let body = nodes.parent_id(node);
+    // A preceding read of `this` could narrow a field, including via an alias of `this`.
+    // Stay in the function body and avoid assuming type flow across conditional/nested loops.
+    if !matches!(nodes.kind(body), AstKind::FunctionBody(_))
+        || nodes.ancestors(body).any(|node| {
+            matches!(node.kind(), AstKind::Function(function) if function.this_param.is_some())
+        })
+        || nodes
+            .iter()
+            .skip(body.index() + 1)
+            .take(node.index().saturating_sub(body.index() + 1))
+            .any(|node| matches!(node.kind(), AstKind::ThisExpression(_)))
+    {
+        return None;
+    }
+    let (_, class, is_static) = enclosing_class(semantic, node)?;
+    for element in &class.body.body {
+        let ClassElement::PropertyDefinition(property) = element else {
+            continue;
+        };
+        if property.r#static != is_static
+            || field_name(&property.key, property.computed).as_deref() != Some(name)
+        {
+            continue;
+        }
+        return if let Some(annotation) = &property.type_annotation {
+            iterable_element_from_type(semantic, &annotation.type_annotation, bindings)
+        } else if property.readonly {
+            iterable_element_from_new(semantic, property.value.as_ref()?, bindings)
+        } else {
+            None
+        };
+    }
+    None
+}
+
+fn iterable_element_from_type(
+    semantic: &Semantic<'_>,
+    mut ty: &TSType<'_>,
+    bindings: &Bindings,
+) -> Option<Target> {
+    while let TSType::TSTypeOperatorType(operator) = ty {
+        if operator.operator != TSTypeOperatorOperator::Readonly {
+            return None;
+        }
+        ty = &operator.type_annotation;
+    }
+    let element = match ty {
+        TSType::TSArrayType(array) => &array.element_type,
+        TSType::TSTypeReference(reference) => {
+            let TSTypeName::IdentifierReference(id) = &reference.type_name else {
+                return None;
+            };
+            if !builtin_collection(
+                semantic,
+                id,
+                &["Array", "ReadonlyArray", "Set", "ReadonlySet"],
+            ) {
+                return None;
+            }
+            let [element] = reference.type_arguments.as_ref()?.params.as_slice() else {
+                return None;
+            };
+            element
+        }
+        _ => return None,
+    };
+    type_target(semantic, element, bindings)
+}
+
+fn iterable_element_from_new(
+    semantic: &Semantic<'_>,
+    expr: &Expression<'_>,
+    bindings: &Bindings,
+) -> Option<Target> {
+    let Expression::NewExpression(new) = expr.without_parentheses() else {
+        return None;
+    };
+    let Expression::Identifier(id) = new.callee.without_parentheses() else {
+        return None;
+    };
+    if !builtin_collection(semantic, id, &["Array", "Set"]) {
+        return None;
+    }
+    let [element] = new.type_arguments.as_ref()?.params.as_slice() else {
+        return None;
+    };
+    type_target(semantic, element, bindings)
+}
+
+fn builtin_collection(
+    semantic: &Semantic<'_>,
+    id: &IdentifierReference<'_>,
+    names: &[&str],
+) -> bool {
+    names.contains(&id.name.as_str())
+        && id
+            .reference_id
+            .get()
+            .is_some_and(|id| semantic.scoping().get_reference(id).symbol_id().is_none())
+}
+
+fn field_name(key: &PropertyKey<'_>, computed: bool) -> Option<String> {
+    match key {
+        PropertyKey::PrivateIdentifier(key) => Some(format!("#{}", key.name)),
+        PropertyKey::StringLiteral(key) => Some(key.value.to_string()),
+        key if !computed => key.static_name().map(std::borrow::Cow::into_owned),
+        _ => None,
+    }
 }
 
 fn fields(
@@ -291,15 +516,7 @@ fn fields(
     for element in &class.body.body {
         match element {
             ClassElement::PropertyDefinition(property) => {
-                let name = match &property.key {
-                    PropertyKey::PrivateIdentifier(key) => Some(format!("#{}", key.name)),
-                    PropertyKey::StringLiteral(key) => Some(key.value.to_string()),
-                    key if !property.computed => {
-                        key.static_name().map(std::borrow::Cow::into_owned)
-                    }
-                    _ => None,
-                };
-                if let Some(name) = name {
+                if let Some(name) = field_name(&property.key, property.computed) {
                     let target = if let Some(annotation) = &property.type_annotation {
                         type_target(semantic, &annotation.type_annotation, bindings)
                     } else if property.readonly

@@ -289,7 +289,12 @@ pub(crate) fn export_pr_tool(
     }
     let bridge = server.git_bridge_strict(store)?;
     let (root, target) = match server.repo_root() {
-        Some(root) => (root, bridge.export_target_for_repo(root)),
+        Some(root) => (
+            root,
+            bridge
+                .export_target_for_pr(root, has_export_dir)
+                .map_err(|error| error.to_string())?,
+        ),
         None if has_export_dir => (Path::new(""), bridge.export_target()),
         None => return Err("export_pr requires a configured repo root".into()),
     };

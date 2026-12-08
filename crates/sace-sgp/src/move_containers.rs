@@ -11,6 +11,7 @@ use sace_model::{Container, ContainerId, Snapshot};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 /// A language with at most this many containers is planned over all of its symbols.
 const WHOLE_SLICE_CONTAINERS: usize = 1024;
@@ -20,6 +21,11 @@ const SCAN_WORKERS: usize = 4;
 
 /// File stems that other files may import by naming only their directory.
 const DIRECTORY_ENTRY_STEMS: [&str; 3] = ["index", "mod", "__init__"];
+
+#[expect(clippy::disallowed_methods, reason = "opt-in move timing only")]
+fn candidate_timing_start() -> Option<Instant> {
+    (std::env::var("SACE_MOVE_TIMINGS").as_deref() == Ok("1")).then(Instant::now)
+}
 
 /// `moves: [{from_path, to_path}, ...]` (non-empty, every path non-empty).
 pub(crate) fn parse_moves(params: &Value) -> Result<Vec<ContainerMoveRequest>, String> {
@@ -59,26 +65,29 @@ fn referenced_as(path: &str) -> (Option<&str>, Option<&str>) {
     (name, Some(directory))
 }
 
-/// Containers with a symbol body naming any of `names`: ONE pass over the slice, whatever the
-/// number of names. A large repository has no body index, so a grep per name would decode every
-/// symbol once per name; these workers decode each once and hold one container at a time.
+/// Containers with a symbol body naming a moved module or needing a move advisory. A large
+/// repository may have no body index, so scan for all candidates in one pass with bounded memory.
 fn text_importers(
     store: &dyn ObjectStore,
     base: &str,
     slice: &BTreeMap<&ContainerId, &Container>,
     names: &BTreeSet<&str>,
+    advisory_candidate: Option<fn(&str) -> bool>,
 ) -> Result<BTreeSet<ContainerId>, StoreError> {
-    if names.is_empty() {
+    if names.is_empty() && advisory_candidate.is_none() {
         return Ok(BTreeSet::new());
     }
     let ids: Vec<&ContainerId> = slice.keys().copied().collect();
     let next = AtomicUsize::new(0);
+    let is_candidate = |body: &str| {
+        names.iter().any(|name| body.contains(name))
+            || advisory_candidate.is_some_and(|matches| matches(body))
+    };
     let scan = || -> Result<BTreeSet<ContainerId>, StoreError> {
         let mut out = BTreeSet::new();
         while let Some(&id) = ids.get(next.fetch_add(1, Ordering::Relaxed)) {
             let members = store.container_members_in_snapshot(base, id)?;
-            let mentions = |body: &str| names.iter().any(|name| body.contains(name));
-            if members.iter().any(|sv| mentions(&sv.body)) {
+            if members.iter().any(|sv| is_candidate(&sv.body)) {
                 out.insert(id.clone());
             }
         }
@@ -102,12 +111,13 @@ fn text_importers(
 
 /// The containers a move can rewrite: the moved ones, everything the tx has staged (absent from
 /// the base indexes), every graph importer of a moved symbol, and every container whose text
-/// names a moved module (imports the graph has no edge for, e.g. `require`).
+/// names a moved module or may yield an advisory even without naming it.
 fn move_candidates(
     store: &dyn ObjectStore,
     tx: &TxHandle,
     slice: &BTreeMap<&ContainerId, &Container>,
     moves: &[ContainerMoveRequest],
+    advisory_candidate: Option<fn(&str) -> bool>,
 ) -> Result<BTreeSet<ContainerId>, StoreError> {
     let base = &tx.base_snapshot_id;
     let (mut selected, mut names, mut directories) =
@@ -151,20 +161,35 @@ fn move_candidates(
             selected.insert((*id).clone());
         }
     }
-    selected.extend(text_importers(store, base, slice, &names)?);
+    let start = candidate_timing_start();
+    selected.extend(text_importers(
+        store,
+        base,
+        slice,
+        &names,
+        advisory_candidate,
+    )?);
+    if let Some(start) = start {
+        eprintln!(
+            "sace_move candidate_scan_ms={} containers={} selected={}",
+            start.elapsed().as_millis(),
+            slice.len(),
+            selected.len()
+        );
+    }
     Ok(selected)
 }
 
 /// The staged view the adapter plans over. Every `language` container is present, so paths
 /// resolve and collide as they will after the move, but in a large repository only the
-/// containers the move can rewrite carry their symbols: `O(touched + importers)`, never the
-/// whole language slice.
+/// containers with relevant bodies or advisory candidates carry their symbols.
 fn move_overlay(
     store: &dyn ObjectStore,
     tx: &TxHandle,
     containers: &BTreeMap<ContainerId, Container>,
     language: &str,
     moves: &[ContainerMoveRequest],
+    advisory_candidate: Option<fn(&str) -> bool>,
 ) -> Result<Snapshot, String> {
     let slice: BTreeMap<&ContainerId, &Container> = containers
         .iter()
@@ -174,7 +199,7 @@ fn move_overlay(
     let selected: BTreeSet<ContainerId> = if whole {
         slice.keys().map(|id| (*id).clone()).collect()
     } else {
-        let mut found = move_candidates(store, tx, &slice, moves)
+        let mut found = move_candidates(store, tx, &slice, moves, advisory_candidate)
             .map_err(|e| format!("find importers: {e}"))?;
         found.retain(|id| slice.contains_key(id));
         found
@@ -276,7 +301,14 @@ impl SgpServer {
         containers.extend(tx.container_writes.clone());
         containers.retain(|cid, _| !tx.deleted_containers.contains(cid));
         let language = sace_engine::router::move_language(containers.values(), &moves)?;
-        let overlay = move_overlay(store, tx, &containers, &language, &moves)?;
+        let overlay = move_overlay(
+            store,
+            tx,
+            &containers,
+            &language,
+            &moves,
+            adapter.move_advisory_candidate(&language),
+        )?;
         let plan = adapter
             .plan_move_containers(&overlay, &moves)
             .map_err(|err| format_plan_move_error(&language, err, failure_detail))?;

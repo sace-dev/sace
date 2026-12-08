@@ -90,6 +90,11 @@ Unknown keys are refused with the list of valid ones.
 | `[bridges.git]` | Defaults for REST `git/pull` and `git/status` (and the CLI that calls them) and the `pull_from_git` operation, for the fields a request omits. `export_pr` (SGP, REST `git/pr` and `sace pr`) always uses them: it fetches `branch` from `remote`, cuts and targets its PRs at that branch, and refreshes `tracking_ref`. |
 | `[bridges.git] forge` / `forge_host` | Which forge hosts the remote. `forge` is `github` (GitHub and GitHub Enterprise), `gitlab`, `bitbucket`, `azure-devops` or `none`; when it is absent SACE detects `github.*`, `gitlab.*`, `bitbucket.*`, `dev.azure.com` and `*.visualstudio.com` from the remote URL and treats any other host as `none`. `forge_host` (`host[:port]`, no scheme or credentials) replaces the remote's host in forge URLs, for example when the SSH host is not the web host. `export_pr` opens and updates PRs through `gh` (GitHub) or `glab` (GitLab); Bitbucket, Azure DevOps and `none` get a compare link (when the forge has one) and manual steps, and the push still succeeds. Neither setting changes export branch names. |
 
+Git-backed PR export checks the local remote default when `branch` is omitted. If the cached
+remote HEAD in a checkout that tracks all remote branches points at a missing ref, export
+stops before fetching. Set `[bridges.git].branch` explicitly or refresh the cached default with
+`git fetch --prune origin` and `git remote set-head origin -a`.
+
 Each generator declares an executable and its argument array. SACE starts it directly with the
 test runner's scrubbed environment and process-group timeout. The default timeout is 60,000 ms,
 and configured values are clamped to 1,000–300,000 ms. Commands run on a private projection of the
