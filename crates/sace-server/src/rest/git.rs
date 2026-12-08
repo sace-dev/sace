@@ -546,7 +546,12 @@ pub(super) fn export_pr_on_runtime(
     // rather than pushing to the built-in branch.
     let (bridge, _) = state.git_defaults(repo_id)?;
     let (root, defaults) = match entry.repo_root.as_deref() {
-        Some(root) => (root, bridge.export_target_for_repo(root)),
+        Some(root) => (
+            root,
+            bridge
+                .export_target_for_pr(root, request.export_dir.is_some())
+                .map_err(|error| export_pr_error(&error))?,
+        ),
         None if request.export_dir.is_some() => (std::path::Path::new(""), bridge.export_target()),
         None => {
             return Err(RestError::conflict(format!(
@@ -563,22 +568,26 @@ pub(super) fn export_pr_on_runtime(
         request.authenticated_exporter.as_deref(),
         |_, _| Ok(((), None)),
     );
-    report.map(|(report, ())| report).map_err(|error| {
-        let message = error.to_string();
-        match error {
-            GitBridgeError::Invalid(_) | GitBridgeError::Adapter(_) => RestError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "export_pr_rejected",
-                message,
-            ),
-            GitBridgeError::Git(_) => {
-                RestError::new(StatusCode::BAD_GATEWAY, "export_pr_git_failed", message)
-            }
-            GitBridgeError::Store(StoreError::RefNotFound(_)) => RestError::not_found(message),
-            GitBridgeError::Store(StoreError::CasFailed { .. }) => RestError::conflict(message),
-            GitBridgeError::Store(_) | GitBridgeError::Io(_) => RestError::internal(message),
+    report
+        .map(|(report, ())| report)
+        .map_err(|error| export_pr_error(&error))
+}
+
+fn export_pr_error(error: &GitBridgeError) -> RestError {
+    let message = error.to_string();
+    match error {
+        GitBridgeError::Invalid(_) | GitBridgeError::Adapter(_) => RestError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "export_pr_rejected",
+            message,
+        ),
+        GitBridgeError::Git(_) => {
+            RestError::new(StatusCode::BAD_GATEWAY, "export_pr_git_failed", message)
         }
-    })
+        GitBridgeError::Store(StoreError::RefNotFound(_)) => RestError::not_found(message),
+        GitBridgeError::Store(StoreError::CasFailed { .. }) => RestError::conflict(message),
+        GitBridgeError::Store(_) | GitBridgeError::Io(_) => RestError::internal(message),
+    }
 }
 
 #[cfg(test)]

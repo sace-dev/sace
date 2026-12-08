@@ -354,6 +354,10 @@ macro_rules! __language_adapter_methods {
                     $crate::adapter::unsupported_capability(self.language(), "incremental import_files")
                 }
 
+                /// Cheap, conservative body filter for move advisories that may not name
+                /// a moved module. The planner verifies any matches with its normal parser.
+                fn move_advisory_candidate(&self, _language: &str) -> Option<fn(&str) -> bool> { None }
+
                 /// Plan a bulk move of containers (files) to new paths, `moves` applied together as ONE
                 /// atomic refactoring over `snapshot` (the tx base + everything staged): the adapter derives
                 /// each moved container's new header (e.g. its namespace), every caller's rewritten imports

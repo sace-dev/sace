@@ -563,7 +563,12 @@ impl RepoHandle {
             );
         }
         let (root, target) = match entry.repo_root.as_deref() {
-            Some(root) => (root, bridge.export_target_for_repo(root)),
+            Some(root) => (
+                root,
+                bridge
+                    .export_target_for_pr(root, has_export_dir)
+                    .map_err(|error| error.to_string())?,
+            ),
             None if has_export_dir => (std::path::Path::new(""), bridge.export_target()),
             None => return Err("export_pr requires a configured repo root".into()),
         };

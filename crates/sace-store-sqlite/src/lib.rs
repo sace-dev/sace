@@ -19,6 +19,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 mod bulk_import;
+mod caller_directives;
 mod codec;
 mod delta_resolve;
 pub mod dep_index;
@@ -189,6 +190,8 @@ pub struct StoreStats {
 pub struct SqliteStore {
     pub(crate) conn: Mutex<Connection>,
     pub(crate) cache: Mutex<BoundedSnapshotCache>,
+    caller_directive_cache: Mutex<caller_directives::CallerDirectiveCache>,
+    unresolved_container_languages: Mutex<BTreeMap<String, String>>,
     /// Pooled read-only WAL connections for concurrent reads (empty: reads use `conn`).
     pub(crate) readers: ReadPool,
     /// Dedicated sibling `<repo>.test-cache.db` WAL store (#359), independent of `conn`.
@@ -501,6 +504,13 @@ impl ObjectStore for SqliteStore {
         target_name: &str,
     ) -> Result<(usize, usize), StoreError> {
         self.os_unresolved_edge_stats_in_snapshot(snapshot_id, target_name)
+    }
+
+    fn caller_directives_in_snapshot(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<sace_engine::graph_audit::CallerDirectives, StoreError> {
+        self.read_caller_directives(snapshot_id)
     }
 
     fn changed_containers_between(

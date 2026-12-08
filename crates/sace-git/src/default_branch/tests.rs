@@ -1,6 +1,7 @@
 use super::{
-    detect_default_branch, detect_default_remote, detect_remote_default_branch,
-    detect_remote_head_symref, is_missing_remote_ref_error, parse_ls_remote_symref_head,
+    detect_default_branch, detect_default_remote, detect_pr_base_branch,
+    detect_remote_default_branch, detect_remote_head_symref, is_missing_remote_ref_error,
+    parse_ls_remote_symref_head,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -139,6 +140,68 @@ fn falls_back_to_remote_tracking_refs_then_local_head_then_local_branches()
     assert_eq!(
         detect_default_branch(&unfetched, "origin").as_deref(),
         Some("master")
+    );
+    Ok(())
+}
+
+#[test]
+fn dangling_remote_head_blocks_automatic_pr_target_but_keeps_the_pull_hint()
+-> Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new("dangling-head")?;
+    let (bare, _) = init_bare_with_branch(&scratch.0, "main")?;
+    let bare = bare.to_str().ok_or("non-utf8 bare path")?;
+    git(&scratch.0, &["clone", bare, "local"])?;
+    let local = scratch.0.join("local");
+    git(
+        &local,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/feature/deleted",
+        ],
+    )?;
+
+    assert_eq!(
+        detect_default_branch(&local, "origin").as_deref(),
+        Some("feature/deleted")
+    );
+    let error = detect_pr_base_branch(&local, "origin")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("cached `origin/HEAD`"));
+    assert!(error.contains("missing local ref `origin/feature/deleted`"));
+    assert!(error.contains("git remote set-head origin -a"));
+    assert!(error.contains("[bridges.git]"));
+    Ok(())
+}
+
+#[test]
+fn a_narrow_fetch_can_leave_a_valid_default_branch_untracked()
+-> Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new("single-branch")?;
+    let (bare, seed) = init_bare_with_branch(&scratch.0, "main")?;
+    git(&seed, &["push", "origin", "HEAD:refs/heads/release/1"])?;
+    let bare = bare.to_str().ok_or("non-utf8 bare path")?;
+    git(
+        &scratch.0,
+        &["clone", "--single-branch", "-b", "release/1", bare, "local"],
+    )?;
+    let local = scratch.0.join("local");
+    git(
+        &local,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    )?;
+    assert_eq!(
+        detect_remote_head_symref(&local, "origin").as_deref(),
+        Some("main")
+    );
+    assert_eq!(
+        detect_pr_base_branch(&local, "origin")?.as_deref(),
+        Some("main")
     );
     Ok(())
 }

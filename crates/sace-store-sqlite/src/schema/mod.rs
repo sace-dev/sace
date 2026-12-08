@@ -142,6 +142,12 @@ CREATE INDEX IF NOT EXISTS idx_gc_pins_snap ON gc_pins(snapshot_id);
 /// Materialized HEAD indexes, FTS5 trigram / BM25 search tables, unresolved edge index,
 /// and overlay HEAD tables (#77).
 pub(crate) const HEAD_INDEX_DDL: &str = r"
+CREATE TABLE IF NOT EXISTS initial_caller_directives (
+    snapshot_id TEXT PRIMARY KEY REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+    format      INTEGER NOT NULL,
+    payload     TEXT NOT NULL
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS head_refs_synced (
     ref_name    TEXT PRIMARY KEY,
     snapshot_id TEXT NOT NULL
@@ -293,6 +299,10 @@ impl SqliteStore {
         Ok(Self {
             conn: Mutex::new(conn),
             cache: Mutex::new(BoundedSnapshotCache::new(cache_cap)),
+            caller_directive_cache: Mutex::new(
+                crate::caller_directives::CallerDirectiveCache::new(true),
+            ),
+            unresolved_container_languages: Mutex::default(),
             readers: ReadPool::disabled(),
             test_cache: Mutex::new(crate::test_cache::TestCacheSidecar::open_in_memory(
                 crate::test_cache::test_cache_config_from_env(None),

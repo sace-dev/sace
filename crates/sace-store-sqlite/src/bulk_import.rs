@@ -76,6 +76,8 @@ impl SqliteStore {
         }
         let container_blobs = encode_blobs(&containers.values().copied().collect::<Vec<_>>())?;
         let search_columns = prepare_search_columns(&snapshot)?;
+        let caller_directives =
+            sace_engine::graph_audit::collect_caller_directives(snapshot.symbols.values());
         let commit_json = serde_json::to_string(&root_commit).map_err(codec_err)?;
         let snapshot_id = snapshot.snapshot_id.clone();
         let commit_id = root_commit.commit_id;
@@ -120,6 +122,11 @@ impl SqliteStore {
                 insert_symbol_blobs(&tx, &symbol_blobs)?;
                 insert_container_blobs(&tx, &containers, &container_blobs)?;
                 insert_snapshot_rows(&tx, &snapshot, &symbol_keys)?;
+                crate::caller_directives::save_initial_caller_directives(
+                    &tx,
+                    &snapshot_id,
+                    &caller_directives,
+                )?;
                 tx.execute(
                     "INSERT INTO commits(commit_id, payload) VALUES (?1, ?2)",
                     params![commit_id, commit_json],

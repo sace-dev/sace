@@ -260,7 +260,8 @@ impl SqliteStore {
             return Ok(hit);
         }
 
-        let conn = self.read_conn();
+        let mut conn = self.read_conn();
+        conn.pin_transaction()?;
         let chain = Self::delta_chain(&conn, id)?;
         let (base_id, cold_deltas) = chain
             .split_last()

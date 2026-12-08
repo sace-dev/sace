@@ -365,13 +365,89 @@ fn a_large_repository_move_loads_only_the_moved_file_and_its_importers() {
     let (head, snapshot) = mem.head_snapshot("main").expect("head");
     let slice = snapshot.containers.iter().collect();
     let names = BTreeSet::from(["target", "absent_a", "absent_b", "absent_c", "absent_d"]);
-    let found = super::text_importers(&spy, &head.snapshot_id, &slice, &names).expect("scan");
+    let found = super::text_importers(&spy, &head.snapshot_id, &slice, &names, None).expect("scan");
     assert_eq!(
         found,
         BTreeSet::from(["ctr_target".to_owned(), "ctr_text".to_owned()])
     );
     assert_eq!(spy.member_reads.load(Ordering::Relaxed), UNRELATED + 3);
     assert!(spy.widest_slice.load(Ordering::Relaxed) <= 3);
+}
+
+#[test]
+fn large_typescript_move_preserves_computed_specifier_warnings() {
+    let (mut symbols, mut containers) = (BTreeMap::new(), BTreeMap::new());
+    let mut add = |name: &str, body: String| {
+        let id = format!("ctr_{name}");
+        let mut container =
+            Container::new(&id, "typescript", "module", format!("src/{name}.ts"), false);
+        let mut symbol = sym(name, "typescript", &id, 1);
+        symbol.body = body;
+        symbol.rehash();
+        container.members.push(name.into());
+        container.rehash();
+        symbols.insert(name.to_owned(), symbol);
+        containers.insert(id, container);
+    };
+    add("target", "export function target() {}".into());
+    add(
+        "loader",
+        "export async function loader(path: string) { return import /* lazy */ (path); }".into(),
+    );
+    add(
+        "resolver",
+        "export function resolver(path: string) { return require.resolve(path); }".into(),
+    );
+    for n in 0..1_025 {
+        add(
+            &format!("unrelated_{n}"),
+            format!("function unrelated_{n}() {{ return {{ important: 1 }}; }}"),
+        );
+    }
+    let router = RouterAdapter::new().with(
+        "typescript",
+        Box::new(sace_adapter_ts::TsAdapter::default()),
+    );
+    let adapter = sace_adapter_md::MarkdownOverlay::new(
+        Box::new(router),
+        sace_adapter_md::MarkdownAdapter::new(),
+    );
+    let (mut mem, _) =
+        MemoryStore::init_with_root(Snapshot::from_maps(symbols, containers), "main");
+    let mut server = SgpServer::new(3, 128);
+    let tx = server
+        .handle(
+            &mut mem,
+            &adapter,
+            &ToolRequest {
+                session_id: "move-advisory".into(),
+                tool: "begin_tx".into(),
+                params: json!({}),
+            },
+        )
+        .result["tx_id"]
+        .clone();
+    let spy = SpyStore {
+        inner: &mem,
+        closure_loads: AtomicUsize::new(0),
+        widest_slice: AtomicUsize::new(0),
+        member_reads: AtomicUsize::new(0),
+    };
+    let plan = server
+        .move_containers(
+            &spy,
+            &adapter,
+            &json!({"tx_id": tx, "moves": [{"from_path": "src/target.ts", "to_path": "src/new/target.ts"}]}),
+            true,
+            &mut None,
+        )
+        .expect("plan");
+    let warnings = plan["plan"]["dynamic_string_warnings"]
+        .as_array()
+        .expect("warnings");
+    let paths: Vec<_> = warnings.iter().filter_map(|w| w["path"].as_str()).collect();
+    assert_eq!(paths, ["src/loader.ts", "src/resolver.ts"]);
+    assert_eq!(spy.widest_slice.load(Ordering::Relaxed), 3);
 }
 
 /// An importer of a directory entry names the directory (or only `.` / `..`), not the file.

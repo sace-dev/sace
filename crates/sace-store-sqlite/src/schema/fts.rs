@@ -545,7 +545,8 @@ impl SqliteStore {
         snapshot_id: &str,
     ) -> Result<Option<(ReadConn<'_>, HeadIdx)>, StoreError> {
         for _ in 0..2 {
-            let conn = self.read_conn();
+            let mut conn = self.read_conn();
+            conn.pin_transaction()?;
             let Some(idx) = Self::head_idx(&conn, snapshot_id)? else {
                 return Ok(None);
             };

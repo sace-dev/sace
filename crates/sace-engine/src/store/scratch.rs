@@ -257,6 +257,9 @@ crate::delegate_object_store! {
     fn unresolved_edge_stats_in_snapshot(&self, snapshot_id: &str, target_name: &str) -> Result<(usize, usize), StoreError> {
         self.holding(snapshot_id).unresolved_edge_stats_in_snapshot(snapshot_id, target_name)
     }
+    fn caller_directives_in_snapshot(&self, snapshot_id: &str) -> Result<crate::graph_audit::CallerDirectives, StoreError> {
+        self.holding(snapshot_id).caller_directives_in_snapshot(snapshot_id)
+    }
     fn edge_tallies_in_snapshot(&self, snapshot_id: &str) -> Result<Vec<ContainerTally>, StoreError> {
         self.holding(snapshot_id).edge_tallies_in_snapshot(snapshot_id)
     }

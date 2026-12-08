@@ -86,12 +86,24 @@ impl ReadPool {
 
 /// A connection leased for ONE read-only `ObjectStore` call.
 ///
-/// A pooled lease runs inside one deferred read transaction, so every statement of the call sees
-/// the SAME WAL snapshot: a `head_refs_synced` check and the `head_*` queries it guards can never
-/// lease (`:memory:`, or `BEGIN` failed) uses autocommit, serialized by the writer mutex.
+/// A pooled lease starts a deferred transaction. An unpooled lease uses the writer mutex and
+/// can pin the same WAL snapshot across statements with [`Self::pin_transaction`].
 pub(crate) struct ReadConn<'a> {
     pub(crate) guard: MutexGuard<'a, Connection>,
     pub(crate) in_read_tx: bool,
+}
+
+impl ReadConn<'_> {
+    pub(crate) fn pin_transaction(&mut self) -> Result<(), StoreError> {
+        // A status reader already owns its transaction outside this lease.
+        if self.guard.is_autocommit() {
+            self.guard
+                .execute_batch("BEGIN DEFERRED")
+                .map_err(backend)?;
+            self.in_read_tx = true;
+        }
+        Ok(())
+    }
 }
 
 impl std::ops::Deref for ReadConn<'_> {

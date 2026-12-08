@@ -230,16 +230,45 @@ impl GitBridge {
     /// keeps [`Self::export_target`]'s value so it matches the import cursor (#219).
     #[must_use]
     pub fn export_target_for_repo(&self, repo: &std::path::Path) -> sace_git::pr::GitTarget {
+        let mut target = self.target_remote_for_repo(repo);
+        if self.branch.is_none()
+            && let Some(detected_branch) = sace_git::detect_default_branch(repo, &target.remote)
+        {
+            target.branch = detected_branch;
+        }
+        target
+    }
+
+    /// Resolve the PR base without fetching. An offline directory export can still use its
+    /// recorded cursor if the checkout's default branch hint is unusable.
+    ///
+    /// # Errors
+    ///
+    /// A Git-backed PR export with a dangling automatic base requires a refreshed remote HEAD
+    /// or an explicitly configured branch.
+    pub fn export_target_for_pr(
+        &self,
+        repo: &std::path::Path,
+        offline: bool,
+    ) -> Result<sace_git::pr::GitTarget, sace_git::GitBridgeError> {
+        if offline {
+            return Ok(self.export_target_for_repo(repo));
+        }
+        let mut target = self.target_remote_for_repo(repo);
+        if self.branch.is_none()
+            && let Some(detected_branch) = sace_git::detect_pr_base_branch(repo, &target.remote)?
+        {
+            target.branch = detected_branch;
+        }
+        Ok(target)
+    }
+
+    fn target_remote_for_repo(&self, repo: &std::path::Path) -> sace_git::pr::GitTarget {
         let mut target = self.export_target();
         if self.remote.is_none()
             && let Some(detected_remote) = sace_git::detect_default_remote(repo)
         {
             target.remote = detected_remote;
-        }
-        if self.branch.is_none()
-            && let Some(detected_branch) = sace_git::detect_default_branch(repo, &target.remote)
-        {
-            target.branch = detected_branch;
         }
         target
     }

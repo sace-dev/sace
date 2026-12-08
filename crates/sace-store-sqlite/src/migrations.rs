@@ -90,6 +90,7 @@ const REQUIRED_TABLES_V2: &[&str] = &[
     "snapshot_containers",
     "snapshot_sym_deltas",
     "snapshot_ctr_deltas",
+    "initial_caller_directives",
     "head_refs_synced",
     "head_symbols",
     "head_containers",

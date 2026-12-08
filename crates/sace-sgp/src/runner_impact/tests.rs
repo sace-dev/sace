@@ -545,6 +545,68 @@ fn seed_containers_seed_all_members() {
 }
 
 #[test]
+fn conditional_vitest_registrations_preserve_impacted_test_filters() {
+    let production = sym(
+        "window",
+        "src",
+        "typescript",
+        "function",
+        "canOpen",
+        "export function canOpen() { return true; }",
+        &[],
+    );
+    for (registration, name) in [
+        (
+            r#"describe.skipIf(!isNightlyE2eEnabled())("enterprise identity (e2e)", () => canOpen());"#,
+            Some("enterprise identity (e2e)"),
+        ),
+        (
+            "it.runIf(flags.has(')') && ready(/* ) */))('available window', () => canOpen());",
+            Some("available window"),
+        ),
+        (
+            "test.skipIf(shouldSkip())(runtimeTestName(), () => canOpen());",
+            None,
+        ),
+        (
+            "test.runIf(isActive())('active: ' + mode, () => canOpen());",
+            None,
+        ),
+    ] {
+        let fixture = snapshot(
+            &[
+                ("src", "typescript", "src/window.ts"),
+                ("suite", "typescript", "src/window.test.ts"),
+            ],
+            vec![
+                production.clone(),
+                sym(
+                    "conditional",
+                    "suite",
+                    "typescript",
+                    "initializer",
+                    "__init_1",
+                    registration,
+                    &["window"],
+                ),
+            ],
+        );
+        let (store, snap) = store_of(fixture);
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["window"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(plan.fallback_to_full, name.is_none(), "{plan:?}");
+        assert_eq!(test_ids(&plan), ["conditional"]);
+        assert_eq!(plan.tests[0].filters, name.into_iter().collect::<Vec<_>>());
+    }
+}
+
+#[test]
 fn multi_language_test_detection() {
     let py = sym(
         "p",

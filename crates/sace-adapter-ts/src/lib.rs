@@ -605,6 +605,10 @@ impl LanguageAdapter for TsAdapter {
         project::source_type(path).map(|_| LANGUAGE.into())
     }
 
+    fn move_advisory_candidate(&self, _language: &str) -> Option<fn(&str) -> bool> {
+        Some(move_containers::may_contain_computed_specifier)
+    }
+
     fn plan_move_containers(
         &self,
         snapshot: &Snapshot,

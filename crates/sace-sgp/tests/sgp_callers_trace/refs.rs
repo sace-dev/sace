@@ -564,7 +564,7 @@ fn rootless_server_skips_a_rooted_adapters_compiler_results() {
 }
 
 #[test]
-fn references_follow_the_main_snapshot_across_aliases_and_skip_diverged_refs() {
+fn references_follow_verified_checkout_provenance_when_main_advances() {
     let files = service_files();
     let adapter = service_lsp(&files);
     let mut store = store_of(&files);
@@ -582,14 +582,14 @@ fn references_follow_the_main_snapshot_across_aliases_and_skip_diverged_refs() {
     next.compute_id();
     let snapshot = store.0.put_snapshot(next).unwrap();
     let diverged = Commit::new(
-        vec![main.commit_id],
+        vec![main.commit_id.clone()],
         snapshot,
         "test",
         main.seq + 1,
         BTreeSet::new(),
     );
     let diverged = store.0.put_commit(diverged).unwrap();
-    store.0.cas_ref("feature", None, diverged).unwrap();
+    store.0.cas_ref("feature", None, diverged.clone()).unwrap();
 
     let (mut server, _checkout) = verified_server(&mut store.0, &files);
     let alias = call(
@@ -601,6 +601,7 @@ fn references_follow_the_main_snapshot_across_aliases_and_skip_diverged_refs() {
     );
     assert_eq!(names(&alias, "callers"), ["Service.run"], "{alias:#}");
     assert_eq!(alias["callers"][0]["provenance"], json!(["lsp"]));
+    assert_eq!(alias["coverage"]["compiler_checkout_verified"], true);
 
     let probes = adapter.referenced.lock().unwrap().len();
     assert!(probes > 0);
@@ -612,7 +613,26 @@ fn references_follow_the_main_snapshot_across_aliases_and_skip_diverged_refs() {
         json!({ "symbol_id": id, "ref": "feature" }),
     );
     assert_eq!(branch["callers"], json!([]), "{branch:#}");
+    assert_eq!(branch["coverage"]["compiler_checkout_verified"], false);
+    assert!(branch["coverage"]["compiler_note"].is_string());
     assert_eq!(adapter.referenced.lock().unwrap().len(), probes);
+
+    store
+        .0
+        .cas_ref("main", Some(&main.commit_id), diverged)
+        .unwrap();
+    let historical = call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "callers",
+        json!({ "symbol_id": id, "ref": "origin-main" }),
+    );
+    assert_eq!(
+        names(&historical, "callers"),
+        ["Service.run"],
+        "{historical:#}"
+    );
 
     store.0.delete_ref("main").unwrap();
     let without_main = call(
@@ -622,8 +642,11 @@ fn references_follow_the_main_snapshot_across_aliases_and_skip_diverged_refs() {
         "callers",
         json!({ "symbol_id": id, "ref": "origin-main" }),
     );
-    assert_eq!(without_main["callers"], json!([]), "{without_main:#}");
-    assert_eq!(adapter.referenced.lock().unwrap().len(), probes);
+    assert_eq!(
+        names(&without_main, "callers"),
+        ["Service.run"],
+        "{without_main:#}"
+    );
 }
 
 #[test]

@@ -691,6 +691,10 @@ impl LanguageAdapter for RemoteCompilerAdapter {
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
         self.local.import_files(repo_root, rel_paths)
     }
+    fn move_advisory_candidate(&self, language: &str) -> Option<fn(&str) -> bool> {
+        self.local.move_advisory_candidate(language)
+    }
+
     fn plan_move_containers(
         &self,
         snapshot: &Snapshot,

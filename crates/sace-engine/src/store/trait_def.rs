@@ -392,6 +392,15 @@ macro_rules! __object_store_methods {
                             .collect())
                     }
 
+                    /// Every caller directive declared by a live symbol's comments or doc.
+                    fn caller_directives_in_snapshot(
+                        &self,
+                        snapshot_id: &str,
+                    ) -> Result<$crate::graph_audit::CallerDirectives, StoreError> {
+                        let snapshot = self.get_snapshot_shared(snapshot_id)?;
+                        Ok($crate::graph_audit::collect_caller_directives(snapshot.symbols.values()))
+                    }
+
                     /// Number of `Unresolved` dependency edges among live symbols of `snapshot_id`, and how many
                     /// of those name `target_name` (an unresolved edge's `to` holds the unresolved identifier /
                     /// import specifier). Lets `callers` report when reverse-lookup coverage is incomplete.

@@ -3,6 +3,10 @@
 //! Validates move requests fail-closed and rewrites relative module specifiers across moved
 //! containers and their callers using OXC AST + semantic analysis.
 
+mod advisories;
+
+pub(crate) use advisories::may_contain_computed_specifier;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
