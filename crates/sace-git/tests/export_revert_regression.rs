@@ -1276,9 +1276,9 @@ fn pinned_nested_sync_reconciles_ancestor_attributes() {
     let mut check_sync = |message, has_source, expected_full_reconcile, expected_containers| {
         git(repo, &["commit", "-qm", message]);
         if has_source {
-            // An unchanged index entry can otherwise keep the existing worktree bytes.
+            // Recreate the file with the current attributes and refresh its index stat record.
             fs::remove_file(repo.join(file)).unwrap();
-            git(repo, &["checkout-index", "--", file]);
+            git(repo, &["checkout-index", "--index", "--", file]);
         } else {
             // Registration keeps a real working directory even when the pin contains none.
             fs::create_dir_all(&registered).unwrap();
@@ -1302,13 +1302,31 @@ fn pinned_nested_sync_reconciles_ancestor_attributes() {
             fresh.containers.keys().collect::<Vec<_>>(),
             "{message}"
         );
-        assert_eq!(report.reconciled_entire_tree, expected_full_reconcile);
-        assert!(sace_git::checkout_matches_commit(
-            &registered,
-            &store,
-            &report.head_commit_id,
-            Some(&target),
-        ));
+        assert_eq!(
+            report.reconciled_entire_tree, expected_full_reconcile,
+            "{message}"
+        );
+        assert!(
+            sace_git::checkout_matches_commit(
+                &registered,
+                &store,
+                &report.head_commit_id,
+                Some(&target),
+            ),
+            "{message}: status {:?}, provenance {:?}, expected Git {target}",
+            git(
+                repo,
+                &[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=normal",
+                    "--no-renames"
+                ]
+            ),
+            store
+                .git_checkout_provenance(&report.head_commit_id)
+                .unwrap(),
+        );
         previous = target;
     };
 
