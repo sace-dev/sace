@@ -92,6 +92,47 @@ pub fn git_changed_files(
     Ok(ch)
 }
 
+fn ancestor_attributes_changed(
+    repo: &Path,
+    from: &str,
+    to: &str,
+    prefix: &str,
+) -> Result<bool, GitBridgeError> {
+    let registration = prefix.trim_end_matches('/');
+    if registration.is_empty() || from == to {
+        return Ok(false);
+    }
+
+    // The registration-relative diff omits these files, but Git applies their conversions
+    // even to unchanged blobs in the registered directory.
+    let mut paths = BTreeSet::from([".gitattributes".to_owned()]);
+    paths.extend(
+        registration
+            .match_indices('/')
+            .map(|(end, _)| format!("{}/.gitattributes", &registration[..end])),
+    );
+    let pathspecs: Vec<_> = paths
+        .iter()
+        .map(|path| format!(":(top,literal){path}"))
+        .collect();
+    let mut args = vec![
+        "--no-literal-pathspecs",
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-relative",
+        "--no-renames",
+        from,
+        to,
+        "--",
+    ];
+    args.extend(pathspecs.iter().map(String::as_str));
+    let changed = crate::git_bytes(repo, &args)?;
+    Ok(changed
+        .split(|byte| *byte == 0)
+        .any(|path| std::str::from_utf8(path).is_ok_and(|path| paths.contains(path))))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncReport {
     pub git_from: String,
@@ -117,6 +158,34 @@ pub struct SyncReport {
     #[serde(default)]
     pub head_commit_id: CommitId,
     pub snapshot_id: String,
+}
+
+impl SyncReport {
+    fn pending_pinned_sync(
+        expected: &Commit,
+        target_ref: &str,
+        git_from: String,
+        git_to: String,
+        changes: GitChanges,
+        reimported_files: Vec<String>,
+    ) -> Self {
+        Self {
+            git_from,
+            git_to,
+            target_ref: target_ref.to_owned(),
+            changes,
+            reimported_files,
+            reconciled_entire_tree: false,
+            indexed_reconciliation: false,
+            containers_written: BTreeSet::new(),
+            containers_removed: BTreeSet::new(),
+            symbols_written: BTreeSet::new(),
+            provenance_restored: BTreeSet::new(),
+            commit: None,
+            head_commit_id: expected.commit_id.clone(),
+            snapshot_id: expected.snapshot_id.clone(),
+        }
+    }
 }
 
 /// Options for [`sync_from_git_with_options`].
@@ -521,6 +590,21 @@ pub(crate) fn sync_git_sources(
     reimport.extend(encoding_changed.iter().cloned());
     reimport.sort();
     reimport.dedup();
+    if let (Some(revision), Some(prefix)) = (to_sha.as_deref(), checkout_prefix.as_deref())
+        && ancestor_attributes_changed(&repo, &from_sha, revision, prefix)?
+    {
+        let (root, _checkout) = detached_import_source(&repo, revision)?;
+        let mut report = SyncReport::pending_pinned_sync(
+            &expected,
+            target_ref,
+            from_sha,
+            revision.to_owned(),
+            changes,
+            reimport,
+        );
+        report.reconciled_entire_tree = true;
+        return topology::reconcile(store, adapter, (&repo, &root), &expected, prefix, report);
+    }
     let pinned_edit = if index.is_none()
         && reimport.len() == 1
         && changes.added.is_empty()
@@ -736,22 +820,14 @@ pub(crate) fn sync_git_sources(
         && store.supports_delta_commit()
         && let Some(prefix) = checkout_prefix.as_deref()
     {
-        let report = SyncReport {
-            git_from: from_sha.clone(),
-            git_to: revision.clone(),
-            target_ref: target_ref.to_string(),
-            changes: changes.clone(),
-            reimported_files: reimport.clone(),
-            reconciled_entire_tree: false,
-            indexed_reconciliation: false,
-            containers_written: BTreeSet::new(),
-            containers_removed: BTreeSet::new(),
-            symbols_written: BTreeSet::new(),
-            provenance_restored: BTreeSet::new(),
-            commit: None,
-            head_commit_id: expected.commit_id.clone(),
-            snapshot_id: expected.snapshot_id.clone(),
-        };
+        let report = SyncReport::pending_pinned_sync(
+            &expected,
+            target_ref,
+            from_sha.clone(),
+            revision.clone(),
+            changes.clone(),
+            reimport.clone(),
+        );
         if let Some(report) = indexed::reconcile(
             store,
             adapter,
