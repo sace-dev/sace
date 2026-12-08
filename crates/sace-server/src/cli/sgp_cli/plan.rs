@@ -130,6 +130,16 @@ pub(super) fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Re
                 put("kind", json!(kind));
             }
         }
+        "dep" => {
+            if pos(0) != "read" {
+                return Err(usage("expected `sgp dep read <package>[::<symbol>]`"));
+            }
+            put("op", json!("dep_read"));
+            put("package", json!(pos(1)));
+            if let Some(language) = parsed.value("language") {
+                put("language", json!(language));
+            }
+        }
         "list" => {
             put("op", json!("list"));
             if let Some(prefix) = prefix {

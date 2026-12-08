@@ -131,10 +131,10 @@ class GitignoreTest(unittest.TestCase):
                 p.write_text(text, encoding="utf-8")
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)
             rels = lambda: [p.relative_to(root).as_posix() for p in adapter.collect_py_files(root)]  # noqa: E731
-            self.assertEqual(rels(), ["pkg/__init__.py", "pkg/app.py"])
+            self.assertEqual(rels(), ["cdk.out/asset.py", "pkg/__init__.py", "pkg/app.py"])
             os.environ["SACE_RESPECT_GITIGNORE"] = "0"
             try:
-                self.assertEqual(rels(), ["generated/big.py", "pkg/__init__.py", "pkg/app.py"])
+                self.assertEqual(rels(), ["cdk.out/asset.py", "generated/big.py", "pkg/__init__.py", "pkg/app.py"])
             finally:
                 del os.environ["SACE_RESPECT_GITIGNORE"]
         finally:

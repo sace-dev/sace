@@ -87,6 +87,19 @@ fn layout_repo(name: &str) -> PathBuf {
 }
 
 #[test]
+fn initial_import_refuses_an_ignored_operational_config() {
+    let root = sace_host::ScratchDir::new("sace-ignored-config").unwrap();
+    std::fs::write(
+        root.path().join("sace.toml"),
+        "[bridges.git]\nbranch = \"release\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.path().join(".saceignore"), "/sace.toml\n").unwrap();
+    let error = RepoLayout::for_import(root.path()).unwrap_err();
+    assert!(error.contains("cannot import sace.toml"), "{error}");
+}
+
+#[test]
 fn import_honours_text_include_and_repo_exclude_and_live_routers_read_the_layout_from_main() {
     let root = layout_repo("import");
     let (reg, _data) = registry("import");

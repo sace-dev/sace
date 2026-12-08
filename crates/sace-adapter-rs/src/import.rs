@@ -5,6 +5,7 @@ use crate::extract::{ImplMember, RawFile, extract_file, sanitize, surface_for};
 use crate::model::{Container, Contract, Snapshot, SymbolVersion, sha256_hex};
 use crate::resolve::CrateIndex;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 
@@ -21,64 +22,6 @@ pub(crate) fn is_rs_path(path: &str) -> bool {
     path.ends_with(".rs")
 }
 
-/// Directory names skipped when they are NOT known to git: build output and vendored trees.
-/// `target` is only skipped when it really is Cargo build output ([`is_build_output_dir`]), so a
-/// source module directory such as `src/input/target/` is still imported.
-const DEFAULT_SKIP_DIRS: &[&str] = &[
-    "target",
-    "node_modules",
-    "dist",
-    "cdk.out",
-    "coverage",
-    "__pycache__",
-];
-
-/// `SACE_EXCLUDE`: comma-separated directory names the user excludes everywhere, tracked or not.
-fn user_excluded_dirs() -> BTreeSet<String> {
-    std::env::var("SACE_EXCLUDE")
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
-        .map(String::from)
-        .collect()
-}
-
-/// Is `dir` (a directory named `target`, or any directory) Cargo build output rather than source?
-/// Cargo writes `CACHEDIR.TAG` and `.rustc_info.json` into every target dir it creates; `debug/`
-/// / `release/` profiles and a sibling `Cargo.toml` identify older or partial ones.
-pub(crate) fn is_build_output_dir(dir: &Path) -> bool {
-    dir.join("CACHEDIR.TAG").is_file()
-        || dir.join(".rustc_info.json").is_file()
-        || dir.join("debug").is_dir()
-        || dir.join("release").is_dir()
-        || dir.parent().is_some_and(|p| p.join("Cargo.toml").is_file())
-}
-
-/// Should a directory found by a filesystem walk (no git information) be skipped? Dot-dirs,
-/// `SACE_EXCLUDE`, the default skip names, and `target` only when it is build output.
-pub(crate) fn skip_walked_dir(dir: &Path, name: &str, user: &BTreeSet<String>) -> bool {
-    if name.starts_with('.') || user.contains(name) {
-        return true;
-    }
-    if name == "target" {
-        return is_build_output_dir(dir);
-    }
-    DEFAULT_SKIP_DIRS.contains(&name)
-}
-
-/// `SACE_RESPECT_GITIGNORE` (default ON; `0` / `false` / `no` / `off` disable it).
-fn respect_gitignore() -> bool {
-    !matches!(
-        std::env::var("SACE_RESPECT_GITIGNORE")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "0" | "false" | "no" | "off"
-    )
-}
-
 /// What git knows under `root`, as `root`-relative `/` paths.
 #[derive(Debug, Default)]
 pub(crate) struct GitFiles {
@@ -90,12 +33,8 @@ pub(crate) struct GitFiles {
     pub untracked: BTreeSet<String>,
 }
 
-/// [`GitFiles`] of `root`, or `None` when `root` is not in a git worktree, git fails, gitignore
-/// support is off, or git lists nothing (e.g. `root` itself is ignored by an enclosing repo).
+/// [`GitFiles`] of `root`, or `None` when Git is unavailable for this root.
 pub(crate) fn git_files(root: &Path) -> Option<GitFiles> {
-    if !respect_gitignore() {
-        return None;
-    }
     let ls = |args: &[&str]| {
         sace_host::git_ls_files(root, args, sace_host::DEFAULT_GIT_TIMEOUT).map(|l| l.paths)
     };
@@ -107,67 +46,23 @@ pub(crate) fn git_files(root: &Path) -> Option<GitFiles> {
     Some(GitFiles { tracked, untracked })
 }
 
-/// Should an UNTRACKED (but not ignored) `rel` path be skipped by the default name rules? Git
-/// has not ignored it, but a repo without a `target/` ignore rule would otherwise flood us with
-/// build output.
-pub(crate) fn untracked_in_skipped_dir(root: &Path, rel: &str) -> bool {
-    let parts: Vec<&str> = rel.split('/').collect();
-    let Some((_, dirs)) = parts.split_last() else {
-        return true;
-    };
-    let mut cur = root.to_path_buf();
-    for d in dirs {
-        cur.push(d);
-        if *d == "target" {
-            if is_build_output_dir(&cur) {
-                return true;
-            }
-        } else if DEFAULT_SKIP_DIRS.contains(d) {
+/// Whether an ancestor directory of an untracked file is a structural exclusion.
+pub(crate) fn untracked_in_skipped_dir(root: &Path, mut rel: &str) -> bool {
+    while let Some((parent, _)) = rel.rsplit_once('/') {
+        if sace_host::is_structural_directory(&root.join(parent), parent) {
             return true;
         }
+        rel = parent;
     }
     false
 }
 
-/// Sorted repo-relative (`/`-separated) paths of every `.rs` file under `root`.
-///
-/// Inside a git worktree the list comes from git, which has already applied every `.gitignore`
-/// (including `!…/target/…` re-includes): tracked files are always kept (only dot-dirs and
-/// `SACE_EXCLUDE` apply), untracked-but-not-ignored files additionally skip the default build /
-/// vendor directories. Outside git, a recursive walk skips dot-dirs, `SACE_EXCLUDE`, the default
-/// names, and `target/` directories that are Cargo build output.
+fn discovery(root: &Path) -> sace_host::WorkspaceDiscovery<'static> {
+    sace_host::WorkspaceDiscovery::new(root).select(is_rs_path)
+}
+
 pub(crate) fn walk_rs_files(root: &Path) -> Result<Vec<String>, String> {
-    let user = user_excluded_dirs();
-    if let Some(git) = git_files(root) {
-        let safe = sace_host::WorkspaceDiscovery::new(root);
-        let keep = |rel: &String, tracked: bool| {
-            let parts: Vec<&str> = rel.split('/').collect();
-            let Some((file, dirs)) = parts.split_last() else {
-                return false;
-            };
-            is_rs_path(file)
-                && !dirs.iter().any(|d| d.starts_with('.') || user.contains(*d))
-                && (tracked || !untracked_in_skipped_dir(root, rel))
-                // `--cached` also lists files deleted from the working tree; symlinks and files
-                // inside nested repositories are refused.
-                && safe.check_path(rel).is_ok()
-        };
-        let mut out: BTreeSet<String> = git
-            .tracked
-            .iter()
-            .filter(|rel| keep(rel, true))
-            .cloned()
-            .collect();
-        out.extend(git.untracked.iter().filter(|rel| keep(rel, false)).cloned());
-        return Ok(out.into_iter().collect());
-    }
-    sace_host::WorkspaceDiscovery::new(root)
-        .select(is_rs_path)
-        .git(false)
-        .root_gitignore(false)
-        .skip_dir_if(|dir, rel| skip_walked_dir(dir, rel.rsplit('/').next().unwrap_or(rel), &user))
-        .discover()
-        .map(|listing| listing.paths)
+    discovery(root).discover().map(|listing| listing.paths)
 }
 
 fn unique_id(taken: &mut BTreeSet<String>, candidates: &[String], salt: &str) -> String {
@@ -196,27 +91,29 @@ pub(crate) fn build_snapshot(files: &[(String, String)]) -> Snapshot {
     build_snapshot_in(files, None)
 }
 
-pub(crate) fn read_files(root: &Path, rels: &[String]) -> Result<Vec<(String, String)>, String> {
-    rels.iter()
-        .map(|rel| {
-            let p = root.join(rel);
-            let bytes = fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
-            let src = String::from_utf8(bytes).map_err(|_| format!("{rel}: not valid UTF-8"))?;
-            Ok((rel.clone(), src))
-        })
-        .collect()
+fn read_files(root: &Path, paths: Option<&[String]>) -> Result<Vec<(String, String)>, String> {
+    let source = discovery(root);
+    let loaded = match paths {
+        Some(paths) => source.load_files(paths)?,
+        None => source.load_repo()?,
+    };
+    loaded.report("sace-adapter-rs");
+    Ok(loaded.files)
 }
 
 #[cfg(test)]
 pub(crate) fn import_repo(root: &Path) -> Result<Snapshot, String> {
-    import_repo_cached(root, &mut MetaCache::default())
+    import_repo_cached(root, None, &mut MetaCache::default())
 }
 
 /// [`import_repo`] reusing the sidecar's `cargo metadata` cache.
-pub(crate) fn import_repo_cached(root: &Path, state: &mut MetaCache) -> Result<Snapshot, String> {
-    let rels = walk_rs_files(root)?;
+pub(crate) fn import_repo_cached(
+    root: &Path,
+    paths: Option<&[String]>,
+    state: &mut MetaCache,
+) -> Result<Snapshot, String> {
     Ok(build_snapshot_scoped(
-        &read_files(root, &rels)?,
+        &read_files(root, paths)?,
         Some(root),
         None,
         state,
@@ -246,9 +143,8 @@ pub(crate) fn import_files_cached(
         .iter()
         .map(|p| p.trim_start_matches("./").replace('\\', "/"))
         .collect();
-    let rels = walk_rs_files(root)?;
     Ok(build_snapshot_scoped(
-        &read_files(root, &rels)?,
+        &read_files(root, None)?,
         Some(root),
         Some(&wanted),
         state,
@@ -373,35 +269,11 @@ fn parse_files(files: &[(String, String)]) -> Vec<ParsedFile> {
 
 /// [`build_snapshot`] with the import root, whose `Cargo.toml`s name the library crates that
 /// integration tests, examples, benches and binaries refer to (see `CrateIndex::build_in`).
-/// `parse_in_memory`: exactly the snapshot [`import_files`] yields for a checkout holding ONLY
-/// `rel` with `src` (the scratch root `write_file` would otherwise materialize), without touching
-/// the filesystem. Such a checkout has no `Cargo.toml` workspace and no git, so refs resolve
-/// within the file ([`build_snapshot_in`] with no root) and the non-git walk filters apply: a
-/// non-`.rs` path, or one under a dot-dir, a `SACE_EXCLUDE` dir or a default skip dir, imports
-/// nothing (a lone scratch `target/` is not Cargo build output, so it is still imported).
+/// Parse the same source as an import from a fresh scratch checkout holding only this file.
 pub(crate) fn parse_in_memory(rel: &str, src: &str) -> Snapshot {
-    let rel = rel.trim_start_matches("./").replace('\\', "/");
-    let user = user_excluded_dirs();
-    let parts: Vec<&str> = rel.split('/').collect();
-    let walked = parts.split_last().is_some_and(|(file, dirs)| {
-        is_rs_path(file)
-            && !dirs.iter().any(|d| {
-                d.is_empty()
-                    || d.starts_with('.')
-                    || user.contains(*d)
-                    || (*d != "target" && DEFAULT_SKIP_DIRS.contains(d))
-            })
-    });
-    if !walked {
-        let mut empty = Snapshot {
-            snapshot_id: String::new(),
-            symbols: BTreeMap::new(),
-            containers: BTreeMap::new(),
-        };
-        empty.compute_id();
-        return empty;
-    }
-    build_snapshot_in(&[(rel, src.to_string())], None)
+    let loaded = discovery(Path::new("")).load_in_memory(rel, src);
+    loaded.report("sace-adapter-rs");
+    build_snapshot_in(&loaded.files, None)
 }
 
 pub(crate) fn build_snapshot_in(files: &[(String, String)], root: Option<&Path>) -> Snapshot {
@@ -614,7 +486,12 @@ mod tests {
     #[test]
     fn parse_in_memory_matches_a_single_file_scratch_import() {
         let src = "use std::fmt;\n\npub struct Money(i64);\n\nimpl fmt::Display for Money {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        write!(f, \"{}\", self.0)\n    }\n}\n\npub fn total(a: Money) -> Money {\n    a\n}\n";
-        for rel in ["src/lib.rs", "src/target/mod.rs", "crates/x/src/money.rs"] {
+        for rel in [
+            "src/lib.rs",
+            "src/target/mod.rs",
+            ".hidden/lib.rs",
+            "crates/x/src/money.rs",
+        ] {
             let root = scratch(&format!("in-memory-{}", rel.replace('/', "_")));
             write(&root, rel, src);
             let disk = import_files(&root, &[rel.to_string()]).unwrap();
@@ -623,7 +500,7 @@ mod tests {
             assert_eq!(memory, disk, "{rel}");
             assert_eq!(memory.containers.len(), 1, "{rel}");
         }
-        for rel in ["src/lib.txt", ".hidden/lib.rs", "node_modules/x/lib.rs"] {
+        for rel in ["src/lib.txt", ".git/lib.rs", "node_modules/x/lib.rs"] {
             let memory = parse_in_memory(rel, src);
             assert!(memory.containers.is_empty(), "{rel}");
             assert!(memory.symbols.is_empty(), "{rel}");
@@ -811,6 +688,11 @@ mod tests {
         write(&root, "src/nested/local_tmp.rs", "pub fn t() {}\n");
         write(&root, "target/debug/build.rs", "fn main() {}\n");
         write(&root, ".gitignore", "generated/\n");
+        write(
+            &root,
+            "target/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        );
         let git = |args: &[&str]| {
             sace_host::command("git")
                 .arg("-C")
@@ -892,7 +774,7 @@ mod tests {
         write(&root, "sub/target/x.rs", "fn x() {}\n");
         assert_eq!(
             walk_rs_files(&root).unwrap(),
-            vec!["src/lib.rs".to_string(), "src/target/mod.rs".to_string()]
+            vec!["src/lib.rs", "src/target/mod.rs", "target/debug/junk.rs"]
         );
         let _ = fs::remove_dir_all(&root);
     }
@@ -905,7 +787,10 @@ mod tests {
         write(&root, "cdk.out/y.rs", "fn y() {}\n");
         write(&root, ".hidden/z.rs", "fn z() {}\n");
         // A dir outside any git worktree (temp dir): git ls-files fails -> recursive walk.
-        assert_eq!(walk_rs_files(&root).unwrap(), vec!["a.rs".to_string()]);
+        assert_eq!(
+            walk_rs_files(&root).unwrap(),
+            vec![".hidden/z.rs", "a.rs", "cdk.out/y.rs"]
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

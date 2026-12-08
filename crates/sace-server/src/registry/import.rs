@@ -61,8 +61,13 @@ impl RepoRegistry {
             || sace_sgp::repo_config::GitBridge::default().export_target_for_repo(repo_root),
             |config| config.git.export_target_for_repo(repo_root),
         );
-        let (snapshot, git_sha) =
+        let (snapshot, git_sha, manifest, ignore_rules) =
             sace_git::pr::with_import_baseline(repo_root, &target, |import_root, git_sha| {
+                let read_ignore_rules = || {
+                    sace_git::read_ignore_policy(import_root)
+                        .map_err(|error| import_io(&import_root.join(".saceignore"), error))
+                };
+                let ignore_rules = read_ignore_rules()?;
                 let layout = RepoLayout::for_import(import_root).map_err(RegistryError::Adapter)?;
                 let adapter = spawn_adapters_with_env(
                     &entry.adapters,
@@ -81,10 +86,34 @@ impl RepoRegistry {
                     ))
                 })?;
                 check_imported_config(&layout, &snapshot)?;
-                Ok::<_, RegistryError>((snapshot, git_sha.map(str::to_owned)))
+                let manifest = crate::import_manifest::ImportManifest::census(
+                    import_root,
+                    &snapshot,
+                    git_sha,
+                    |path| builtin_import_limit(&*adapter, &entry.adapters, path),
+                );
+                if ignore_rules != read_ignore_rules()? {
+                    return Err(RegistryError::Adapter(
+                        ".saceignore changed during initial import; rerun setup".into(),
+                    ));
+                }
+                Ok::<_, RegistryError>((
+                    snapshot,
+                    git_sha.map(str::to_owned),
+                    manifest,
+                    ignore_rules.unwrap_or_default(),
+                ))
             })
             .map_err(|error| RegistryError::Adapter(error.to_string()))??;
-        self.finish_import(entry, agent_id, snapshot, git_sha.as_deref(), started)
+        entry.import_manifest = Some(Arc::new(manifest));
+        self.finish_import(
+            entry,
+            agent_id,
+            snapshot,
+            git_sha.as_deref(),
+            started,
+            Some(&ignore_rules),
+        )
     }
 
     /// Register `entry` and write `snapshot` as the root `main` commit of its fresh DB. Refused if
@@ -103,7 +132,7 @@ impl RepoRegistry {
             .repo_root
             .as_deref()
             .and_then(sace_git::clean_head_sha);
-        self.finish_import(entry, agent_id, snapshot, git_sha.as_deref(), started)
+        self.finish_import(entry, agent_id, snapshot, git_sha.as_deref(), started, None)
     }
 
     /// Reserve `repo_id` for an import so concurrent imports / registers of it are refused.
@@ -151,6 +180,7 @@ impl RepoRegistry {
         mut snapshot: Snapshot,
         git_sha: Option<&str>,
         started: Option<Instant>,
+        ignore_rules: Option<&[u8]>,
     ) -> Result<ImportOutcome, RegistryError> {
         let sqlite_started = started.map(|_| import_timing_now());
         let marker = self.import_lock(&entry.repo_id)?;
@@ -177,6 +207,11 @@ impl RepoRegistry {
         let import_message = match git_sha {
             Some(sha) => format!("initial import of {source} (git {sha})"),
             None => format!("initial import of {source}"),
+        };
+        let import_message = if let Some(rules) = ignore_rules {
+            sace_git::ignore_policy_message(&import_message, rules)
+        } else {
+            import_message
         };
         let root = Commit::new(
             vec![],
@@ -269,6 +304,30 @@ impl RepoRegistry {
         }
         drop(rollback);
         Ok(ImportOutcome { entry, commit_id })
+    }
+}
+
+/// Built-in file adapters whose importer enforces a size limit. Other adapters' omissions remain
+/// visible in the tracked path inventory without assigning a reason their route did not supply.
+fn builtin_import_limit(
+    adapter: &dyn sace_engine::LanguageAdapter,
+    routes: &[(String, Vec<String>)],
+    path: &str,
+) -> Option<u64> {
+    let language = adapter.language_for_path(path)?;
+    let builtin = routes.iter().any(|(name, command)| {
+        *name == language
+            && command
+                .first()
+                .is_some_and(|cmd| cmd == "builtin" || cmd.starts_with("builtin:"))
+    });
+    if !builtin {
+        return None;
+    }
+    match language.as_str() {
+        sace_adapter_text::LANGUAGE => Some(sace_adapter_text::TextAdapter::MAX_FILE_BYTES),
+        sace_adapter_config::LANGUAGE => Some(sace_adapter_config::ConfigAdapter::MAX_FILE_BYTES),
+        _ => None,
     }
 }
 

@@ -800,24 +800,12 @@ extension SwiftRefGraph {
             self.init(manifests: manifests)
         }
 
-        /// Manifests found on disk under `repoRoot` (build output and vendored trees skipped).
+        /// Swift package manifests among the workspace's source paths.
         static func discover(repoRoot: String) -> Layout {
-            var manifests: [(packageDir: String, source: String)] = []
-            let fm = FileManager.default
-            guard let walker = fm.enumerator(atPath: repoRoot) else { return Layout(manifests: []) }
-            while let rel = walker.nextObject() as? String {
-                let last = (rel as NSString).lastPathComponent
-                if SaceSwift.skippedDirectories.contains(last) {
-                    walker.skipDescendants()
-                    continue
-                }
-                guard last == "Package.swift" else { continue }
+            let manifests = ExtractRepo.collectFiles(root: repoRoot).filter(isManifest).compactMap { rel in
                 let full = (repoRoot as NSString).appendingPathComponent(rel)
-                if let source = try? String(contentsOfFile: full, encoding: .utf8) {
-                    manifests.append((directory(of: rel), source))
-                }
+                return (try? String(contentsOfFile: full, encoding: .utf8)).map { (directory(of: rel), $0) }
             }
-            manifests.sort { utf8Less($0.packageDir, $1.packageDir) }
             return Layout(manifests: manifests)
         }
 

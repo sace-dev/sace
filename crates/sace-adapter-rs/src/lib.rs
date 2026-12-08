@@ -637,14 +637,7 @@ impl LanguageAdapter for RustAdapter {
     }
 
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
-        let root = PathBuf::from(repo_root);
-        self.note_root(&root);
-        let snapshot = {
-            let mut ast = self.ast();
-            import::import_repo_cached(&root, &mut ast)
-        };
-        release_spans();
-        snapshot
+        self.import_repo_paths(repo_root, None)
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
@@ -821,3 +814,20 @@ pub fn sanitize_slug(s: &str) -> String {
 }
 
 pub mod imports;
+
+impl RustAdapter {
+    fn import_repo_paths(
+        &self,
+        repo_root: &str,
+        paths: Option<&[String]>,
+    ) -> Result<Snapshot, String> {
+        let root = PathBuf::from(repo_root);
+        self.note_root(&root);
+        let snapshot = {
+            let mut ast = self.ast();
+            import::import_repo_cached(&root, paths, &mut ast)
+        };
+        release_spans();
+        snapshot
+    }
+}

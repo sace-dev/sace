@@ -80,6 +80,7 @@ pub(crate) enum Op {
     Grep,
     Callers,
     Read,
+    DepRead,
     Neighborhood,
     Diff,
     Edit,
@@ -119,6 +120,7 @@ impl Op {
         "grep",
         "callers",
         "read",
+        "dep_read",
         "neighborhood",
         "diff",
         "edit",
@@ -194,6 +196,7 @@ impl Op {
             Self::Callers => "callers",
             Self::Read if container => "read_container",
             Self::Read => "read_symbols",
+            Self::DepRead => "read_dependency",
             Self::Neighborhood => "read_neighborhood",
             Self::Diff
                 if in_tx
@@ -928,7 +931,7 @@ mod consolidated_alias_tests {
 
     #[test]
     fn all_35_existing_op_names_remain_intact() {
-        assert_eq!(Op::NAMES.len(), 35);
+        assert_eq!(Op::NAMES.len(), 36);
         for name in Op::NAMES {
             let parsed: Result<Op, _> = serde_json::from_value(Value::String((*name).to_string()));
             assert!(parsed.is_ok(), "existing op `{name}` must still parse");

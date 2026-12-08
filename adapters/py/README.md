@@ -105,8 +105,8 @@ A one-off smoke test (not checked in) on about 9,000 real symbols (Python 3.14 s
 
 ## Environment Variables
 
-- `SACE_EXCLUDE`: Comma-separated extra directory names to skip during `import_repo`.
-- `SACE_RESPECT_GITIGNORE`: on by default. Inside a git worktree, `.py` files come from `git ls-files --cached --others --exclude-standard`, so ignored files are skipped. `0` / `false` use the recursive walk. The walk also skips `dist`, `target`, `cdk.out`, `coverage`, `.next` and `.turbo`.
+- `SACE_EXCLUDE`: Comma-separated extra directory names for standalone adapter discovery.
+- The SACE host supplies the canonical file set, including Git and `.saceignore` filtering. Direct standalone testing uses Git discovery, with `SACE_RESPECT_GITIGNORE=0` available for its walk fallback.
 
 `rename_symbol_body` `{ body, old_name, new_name }` returns `{ body, replacements }`. It uses `tokenize` to rename NAME tokens only. Attribute names (`obj.x`), keyword-argument names (`f(x=1)`), strings and comments are left alone. On Python 3.12+ this includes f-string replacement fields. Unit tests: `python3 -m unittest adapters/py/test_sace_adapter_py.py`.
 

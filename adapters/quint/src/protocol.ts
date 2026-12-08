@@ -265,7 +265,7 @@ export type MaybePromise<T> = T | Promise<T>;
 
 /** `extract.ts`: whole-repo / incremental import and single-declaration parsing. */
 export interface ExtractModule {
-  importRepo(repoRoot: string): MaybePromise<Snapshot>;
+  importRepo(repoRoot: string, files?: string[]): MaybePromise<Snapshot>;
   importFiles(repoRoot: string, files: string[]): MaybePromise<Snapshot>;
   parseSymbol(body: string): MaybePromise<ParsedSymbol>;
 }

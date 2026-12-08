@@ -9,7 +9,8 @@ use crate::{
     sync_from_git_with_options,
 };
 use sace_engine::{LanguageAdapter, ObjectStore, StoreError};
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 /// Fetch a configured branch into SACE's private namespace and return its commit.
@@ -327,5 +328,103 @@ pub fn with_import_baseline<T>(
         &["--detach", &base],
         &line_ending_config(repo),
     )?;
-    Ok(import(&checkout.dir.join(prefix), Some(&base)))
+    let import_root = detached_import_root(&checkout.dir, &prefix)?;
+    let source = sace_host::read_sace_ignore(repo)?;
+    let destination = import_root.join(".saceignore");
+    match std::fs::symlink_metadata(&destination) {
+        Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
+            std::fs::remove_file(&destination)?;
+        }
+        Ok(_) => {
+            return Err(GitBridgeError::Invalid(
+                ".saceignore in the import base is not a file".into(),
+            ));
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    if let Some(rules) = source {
+        std::fs::write(destination, rules)?;
+    }
+    Ok(import(&import_root, Some(&base)))
+}
+
+fn detached_import_root(checkout: &Path, prefix: &str) -> Result<PathBuf, GitBridgeError> {
+    let checkout = sace_host::canonical_plain(checkout)?;
+    let mut root = checkout.clone();
+    let invalid = || {
+        GitBridgeError::Invalid(
+            "registered directory is absent or indirect in the Git import baseline".into(),
+        )
+    };
+    for part in Path::new(prefix).components() {
+        let Component::Normal(name) = part else {
+            return Err(invalid());
+        };
+        root.push(name);
+        let metadata = std::fs::symlink_metadata(&root).map_err(|_| invalid())?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(invalid());
+        }
+    }
+    let canonical = sace_host::canonical_plain(&root)?;
+    if canonical != root || !canonical.starts_with(&checkout) {
+        return Err(invalid());
+    }
+    Ok(canonical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GitTarget, git, with_import_baseline};
+    use std::fs;
+
+    #[test]
+    fn detached_baseline_uses_checkout_ignore_rules() {
+        let temp = sace_host::ScratchDir::new("ignore-baseline").unwrap();
+        let repo = temp.path();
+        git(repo, &["init", "-q", "-b", "main"]).unwrap();
+        git(repo, &["config", "user.name", "Fixture"]).unwrap();
+        git(repo, &["config", "user.email", "fixture@example.invalid"]).unwrap();
+        fs::write(repo.join("build.ts"), "export const base = true;").unwrap();
+        git(repo, &["add", "build.ts"]).unwrap();
+        git(repo, &["commit", "-qm", "base"]).unwrap();
+        let base = git(repo, &["rev-parse", "HEAD"]).unwrap();
+        git(repo, &["switch", "-c", "fixture"]).unwrap();
+        fs::write(repo.join(".saceignore"), "/build.ts\n").unwrap();
+        git(repo, &["add", ".saceignore"]).unwrap();
+        git(repo, &["commit", "-qm", "working branch policy"]).unwrap();
+        with_import_baseline(repo, &GitTarget::default(), |root, sha| {
+            assert_ne!(root, repo);
+            assert_eq!(sha, Some(base.trim()));
+            assert_eq!(
+                fs::read_to_string(root.join(".saceignore")).unwrap(),
+                "/build.ts\n"
+            );
+            assert!(
+                sace_host::WorkspaceDiscovery::new(root)
+                    .discover()
+                    .unwrap()
+                    .paths
+                    .iter()
+                    .all(|path| path != "build.ts")
+            );
+        })
+        .unwrap();
+        assert!(repo.join("build.ts").exists());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn detached_baseline_requires_real_prefix_directories() {
+        let checkout = sace_host::ScratchDir::new("ignore-real-root").unwrap();
+        let separate = sace_host::ScratchDir::new("ignore-separate-root").unwrap();
+        fs::create_dir(checkout.path().join("real")).unwrap();
+        sace_host::link_any(separate.path(), &checkout.path().join("indirect")).unwrap();
+
+        assert_eq!(
+            super::detached_import_root(checkout.path(), "real/").unwrap(),
+            checkout.path().join("real")
+        );
+        assert!(super::detached_import_root(checkout.path(), "indirect/").is_err());
+    }
 }

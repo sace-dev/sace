@@ -23,7 +23,7 @@ impl Detection {
 }
 
 pub(super) fn detect(root: &Path, home: &Path) -> super::Result<Detection> {
-    let (enabled, project_roots) = tracked(root)?;
+    let (enabled, project_roots) = workspace_languages(root)?;
     let bin = home.join("bin");
     let mut adapters = Vec::new();
     let mut missing_adapters = Vec::new();
@@ -49,11 +49,11 @@ pub(super) fn detect(root: &Path, home: &Path) -> super::Result<Detection> {
 }
 
 /// `(language, command)` of the CODE adapters the checkout at `root` calls for: the catalog
-/// languages a tracked file's extension claims (in catalog order), run in process
+/// languages an included file's extension claims (in catalog order), run in process
 /// (`builtin`) or by a packaged sidecar found in `home/bin` or on the `PATH` (skipped when
 /// missing). The always-on data adapters (markdown, config, text, ...) are left out.
 pub(super) fn code_adapters(root: &Path, home: &Path) -> super::Result<Vec<(String, Vec<String>)>> {
-    let (enabled, _) = tracked(root)?;
+    let (enabled, _) = workspace_languages(root)?;
     let bin = home.join("bin");
     Ok(enabled
         .into_iter()
@@ -99,17 +99,12 @@ pub(super) fn test_suites(root: &Path) -> serde_json::Value {
         .collect()
 }
 
-/// [`detect_paths`] over the files Git tracks in `root`.
-fn tracked(root: &Path) -> super::Result<(Vec<&'static BuiltinAdapterSpec>, BTreeSet<PathBuf>)> {
-    let output = sace_host::command("git")
-        .args(["ls-files", "-z"])
-        .current_dir(root)
-        .output()?;
-    if !output.status.success() {
-        return Err("git ls-files failed while detecting adapters".into());
-    }
-    let paths = String::from_utf8_lossy(&output.stdout);
-    Ok(detect_paths(paths.split_terminator('\0').map(Path::new)))
+/// Use the same discovery boundary as the adapters serving the selected files.
+fn workspace_languages(
+    root: &Path,
+) -> super::Result<(Vec<&'static BuiltinAdapterSpec>, BTreeSet<PathBuf>)> {
+    let discovered = sace_host::WorkspaceDiscovery::new(root).discover()?;
+    Ok(detect_paths(discovered.paths.iter().map(Path::new)))
 }
 
 /// The command starting `spec`'s packaged sidecar: its executable, or its script under a
@@ -127,7 +122,7 @@ fn sidecar_command(spec: &BuiltinAdapterSpec, bin: &Path) -> Option<Vec<PathBuf>
 }
 
 /// The catalog adapters a checkout holding `paths` needs (in catalog order: always-on
-/// built-ins, then those a tracked file's extension claims) and its project roots (the
+/// built-ins, then those an included file's extension claims) and its project roots (the
 /// directories of catalog project markers, `.` for the top level).
 fn detect_paths<'a>(
     paths: impl Iterator<Item = &'a Path>,

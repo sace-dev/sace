@@ -50,43 +50,8 @@ export interface AdapterOptions {
   repoRoot: string | null;
 }
 
-/** Directory names never walked by `import_repo` (same base set as the TS adapter). */
-export const EXCLUDED_DIRS: ReadonlySet<string> = new Set([
-  "node_modules",
-  "dist",
-  "build",
-  "out",
-  "coverage",
-  "playwright-report",
-  "test-results",
-  "tmp",
-  "target",
-  "cdk.out",
-  "__pycache__",
-]);
-
-/**
- * Dot-directories never walked: VCS metadata, framework build output and caches. Other
- * dot-directories are walked. Matched case-insensitively.
- */
-export const SKIPPED_DOT_DIRS: ReadonlySet<string> = new Set([
-  ".git",
-  ".hg",
-  ".svn",
-  ".nuxt",
-  ".output",
-  ".svelte-kit",
-  ".astro",
-  ".vercel",
-  ".netlify",
-  ".next",
-  ".turbo",
-  ".cache",
-  ".vite",
-  ".idea",
-  ".vscode",
-  ".sace",
-]);
+const VCS_METADATA = new Set([".git", ".hg", ".svn"]);
+const PACKAGE_DIRS = new Set(["node_modules", ".pnpm-store", "__pycache__", ".terraform", ".terragrunt-cache"]);
 
 const MODULE_EXPORTS = {
   vue: "vueDialect",
@@ -221,7 +186,7 @@ export async function loadModules(active: readonly SfcDialectId[]): Promise<SfcM
 
 /**
  * Repo-relative POSIX paths of every file under `repoRoot` owned by one of `active`, sorted.
- * Skips `EXCLUDED_DIRS`, `SKIPPED_DOT_DIRS` and symlinked directories (no cycles).
+ * Standalone fallback when the SACE host does not supply the repository manifest.
  */
 export function discoverFiles(repoRoot: string, active: readonly SfcDialectId[]): string[] {
   const wanted = new Set(active);
@@ -237,9 +202,9 @@ export function discoverFiles(repoRoot: string, active: readonly SfcDialectId[])
       const name = entry.name;
       const rel = relDir ? `${relDir}/${name}` : name;
       if (entry.isDirectory()) {
-        if (EXCLUDED_DIRS.has(name) || SKIPPED_DOT_DIRS.has(name.toLowerCase())) continue;
+        if (VCS_METADATA.has(name.toLowerCase()) || PACKAGE_DIRS.has(name) || (name === "cache" && path.basename(absDir) === ".yarn")) continue;
         walk(path.join(absDir, name), rel);
-      } else if (entry.isFile() || entry.isSymbolicLink()) {
+      } else if (entry.isFile()) {
         const dialect = dialectOfPath(name);
         if (dialect && wanted.has(dialect)) out.push(rel);
       }
@@ -365,10 +330,19 @@ export function createHandler(modules: SfcModules, options: AdapterOptions): Han
   };
 
   const importInto = (repoRoot: string, relPaths: readonly string[]): Snapshot => {
+    const realRoot = fs.realpathSync(repoRoot);
     const byDialect = new Map<SfcDialectId, string[]>();
     for (const rel of relPaths) {
       const id = dialectOfPath(rel);
       if (!id || !options.active.includes(id)) continue;
+      if (rel.includes("\\") || rel.includes(":") ||
+          rel.split("/").some((part) => part === "" || part === "." || part === ".." || VCS_METADATA.has(part.toLowerCase()))) continue;
+      const absolute = path.join(realRoot, rel);
+      try {
+        if (!fs.lstatSync(absolute).isFile() || fs.realpathSync(absolute) !== absolute) continue;
+      } catch {
+        continue;
+      }
       const list = byDialect.get(id) ?? [];
       list.push(rel);
       byDialect.set(id, list);
@@ -406,7 +380,8 @@ export function createHandler(modules: SfcModules, options: AdapterOptions): Han
         };
       case "import_repo": {
         const root = resolveRoot(params);
-        return importInto(root, discoverFiles(root, options.active));
+        const files = params["files"] === undefined ? discoverFiles(root, options.active) : requireStringArray(params, "files");
+        return importInto(root, files);
       }
       case "import_files": {
         const root = resolveRoot(params);

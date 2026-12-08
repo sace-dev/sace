@@ -80,6 +80,7 @@ fn fixture() -> (Fake, Router) {
         for id in ["alpha", "beta"] {
             s.repos.push(RepoSummary {
                 auto_sync: None,
+                import_manifest: None,
                 repo_id: id.to_string(),
                 db_path: format!("/data/{id}.sace.db"),
                 repo_root: None,
@@ -1489,6 +1490,7 @@ mod import_route_tests {
                 );
                 s.repos.push(RepoSummary {
                     auto_sync: None,
+                    import_manifest: None,
                     repo_id: "alpha".to_string(),
                     db_path: "/data/alpha.sace.db".to_string(),
                     repo_root: None,
@@ -1522,6 +1524,7 @@ mod import_route_tests {
                         symbols: 7,
                         containers: 3,
                         commit_id: format!("c_root_{}", request.repo_id),
+                        import_manifest: None,
                     })
                 }));
                 s.on_call_tool = Some(Arc::new(|_b, repo_id, _claims, tool, _params| {

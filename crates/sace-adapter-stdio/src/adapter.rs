@@ -347,11 +347,7 @@ impl LanguageAdapter for StdioAdapter {
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
-        let val = self.call(
-            "import_files",
-            json!({ "repo_root": repo_root, "files": rel_paths }),
-        )?;
-        serde_json::from_value(val).map_err(|e| format!("failed to decode imported files: {e}"))
+        self.import_paths(repo_root, rel_paths)
     }
 
     /// The optional `parse_in_memory` method (`{ "path", "content" }` -> the partial snapshot

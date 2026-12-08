@@ -1,7 +1,9 @@
 use super::client::LocalDaemonClient;
 use super::{Options, Result, daemon, detection, git, project, write_private};
 use crate::auth::Role;
+use crate::import_manifest::{IgnoreSuggestion, ImportManifest, PathsSummary};
 use serde_json::{Value, json};
+use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -10,13 +12,20 @@ pub(super) fn project_token(home: &Path, repo: &str) -> Result<PathBuf> {
     Ok(home.join("projects").join(format!("{repo}.token")))
 }
 
-async fn wait_import(api: &LocalDaemonClient, repo: &str) -> Result<()> {
+async fn wait_import(api: &LocalDaemonClient, repo: &str) -> Result<Option<ImportManifest>> {
     let url = format!("/v1/repos/{repo}/import-status");
     tokio::time::timeout(Duration::from_mins(30), async {
         loop {
             let status = api.get(&url).await?;
             match status.pointer("/import/state").and_then(Value::as_str) {
-                Some("succeeded") => return Ok(()),
+                Some("succeeded") => {
+                    return status
+                        .pointer("/import/import_manifest")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()
+                        .map_err(Into::into);
+                }
                 Some("failed") => {
                     let message = status
                         .pointer("/import/error")
@@ -51,6 +60,7 @@ pub(super) async fn up(home: &Path, args: &Options<'_>) -> Result<()> {
     let data_dir = home.join("data");
     let (repo, root, bridge_remote) = if Path::new(target).exists() {
         let (repo, root) = git::checkout(target, repo, home)?;
+        project::validate_project_root(&root)?;
         let bridge_remote = git::configured_remote(&root, &data_dir, &repo)?;
         if token.is_some() || prompt {
             let remote = git::upstream_remote(&root, bridge_remote.as_deref())?;
@@ -78,7 +88,7 @@ pub(super) async fn up(home: &Path, args: &Options<'_>) -> Result<()> {
                 .is_some_and(|id| id.eq_ignore_ascii_case(&repo))
         })
     });
-    if let Some(found) = found {
+    let manifest = if let Some(found) = found {
         if found["repo_id"].as_str() != Some(&repo)
             || found["repo_root"].as_str().map(Path::new) != Some(root.as_path())
         {
@@ -86,7 +96,13 @@ pub(super) async fn up(home: &Path, args: &Options<'_>) -> Result<()> {
                 "that repository id is registered for another checkout. Choose --repo <id>".into(),
             );
         }
+        found
+            .get("import_manifest")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
     } else {
+        offer_setup_ignores(&root, args.flag("add-suggested-ignores"), args.flag("json"))?;
         let report = detection::detect(&root, home)?;
         report.show_missing();
         let seconds = args
@@ -108,12 +124,19 @@ pub(super) async fn up(home: &Path, args: &Options<'_>) -> Result<()> {
             "auto_sync_secs": auto_sync_secs,
         });
         api.post("/v1/repos", &request).await?;
-        wait_import(&api, &repo).await?;
-    }
+        wait_import(&api, &repo).await?
+    };
     connect_with_options(home, &root, &repo, configure_options)?;
     if args.flag("json") {
-        println!("{}", json!({ "repo_id": repo, "repo_root": root }));
+        let mut reply = json!({ "repo_id": repo, "repo_root": root });
+        if let Some(manifest) = manifest {
+            reply["import_manifest"] = json!(manifest);
+        }
+        println!("{reply}");
     } else {
+        if let Some(manifest) = &manifest {
+            print_manifest(manifest);
+        }
         #[cfg(feature = "experimental-ui")]
         println!(
             "SACE is serving {repo} from {} (run `sace ui` to open the dashboard)",
@@ -126,6 +149,110 @@ pub(super) async fn up(home: &Path, args: &Options<'_>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn print_manifest(manifest: &ImportManifest) {
+    println!("Initial import indexed {} files", manifest.indexed_files);
+    for (language, count) in &manifest.languages {
+        println!(
+            "  {language:<16} {:>7} files  {:>8} symbols",
+            count.files, count.symbols
+        );
+    }
+    print_paths("Git ignore", &manifest.gitignored);
+    print_paths(".saceignore", &manifest.saceignored);
+    print_paths("Structural exclusions", &manifest.structural);
+    if manifest.tracked_inventory_available {
+        print_paths(
+            "Tracked paths without graph entries",
+            &manifest.skipped_tracked,
+        );
+        print_paths(
+            "  Binary or non-UTF-8 content",
+            &manifest.binary_or_non_utf8_tracked,
+        );
+        print_paths("  Above adapter byte cap", &manifest.over_limit_tracked);
+        print_paths(
+            "  Rejected filesystem paths",
+            &manifest.filesystem_rejected_tracked,
+        );
+        print_paths("  Other unindexed files", &manifest.other_unindexed_tracked);
+        if manifest.non_utf8_tracked_names > 0 {
+            println!(
+                "  {} tracked paths have non-UTF-8 names",
+                manifest.non_utf8_tracked_names
+            );
+        }
+    }
+    if let Some(error) = &manifest.discovery_error {
+        eprintln!("sace: import coverage could not be fully measured: {error}");
+    }
+    if !manifest.suggested_ignores.is_empty() {
+        print_suggestions(&manifest.suggested_ignores);
+        eprintln!(
+            "Add selected rules to .saceignore, preview with sace ignore sync, and apply with --apply."
+        );
+    }
+}
+
+fn print_paths(label: &str, summary: &PathsSummary) {
+    println!("{label:<31} {:>7} paths", summary.count);
+    if !summary.top_directories.is_empty() {
+        let directories = summary
+            .top_directories
+            .iter()
+            .map(|dir| format!("{:?} ({})", dir.path, dir.files))
+            .collect::<Vec<_>>();
+        println!("  Top directories {}", directories.join(", "));
+    }
+    if !summary.sample_paths.is_empty() {
+        println!("  Sample paths {:?}", summary.sample_paths);
+    }
+}
+
+fn print_suggestions(suggestions: &[IgnoreSuggestion]) {
+    eprintln!("Review these tracked paths that may contain generated or vendored files:");
+    for entry in suggestions {
+        eprintln!(
+            "  {}  ({} tracked files)",
+            entry.pattern, entry.tracked_files
+        );
+    }
+}
+
+fn offer_setup_ignores(root: &Path, requested: bool, json: bool) -> Result<()> {
+    let interactive = !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    if !requested && !interactive {
+        return Ok(());
+    }
+    let suggestions = crate::import_manifest::setup_suggestions(root)?;
+    if suggestions.is_empty() {
+        return Ok(());
+    }
+    print_suggestions(&suggestions);
+    if !requested {
+        eprint!("Add all listed rules to the repository's .saceignore before import? [y/N] ");
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Ok(());
+        }
+    }
+    append_suggested_ignores(root, &suggestions)
+}
+
+fn append_suggested_ignores(root: &Path, suggestions: &[IgnoreSuggestion]) -> Result<()> {
+    let path = root.join(".saceignore");
+    let mut existing = sace_git::read_ignore_policy(root)?.unwrap_or_default();
+    if !existing.is_empty() && !existing.ends_with(b"\n") {
+        existing.push(b'\n');
+    }
+    for entry in suggestions {
+        existing.extend_from_slice(entry.pattern.as_bytes());
+        existing.push(b'\n');
+    }
+    write_private(&path, &existing)
 }
 
 // @sace-calls connect_with_options

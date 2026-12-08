@@ -44,6 +44,7 @@ impl RepoRegistry {
                     repo_id: e.repo_id.clone(),
                     repo_root: e.repo_root.clone(),
                     auto_sync_secs: e.auto_sync_secs,
+                    import_manifest: e.import_manifest.as_deref().cloned(),
                     adapters: e.adapters.clone(),
                     pins: e.pins.clone(),
                 })
@@ -184,6 +185,8 @@ pub(super) struct PersistedRepo {
     repo_root: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_sync_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    import_manifest: Option<crate::import_manifest::ImportManifest>,
     #[serde(default)]
     adapters: Vec<(String, Vec<String>)>,
     /// Absent in registries written before pinning (#139): those adapters run unpinned.
@@ -249,6 +252,7 @@ pub(super) fn load_entries(data_dir: &Path) -> Result<BTreeMap<String, RepoEntry
             repo_id: repo.repo_id.clone(),
             repo_root: repo.repo_root,
             auto_sync_secs: repo.auto_sync_secs,
+            import_manifest: repo.import_manifest.map(Arc::new),
             adapters: repo.adapters,
             pins: repo.pins,
         };

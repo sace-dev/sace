@@ -46,26 +46,6 @@ pub mod yaml;
 /// Adapter language identifier for `sace-adapter-config`.
 pub const LANGUAGE: &str = "config";
 
-/// Directories never descended into by [`ConfigAdapter::import_repo`].
-pub const SKIP_DIRS: [&str; 16] = [
-    ".git",
-    "target",
-    "node_modules",
-    "vendor",
-    ".lake",
-    "dist",
-    "build",
-    ".venv",
-    "venv",
-    "__pycache__",
-    ".mypy_cache",
-    ".pytest_cache",
-    ".next",
-    ".turbo",
-    "coverage",
-    ".idea",
-];
-
 /// The structured config & operational data [`LanguageAdapter`] (see the crate docs).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ConfigAdapter;
@@ -151,13 +131,11 @@ impl ConfigAdapter {
 
     /// The shared workspace discovery ([`sace_host::WorkspaceDiscovery`]) for config files under
     /// `root`: Git's view of the work tree (tracked and untracked files minus every exclude rule)
-    /// inside one, else a plain walk; [`SKIP_DIRS`], symlinks and nested repositories skipped,
+    /// inside one, else a plain walk; symlinks and nested repositories skipped,
     /// files over [`Self::MAX_FILE_BYTES`] left out.
     fn discovery(root: &Path) -> sace_host::WorkspaceDiscovery<'static> {
         sace_host::WorkspaceDiscovery::new(root)
             .select(|path| Format::for_path(path).is_some())
-            .skip_dirs(&SKIP_DIRS)
-            .root_gitignore(false)
             .max_file_bytes(Self::MAX_FILE_BYTES)
     }
 

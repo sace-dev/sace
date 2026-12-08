@@ -58,7 +58,7 @@ fn registry_failed_import_persist_removes_fresh_db_and_all_sidecars() {
     fs::create_dir(registry.registry_path()).unwrap();
     let snapshot = Snapshot::from_maps(BTreeMap::new(), BTreeMap::new());
     let error = registry
-        .finish_import(entry.clone(), "agent", snapshot.clone(), None, None)
+        .finish_import(entry.clone(), "agent", snapshot.clone(), None, None, None)
         .unwrap_err();
     assert!(matches!(error, RegistryError::Io { path, .. } if path == registry.registry_path()));
     assert!(registry.get_entry("bulk").is_none());
@@ -132,7 +132,7 @@ fn preexisting_empty_db_stays_on_durable_incremental_path_and_is_never_deleted()
     // Persist failure must NOT delete the pre-existing DB or arm the recovery marker.
     fs::create_dir(reg.registry_path()).unwrap();
     let error = reg
-        .finish_import(entry.clone(), "agent", snapshot.clone(), None, None)
+        .finish_import(entry.clone(), "agent", snapshot.clone(), None, None, None)
         .unwrap_err();
     assert!(matches!(error, RegistryError::Io { path, .. } if path == reg.registry_path()));
     assert!(
@@ -564,6 +564,7 @@ fn rejects_invalid_repo_ids_without_touching_disk() {
         db_path: dir.join("escape.sace.db"),
         repo_root: None,
         auto_sync_secs: None,
+        import_manifest: None,
         adapters: Vec::new(),
         pins: BTreeMap::new(),
     };

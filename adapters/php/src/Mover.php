@@ -31,8 +31,6 @@ use PhpParser\NodeVisitor\NameResolver;
  */
 final class Mover
 {
-    private const EXCLUDED_DIRS = ['vendor', 'node_modules', '.git', 'storage', 'target', '.tmp', 'cache'];
-
     /** Framework base classes / interfaces / traits whose subclasses persist their FQCN. */
     private const PERSISTED = [
         'illuminate\\database\\eloquent\\model' => 'eloquent_model',
@@ -975,7 +973,7 @@ final class Mover
             return [];
         }
         $out = [];
-        foreach (self::bladeFiles($this->root) as $rel) {
+        foreach (Importer::collectBladeFiles($this->root) as $rel) {
             $lines = preg_split('/\R/', (string) @file_get_contents($this->root . '/' . $rel)) ?: [];
             foreach ($lines as $i => $line) {
                 if (!str_contains($line, '\\')) {
@@ -1002,23 +1000,6 @@ final class Mover
                 $out[] = ['path' => $rel, 'line' => $i + 1, 'before' => $line, 'after' => $after, 'reason' => $reason . ' (Blade files are not SACE containers: apply this edit outside the tx)'];
             }
         }
-        return $out;
-    }
-
-    /** @return list<string> repo-relative `*.blade.php` files, sorted */
-    private static function bladeFiles(string $root): array
-    {
-        $out = [];
-        $it = new \RecursiveIteratorIterator(new \RecursiveCallbackFilterIterator(
-            new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS),
-            static fn (\SplFileInfo $f) => !($f->isDir() && in_array($f->getFilename(), self::EXCLUDED_DIRS, true)),
-        ));
-        foreach ($it as $f) {
-            if ($f->isFile() && str_ends_with($f->getFilename(), '.blade.php')) {
-                $out[] = substr($f->getPathname(), strlen($root) + 1);
-            }
-        }
-        sort($out);
         return $out;
     }
 }

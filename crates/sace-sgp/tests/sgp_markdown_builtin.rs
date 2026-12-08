@@ -494,13 +494,21 @@ fn hcl_builtin_imports_projects_and_renames_via_sace_sgp() {
 }
 
 #[test]
-fn builtin_partial_imports_skip_build_directories_and_symlinks() {
+fn builtin_imports_share_one_discovery_policy() {
     use sace_engine::LanguageAdapter;
 
     let base = std::env::temp_dir().join(format!("sace-partial-path-{}", std::process::id()));
     let root = base.join("repo");
     let outside = base.join("outside");
-    fs::create_dir_all(root.join("build")).unwrap();
+    for directory in ["build", "target", "excluded"] {
+        fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    fs::write(root.join(".saceignore"), "/excluded/\n").unwrap();
+    fs::write(
+        root.join("target/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
     fs::create_dir_all(&outside).unwrap();
     #[cfg(unix)]
     sace_host::link_any(&outside, &root.join("alias")).unwrap();
@@ -522,13 +530,17 @@ fn builtin_partial_imports_skip_build_directories_and_symlinks() {
     ];
     for (adapter, name, text) in adapters {
         fs::write(root.join(name), text).unwrap();
-        fs::write(root.join("build").join(name), text).unwrap();
+        for directory in ["build", "target", "excluded"] {
+            fs::write(root.join(directory).join(name), text).unwrap();
+        }
         fs::write(outside.join(name), text).unwrap();
         #[cfg(unix)]
         sace_host::link_any(&outside.join(name), &root.join(format!("link-{name}"))).unwrap();
         let paths = [
             name.to_owned(),
             format!("build/{name}"),
+            format!("target/{name}"),
+            format!("excluded/{name}"),
             format!("alias/{name}"),
             format!("link-{name}"),
             format!("../outside/{name}"),
@@ -536,12 +548,18 @@ fn builtin_partial_imports_skip_build_directories_and_symlinks() {
         let partial = adapter
             .import_files(root.to_str().unwrap(), &paths)
             .unwrap();
-        let imported: Vec<_> = partial
+        let mut imported: Vec<_> = partial
             .containers
             .values()
             .map(|container| container.path_meta.as_str())
             .collect();
-        assert_eq!(imported, [name], "{}", adapter.language());
+        imported.sort_unstable();
+        assert_eq!(
+            imported,
+            [format!("build/{name}").as_str(), name],
+            "{}",
+            adapter.language()
+        );
     }
     fs::remove_dir_all(&base).unwrap();
 }

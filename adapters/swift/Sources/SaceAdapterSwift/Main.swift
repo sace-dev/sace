@@ -153,12 +153,12 @@ struct Dispatcher {
             // Remember the root so `validate_scoped` finds the SwiftPM packages on disk without
             // `SACE_REPO_ROOT`.
             Check.noteRepoRoot(p.repoRoot)
-            return try success(id, services.extract.importRepo(repoRoot: p.repoRoot))
+            return try success(id, services.extract.importRepo(repoRoot: p.repoRoot, files: p.files))
 
         case .importFiles:
             let p = try params(ImportFilesParams.self, method, line)
             Check.noteRepoRoot(p.repoRoot)
-            return try success(id, services.extract.importFiles(repoRoot: p.repoRoot, files: p.files))
+            return try success(id, services.extract.importFiles(repoRoot: p.repoRoot, files: p.files, workspaceFiles: p.workspaceFiles))
 
         case .parseSymbol:
             let p = try params(ParseSymbolParams.self, method, line)
@@ -292,11 +292,11 @@ extension AdapterServices {
 // excludes the real service files). They let the protocol loop be built and tested on its own.
 
 struct Extract: ExtractService {
-    func importRepo(repoRoot: String) throws -> Snapshot {
+    func importRepo(repoRoot: String, files: [String]?) throws -> Snapshot {
         throw AdapterError.notImplemented(AdapterMethod.importRepo.rawValue)
     }
 
-    func importFiles(repoRoot: String, files: [String]) throws -> Snapshot {
+    func importFiles(repoRoot: String, files: [String], workspaceFiles: [String]?) throws -> Snapshot {
         throw AdapterError.notImplemented(AdapterMethod.importFiles.rawValue)
     }
 

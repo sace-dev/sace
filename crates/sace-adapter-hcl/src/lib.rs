@@ -16,7 +16,7 @@
 
 pub use model::{ATTRIBUTE_KIND, TRIVIA_KIND, is_tfvars_path};
 use model::{contract_of, describe, is_hcl_path, members};
-pub use project::{SKIP_DIRS, discover};
+pub use project::discover;
 use sace_engine::{
     CompatClass, LanguageAdapter, ParsedSymbol, SoundnessMode, SymbolAnalysis, SyntaxError,
 };

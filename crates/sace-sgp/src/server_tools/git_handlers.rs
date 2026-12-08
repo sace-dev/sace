@@ -113,7 +113,7 @@ impl SgpServer {
                             let changed = store
                                 .changed_containers_between(&bc.snapshot_id, &tc.snapshot_id)
                                 .map_err(|e| e.to_string())?;
-                            let (base, target, strategy) = match &changed {
+                            let (mut base, mut target, strategy) = match &changed {
                                 Some(c) => (
                                     store
                                         .get_closure_snapshot(&bc.snapshot_id, c)
@@ -133,6 +133,13 @@ impl SgpServer {
                                     "full_diff",
                                 ),
                             };
+                            sace_git::source_export_snapshots(
+                                store,
+                                (&bc.commit_id, &tc.commit_id),
+                                &mut base,
+                                &mut target,
+                            )
+                            .map_err(|error| error.to_string())?;
                             let mut expected_shas = store
                                 .git_shas_for_commit(&bc.commit_id)
                                 .map_err(|e| e.to_string())?;
@@ -271,19 +278,49 @@ impl SgpServer {
                             }),
                             ..sace_engine::ValidationHints::default()
                         };
-                        let plan = sace_engine::slice::slice_pr_with_hints(
-                            store,
-                            adapter,
-                            &bc.commit_id,
-                            &tc.commit_id,
-                            groups.as_deref(),
-                            store_refs,
-                            &hints,
-                        )
-                        .map_err(|e| e.to_string())?;
-                        let base = store
+                        let mut base = store
                             .get_snapshot(&bc.snapshot_id)
                             .map_err(|e| e.to_string())?;
+                        let mut source_plan = None;
+                        if materialize.is_some() || store_refs.is_some() {
+                            let mut target = store
+                                .get_snapshot(&tc.snapshot_id)
+                                .map_err(|e| e.to_string())?;
+                            let boundary_changed = sace_git::source_export_snapshots(
+                                store,
+                                (&bc.commit_id, &tc.commit_id),
+                                &mut base,
+                                &mut target,
+                            )
+                            .map_err(|error| error.to_string())?;
+                            if boundary_changed && store_refs.is_some() {
+                                return Err(
+                                    "cannot store PR slice refs across an ignore boundary change; materialize source slices without store_refs"
+                                        .into(),
+                                );
+                            }
+                            if materialize.is_some() && store_refs.is_none() {
+                                source_plan = Some(
+                                    sace_engine::slice::plan_slices_with_hints(
+                                        adapter, &base, &target, groups.as_deref(), &hints,
+                                    )
+                                    .map_err(|error| error.to_string())?,
+                                );
+                            }
+                        }
+                        let plan = match source_plan {
+                            Some(plan) => plan,
+                            None => sace_engine::slice::slice_pr_with_hints(
+                                store,
+                                adapter,
+                                &bc.commit_id,
+                                &tc.commit_id,
+                                groups.as_deref(),
+                                store_refs,
+                                &hints,
+                            )
+                            .map_err(|e| e.to_string())?,
+                        };
                         let mut export_summary = Value::Null;
                         let materialized = match materialize {
                             None => Value::Null,

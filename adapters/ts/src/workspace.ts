@@ -6,72 +6,21 @@ import ts from "typescript";
 
 // ── Source file listing ─────────────────────────────────────────────────────────────────────
 
-/**
- * Directory (and file) names never imported, on top of `SKIP_DOT_DIRS` (`.next`, `.turbo`, ...).
- * Only dependency, build, coverage and test-output directories: business code commonly lives in
- * directories with generic names such as `reports/`, so those are never excluded by default
- * (`SACE_EXCLUDE` adds more).
- */
-export const DEFAULT_EXCLUDED_DIRS: ReadonlySet<string> = new Set([
-  "node_modules",
-  "dist",
-  "build",
-  "out",
-  "coverage",
-  "playwright-report",
-  "test-results",
-  "tmp",
-  "target",
-  "cdk.out",
-  "__pycache__",
-  "local-repos",
-  "benchmark-results",
-  "recordings",
-  "brag-output",
-  "pacts",
-]);
-
-/**
- * Dot-named directories (and files) never imported: VCS metadata, framework build output, caches,
- * package-manager state, editor settings and agent / tool state. Every other dot-name IS imported, so
- * tracked tooling such as `.github/scripts/*.mjs`, `.scripts/` or `.config/` is indexed (issue #70).
- * Matched case-insensitively (`.DS_Store`, `.IDEA`).
- */
-export const SKIP_DOT_DIRS: ReadonlySet<string> = new Set([
-  ".git",
-  ".hg",
-  ".svn",
-  ".next",
-  ".nuxt",
-  ".turbo",
-  ".cache",
-  ".svelte-kit",
-  ".parcel-cache",
-  ".yarn",
-  ".pnpm-store",
-  ".venv",
-  ".idea",
-  ".vscode",
-  ".output",
-  ".vercel",
-  ".netlify",
-  ".angular",
-  ".nx",
-  ".vite",
-  ".storybook-static",
-  ".sace",
-  ".claude",
-  ".cursor",
-  ".ds_store",
-]);
+const VCS_METADATA = new Set([".git", ".hg", ".svn"]);
+const PACKAGE_DIRS = new Set(["node_modules", ".pnpm-store", "__pycache__", ".terraform", ".terragrunt-cache"]);
 
 const TS_SOURCE_RE = /\.(?:ts|tsx|mts|cts)$/;
 
 const TS_DECLARATION_RE = /\.d\.(?:ts|tsx|mts|cts)$/;
 
+/** A declaration file for an explicitly scoped dependency read. */
+export function isTsDeclarationPath(p: string): boolean {
+  return TS_DECLARATION_RE.test(p);
+}
+
 /** `.ts` / `.tsx` / `.mts` / `.cts`, excluding declaration files. */
 export function isTsSourcePath(p: string): boolean {
-  return TS_SOURCE_RE.test(p) && !TS_DECLARATION_RE.test(p);
+  return TS_SOURCE_RE.test(p) && !isTsDeclarationPath(p);
 }
 
 const JS_SOURCE_RE = /\.(?:js|jsx|mjs|cjs)$/;
@@ -113,10 +62,45 @@ function extraExcludes(): Set<string> {
   );
 }
 
-/** True when a path segment (directory or file name) is excluded from import. */
-export function isExcludedName(name: string, extra: ReadonlySet<string>): boolean {
-  if (name.startsWith(".") && SKIP_DOT_DIRS.has(name.toLowerCase())) return true;
-  return DEFAULT_EXCLUDED_DIRS.has(name) || extra.has(name);
+function structuralDirectory(root: string, rel: string): boolean {
+  const name = path.posix.basename(rel);
+  const absolute = path.join(root, rel);
+  const exists = (file: string): boolean => fs.existsSync(path.join(absolute, file));
+  if (PACKAGE_DIRS.has(name) || (rel === ".yarn/cache" || rel.endsWith("/.yarn/cache")) || exists("pyvenv.cfg")) return true;
+  if (name === "vendor" && (exists("composer/installed.json") || exists("modules.txt"))) return true;
+  if (name === ".lake" && (exists("packages") || fs.existsSync(path.join(absolute, "../lake-manifest.json")))) return true;
+  if (name === ".build" && (exists("checkouts") || fs.existsSync(path.join(absolute, "../Package.resolved")))) return true;
+  try {
+    const tag = path.join(absolute, "CACHEDIR.TAG");
+    if (!fs.lstatSync(tag).isFile()) return false;
+    const fd = fs.openSync(tag, "r");
+    try {
+      const first = Buffer.alloc(64);
+      const read = fs.readSync(fd, first, 0, first.length, 0);
+      return first.subarray(0, read).toString().split(/\r?\n/, 1)[0] === "Signature: 8a477f597d28d172789f06886806bc55";
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+/** Existing regular, non-symlink source paths from an authoritative path manifest. */
+export function selectSourceFiles(root: string, paths: string[], accept: (rel: string) => boolean): string[] {
+  const realRoot = fs.realpathSync(root);
+  const results = new Set<string>();
+  for (const rel of paths) {
+    if (!accept(rel) || rel.includes("\\") || rel.includes(":")) continue;
+    if (rel.split("/").some((part) => part === "" || part === "." || part === ".." || VCS_METADATA.has(part.toLowerCase()))) continue;
+    const absolute = path.join(root, rel);
+    try {
+      if (fs.lstatSync(absolute).isFile() && fs.realpathSync(absolute) === path.join(realRoot, rel)) results.add(absolute);
+    } catch {
+      // Git's cached list can include working-tree deletions.
+    }
+  }
+  return [...results].sort();
 }
 
 /** `SACE_RESPECT_GITIGNORE` (default ON; `0` / `false` / `no` / `off` disable it). */
@@ -128,8 +112,7 @@ export function respectGitignore(): boolean {
 /**
  * Repo-relative paths of every tracked or untracked-but-not-ignored file under `root`
  * (`git ls-files --cached --others --exclude-standard`), or `null` when `root` is not inside a git
- * worktree, git is unavailable, gitignore support is disabled, or git lists nothing (e.g. `root`
- * itself is ignored by an enclosing repository).
+ * worktree, Git is unavailable, or Git ignore support is disabled.
  */
 export function gitListFiles(root: string): string[] | null {
   if (!respectGitignore()) return null;
@@ -147,36 +130,17 @@ export function gitListFiles(root: string): string[] | null {
   for (const rel of out.split("\0")) {
     if (rel) seen.add(rel);
   }
-  return seen.size === 0 ? null : Array.from(seen);
+  return Array.from(seen);
 }
 
-/**
- * Sorted absolute paths of every file under `rootDir` whose repo-relative POSIX path passes `accept`,
- * skipping `SKIP_DOT_DIRS`, `DEFAULT_EXCLUDED_DIRS` and `SACE_EXCLUDE` segments. Uses `git ls-files` (so
- * `.gitignore`, nested ignores, `.git/info/exclude` and global excludes apply) and falls back to a
- * recursive walk. The git list is filtered with the SAME exclusion rule, so it is always a subset of
- * what the walk returns.
- */
+/** Standalone adapter discovery. SACE supplies its canonical file manifest when managing the adapter. */
 export function collectSourceFiles(rootDir: string, accept: (relPosix: string) => boolean): string[] {
   const extra = extraExcludes();
-  const results: string[] = [];
+  const selected = (rel: string): boolean => accept(rel) && !rel.split("/").some((part) => extra.has(part));
   const listed = gitListFiles(rootDir);
-  if (listed) {
-    for (const rel of listed) {
-      if (!accept(rel)) continue;
-      if (rel.split("/").some((seg) => isExcludedName(seg, extra))) continue;
-      const abs = path.join(rootDir, rel);
-      try {
-        // `--cached` also lists files deleted from the working tree; symlinks are skipped like the walk does.
-        if (fs.lstatSync(abs).isFile()) results.push(abs);
-      } catch {
-        // deleted in the working tree
-      }
-    }
-    results.sort();
-    return results;
-  }
+  if (listed) return selectSourceFiles(rootDir, listed, selected);
 
+  const results: string[] = [];
   const walk = (dir: string): void => {
     let entries: fs.Dirent[];
     try {
@@ -185,18 +149,18 @@ export function collectSourceFiles(rootDir: string, accept: (relPosix: string) =
       return;
     }
     for (const entry of entries) {
-      if (isExcludedName(entry.name, extra)) continue;
+      if (VCS_METADATA.has(entry.name.toLowerCase()) || extra.has(entry.name)) continue;
       const full = path.join(dir, entry.name);
+      const rel = toPosix(path.relative(rootDir, full));
       if (entry.isDirectory()) {
-        walk(full);
-      } else if (entry.isFile() && accept(toPosix(path.relative(rootDir, full)))) {
+        if (!structuralDirectory(rootDir, rel)) walk(full);
+      } else if (entry.isFile() && selected(rel)) {
         results.push(full);
       }
     }
   };
   walk(rootDir);
-  results.sort();
-  return results;
+  return results.sort();
 }
 
 // ── Config file watching ────────────────────────────────────────────────────────────────────

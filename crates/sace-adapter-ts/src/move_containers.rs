@@ -69,7 +69,12 @@ fn normalize_request_path(raw: &str) -> Result<String, String> {
             "plan_move_containers: path `{raw}` contains an invalid segment"
         ));
     }
-    if project::source_type(&format!("{trimmed}/__sace_probe.ts")).is_none() {
+    let probe = format!("{trimmed}/__sace_probe.ts");
+    if sace_host::WorkspaceDiscovery::new(Path::new(""))
+        .load_in_memory(&probe, "")
+        .files
+        .is_empty()
+    {
         return Err(format!(
             "plan_move_containers: path `{raw}` targets a skipped directory"
         ));

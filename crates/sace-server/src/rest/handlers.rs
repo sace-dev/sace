@@ -455,18 +455,19 @@ pub(super) async fn start_import<B: RestBackend>(
         ));
     }
     let summary = blocking(backend, run).await?;
-    Ok(ok_json(
-        StatusCode::CREATED,
-        json!({
-            "ok": true,
-            "repo_id": repo_id,
-            "imported": true,
-            "symbols": summary.symbols,
-            "containers": summary.containers,
-            "commit_id": summary.commit_id,
-            "status_url": status_url,
-        }),
-    ))
+    let mut reply = json!({
+        "ok": true,
+        "repo_id": repo_id,
+        "imported": true,
+        "symbols": summary.symbols,
+        "containers": summary.containers,
+        "commit_id": summary.commit_id,
+        "status_url": status_url,
+    });
+    if let Some(manifest) = summary.import_manifest {
+        reply["import_manifest"] = json!(manifest);
+    }
+    Ok(ok_json(StatusCode::CREATED, reply))
 }
 
 /// One initial import on the blocking pool: for a `git_url`, clone first (phase `cloning`), then

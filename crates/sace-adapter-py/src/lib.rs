@@ -382,7 +382,7 @@ impl LanguageAdapter for PyAdapter {
 
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
         let root = Path::new(repo_root);
-        let mut snapshot = discover::read_snapshot(root, &discover::discover(root)?)?;
+        let mut snapshot = discover::read_snapshot(root, None)?;
         let roots = roots::from_disk(
             root,
             snapshot
@@ -416,7 +416,7 @@ impl LanguageAdapter for PyAdapter {
                 })
             }));
         }
-        let mut snapshot = discover::read_snapshot(root, &candidates)?;
+        let mut snapshot = discover::read_snapshot(root, Some(&candidates))?;
         let roots = roots::from_disk(
             root,
             snapshot

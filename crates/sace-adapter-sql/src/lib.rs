@@ -46,33 +46,15 @@ pub mod model;
 pub mod split;
 pub mod stmt;
 
-/// Directories never scanned for `.sql` files.
-pub const SKIP_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "vendor",
-    "dist",
-    "build",
-    ".next",
-    ".lake",
-    ".venv",
-    "__pycache__",
-];
-
 /// The SQL [`LanguageAdapter`] (see the crate docs).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SqlAdapter;
 
 /// The shared workspace discovery ([`sace_host::WorkspaceDiscovery`]) for `.sql` files under
-/// `root`: Git's view of the work tree inside one, else a plain walk; [`SKIP_DIRS`], symlinks and
+/// `root`: Git's view of the work tree inside one, else a plain walk; symlinks and
 /// nested repositories skipped.
 fn discovery(root: &Path) -> sace_host::WorkspaceDiscovery<'static> {
-    sace_host::WorkspaceDiscovery::new(root)
-        .select(is_sql_path)
-        .skip_dirs(SKIP_DIRS)
-        .filter_ignored(false)
-        .root_gitignore(false)
+    sace_host::WorkspaceDiscovery::new(root).select(is_sql_path)
 }
 
 /// Sorted repo-relative paths of every `.sql` file [`discovery`] lists under `root`.

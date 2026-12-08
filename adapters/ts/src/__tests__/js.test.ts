@@ -47,9 +47,12 @@ function withJsEnv<T>(vars: Record<string, string | undefined>, fn: () => T): T 
   }
 }
 
-function named(snap: Snapshot, name: string): SymbolVersion {
-  const hits = Object.values(snap.symbols).filter((s) => s.display_name === name);
-  assert.equal(hits.length, 1, `expected exactly one symbol named ${name}, got ${hits.length}`);
+function named(snap: Snapshot, name: string, sourcePath?: string): SymbolVersion {
+  const containerId = sourcePath === undefined ? undefined : ctrAt(snap, sourcePath).container_id;
+  const hits = Object.values(snap.symbols).filter(
+    (s) => s.display_name === name && (containerId === undefined || s.container_id === containerId),
+  );
+  assert.equal(hits.length, 1, `expected one symbol named ${name} in ${sourcePath ?? "the snapshot"}, got ${hits.length}`);
   return hits[0]!;
 }
 
@@ -172,7 +175,7 @@ function tick() {
   return counter
 }
 `,
-  // Never imported: build output and dependencies.
+  // Untracked package files are pruned; ambiguous directories remain importable.
   "dist/bundle.js": "export const shouldNotImport = 1;\n",
   "build/out.js": "export const alsoNot = 1;\n",
   "node_modules/dep/index.js": "module.exports = 1;\n",
@@ -180,6 +183,9 @@ function tick() {
 };
 
 const JS_PATHS = [
+  ".next/server.js",
+  "build/out.js",
+  "dist/bundle.js",
   "src/App.jsx",
   "src/Button.jsx",
   "src/esm.mjs",
@@ -193,7 +199,7 @@ function checkJsSnapshot(snap: Snapshot, mode: string): void {
   assert.deepEqual(
     Object.values(snap.containers).map((c) => c.path_meta).sort(),
     JS_PATHS,
-    `${mode}: JS/JSX/MJS/CJS sources imported; dist/, build/, node_modules/, .next/ skipped`,
+    `${mode}: JS/JSX/MJS/CJS sources imported from source and ambiguous directories`,
   );
   for (const c of Object.values(snap.containers)) assert.equal(c.language, "typescript", `${mode}: ${c.path_meta} language`);
 
@@ -217,10 +223,11 @@ function checkJsSnapshot(snap: Snapshot, mode: string): void {
   assert.deepEqual(refNames(snap, named(snap, "add")), ["Calls:helper"], `${mode}: CJS require -> CJS export`);
   assert.deepEqual(refNames(snap, named(snap, "module.exports.add")), ["References:add"]);
   assert.deepEqual(
-    refNames(snap, named(snap, "module.exports")),
+    refNames(snap, named(snap, "module.exports", "src/helper.js")),
     ["References:VERSION", "References:helper"],
     `${mode}: module.exports = { helper, VERSION }`,
   );
+  assert.match(named(snap, "module.exports", ".next/server.js").body, /module\.exports = 2/);
 
   // ESM JavaScript keeps its import lines verbatim (quotes, no semicolons) and links to TypeScript.
   assert.deepEqual(ctrAt(snap, "src/esm.mjs").external_imports, [
@@ -249,7 +256,7 @@ function checkJsSnapshot(snap: Snapshot, mode: string): void {
   assert.ok(helperSurface.startsWith("function helper: (x: number) => number"), helperSurface);
   assert.ok(helperSurface.endsWith("@typedef {{ id: number, name: string }} User"), helperSurface);
   assert.ok(named(snap, "exports.sub").contract.surface.startsWith("cjs exports.sub: (a"));
-  assert.ok(named(snap, "module.exports").contract.surface.startsWith("cjs module.exports: {"));
+  assert.ok(named(snap, "module.exports", "src/helper.js").contract.surface.startsWith("cjs module.exports: {"));
   assert.equal(named(snap, "exports.sub").visibility, "exported");
   assert.equal(named(snap, "add").visibility, "private");
   assert.equal(named(snap, "App").doc, "Root component.");
@@ -274,7 +281,7 @@ test("JS contracts without a checker use JSDoc @param / @returns types", () => {
   assert.equal(named(snap, "read").contract.surface, "export const read: (p) => unknown");
   assert.equal(named(snap, "exports.sub").contract.surface, "cjs exports.sub: (a, b) => unknown");
   assert.equal(named(snap, "module.exports.add").contract.surface, "cjs module.exports.add: typeof add");
-  assert.equal(named(snap, "module.exports").contract.surface, "cjs module.exports: { helper, VERSION, greet }");
+  assert.equal(named(snap, "module.exports", "src/helper.js").contract.surface, "cjs module.exports: { helper, VERSION, greet }");
 });
 
 test("JS projection preserves header, directives, require / import lines, JSX and JSDoc, and re-imports identically", () => {
@@ -421,7 +428,7 @@ test("analyze_symbol of JS symbols reproduces the importer's refs and contracts"
   writeJsTree(root, JS_REPO);
   const snap = importJsRepo(root, false);
   for (const name of ["add", "module.exports", "module.exports.add", "shout", "App", "Small", "formatName", "tick"]) {
-    const sv = named(snap, name);
+    const sv = named(snap, name, name === "module.exports" ? "src/helper.js" : undefined);
     const a = analyzeSymbol(snap, sv.symbol_id);
     assert.deepEqual(a.refs, sv.refs, `${name} refs`);
     assert.equal(a.contract.surface, sv.contract.surface, `${name} contract`);
@@ -446,7 +453,7 @@ test("import_files picks up .jsx / .mjs / .cjs paths", () => {
   );
   assert.deepEqual(
     Object.values(snap.containers).map((c) => c.path_meta).sort(),
-    ["src/Button.jsx", "src/esm.mjs", "src/math.cjs"],
+    ["dist/bundle.js", "src/Button.jsx", "src/esm.mjs", "src/math.cjs"],
   );
   // Edges into files outside the incremental set use the same ids a full import gives them.
   const full = importJsRepo(root, false);
@@ -489,7 +496,7 @@ test("an extensionless (bundler-style) JS import resolves to .js / .jsx / index.
 
 // ── Dot-directories (issue #70) ─────────────────────────────────────────────────────────────
 
-test("tracked scripts in `.github/` and other non-cache dot-dirs are indexed, cross-referenced and projected; VCS / build / cache dot-dirs stay excluded (walk + git ls-files, full + streaming)", () => {
+test("tracked TypeScript and JavaScript under dot-directories are indexed and projected", () => {
   const root = jsScratch("dotdirs");
   writeJsTree(root, {
     "src/version.js": "export function currentVersion() {\n  return '1.0.0'\n}\n",
@@ -521,7 +528,7 @@ test("tracked scripts in `.github/` and other non-cache dot-dirs are indexed, cr
   writeJsTree(root, { ".git/hooks/pre-commit.js": "export const gitHook = 1\n" });
 
   const paths = (snap: Snapshot): string[] => Object.values(snap.containers).map((c) => c.path_meta).sort();
-  const tracked = [".config/tool.ts", ".github/scripts/helper.cjs", ".github/scripts/release.mjs", "main.ts", "src/version.js"];
+  const tracked = [".IDEA/workspace.js", ".cache/entry.js", ".config/tool.ts", ".github/scripts/helper.cjs", ".github/scripts/release.mjs", ".next/chunk.js", ".svelte-kit/output.js", ".turbo/cache.js", ".vscode/tasks.js", ".yarn/releases/yarn.cjs", "main.ts", "src/version.js"].sort();
   const check = (snap: Snapshot, mode: string, expected: string[], streaming: boolean): void => {
     assert.deepEqual(paths(snap), expected, mode);
     assert.deepEqual(refNames(snap, named(snap, "release")), ["Calls:currentVersion"], mode);
@@ -561,7 +568,7 @@ test("tracked scripts in `.github/` and other non-cache dot-dirs are indexed, cr
   const incremental = withJsEnv({ SACE_RESPECT_GITIGNORE: "0" }, () =>
     importFiles(root, [".github/scripts/release.mjs", ".github/scripts/helper.cjs", ".next/chunk.js", ".vscode/tasks.js"]),
   );
-  assert.deepEqual(paths(incremental), [".github/scripts/helper.cjs", ".github/scripts/release.mjs"]);
+  assert.deepEqual(paths(incremental), [".github/scripts/helper.cjs", ".github/scripts/release.mjs", ".next/chunk.js", ".vscode/tasks.js"]);
 
   // `git ls-files`: every file is tracked (even the cache / build dot-dirs) except the gitignored one,
   // which proves the git listing (not the walk fallback) produced the result.

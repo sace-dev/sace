@@ -14,7 +14,7 @@ Adapter #1 implements the language-agnostic 7-method stdio JSON-RPC `LanguageAda
 
 ## Plain JavaScript (`.js` / `.jsx` / `.mjs` / `.cjs`)
 
-JavaScript files are first-class containers next to TypeScript ones (container language `typescript`, so one sidecar sees both and edges cross between them). Discovery applies the same rules: `.gitignore`, VCS / build / cache dot-dirs (`SKIP_DOT_DIRS`: `.git`, `.next`, `.turbo`, ...) and `DEFAULT_EXCLUDED_DIRS` (`node_modules`, `dist`, `build`, ...) are skipped; tracked scripts in other dot-dirs (`.github/scripts/`, `.config/`) are imported.
+JavaScript files are first-class containers next to TypeScript ones (container language `typescript`, so one sidecar sees both and edges cross between them). The SACE host supplies the same canonical discovery manifest for all source extensions.
 
 - **Symbols:** top-level functions, classes, `const` / `let` / `var` bindings and React components (JSX functions or arrows), as in TypeScript. CommonJS exports are symbols too: `exports.x = v` / `module.exports.x = v` is addressable as `exports.x` / `module.exports.x`, and `module.exports = v` as `module.exports` (kind `cjs_export`).
 - **Imports:** ESM `import` lines of JavaScript files and the leading CommonJS `require` declarations (`const x = require("m")`, `const { a, b: c } = require("m")`, `require("m").p`) stay verbatim in `external_imports` (quotes, semicolons, `.js` / `.mjs` / `.cjs` specifiers survive) and their targets join `dep_order`. A `require` after other code stays a normal statement.
@@ -36,9 +36,9 @@ npm run build
 - `SACE_TS_ENGINE`: `tsgo` (default) or `tsc`.
 - `SACE_TSGO_MODE`: `api` (default) keeps one warm `tsgo --api` session (the `@typescript/native-preview/unstable/sync` API) alive across `validate_scoped` calls and falls back to a cold `tsgo --noEmit` run on any session error (after 3 consecutive failures it stays on the CLI); `api-only` disables the fallback (for tests); `cli` always uses `tsgo --noEmit`.
 - `SACE_REPO_ROOT`: Source repo root for `tsconfig` and `node_modules` discovery (set automatically by `sace-server`).
-- `SACE_EXCLUDE`: Comma-separated extra directory names to skip during `import_repo`.
+- `SACE_EXCLUDE`: Comma-separated extra directory names for standalone adapter discovery.
 - `SACE_ADAPTER_ROOT` / `SACE_ADAPTER_PROJECT`: absolute workspace directory and tsconfig, set by `sace-server` from the repo's `sace.toml` `[[adapters]] root` / `project` ([repo facts](../../docs/REPO_CONFIG.md)). When either is set, `compilerOptions` and `paths` come from that project (default: the root's `tsconfig.base.json`, then `tsconfig.json`) instead of walking up from each file.
-- `SACE_RESPECT_GITIGNORE`: on by default. Inside a git worktree, `import_repo` lists files with `git ls-files --cached --others --exclude-standard`, so `.gitignore` (root and nested), `.git/info/exclude` and global excludes apply. `0` / `false` switch back to the recursive walk. Both modes always skip VCS / build / cache / editor / tool-state dot-dirs (`.git`, `.next`, `.turbo`, `.cache`, `.svelte-kit`, `.yarn`, `.vscode`, ...; see `SKIP_DOT_DIRS`, matched case-insensitively), dependency / build / coverage / test-output dirs (`node_modules`, `dist`, `build`, `out`, `target`, `coverage`, `playwright-report`, `test-results`, `cdk.out`, `__pycache__`, ...; see `DEFAULT_EXCLUDED_DIRS`) and `SACE_EXCLUDE`. Generic names that often hold business code, such as `reports/`, are never skipped by default, and neither are other dot-dirs: tracked tooling in `.github/scripts/`, `.scripts/` or `.config/` is imported.
+- The SACE host supplies the canonical file set, including Git and `.saceignore` filtering. Direct standalone testing without SACE uses Git discovery, with `SACE_RESPECT_GITIGNORE=0` available to exercise its walk fallback.
 - `SACE_TS_STREAMING_THRESHOLD`: repos with more TS files than this (default 250) use the streaming importer.
 
 ## Module Resolution

@@ -363,3 +363,122 @@ fn root_gitignore_globs() {
     assert!(!file("src/?.ts", "src/ab.ts"));
     assert!(!rules.ignored("c/a/b.txt", false));
 }
+
+#[test]
+fn shared_discovery_keeps_tracked_sources_and_applies_explicit_repo_ignore() {
+    let dir = Dir::new("deterministic-import");
+    dir.git(&["init", "-q"]);
+    for file in [
+        "src/build/a.ts",
+        "node_modules/committed.ts",
+        "node_modules/local.ts",
+        "src/target/a.ts",
+        "target/generated.ts",
+        "fake-cache/legit.ts",
+        "site/index.ts",
+        "src/site/index.ts",
+        "src/keep.min.js",
+        "src/drop.min.js",
+        "src/vendor/lib.go",
+        "vendor/modules.txt",
+        "vendor/dependency.go",
+        ".hg/store/data",
+    ] {
+        dir.write(file, b"");
+    }
+    dir.write(
+        "target/CACHEDIR.TAG",
+        b"Signature: 8a477f597d28d172789f06886806bc55\n",
+    );
+    dir.write("fake-cache/CACHEDIR.TAG", b"this is not a cache marker\n");
+    dir.write(".gitignore", b"node_modules/\nsrc/build/\n");
+    dir.write(".saceignore", b"/site/\n**/*.min.js\n!src/keep.min.js\n");
+    dir.git(&[
+        "add",
+        "-f",
+        "node_modules/committed.ts",
+        "src/build/a.ts",
+        "site/index.ts",
+    ]);
+    let listing = WorkspaceDiscovery::new(&dir.0)
+        .select(|p| {
+            matches!(
+                Path::new(p).extension().and_then(|ext| ext.to_str()),
+                Some("ts" | "js" | "go")
+            ) || p.starts_with(".hg/")
+        })
+        .discover()
+        .unwrap();
+    assert_eq!(
+        listing.paths,
+        [
+            "fake-cache/legit.ts",
+            "node_modules/committed.ts",
+            "src/build/a.ts",
+            "src/keep.min.js",
+            "src/site/index.ts",
+            "src/target/a.ts",
+            "src/vendor/lib.go",
+        ]
+    );
+}
+
+#[test]
+fn non_git_discovery_and_explain_use_nested_rules_and_negations() {
+    let dir = Dir::new("non-git-explain");
+    dir.write(".gitignore", b"*.txt\n");
+    dir.write("nested/.gitignore", b"!keep.txt\n!sace.txt\n");
+    dir.write("nested/keep.txt", b"keep");
+    dir.write("nested/drop.txt", b"drop");
+    dir.write("nested/sace.txt", b"sace");
+    dir.write(".saceignore", b"# repo rules\n/nested/sace.txt\n");
+    let listing = WorkspaceDiscovery::new(&dir.0)
+        .select(txt)
+        .discover()
+        .unwrap();
+    assert_eq!(listing.paths, ["nested/keep.txt"]);
+    assert_eq!(
+        listing.rejected.get("nested/drop.txt"),
+        Some(&Rejection::Ignored)
+    );
+    let kept = crate::explain_path(&dir.0, "nested/keep.txt").unwrap();
+    assert!(kept.included);
+    let git_rule = kept.rule.unwrap();
+    assert_eq!(git_rule.source, "nested/.gitignore");
+    assert_eq!(git_rule.line, 1);
+    let dropped = crate::explain_path(&dir.0, "nested/sace.txt").unwrap();
+    assert!(!dropped.included);
+    let sace_rule = dropped.rule.unwrap();
+    assert_eq!(sace_rule.source, ".saceignore");
+    assert_eq!(sace_rule.line, 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn non_git_walk_does_not_open_ignored_directories() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = Dir::new("pruned");
+    dir.write(".gitignore", b"/hidden-by-git/\n");
+    dir.write(".saceignore", b"/hidden-by-sace/\n");
+    dir.write("hidden-by-git/file.txt", b"first");
+    dir.write("hidden-by-sace/file.txt", b"second");
+    dir.write("visible.txt", b"visible");
+    for name in ["hidden-by-git", "hidden-by-sace"] {
+        fs::set_permissions(dir.0.join(name), fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let listing = WorkspaceDiscovery::new(&dir.0).select(txt).discover();
+    for name in ["hidden-by-git", "hidden-by-sace"] {
+        fs::set_permissions(dir.0.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let listing = listing.unwrap();
+    assert_eq!(listing.paths, ["visible.txt"]);
+    assert_eq!(
+        listing.rejected.get("hidden-by-git/"),
+        Some(&Rejection::Ignored)
+    );
+    assert!(matches!(
+        listing.rejected.get("hidden-by-sace/"),
+        Some(Rejection::SaceIgnored(_))
+    ));
+}

@@ -343,13 +343,15 @@ type InitializeResult struct {
 
 // ImportRepoParams: `import_repo {repo_root}` -> Snapshot.
 type ImportRepoParams struct {
-	RepoRoot string `json:"repo_root"`
+	RepoRoot string   `json:"repo_root"`
+	Files    []string `json:"files"`
 }
 
 // ImportFilesParams: `import_files {repo_root, files}` -> Snapshot (repo-relative paths).
 type ImportFilesParams struct {
-	RepoRoot string   `json:"repo_root"`
-	Files    []string `json:"files"`
+	RepoRoot       string   `json:"repo_root"`
+	Files          []string `json:"files"`
+	WorkspaceFiles []string `json:"workspace_files"`
 }
 
 // ParseSymbolParams: `parse_symbol {body}` -> ParsedSymbol.
@@ -454,8 +456,8 @@ type PlanMoveContainersParams struct {
 // (see Rehash helpers in hash.go) and Snapshot.ComputeID called. ImportFiles does the same for
 // the given repo-relative paths only. ParseSymbol inspects one declaration body.
 type Extractor interface {
-	ImportRepo(repoRoot string) (*Snapshot, error)
-	ImportFiles(repoRoot string, relPaths []string) (*Snapshot, error)
+	ImportRepo(repoRoot string, files []string) (*Snapshot, error)
+	ImportFiles(repoRoot string, relPaths, workspaceFiles []string) (*Snapshot, error)
 	ParseSymbol(body string) (*ParsedSymbol, error)
 }
 

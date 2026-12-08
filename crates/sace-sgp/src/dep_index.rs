@@ -8,7 +8,7 @@
 //! dependency cache.
 
 use crate::{SgpServer, str_param, usize_param};
-use sace_engine::ObjectStore;
+use sace_engine::{LanguageAdapter, ObjectStore};
 use sace_store_sqlite::dep_index::{
     DepFilter, DepHit, DepIndex, DepLimits, DepSearchMode, DepSymbol, is_dep_symbol_id,
     lockfile_key,
@@ -156,13 +156,15 @@ pub(crate) fn extend_tool_schemas(tools: &mut Value) {
     }
     all.push(json!({
         "name": "read_dependency",
-        "description": "Read one external dependency symbol (`dep:` id from search_symbols \
-            include_deps): contract, doc and body from the read-only lockfile-keyed index; never \
-            stageable",
+        "description": "Read installed dependency declarations by package[::Symbol], or read a dependency symbol by dep: id. Dependency sources cannot be staged.",
         "inputSchema": {
             "type": "object",
-            "required": ["symbol_id"],
-            "properties": { "symbol_id": { "type": "string" } }
+            "oneOf": [{ "required": ["symbol_id"] }, { "required": ["package"] }],
+            "properties": {
+                "symbol_id": { "type": "string" },
+                "package": { "type": "string" },
+                "language": { "type": "string", "enum": ["typescript", "rust", "python", "lean", "php", "go", "swift", "hcl"] }
+            }
         }
     }));
 }
@@ -360,8 +362,24 @@ impl SgpServer {
     pub(crate) fn read_dependency(
         &self,
         store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
         params: &Value,
     ) -> Result<Value, String> {
+        if let Some(package) = str_param(params, "package") {
+            if params.get("symbol_id").is_some() {
+                return Err("use package or symbol_id, not both".into());
+            }
+            let root = self
+                .repo_root
+                .as_deref()
+                .ok_or("dependency reads need a registered checkout")?;
+            return crate::to_json(crate::dependency_sources::read(
+                adapter,
+                root,
+                package,
+                str_param(params, "language"),
+            )?);
+        }
         let sid = str_param(params, "symbol_id").ok_or("symbol_id is required")?;
         if !is_dep_symbol_id(sid) {
             return Err(format!(

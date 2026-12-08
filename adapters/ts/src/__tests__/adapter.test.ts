@@ -480,19 +480,19 @@ test("import respects .gitignore (nested + root) by default and SACE_RESPECT_GIT
   fs.rmSync(path.join(root, "src/gone.ts"));
 
   const paths = (snap: Snapshot): string[] => Object.values(snap.containers).map((c) => c.path_meta).sort();
-  assert.deepEqual(paths(importRepo(root)), ["src/app.ts", "src/nested/keep.ts"]);
-  // Walk fallback: ignores are off, but default-excluded dirs (cdk.out) stay excluded.
+  assert.deepEqual(paths(importRepo(root)), ["cdk.out/asset.ts", "src/app.ts", "src/nested/keep.ts"]);
+  // Standalone compatibility switch disables the Git listing.
   assert.deepEqual(
     withEnv({ SACE_RESPECT_GITIGNORE: "0" }, () => paths(importRepo(root))),
-    ["generated/big.ts", "src/app.ts", "src/nested/keep.ts", "src/nested/local-scratch.ts"],
+    ["cdk.out/asset.ts", "generated/big.ts", "src/app.ts", "src/nested/keep.ts", "src/nested/local-scratch.ts"],
   );
   // SACE_EXCLUDE still applies in git mode.
-  assert.deepEqual(withEnv({ SACE_EXCLUDE: "nested" }, () => paths(importRepo(root))), ["src/app.ts"]);
+  assert.deepEqual(withEnv({ SACE_EXCLUDE: "nested" }, () => paths(importRepo(root))), ["cdk.out/asset.ts", "src/app.ts"]);
 });
 
 // ── Default exclusions never hide business code ─────────────────────────────────────────────
 
-test("import indexes business code under `reports/` dirs and still skips build / coverage / test output", () => {
+test("source under ambiguous directory names is importable, and host manifests are authoritative", () => {
   const root = scratch("reports-dir");
   writeTree(root, {
     "src/billing/reports/aging-report.service.ts": "export function agingReport(days: number): number {\n  return days;\n}\n",
@@ -508,10 +508,16 @@ test("import indexes business code under `reports/` dirs and still skips build /
     ".next/server.ts": "export const next = 1;\n",
   });
   const expected = [
+    ".next/server.ts",
+    "build/out.ts",
+    "coverage/lcov-report/cov.ts",
+    "dist/out.ts",
+    "playwright-report/trace.ts",
     "reports/summary.ts",
     "src/app.ts",
     "src/billing/reports/aging-report.service.ts",
     "src/billing/reports/index.ts",
+    "test-results/run.ts",
   ];
   const paths = (snap: Snapshot): string[] => Object.values(snap.containers).map((c) => c.path_meta).sort();
 
@@ -520,17 +526,33 @@ test("import indexes business code under `reports/` dirs and still skips build /
   assert.deepEqual(paths(walked), expected);
   assert.equal(sym(walked, "agingReport").container_id, ctrByPath(walked, "src/billing/reports/aging-report.service.ts").container_id);
 
-  // `git ls-files`: every file is tracked (even the output dirs); the same exclusion rule applies.
+  // Git-tracked files can sit even under a package directory.
   if (gitAvailable()) {
     execFileSync("git", ["init", "-q"], { cwd: root });
     execFileSync("git", ["add", "-A", "-f"], { cwd: root });
     const tracked = importRepo(root);
-    assert.deepEqual(paths(tracked), expected);
+    assert.deepEqual(paths(tracked), [...expected, "node_modules/pkg/index.ts"].sort());
+    assert.deepEqual(paths(importRepo(root, ["build/out.ts", "src/app.ts"])), ["build/out.ts", "src/app.ts"]);
+    assert.deepEqual(paths(importFiles(root, ["build/out.ts", "src/app.ts"], ["src/app.ts"])), ["src/app.ts"]);
     assert.ok(sym(tracked, "agingReport").body.startsWith("export function agingReport("));
   }
 });
 
 // ── Exact declaration lines ─────────────────────────────────────────────────────────────────
+
+test("explicitly scoped declaration files are available to dependency reads", () => {
+  const root = scratch("dependency-declaration");
+  writeTree(root, {
+    "pkg/index.d.ts": "export declare function query(input: string): number;\n",
+    "pkg/other.d.ts": "export declare function unrelated(): void;\n",
+  });
+  const requested = ["pkg/index.d.ts", "pkg/other.d.ts"];
+  const allowed = ["pkg/index.d.ts"];
+  const result = importFiles(root, requested, allowed);
+  assert.deepEqual(Object.values(result.containers).map((container) => container.path_meta), allowed);
+  assert.match(sym(result, "query").body, /declare function query/);
+  assert.deepEqual(Object.keys(importRepo(root).containers), []);
+});
 
 test("imported symbols carry the exact 1-based declaration line of the original source (full, streaming, incremental)", () => {
   // Built line by line so every expected number is derived, not hand-counted.

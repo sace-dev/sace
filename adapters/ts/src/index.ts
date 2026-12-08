@@ -18,13 +18,15 @@ export function handleRequest(req: AdapterRequest): AdapterResponse {
     switch (req.method) {
       case "import_repo": {
         const repoRoot = String(req.params["repo_root"] ?? "");
-        const snapshot = importRepo(repoRoot);
+        const files = req.params["files"];
+        const snapshot = importRepo(repoRoot, Array.isArray(files) ? files.map(String) : undefined);
         return { id: req.id, ok: true, result: snapshot };
       }
       case "import_files": {
         const repoRoot = String(req.params["repo_root"] ?? "");
         const files = ((req.params["files"] as string[]) ?? []).map(String);
-        return { id: req.id, ok: true, result: importFiles(repoRoot, files) };
+        const workspace = req.params["workspace_files"];
+        return { id: req.id, ok: true, result: importFiles(repoRoot, files, Array.isArray(workspace) ? workspace.map(String) : undefined) };
       }
       case "project_container": {
         const snapshot = req.params["snapshot"] as Snapshot;

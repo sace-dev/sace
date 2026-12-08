@@ -808,9 +808,83 @@ impl StdioAdapter {
     }
 
     /// One-time import of an existing repository on disk into a SACE `Snapshot`.
+    ///
+    /// The host supplies the canonical file set. Older sidecars can still answer the
+    /// same RPC, but any additional containers they return are outside the graph boundary.
     pub fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
-        let val = self.call("import_repo", json!({ "repo_root": repo_root }))?;
-        serde_json::from_value(val).map_err(|e| format!("failed to decode imported snapshot: {e}"))
+        let files = sace_host::WorkspaceDiscovery::new(repo_root)
+            .discover()?
+            .paths;
+        let value = self.call(
+            "import_repo",
+            json!({ "repo_root": repo_root, "files": files }),
+        )?;
+        Self::decode_import(value, &files)
+    }
+
+    fn import_paths(&self, repo_root: &str, requested: &[String]) -> Result<Snapshot, String> {
+        let discovery = sace_host::WorkspaceDiscovery::new(repo_root);
+        let files = discovery.try_check(requested)?.paths;
+        if files.is_empty() {
+            let mut snapshot = Snapshot::default();
+            snapshot.compute_id();
+            return Ok(snapshot);
+        }
+        // These sidecars resolve imports against other source files when importing a subset.
+        // Give them the same context as a full import so excluded files cannot re-enter via linking.
+        let mut params = json!({ "repo_root": repo_root, "files": files });
+        if matches!(
+            self.language.as_str(),
+            "go" | "php" | "python" | "swift" | "typescript"
+        ) {
+            params["workspace_files"] = json!(discovery.discover()?.paths);
+        }
+        let value = self.call("import_files", params)?;
+        Self::decode_import(value, &files)
+    }
+
+    fn decode_import(value: Value, allowed: &[String]) -> Result<Snapshot, String> {
+        let mut snapshot: Snapshot = serde_json::from_value(value)
+            .map_err(|error| format!("failed to decode imported snapshot: {error}"))?;
+        let allowed: BTreeSet<&str> = allowed.iter().map(String::as_str).collect();
+        let dropped: BTreeSet<_> = snapshot
+            .containers
+            .iter()
+            .filter(|(_, container)| !allowed.contains(container.path_meta.as_str()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !dropped.is_empty() {
+            let removed_symbols: BTreeSet<_> = snapshot
+                .symbols
+                .iter()
+                .filter(|(_, symbol)| dropped.contains(&symbol.container_id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            snapshot
+                .symbols
+                .retain(|id, _| !removed_symbols.contains(id));
+            snapshot.containers.retain(|id, _| !dropped.contains(id));
+            for symbol in snapshot.symbols.values_mut() {
+                let previous = symbol.refs.len();
+                symbol
+                    .refs
+                    .retain(|edge| !removed_symbols.contains(&edge.to));
+                if symbol.refs.len() != previous {
+                    symbol.rehash();
+                }
+            }
+            for container in snapshot.containers.values_mut() {
+                let previous = container.dep_order.len();
+                container
+                    .dep_order
+                    .retain(|dependency| !dropped.contains(&dependency.container_id));
+                if container.dep_order.len() != previous {
+                    container.rehash();
+                }
+            }
+            snapshot.compute_id();
+        }
+        Ok(snapshot)
     }
 }
 

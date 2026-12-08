@@ -284,17 +284,17 @@ mod parity {
     }
 
     #[test]
-    fn full_and_partial_imports_skip_bundles_large_files_and_aliases() {
+    fn full_and_partial_imports_keep_large_and_ambiguously_named_source() {
         let fixture =
             Fixture(std::env::temp_dir().join(format!("sace-ts-discovery-{}", std::process::id())));
         fs::create_dir_all(fixture.0.join("build")).unwrap();
         let source = "export const value = 1;\n";
         fs::write(fixture.0.join("source.ts"), source).unwrap();
         fs::write(fixture.0.join("build/bundle.js"), source).unwrap();
-        fs::File::create(fixture.0.join("large.ts"))
-            .unwrap()
-            .set_len(8 * 1024 * 1024 + 1)
-            .unwrap();
+        let large = format!("{source}/*{}*/", " ".repeat(8 * 1024 * 1024));
+        fs::write(fixture.0.join("large.ts"), &large).unwrap();
+        fs::write(fixture.0.join(".saceignore"), "/build/ignored.js\n").unwrap();
+        fs::write(fixture.0.join("build/ignored.js"), source).unwrap();
         #[cfg(unix)]
         sace_host::link_any(
             std::path::Path::new("source.ts"),
@@ -304,15 +304,26 @@ mod parity {
 
         let adapter = TsAdapter::default();
         let root = fixture.0.to_str().unwrap();
-        let paths = ["source.ts", "build/bundle.js", "large.ts", "alias.ts"].map(str::to_owned);
+        let paths = [
+            "source.ts",
+            "build/bundle.js",
+            "build/ignored.js",
+            "large.ts",
+            "alias.ts",
+        ]
+        .map(str::to_owned);
         for snapshot in [
             adapter.import_repo(root).unwrap(),
             adapter.import_files(root, &paths).unwrap(),
         ] {
-            assert_eq!(snapshot.containers.len(), 1);
+            let imported = snapshot
+                .containers
+                .values()
+                .map(|container| container.path_meta.as_str())
+                .collect::<BTreeSet<_>>();
             assert_eq!(
-                snapshot.containers.values().next().unwrap().path_meta,
-                "source.ts"
+                imported,
+                BTreeSet::from(["build/bundle.js", "large.ts", "source.ts"])
             );
         }
     }

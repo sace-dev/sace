@@ -131,9 +131,12 @@ impl RepoLayout {
         let snap = sace_adapter_config::ConfigAdapter::new()
             .import_files(&root, &[CONFIG_PATH.to_string()])
             .map_err(|e| format!("cannot import {CONFIG_PATH}: {e}"))?;
-        snapshot::load_from(&snap)
-            .map(Self::new)
-            .map_err(|e: LoadError| e.to_string())
+        let config = snapshot::load_from(&snap)
+            .map_err(|e: LoadError| e.to_string())?
+            .ok_or_else(|| {
+                format!("cannot import {CONFIG_PATH}: the file is excluded or unreadable")
+            })?;
+        Ok(Self::new(Some(config)))
     }
 
     /// Extra environment for the stdio sidecar of `language`: absolute

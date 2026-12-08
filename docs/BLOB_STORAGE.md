@@ -149,6 +149,15 @@ An upload can optionally run a **`deps sync`** after it completes (the same oper
 - find library APIs with `search_symbols(include_deps: true)` (hits are tagged `source: dependency` and `read_only: true`), and
 - read them with `read_dependency` (or `read_symbol` on a `dep:` id).
 
+`sgp dep read <package>[::<symbol>]` reads the installed package directly and returns declarations
+with package-relative source locations. It uses Node declaration exports, Cargo's locked registry
+versions, Python virtual environments, Lake packages, Composer's installed package manifest, Go
+modules or vendor metadata, SwiftPM checkouts, and Terraform's installed module manifest.
+Use `--language` to resolve a package name shared by multiple ecosystems. For a Rust name pinned
+at several versions, use `name@version`. The checkout must have the dependency installed and the
+corresponding language adapter available for declaration extraction. Direct reads are bounded and
+do not populate the dependency cache.
+
 Dependency sources are indexed in a separate cache, never in the repository database or the blob store.
 
 ## Configuration Reference

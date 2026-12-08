@@ -16,7 +16,7 @@
 //!   `config`, the Markdown overlay, ...) owns stays with that adapter even when a pattern
 //!   also selects it.
 //! - Safety: files over [`TextAdapter::MAX_FILE_BYTES`] (8 MiB), non-UTF-8 files and binary
-//!   files (any NUL byte) are skipped on import, and [`SKIP_DIRS`] are never descended into.
+//!   files (any NUL byte) are skipped on import.
 //! - Validation (fail closed): a text container must sit at a selected path and hold at most one
 //!   live symbol; its body must be non-empty, NUL-free and within the size cap. Otherwise the
 //!   file would not re-import to the same symbol.
@@ -79,26 +79,6 @@ pub const NAMESPACE: &str = "text";
 
 /// Maximum length (in chars) of the `doc` extracted from a body's first non-blank line.
 pub const DOC_MAX_CHARS: usize = 120;
-
-/// Directories never descended into by [`TextAdapter::import_repo`].
-pub const SKIP_DIRS: [&str; 16] = [
-    ".git",
-    "target",
-    "node_modules",
-    "vendor",
-    ".lake",
-    "dist",
-    "build",
-    ".venv",
-    "venv",
-    "__pycache__",
-    ".mypy_cache",
-    ".pytest_cache",
-    ".next",
-    ".turbo",
-    "coverage",
-    ".idea",
-];
 
 /// Why a file's bytes cannot be a text symbol body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,13 +226,8 @@ impl TextAdapter {
     pub fn matches(&self, rel: &str) -> bool {
         let rel = rel.replace('\\', "/");
         let rel = rel.trim_start_matches("./");
-        let mut components = rel.split('/').peekable();
-        while let Some(component) = components.next() {
-            if matches!(component, "" | "." | "..")
-                || component.eq_ignore_ascii_case(".git")
-                || component.contains('\0')
-                || (components.peek().is_some() && SKIP_DIRS.contains(&component))
-            {
+        for component in rel.split('/') {
+            if matches!(component, "" | "." | "..") || component.contains('\0') {
                 return false;
             }
         }
@@ -347,38 +322,52 @@ impl TextAdapter {
 
     /// The shared workspace discovery ([`sace_host::WorkspaceDiscovery`]) for the selected files
     /// under `root`: Git's view of the work tree (tracked and unignored files) inside one, else a
-    /// plain walk; [`SKIP_DIRS`], symlinks and nested repositories skipped, files over the byte
+    /// plain walk; symlinks and nested repositories skipped, files over the byte
     /// cap left out.
     fn discovery<'a>(&'a self, root: &Path) -> sace_host::WorkspaceDiscovery<'a> {
         sace_host::WorkspaceDiscovery::new(root)
             .select(|rel| self.matches(rel))
-            .skip_dirs(&SKIP_DIRS)
-            .filter_ignored(false)
-            .root_gitignore(false)
             .max_file_bytes(self.max_file_bytes)
     }
 
     /// Every selected file under `root` (repo-relative, `/`-separated, sorted), skipping
-    /// [`SKIP_DIRS`], symlinks, nested repositories and untracked Git-ignored files.
+    /// symlinks, nested repositories and untracked Git-ignored files.
     pub fn discover(&self, root: &Path) -> Result<Vec<String>, String> {
         self.discovery(root).discover().map(|listing| listing.paths)
     }
 
     /// Import the files [`Self::discovery`] loaded: binary or non-UTF-8 content cannot
     /// round-trip through a `String` body, so it stays out.
-    fn import_loaded(&self, loaded: &sace_host::Loaded) -> Result<Snapshot, String> {
+    fn import_loaded(loaded: &sace_host::Loaded) -> Result<Snapshot, String> {
         loaded.report("sace-adapter-text");
-        let mut snap = Snapshot::default();
         let extracted = sace_host::parallel_map(&loaded.files, |(rel, text)| {
-            self.check_bytes(text.as_bytes()).ok()?;
+            if text.as_bytes().contains(&0) {
+                return None;
+            }
             let path_slug = sace_model::sha256_hex(rel.as_bytes());
             Some(Self::build_file(rel, text, &path_slug))
         })?;
-        for (ctr, syms) in extracted.into_iter().flatten() {
-            for sv in syms {
-                snap.symbols.insert(sv.symbol_id.clone(), sv);
+        let mut snap = Snapshot::default();
+        let mut binary_count = 0;
+        let mut binary_samples = Vec::new();
+        for ((path, _), file) in loaded.files.iter().zip(extracted) {
+            if let Some((container, symbols)) = file {
+                for symbol in symbols {
+                    snap.symbols.insert(symbol.symbol_id.clone(), symbol);
+                }
+                snap.containers
+                    .insert(container.container_id.clone(), container);
+            } else {
+                binary_count += 1;
+                if binary_samples.len() < 5 {
+                    binary_samples.push(path.as_str());
+                }
             }
-            snap.containers.insert(ctr.container_id.clone(), ctr);
+        }
+        if binary_count > 0 {
+            eprintln!(
+                "sace-adapter-text: warning: skipped {binary_count} binary files: {binary_samples:?}"
+            );
         }
         snap.compute_id();
         Ok(snap)
@@ -646,12 +635,12 @@ impl LanguageAdapter for TextAdapter {
 
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
         let loaded = self.discovery(Path::new(repo_root)).load_repo()?;
-        self.import_loaded(&loaded)
+        Self::import_loaded(&loaded)
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
-        let loaded = self.discovery(Path::new(repo_root)).load(rel_paths)?;
-        self.import_loaded(&loaded)
+        let loaded = self.discovery(Path::new(repo_root)).load_files(rel_paths)?;
+        Self::import_loaded(&loaded)
     }
 
     /// [`Self::import_files`] of a root holding only `content` at `path`, without touching disk:
@@ -662,7 +651,7 @@ impl LanguageAdapter for TextAdapter {
         content: &str,
     ) -> Result<Snapshot, sace_engine::InMemoryParseError> {
         let loaded = self.discovery(Path::new("")).load_in_memory(path, content);
-        Ok(self.import_loaded(&loaded)?)
+        Ok(Self::import_loaded(&loaded)?)
     }
 
     fn is_public(&self, symbol: &SymbolVersion) -> bool {

@@ -127,7 +127,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (any, error) {
 		if b.Extractor == nil {
 			return nil, missing("extract", method)
 		}
-		return nonNilSnapshot(b.Extractor.ImportRepo(p.RepoRoot))
+		return nonNilSnapshot(b.Extractor.ImportRepo(p.RepoRoot, p.Files))
 
 	case protocol.MethodImportFiles:
 		var p protocol.ImportFilesParams
@@ -137,7 +137,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (any, error) {
 		if b.Extractor == nil {
 			return nil, missing("extract", method)
 		}
-		return nonNilSnapshot(b.Extractor.ImportFiles(p.RepoRoot, nonNil(p.Files)))
+		return nonNilSnapshot(b.Extractor.ImportFiles(p.RepoRoot, nonNil(p.Files), p.WorkspaceFiles))
 
 	case protocol.MethodParseSymbol:
 		var p protocol.ParseSymbolParams

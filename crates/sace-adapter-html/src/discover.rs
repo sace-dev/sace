@@ -1,42 +1,15 @@
-//! Repository walk for `.html` / `.htm` / `.svg` / `.blade.php` files: dependency, build and
-//! framework cache directories skipped, simple root `.gitignore` patterns respected, symlinks
-//! never followed, sorted output (the shared [`sace_host::WorkspaceDiscovery`]).
+//! Markup workspace discovery using [`sace_host::WorkspaceDiscovery`].
 
 use crate::dialect::is_html_path;
 use sace_host::WorkspaceDiscovery;
 use std::path::Path;
 
-/// Directories never scanned (VCS metadata, dependencies, build output, framework caches).
-pub const SKIP_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "vendor",
-    "dist",
-    "build",
-    "coverage",
-    ".next",
-    ".nuxt",
-    "storage",
-    "bootstrap/cache",
-    "public/build",
-    "public/vendor",
-    ".lake",
-    ".venv",
-    "__pycache__",
-];
-
 /// The shared workspace discovery ([`sace_host::WorkspaceDiscovery`]) for markup under `root`.
 pub(crate) fn discovery(root: &Path) -> WorkspaceDiscovery<'static> {
-    WorkspaceDiscovery::new(root)
-        .select(is_html_path)
-        .skip_dirs(SKIP_DIRS)
-        .filter_ignored(false)
+    WorkspaceDiscovery::new(root).select(is_html_path)
 }
 
-/// Every markup file under `root`, as sorted `/`-separated relative paths: Git's view of the
-/// work tree (tracked and untracked files minus every exclude rule) inside one, else a walk that
-/// honours the root `.gitignore`.
+/// Sorted repo-relative markup paths accepted by workspace policy.
 pub fn discover(root: &Path) -> Result<Vec<String>, String> {
     discovery(root).discover().map(|listing| listing.paths)
 }
@@ -47,12 +20,14 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn walks_markup_files_skipping_vendor_and_gitignored() {
+    fn walks_markup_files_skipping_marker_verified_vendor_and_gitignored() {
         let base = std::env::temp_dir().join(format!("sace-html-discover-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         for d in [
             "resources/views/layouts",
             "vendor/x",
+            "vendor/composer",
+            "resources/vendor",
             "node_modules/y",
             "public/build",
             "tmp",
@@ -66,6 +41,7 @@ mod tests {
             "resources/views/skip.blade.php",
             "app.php",
             "vendor/x/a.html",
+            "resources/vendor/component.html",
             "node_modules/y/b.html",
             "public/build/c.html",
             "tmp/t.html",
@@ -73,6 +49,7 @@ mod tests {
         ] {
             fs::write(base.join(f), "<p></p>\n").unwrap();
         }
+        fs::write(base.join("vendor/composer/installed.json"), "[]").unwrap();
         fs::write(
             base.join(".gitignore"),
             "# c\ntmp/\nskip.blade.php\n!keep.html\n",
@@ -84,6 +61,8 @@ mod tests {
             [
                 "index.html",
                 "logo.svg",
+                "public/build/c.html",
+                "resources/vendor/component.html",
                 "resources/views/layouts/app.blade.php"
             ]
         );

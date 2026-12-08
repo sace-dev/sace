@@ -1124,7 +1124,8 @@ export function parseSymbol(body: string, options: QuintParseOptions = {}): Quin
  */
 
 /** Directory names never descended into by `importRepo`. */
-const SKIPPED_DIRS: ReadonlySet<string> = new Set(["node_modules", "target", "dist", "_apalache-out"]);
+const VCS_METADATA = new Set([".git", ".hg", ".svn"]);
+const PACKAGE_DIRS = new Set(["node_modules", ".pnpm-store", "__pycache__", ".terraform", ".terragrunt-cache"]);
 
 function sha256Hex(input: string): string {
   return crypto.createHash("sha256").update(input, "utf8").digest("hex");
@@ -1185,7 +1186,7 @@ function toPosix(p: string): string {
   return p.split(nodePath.sep).join("/");
 }
 
-/** Every `.qnt` file under `root` (repo-relative POSIX paths, sorted); skips dot-dirs and build output. */
+/** Standalone walk for Quint files. The SACE host provides the canonical import manifest. */
 export function collectQuintFiles(root: string): string[] {
   const out: string[] = [];
   const walk = (dir: string): void => {
@@ -1196,10 +1197,10 @@ export function collectQuintFiles(root: string): string[] {
       return;
     }
     for (const e of entries) {
-      if (e.name.startsWith(".")) continue;
+      if (VCS_METADATA.has(e.name.toLowerCase())) continue;
       const abs = nodePath.join(dir, e.name);
       if (e.isDirectory()) {
-        if (!SKIPPED_DIRS.has(e.name)) walk(abs);
+        if (!PACKAGE_DIRS.has(e.name) && !(e.name === "cache" && nodePath.basename(dir) === ".yarn")) walk(abs);
       } else if (e.isFile() && e.name.endsWith(QUINT_FILE_EXTENSION)) {
         out.push(toPosix(nodePath.relative(root, abs)));
       }
@@ -1333,10 +1334,10 @@ function readRepoFile(root: string, rel: string): string {
 }
 
 /** `import_repo`: every `.qnt` file under `repoRoot`, one `quint_file` container each. */
-export function importRepo(repoRoot: string): Snapshot {
+export function importRepo(repoRoot: string, files?: string[]): Snapshot {
   const root = nodePath.resolve(repoRoot);
   if (!fs.statSync(root).isDirectory()) throw new Error(`import_repo: not a directory: ${repoRoot}`);
-  return assembleSnapshot(collectQuintFiles(root).map((rel) => importQuintFile(rel, readRepoFile(root, rel))));
+  return importFiles(root, files ?? collectQuintFiles(root));
 }
 
 /**
@@ -1346,11 +1347,21 @@ export function importRepo(repoRoot: string): Snapshot {
  */
 export function importFiles(repoRoot: string, files: string[]): Snapshot {
   const root = nodePath.resolve(repoRoot);
+  const realRoot = fs.realpathSync(root);
   const wanted = Array.from(
     new Set(
       files
         .map((f) => toPosix(f).replace(/^\.\//, ""))
-        .filter((f) => f.endsWith(QUINT_FILE_EXTENSION) && fs.existsSync(nodePath.join(root, f))),
+        .filter((f) => {
+          if (!f.endsWith(QUINT_FILE_EXTENSION) || f.includes(":") || f.includes("\\")) return false;
+          if (f.split("/").some((part) => part === "" || part === "." || part === ".." || VCS_METADATA.has(part.toLowerCase()))) return false;
+          const absolute = nodePath.join(root, f);
+          try {
+            return fs.lstatSync(absolute).isFile() && fs.realpathSync(absolute) === nodePath.join(realRoot, f);
+          } catch {
+            return false;
+          }
+        }),
     ),
   ).sort();
   return assembleSnapshot(wanted.map((rel) => importQuintFile(rel, readRepoFile(root, rel))));

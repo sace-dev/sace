@@ -120,9 +120,10 @@ final class Server
             case 'import_repo':
                 $root = (string) ($params['repo_root'] ?? '');
                 self::$repoRoot = rtrim((string) (realpath($root) ?: $root), '/');
-                return Importer::importRepo($root);
+                $routes = null;
+                return Importer::importRepo($root, $routes, $params['files'] ?? null);
             case 'import_files':
-                return Importer::importFiles((string) ($params['repo_root'] ?? ''), array_values((array) ($params['files'] ?? [])));
+                return Importer::importFiles((string) ($params['repo_root'] ?? ''), array_values((array) ($params['files'] ?? [])), $params['workspace_files'] ?? null);
             case 'project_container':
                 $view = new View(self::snapshotParam($params), self::repoRoot());
                 $cid = (string) ($params['container_id'] ?? '');
