@@ -1,6 +1,6 @@
 use crate::{GitBridgeError, GitRev, GitSourceInventory, GitSourceMode, git_bytes};
-use sace_engine::ObjectStore;
 use sace_engine::store::GitSyncLanding;
+use sace_engine::{ObjectStore, StoreError};
 use sace_host::SourceEncodings;
 use sace_model::Commit;
 use std::collections::BTreeSet;
@@ -107,6 +107,20 @@ pub(super) fn commit_source_revision(
     let Some(sha) = to_sha else {
         return Ok(None);
     };
+    if sha == from_sha
+        && store
+            .get_git_ref_cursor(target_ref)?
+            .is_some_and(|(cursor_sha, cursor_id)| {
+                cursor_sha == sha && cursor_id == expected.commit_id
+            })
+        && store.resolve_git_sha(sha)?.as_ref() == Some(&expected.commit_id)
+    {
+        match store.get_ref(target_ref) {
+            Ok(head) if head == expected.commit_id => return Ok(None),
+            Ok(_) | Err(StoreError::RefNotFound(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     let has_pinned_sources = prefix.is_some()
         || store
             .git_checkout_provenance(&expected.commit_id)?
