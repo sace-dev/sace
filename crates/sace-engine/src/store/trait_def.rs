@@ -8,6 +8,7 @@ use sace_model::{
     SymbolId, SymbolVersion, VersionHash,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Every [`ObjectStore`] method, written ONCE (#296). The trait below and
 /// [`delegate_object_store!`](crate::delegate_object_store) both expand this list, so a wrapper
@@ -42,6 +43,11 @@ macro_rules! __object_store_methods {
                     fn ancestors(&self, commit_id: &str) -> Result<BTreeSet<CommitId>, StoreError>;
                 }
                 provided {
+                    /// Read an immutable snapshot, sharing its backing allocation when the store caches it.
+                    fn get_snapshot_shared(&self, id: &str) -> Result<Arc<Snapshot>, StoreError> {
+                        self.get_snapshot(id).map(Arc::new)
+                    }
+
                     fn get_symbol_in_snapshot(
                         &self,
                         snapshot_id: &str,
@@ -686,6 +692,7 @@ pub mod delegate_prelude {
         SnapshotId, SymbolId, SymbolVersion, VersionHash,
     };
     pub use std::collections::{BTreeMap, BTreeSet};
+    pub use std::sync::Arc;
 }
 
 /// Implement [`ObjectStore`] for a READ-ONLY wrapper store: every `&self` read is forwarded to

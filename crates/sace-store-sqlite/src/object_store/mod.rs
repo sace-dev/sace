@@ -254,10 +254,10 @@ impl SqliteStore {
         Ok(sid)
     }
 
-    pub(crate) fn os_get_snapshot(&self, id: &str) -> Result<Snapshot, StoreError> {
+    pub(crate) fn os_get_snapshot_shared(&self, id: &str) -> Result<Arc<Snapshot>, StoreError> {
         let cached = self.cache().get(id);
         if let Some(hit) = cached {
-            return Ok((*hit).clone());
+            return Ok(hit);
         }
 
         let conn = self.read_conn();
@@ -305,7 +305,7 @@ impl SqliteStore {
         drop(ancestor);
         let snapshot = Arc::new(snapshot);
         self.cache().insert(id.to_string(), Arc::clone(&snapshot));
-        Ok(Arc::try_unwrap(snapshot).unwrap_or_else(|cached| (*cached).clone()))
+        Ok(snapshot)
     }
 
     // Old stores can still have hashes in the JSON manifests alongside indexed rows.

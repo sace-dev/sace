@@ -2,7 +2,7 @@
 //!
 //! Exercises a real `SqliteStore`-backed repository with a clean Git checkout and proves that
 //! `export_pr` on a 4-slice stack:
-//! 1. Hits `ObjectStore::load_diff_snapshots` with zero full `get_snapshot` loads (S1).
+//! 1. Hits `ObjectStore::load_diff_snapshots` with zero full snapshot loads (S1).
 //! 2. Skips intermediate SHA-256 `snapshot_id` computation (`compute_snapshot_ids: false`) (S1/S2).
 //! 3. Passes `base_git_sha: Some(base_sha)` and `untracked_verified: true` on all 4 slices
 //!    when `checkout_matches_commit` proved a clean checkout (S3).
@@ -97,6 +97,11 @@ sace_engine::delegate_object_store! {
     fn get_snapshot(&self, id: &str) -> Result<Snapshot, StoreError> {
         self.full_loads.fetch_add(1, Ordering::SeqCst);
         self.inner.get_snapshot(id)
+    }
+
+    fn get_snapshot_shared(&self, id: &str) -> Result<Arc<Snapshot>, StoreError> {
+        self.full_loads.fetch_add(1, Ordering::SeqCst);
+        self.inner.get_snapshot_shared(id)
     }
 
     fn load_diff_snapshots(

@@ -176,6 +176,9 @@ crate::delegate_object_store! {
     fn get_snapshot(&self, id: &str) -> Result<Snapshot, StoreError> {
         self.holding(id).get_snapshot(id)
     }
+    fn get_snapshot_shared(&self, id: &str) -> Result<Arc<Snapshot>, StoreError> {
+        self.holding(id).get_snapshot_shared(id)
+    }
     fn has_snapshot(&self, id: &str) -> bool {
         self.holding(id).has_snapshot(id)
     }

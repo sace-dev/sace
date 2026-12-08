@@ -132,6 +132,11 @@ sace_engine::delegate_object_store! {
         self.inner.get_snapshot(id)
     }
 
+    fn get_snapshot_shared(&self, id: &str) -> Result<Arc<Snapshot>, StoreError> {
+        self.full_loads.fetch_add(1, Ordering::SeqCst);
+        self.inner.get_snapshot_shared(id)
+    }
+
     fn load_diff_snapshots(
         &self,
         base_snapshot_id: &str,

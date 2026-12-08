@@ -86,3 +86,57 @@ module mergeLayout {
 module mergeLayoutReal { import mergeLayout(ALWAYS_SORT = false, SKIP_MEMBERSHIP = false).* }
 module mergeLayoutAlwaysSort { import mergeLayout(ALWAYS_SORT = true, SKIP_MEMBERSHIP = false).* }
 module mergeLayoutSkipMembership { import mergeLayout(ALWAYS_SORT = false, SKIP_MEMBERSHIP = true).* }
+
+// Two live IDs and three maximal branches suffice to exercise rank ties and a first-parent
+// false agreement. In this domain diff3's equal-side and unchanged-base cases are exhaustive.
+module layoutRepair {
+  const CHECK_FIRST_ONLY: bool
+  type RepairInput = { base: List[str], branches: List[List[str]], ranks: str -> int }
+  pure val ORDERS = Set(["a", "b"], ["b", "a"])
+  pure val RANKS = Set(Map("a" -> 1, "b" -> 2), Map("a" -> 2, "b" -> 1), Map("a" -> 1, "b" -> 1))
+
+  pure def precedes(ranks: str -> int, a: str, b: str): bool =
+    ranks.get(a) < ranks.get(b) or (ranks.get(a) == ranks.get(b) and a == "a" and b == "b")
+
+  pure def projected(ranks: str -> int): List[str] =
+    if (precedes(ranks, "a", "b")) ["a", "b"] else ["b", "a"]
+
+  pure def fullRepair(input: RepairInput): str -> int = {
+    val order = input.branches.foldl(input.branches.head(), (left, right) =>
+      if (left == right or right == input.base) left else right)
+    val first = order[0]
+    val second = order[1]
+    if (precedes(input.ranks, first, second)) input.ranks
+      else input.ranks.set(second, input.ranks.get(first) + 1)
+  }
+
+  pure def optimizedRepair(input: RepairInput): str -> int = {
+    val current = projected(input.ranks)
+    val agrees = if (CHECK_FIRST_ONLY) input.branches.head() == current
+      else input.branches.foldl(true, (allAgree, order) => allAgree and order == current)
+    if (agrees) input.ranks else fullRepair(input)
+  }
+
+  var preview: { input: RepairInput, output: str -> int }
+
+  action init = {
+    val ranks = Map("a" -> 1, "b" -> 2)
+    val order = projected(ranks)
+    preview' = { input: { base: order, branches: [order, order, order], ranks: ranks }, output: ranks }
+  }
+
+  action step = {
+    nondet base = ORDERS.oneOf()
+    nondet first = ORDERS.oneOf()
+    nondet second = ORDERS.oneOf()
+    nondet third = ORDERS.oneOf()
+    nondet ranks = RANKS.oneOf()
+    val input = { base: base, branches: [first, second, third], ranks: ranks }
+    preview' = { input: input, output: optimizedRepair(input) }
+  }
+
+  val sameRanksAsFullRepair = preview.output == fullRepair(preview.input)
+}
+
+module layoutRepairReal { import layoutRepair(CHECK_FIRST_ONLY = false).* }
+module layoutRepairFirstOnly { import layoutRepair(CHECK_FIRST_ONLY = true).* }

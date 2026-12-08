@@ -155,7 +155,7 @@ impl MergeEngine {
             };
         let target_commit = store.get_commit(&target_head)?;
         let parents_vec = target_first_parents(&target_head, branch_commits);
-        let target_snap = store.get_snapshot(&target_commit.snapshot_id)?;
+        let target_snap = store.get_snapshot_shared(&target_commit.snapshot_id)?;
 
         // A symbol whose earlier merged change was undone on the target: a resolution re-applies
         // a body for it, so it is NOT passed to the pure merge (where it would be extraneous).
