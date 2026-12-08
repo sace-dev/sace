@@ -27,19 +27,18 @@ pub(super) fn compare_fresh(
         removed: BTreeSet::new(),
     };
     let mut seen_symbols = BTreeSet::new();
-    store.visit_live_snapshot_symbols(previous_id, &mut |symbol| match fresh
-        .symbols
-        .get_key_value(&symbol.symbol_id)
-        .filter(|(_, candidate)| candidate.alive)
-    {
-        Some((id, candidate)) => {
+    store.visit_live_snapshot_symbols(previous_id, &mut |symbol| {
+        if let Some((id, candidate)) = fresh
+            .symbols
+            .get_key_value(&symbol.symbol_id)
+            .filter(|(_, candidate)| candidate.alive)
+        {
             seen_symbols.insert(id);
             if !same_record(&symbol, candidate) || symbol.source_line != candidate.source_line {
                 result.writes.insert(id.clone(), candidate.clone());
                 result.previous.symbols.insert(id.clone(), symbol);
             }
-        }
-        None => {
+        } else {
             let id = symbol.symbol_id.clone();
             result.writes.insert(id.clone(), symbol.deleted());
             result.previous.symbols.insert(id, symbol);
@@ -48,22 +47,19 @@ pub(super) fn compare_fresh(
     // A path can own multiple containers, so compare by ID.
     let mut seen_containers = BTreeSet::new();
     for before in store.list_containers_in_snapshot(previous_id, "")? {
-        match fresh.containers.get_key_value(&before.container_id) {
-            Some((id, after)) => {
-                seen_containers.insert(id);
-                if !container_meta_eq(&before, after)
-                    || before.members != after.members
-                    || before.ordering_sensitive != after.ordering_sensitive
-                {
-                    result.containers.insert(id.clone(), after.clone());
-                    result.previous.containers.insert(id.clone(), before);
-                }
+        if let Some((id, after)) = fresh.containers.get_key_value(&before.container_id) {
+            seen_containers.insert(id);
+            if !container_meta_eq(&before, after)
+                || before.members != after.members
+                || before.ordering_sensitive != after.ordering_sensitive
+            {
+                result.containers.insert(id.clone(), after.clone());
+                result.previous.containers.insert(id.clone(), before);
             }
-            None => {
-                let id = before.container_id.clone();
-                result.removed.insert(id.clone());
-                result.previous.containers.insert(id, before);
-            }
+        } else {
+            let id = before.container_id.clone();
+            result.removed.insert(id.clone());
+            result.previous.containers.insert(id, before);
         }
     }
     result.writes.extend(

@@ -30,9 +30,9 @@ fn native_initial_inventory_keeps_original_bytes_and_reports_disposition() {
     fs::write(root.join(".saceignore"), "/skip.txt\n").unwrap();
     fs::write(root.join(".sace-encodings"), "latin-1 ticket.txt\n").unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink("ticket.txt", root.join("alias.txt")).unwrap();
+    sace_host::link_any(Path::new("ticket.txt"), &root.join("alias.txt")).unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink("../outside", root.join("outside.txt")).unwrap();
+    sace_host::link_any(Path::new("../outside"), &root.join("outside.txt")).unwrap();
 
     let registry = RepoRegistry::open_at(scratch.path().join("data")).unwrap();
     let imported = import(&registry, &root);
@@ -80,7 +80,7 @@ fn native_initial_inventory_keeps_original_bytes_and_reports_disposition() {
     #[cfg(unix)]
     {
         fs::remove_file(root.join("alias.txt")).unwrap();
-        std::os::unix::fs::symlink("skip.txt", root.join("alias.txt")).unwrap();
+        sace_host::link_any(Path::new("skip.txt"), &root.join("alias.txt")).unwrap();
         observed.clear();
         revision
             .read(b"alias.txt", false, 64, &mut observed)
@@ -205,7 +205,6 @@ fn dirty_git_inventory_keeps_forced_tracked_paths_and_uses_worktree_bytes() {
 #[test]
 fn native_refresh_relinks_a_typescript_import_after_a_directory_alias_retarget() {
     use sace_engine::ObjectStore as _;
-    use std::os::unix::fs::symlink;
 
     let scratch = ScratchDir::new("native-link-retarget").unwrap();
     let root = scratch.path().join("work");
@@ -227,7 +226,7 @@ fn native_refresh_relinks_a_typescript_import_after_a_directory_alias_retarget()
     )
     .unwrap();
     let alias = root.join("alias");
-    symlink("first", &alias).unwrap();
+    sace_host::link_any(Path::new("first"), &alias).unwrap();
 
     let registry = RepoRegistry::open_at(scratch.path().join("data")).unwrap();
     let imported = registry
@@ -269,7 +268,7 @@ fn native_refresh_relinks_a_typescript_import_after_a_directory_alias_retarget()
     assert!(resolves_to(&first, "first/values.ts"));
 
     fs::remove_file(&alias).unwrap();
-    symlink("second", &alias).unwrap();
+    sace_host::link_any(Path::new("second"), &alias).unwrap();
     let refreshed = registry
         .refresh_native_sources("workspace", "main", "test")
         .unwrap()

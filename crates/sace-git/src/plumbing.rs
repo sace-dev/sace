@@ -853,7 +853,7 @@ impl ExportSource for SliceIndex {
         };
         let projected = match policy.for_path(path) {
             sace_host::SourceEncoding::Utf8 => std::borrow::Cow::Borrowed(projected.as_bytes()),
-            encoding => {
+            encoding @ sace_host::SourceEncoding::Latin1 => {
                 let Ok(bytes) = encoding.encode(projected.to_owned()) else {
                     return false;
                 };

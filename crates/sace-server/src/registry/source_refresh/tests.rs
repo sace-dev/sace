@@ -12,7 +12,7 @@ fn native_refresh_publishes_only_changes_and_keeps_original_source_after_reopen(
     fs::write(root.join("notes.txt"), "original notes\n").unwrap();
     fs::write(root.join("raw.bin"), b"\0old").unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink("notes.txt", root.join("alias")).unwrap();
+    sace_host::link_any(Path::new("notes.txt"), &root.join("alias")).unwrap();
 
     let config = RegistryConfig::new(scratch.path().join("data"));
     let clock = Arc::new(SimClock::new(0));
@@ -44,7 +44,7 @@ fn native_refresh_publishes_only_changes_and_keeps_original_source_after_reopen(
     #[cfg(unix)]
     {
         fs::remove_file(root.join("alias")).unwrap();
-        std::os::unix::fs::symlink("renamed.txt", root.join("alias")).unwrap();
+        sace_host::link_any(Path::new("renamed.txt"), &root.join("alias")).unwrap();
     }
 
     let new = registry
