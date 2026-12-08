@@ -1237,6 +1237,113 @@ fn pinned_sync_matches_a_fresh_import_when_a_text_file_becomes_opaque() {
 }
 
 #[test]
+fn pinned_nested_sync_reconciles_ancestor_attributes() {
+    use sace_adapter_md::MarkdownAdapter;
+    use sace_engine::{MemoryStore, ObjectStore};
+
+    let scratch = sace_host::ScratchDir::new("sync-ancestor-attributes").unwrap();
+    let repo = scratch.path();
+    let registered = repo.join("parent/nested");
+    let registered_str = registered.to_str().unwrap();
+    let file = "parent/nested/a.md";
+    let adapter = MarkdownAdapter::new();
+    git(repo, &["init", "-q", "--template="]);
+    git(repo, &["config", "core.autocrlf", "false"]);
+    write_files(repo, &[(file, "# Guide\n")]);
+    git(repo, &["add", "--", file]);
+    git(repo, &["commit", "-qm", "baseline"]);
+
+    let mut previous = git(repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    let mut store = MemoryStore::new();
+    let baseline = adapter.import_repo(registered_str).unwrap();
+    assert_eq!(baseline.containers.len(), 1);
+    let snapshot = store.put_snapshot(baseline).unwrap();
+    let commit = store
+        .put_commit(sace_model::Commit::new(
+            vec![],
+            snapshot,
+            "seed",
+            0,
+            BTreeSet::new(),
+        ))
+        .unwrap();
+    store.record_git_sha(&previous, &commit).unwrap();
+    store
+        .record_git_checkout_provenance(&commit, &previous, "parent/nested/")
+        .unwrap();
+    store.cas_ref("main", None, commit).unwrap();
+
+    let mut check_sync = |message, has_source, expected_full_reconcile, expected_containers| {
+        git(repo, &["commit", "-qm", message]);
+        if has_source {
+            // An unchanged index entry can otherwise keep the existing worktree bytes.
+            fs::remove_file(repo.join(file)).unwrap();
+            git(repo, &["checkout-index", "--", file]);
+        } else {
+            // Registration keeps a real working directory even when the pin contains none.
+            fs::create_dir_all(&registered).unwrap();
+        }
+        let target = git(repo, &["rev-parse", "HEAD"]).trim().to_owned();
+        let fresh = adapter.import_repo(registered_str).unwrap();
+        assert_eq!(fresh.containers.len(), expected_containers, "{message}");
+        let report = sace_git::sync_from_git(
+            &mut store,
+            &adapter,
+            &registered,
+            &previous,
+            Some(&target),
+            "main",
+            None,
+        )
+        .unwrap();
+        let synced = store.get_snapshot(&report.snapshot_id).unwrap();
+        assert_eq!(
+            synced.containers.keys().collect::<Vec<_>>(),
+            fresh.containers.keys().collect::<Vec<_>>(),
+            "{message}"
+        );
+        assert_eq!(report.reconciled_entire_tree, expected_full_reconcile);
+        assert!(sace_git::checkout_matches_commit(
+            &registered,
+            &store,
+            &report.head_commit_id,
+            Some(&target),
+        ));
+        previous = target;
+    };
+
+    write_files(repo, &[("sibling/.gitattributes", "*.md text eol=crlf\n")]);
+    git(repo, &["add", "--", "sibling/.gitattributes"]);
+    check_sync("add unrelated rules", true, false, 1);
+    write_files(
+        repo,
+        &[(
+            ".gitattributes",
+            "parent/nested/a.md working-tree-encoding=UTF-16LE\n",
+        )],
+    );
+    git(repo, &["add", "--", ".gitattributes"]);
+    check_sync("add root rules", true, true, 0);
+    git(repo, &["mv", ".gitattributes", "parent/.gitattributes"]);
+    write_files(
+        repo,
+        &[(
+            "parent/.gitattributes",
+            "nested/a.md working-tree-encoding=UTF-16LE\n",
+        )],
+    );
+    git(repo, &["add", "--", "parent/.gitattributes"]);
+    check_sync("move rules to intermediate ancestor", true, true, 0);
+    git(repo, &["rm", "parent/.gitattributes"]);
+    check_sync("remove intermediate rules", true, true, 1);
+
+    git(repo, &["rm", "--", file]);
+    write_files(repo, &[(".gitattributes", "*.md text eol=lf\n")]);
+    git(repo, &["add", "--", ".gitattributes"]);
+    check_sync("change rules and remove the last source", false, true, 0);
+}
+
+#[test]
 fn clean_head_ignores_untracked_files_outside_registration_only() {
     let checkout = Checkout::new("clean-head");
     let registered = checkout.repo.join("project");

@@ -4,7 +4,7 @@
 use super::{SyncReport, commit_rewrite, fresh_delta, restorable_provenance, source_revision};
 use crate::{GitBridgeError, GitRev, GitSourceInventory};
 use sace_engine::{LanguageAdapter, ObjectStore};
-use sace_model::Commit;
+use sace_model::{Commit, Snapshot};
 use std::path::Path;
 
 pub(super) fn reconcile(
@@ -16,13 +16,18 @@ pub(super) fn reconcile(
     mut report: SyncReport,
 ) -> Result<SyncReport, GitBridgeError> {
     let inventory = GitSourceInventory::read(repo, &GitRev::new(&report.git_to)?)?;
-    let aliases =
-        crate::source_inventory::inventory_aliases(&inventory, repo, import_root)?.into_links();
-    let paths = inventory.path_lookup(repo)?;
-    let fresh = sace_host::with_pinned_source_paths(paths, || {
-        adapter.import_with_source_aliases(&import_root.to_string_lossy(), None, &aliases)
-    })
-    .map_err(GitBridgeError::Adapter)?;
+    let fresh = if inventory.entries.is_empty() {
+        // Git does not materialize a registered directory with no tracked entries.
+        Snapshot::default()
+    } else {
+        let aliases =
+            crate::source_inventory::inventory_aliases(&inventory, repo, import_root)?.into_links();
+        let paths = inventory.path_lookup(repo)?;
+        sace_host::with_pinned_source_paths(paths, || {
+            adapter.import_with_source_aliases(&import_root.to_string_lossy(), None, &aliases)
+        })
+        .map_err(GitBridgeError::Adapter)?
+    };
     let fresh_delta::FreshDelta {
         previous,
         writes,
