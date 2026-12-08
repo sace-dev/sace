@@ -279,8 +279,8 @@ pub fn exact_checkout_sync_prefix(
 }
 
 /// Fail-closed checkout equivalence proof for delta validation (#334): returns `true` only when
-/// the entire Git working tree at `dir` is clean (no tracked, staged, or untracked changes), its
-/// `HEAD` equals `expected_sha` (if given), and `store` records exact checkout provenance
+/// the entire Git working tree at `dir` reports clean, no index entry is assume-unchanged or
+/// skip-worktree, `HEAD` equals `expected_sha` (if given), and `store` records checkout provenance
 /// `(git_sha, subdir_prefix)` for `commit_id` matching `dir`'s `HEAD` and `--show-prefix`.
 pub fn checkout_matches_commit(
     dir: &Path,
@@ -306,6 +306,20 @@ pub fn checkout_matches_commit(
             recorded_sha == want_sha && recorded_prefix == prefix
         });
     if !provenance_matches {
+        return false;
+    }
+    // Git status can hide working-tree changes under assume-unchanged or skip-worktree.
+    // ls-files -v emits lowercase tags for the former and S for the latter. Check from the
+    // Git root even for a subdirectory checkout, because its dependencies may live outside it.
+    if !git_bytes(
+        dir,
+        &["--no-literal-pathspecs", "ls-files", "-v", "-z", "--", ":/"],
+    )
+    .is_ok_and(|index| {
+        index
+            .split(|&byte| byte == b'\0')
+            .all(|entry| entry.is_empty() || entry.starts_with(b"H "))
+    }) {
         return false;
     }
     let Ok(dirty) = git(

@@ -448,6 +448,20 @@ fn references_are_ignored_when_the_referring_file_differs_on_disk() {
 
 #[test]
 fn aliased_references_require_clean_checkout_provenance_for_dependencies() {
+    check_alias_dependency_provenance(None);
+}
+
+#[test]
+fn aliased_references_reject_dependencies_marked_assume_unchanged() {
+    check_alias_dependency_provenance(Some(("--assume-unchanged", "--no-assume-unchanged")));
+}
+
+#[test]
+fn aliased_references_reject_dependencies_marked_skip_worktree() {
+    check_alias_dependency_provenance(Some(("--skip-worktree", "--no-skip-worktree")));
+}
+
+fn check_alias_dependency_provenance(hidden_entry: Option<(&str, &str)>) {
     let files = [
         (
             "src/session.ts",
@@ -504,15 +518,30 @@ fn aliased_references_require_clean_checkout_provenance_for_dependencies() {
     let definitions = adapter.defined.lock().unwrap().len();
     assert!(probes > 0 || definitions > 0);
 
-    let factory = dir.path().join("src/factory.ts");
+    let factory_path = "src/factory.ts";
+    let factory = dir.path().join(factory_path);
+    if let Some((hide, _)) = hidden_entry {
+        git(dir.path(), &["update-index", hide, "--", factory_path]);
+    }
     std::fs::write(&factory, "export { B as Session } from './session';\n").unwrap();
+    if hidden_entry.is_some() {
+        assert!(git(dir.path(), &["status", "--porcelain"]).is_empty());
+    }
     let dirty_dependency = query(&mut store);
+    assert_eq!(
+        dirty_dependency["coverage"]["compiler_checkout_verified"],
+        json!(false),
+        "{dirty_dependency:#}"
+    );
     assert_eq!(
         dirty_dependency["callers"],
         json!([]),
         "{dirty_dependency:#}"
     );
     std::fs::write(factory, &files[1].1).unwrap();
+    if let Some((_, unhide)) = hidden_entry {
+        git(dir.path(), &["update-index", unhide, "--", factory_path]);
+    }
     let untracked_declaration = dir.path().join("src/other.d.ts");
     std::fs::write(&untracked_declaration, "declare const test: unknown;\n").unwrap();
     let untracked_dependency = query(&mut store);

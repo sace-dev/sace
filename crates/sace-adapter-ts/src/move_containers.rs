@@ -646,10 +646,10 @@ fn rewrite_snippet(
     suffix: &str,
     warnings: &mut Vec<DynamicStringWarning>,
 ) -> Result<Option<String>, String> {
-    if !(body.contains("import")
-        || body.contains("from")
-        || body.contains("require")
-        || body.contains("module"))
+    // A global `require` identifier may be written with Unicode escapes.
+    if !["import", "from", "require", "module", r"\u"]
+        .into_iter()
+        .any(|keyword| body.contains(keyword))
     {
         return Ok(None);
     }

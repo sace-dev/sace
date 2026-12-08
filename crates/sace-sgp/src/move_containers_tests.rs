@@ -391,6 +391,10 @@ fn large_typescript_move_preserves_computed_specifier_warnings() {
     };
     add("target", "export function target() {}".into());
     add(
+        "escaped",
+        r"export function escaped(path: string) { return r\u0065quire(path); }".into(),
+    );
+    add(
         "loader",
         "export async function loader(path: string) { return import /* lazy */ (path); }".into(),
     );
@@ -446,8 +450,11 @@ fn large_typescript_move_preserves_computed_specifier_warnings() {
         .as_array()
         .expect("warnings");
     let paths: Vec<_> = warnings.iter().filter_map(|w| w["path"].as_str()).collect();
-    assert_eq!(paths, ["src/loader.ts", "src/resolver.ts"]);
-    assert_eq!(spy.widest_slice.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        paths,
+        ["src/escaped.ts", "src/loader.ts", "src/resolver.ts"]
+    );
+    assert_eq!(spy.widest_slice.load(Ordering::Relaxed), 4);
 }
 
 /// An importer of a directory entry names the directory (or only `.` / `..`), not the file.
