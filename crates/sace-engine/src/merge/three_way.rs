@@ -314,27 +314,40 @@ pub(super) fn repair_layout(
     }
 }
 
-/// `base`'s member order for the merged `ctr`, when the merge changed nothing about its layout:
-/// the same live members, each at its rank in `base`, and the same `order_ver`. An imported
-/// container lists members in source order, which `(order_rank, symbol_id)` need not reproduce,
-/// so re-deriving it would rewrite (and re-check) files the other side never touched.
+/// Preserve the parents' agreed order when membership, ranks, and order version are unchanged.
+/// Imported source order can differ from `(order_rank, symbol_id)` order.
 pub(super) fn inherited_layout<'a>(
-    base: &'a Snapshot,
+    mut parents: impl Iterator<Item = &'a Snapshot>,
     ctr: &Container,
     live: &[(&SymbolId, u64)],
 ) -> Option<&'a Vec<SymbolId>> {
-    let old = base.containers.get(&ctr.container_id)?;
-    if old.order_ver != ctr.order_ver || old.members.len() != live.len() {
+    let first = parents.next()?;
+    let old = first.containers.get(&ctr.container_id)?;
+    if old.order_ver != ctr.order_ver
+        || old.members.len() != live.len()
+        || old.members == ctr.members
+        || old.members.iter().collect::<BTreeSet<_>>().len() != live.len()
+    {
         return None;
     }
     let ranks: BTreeMap<&SymbolId, u64> = live.iter().copied().collect();
-    old.members
-        .iter()
-        .all(|id| {
-            let was = base.symbols.get(id).map(|symbol| symbol.order_rank);
-            was.is_some() && ranks.get(id).copied() == was
+    let ranks_match = |parent: &Snapshot| {
+        old.members.iter().all(|id| {
+            let rank = parent.symbols.get(id).map(|symbol| symbol.order_rank);
+            rank.is_some() && ranks.get(id).copied() == rank
         })
-        .then_some(&old.members)
+    };
+    (ranks_match(first)
+        && parents.all(|parent| {
+            parent
+                .containers
+                .get(&ctr.container_id)
+                .is_some_and(|container| {
+                    container.order_ver == ctr.order_ver && container.members == old.members
+                })
+                && ranks_match(parent)
+        }))
+    .then_some(&old.members)
 }
 
 /// The fields of a [`MergeResolution::Container`](super::MergeResolution::Container).

@@ -611,6 +611,36 @@ mod corpus {
     }
 
     #[tokio::test]
+    async fn imported_class_methods_and_trailing_trivia_stay_byte_exact() {
+        round_trip_with_adapter(
+            "class-trailing-trivia-builtin",
+            "typescript=builtin",
+            &[
+                (
+                    "tsconfig.json",
+                    r#"{"compilerOptions":{"strict":true,"target":"ES2022"},"include":["*.ts"]}"#,
+                ),
+                (
+                    "edits.ts",
+                    "export function left(): number { return 1; }\n\nexport function right(): number { return 2; }\n",
+                ),
+                (
+                    "untouched.ts",
+                    "export class Untouched {\n    getValue(): number {\n        return 0;\n    }\n}\n",
+                ),
+            ],
+            &[],
+            "edits.ts",
+            ("return 1;", "return 3;"),
+            Some(CommentProbe {
+                path: "untouched.ts",
+                snippet: "return 0;",
+            }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn nested_typescript_project_resolves_test_shim() {
         round_trip_stdio(
             "nested",

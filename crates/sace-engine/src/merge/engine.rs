@@ -788,8 +788,11 @@ impl MergeEngine {
                     members.sort();
                     ctr.members = members.into_iter().map(|(_, sid)| sid).collect();
                     ctr.order_ver = ctr.order_ver.max(order_ver);
-                    // Onto a valid base, an unchanged layout stays exactly as the base has it.
-                    if let Some(layout) = valid_base.and_then(|b| inherited_layout(b, &ctr, live)) {
+                    let layout = match valid_base {
+                        Some(base) => inherited_layout(std::iter::once(base), &ctr, live),
+                        None => inherited_layout(snaps.values(), &ctr, live),
+                    };
+                    if let Some(layout) = layout {
                         ctr.members.clone_from(layout);
                     }
                     ctr.rehash();

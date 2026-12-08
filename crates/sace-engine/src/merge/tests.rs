@@ -485,6 +485,85 @@ fn merge_preserves_inherited_symbols_with_split_provenance() {
 }
 
 #[test]
+fn merge_preview_keeps_untouched_imported_layout_out_of_validation() {
+    let (mut store, root) = layout_repo();
+    let base = dag_commit(&mut store, &[&root], "import", |snapshot| {
+        let mut imported = Container::new("imported", "mock", "module", "imported.mock", true);
+        let mut class = sym("class", "Class", "imported");
+        class.order_rank = 1;
+        class.rehash();
+        let mut method = sym("method", "Class.method", "imported");
+        method.parent_id = Some(class.symbol_id.clone());
+        method.order_rank = 100;
+        method.rehash();
+        let mut trailing = sym("trailing", "trailing", "imported");
+        trailing.order_rank = 2;
+        trailing.rehash();
+
+        imported.members = vec!["class".into(), "method".into(), "trailing".into()];
+        imported.rehash();
+        snapshot
+            .containers
+            .insert(imported.container_id.clone(), imported);
+        for symbol in [class, method, trailing] {
+            snapshot.symbols.insert(symbol.symbol_id.clone(), symbol);
+        }
+        vec!["class".into(), "method".into(), "trailing".into()]
+    });
+    let imported = store
+        .get_snapshot(&store.get_commit(&base).unwrap().snapshot_id)
+        .unwrap()
+        .containers["imported"]
+        .clone();
+    let left = branch(&mut store, &base, "left", &[("a", "fn a() { left }")]);
+    let right = branch(&mut store, &base, "right", &[("b", "fn b() { right }")]);
+
+    for commits in [[left.clone(), right.clone()], [right, left]] {
+        let adapter = BodyAdapter::default();
+        let outcome = merged(MergeEngine::merge_commits(&store, &adapter, &commits).unwrap());
+        assert_eq!(outcome.containers["imported"], imported);
+        assert_eq!(outcome.symbols["a"].body, "fn a() { left }");
+        assert_eq!(outcome.symbols["b"].body, "fn b() { right }");
+        assert_eq!(
+            *adapter.checked.lock().unwrap(),
+            [BTreeSet::from(["a".into(), "b".into()])]
+        );
+    }
+}
+
+#[test]
+fn merge_preview_rebuilds_imported_layout_with_duplicate_members() {
+    let (mut store, root) = layout_repo();
+    let base = dag_commit(&mut store, &[&root], "import", |snapshot| {
+        let mut imported = Container::new("imported", "mock", "module", "imported.mock", true);
+        imported.members = vec!["first".into(), "first".into()];
+        imported.rehash();
+        snapshot
+            .containers
+            .insert(imported.container_id.clone(), imported);
+        for id in ["first", "second"] {
+            snapshot.symbols.insert(id.into(), sym(id, id, "imported"));
+        }
+        vec!["first".into(), "second".into()]
+    });
+    let left = branch(&mut store, &base, "left", &[("a", "fn a() { left }")]);
+    let right = branch(&mut store, &base, "right", &[("b", "fn b() { right }")]);
+
+    let adapter = BodyAdapter::default();
+    let outcome = merged(MergeEngine::merge_commits(&store, &adapter, &[left, right]).unwrap());
+    assert_eq!(outcome.containers["imported"].members, ["first", "second"]);
+    assert_eq!(
+        *adapter.checked.lock().unwrap(),
+        [BTreeSet::from([
+            "a".into(),
+            "b".into(),
+            "first".into(),
+            "second".into(),
+        ])]
+    );
+}
+
+#[test]
 fn resolutions_keep_the_merge_order_independent() {
     let (mut store, root) = resolution_repo();
     let a = branch(&mut store, &root, "ba", &[("f", "fn f() { a }")]);
