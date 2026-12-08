@@ -33,7 +33,10 @@ pub type AgentId = String;
 
 /// Deterministic hex-encoded SHA-256 helper.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
+    hex_digest(&Sha256::digest(bytes))
+}
+
+fn hex_digest(digest: &[u8]) -> String {
     let mut out = String::with_capacity(64);
     for b in digest {
         use std::fmt::Write as _;
@@ -64,6 +67,43 @@ pub fn content_hash<T: Serialize + ?Sized>(value: &T) -> String {
     let bytes =
         serde_json::to_vec(value).expect("canonical JSON encoding of a hashable SACE object");
     sha256_hex(&bytes)
+}
+
+/// Hash ordered snapshot roots using the same canonical JSON as [`Snapshot::compute_id`].
+/// The input is sorted by object ID and already reflects overrides and container deletions.
+/// At most one encoded root pair is buffered.
+pub fn snapshot_id_from_roots<E>(
+    symbols: impl Iterator<Item = Result<(String, String), E>>,
+    containers: impl Iterator<Item = Result<(String, String), E>>,
+    json_error: impl Fn(serde_json::Error) -> E,
+) -> Result<SnapshotId, E> {
+    let mut hash = Sha256::new();
+    let mut encoded_pair = Vec::new();
+    hash.update(b"[");
+    hash_root_list(&mut hash, &mut encoded_pair, symbols, &json_error)?;
+    hash.update(b",");
+    hash_root_list(&mut hash, &mut encoded_pair, containers, &json_error)?;
+    hash.update(b"]");
+    Ok(hex_digest(&hash.finalize()))
+}
+
+fn hash_root_list<E>(
+    hash: &mut Sha256,
+    encoded_pair: &mut Vec<u8>,
+    roots: impl Iterator<Item = Result<(String, String), E>>,
+    json_error: &impl Fn(serde_json::Error) -> E,
+) -> Result<(), E> {
+    hash.update(b"[");
+    for (index, root) in roots.enumerate() {
+        if index != 0 {
+            hash.update(b",");
+        }
+        encoded_pair.clear();
+        serde_json::to_writer(&mut *encoded_pair, &root?).map_err(json_error)?;
+        hash.update(&*encoded_pair);
+    }
+    hash.update(b"]");
+    Ok(())
 }
 
 /// Typed dependency edge between symbols or cross-language contract nodes (§2.3).

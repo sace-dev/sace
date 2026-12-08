@@ -44,3 +44,4 @@ import SACE.BranchPolicy
 import SACE.BranchDelete
 import SACE.HeavyLane
 import SACE.PrDryRun
+import SACE.SourceInventory

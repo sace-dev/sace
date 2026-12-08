@@ -19,6 +19,8 @@ pub enum StoreError {
     CommitNotFound(String),
     #[error("snapshot not found: {0}")]
     SnapshotNotFound(String),
+    #[error("snapshot address is already occupied: {0}")]
+    SnapshotAddressConflict(String),
     /// The storage backend itself failed (I/O, SQL, codec). Never silently swallowed.
     #[error("storage backend error: {0}")]
     Backend(String),
@@ -90,7 +92,7 @@ impl<'a> CommitPins<'a> {
 #[derive(Debug, Clone, Copy)]
 pub enum GitSyncLanding<'a> {
     /// An O(k) delta commit ([`ObjectStore::commit_delta_full`]): snapshot rows, commit and ref
-    /// CAS.
+    /// CAS. The snapshot address must be fresh. Use `Ref` to share an existing snapshot.
     Delta(DeltaCommit<'a>),
     /// The snapshot and commit are already stored (content-addressed, unreachable until the ref
     /// moves); only the ref CAS remains ([`ObjectStore::cas_ref`]).

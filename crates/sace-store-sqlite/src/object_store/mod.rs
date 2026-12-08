@@ -4,6 +4,7 @@ mod commit_ops;
 mod graph_queries;
 mod search_grep;
 mod slice_delta;
+mod snapshot_digest;
 
 #[cfg(test)]
 mod delta_chain_tests;

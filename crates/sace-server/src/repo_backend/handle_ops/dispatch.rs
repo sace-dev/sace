@@ -379,7 +379,10 @@ impl RepoHandle {
         }
         let (effective_lane, compile_class) =
             self.dispatch_compile_routing(&call, lane, routing_tx.as_ref());
-        let permit_res = if effective_lane == crate::scheduler::JobLane::Compile
+        let source_sync = crate::scheduler::git_tool_may_sync_sources(call.tool);
+        let permit_res = if source_sync {
+            self.sgp().scheduler().try_admit_source_sync()
+        } else if effective_lane == crate::scheduler::JobLane::Compile
             && compile_class == crate::scheduler::CompileClass::Heavy
         {
             self.sgp()
@@ -388,7 +391,7 @@ impl RepoHandle {
         } else {
             self.sgp().admit_lane(effective_lane, class)
         };
-        let _permit = match permit_res {
+        let permit = match permit_res {
             Ok(permit) => permit,
             Err(refused) => {
                 return Some(crate::scheduler::admission_rejected_reply(
@@ -398,6 +401,7 @@ impl RepoHandle {
                 ));
             }
         };
+        let _batch_scope = source_sync.then(|| permit.source_sync_scope());
         match (call.tool, call.tx_id) {
             ("begin_tx", _) => self.sgp_begin_tx(session_key, msg, &call),
             ("abort", Some(tx_id)) => self.sgp_abort(session_key, msg, &call, tx_id),

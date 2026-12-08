@@ -28,6 +28,7 @@ mod materialize;
 mod plumbing;
 mod pull;
 mod source_export;
+mod source_inventory;
 mod surgical;
 mod sync;
 
@@ -51,6 +52,7 @@ pub use pull::{
     pull_from_git_advancing_worktree,
 };
 pub use source_export::source_export_snapshots;
+pub use source_inventory::{GitSourceEntry, GitSourceInventory, GitSourceMode, git_source_aliases};
 pub use surgical::{
     AnchoredBranchExportReport, SurgicalExportReport, export_branch_anchored, export_full,
     export_receipts, export_surgical, export_surgical_scoped, export_surgical_verified,

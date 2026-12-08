@@ -9,25 +9,34 @@
 //! structural cache detection define the common import boundary.
 //!
 //! - [`WorkspaceDiscovery::discover`]: every selected file under the root (Git's view of the work
-//!   tree inside one, else a walk).
+//!   tree inside one, else a walk with native ignore matching).
 //! - [`WorkspaceDiscovery::check`]: the subset of explicit paths (an `import_files` request) that
 //!   discovery could have listed.
-//! - [`WorkspaceDiscovery::load`]: the UTF-8 contents of checked paths, with non-UTF-8 files and
-//!   every rejected entry reported instead of silently dropped.
+//! - [`WorkspaceDiscovery::load`]: the decoded text of checked paths, with undecodable files
+//!   and every rejected entry reported.
 
 mod gitignore_fallback;
+mod inventory;
 mod policy;
+mod snapshot_path;
+mod worktree_inventory;
 
 pub use gitignore_fallback::RootGitignore;
 #[cfg(test)]
 use gitignore_fallback::glob;
+pub use inventory::{
+    FilesystemEntry, FilesystemInventory, FilesystemKind, InventoryFile, InventoryOpenError,
+};
 
 pub use policy::{
     IgnoreMatch, PathExplanation, explain_path, is_structural_directory, read_sace_ignore,
     sace_ignored_paths, sace_ignored_paths_with_rules, structural_directory,
 };
+pub use snapshot_path::{
+    PathResolution, SnapshotPath, resolve_filesystem_path, resolve_snapshot_path,
+};
 
-use crate::{command, spawn_in_group_with_stdin, wait_bounded};
+use crate::{SourceDecodeError, SourceEncodings, command, spawn_in_group_with_stdin, wait_bounded};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{Read as _, Write as _};
@@ -49,7 +58,7 @@ pub enum Rejection {
     GitMetadata,
     /// Lies under a directory the adapter never scans.
     SkippedDir,
-    /// Hidden by Git's exclude rules (or, outside Git, the root `.gitignore`).
+    /// Hidden by Git's exclude rules (or by the local `.gitignore` rules outside Git).
     Ignored,
     /// An explicit repo-level .saceignore rule.
     SaceIgnored(IgnoreMatch),
@@ -62,10 +71,14 @@ pub enum Rejection {
     NestedRepository,
     /// Does not exist (any more).
     Missing,
+    /// Could not read the path or its metadata.
+    Unreadable,
     /// Exists but is not a regular file / directory where one is required.
     NotRegularFile,
     /// Larger than the configured byte cap.
     TooLarge,
+    /// A NUL byte marks opaque content.
+    Binary,
     /// The same physical file as this (lexicographically earlier) spelling on a
     /// case-insensitive filesystem.
     CaseAlias(String),
@@ -83,8 +96,10 @@ impl fmt::Display for Rejection {
             Self::Symlink => f.write_str("symlink (never followed)"),
             Self::NestedRepository => f.write_str("inside a nested Git repository"),
             Self::Missing => f.write_str("missing"),
+            Self::Unreadable => f.write_str("unreadable"),
             Self::NotRegularFile => f.write_str("not a regular file"),
             Self::TooLarge => f.write_str("over the byte cap"),
+            Self::Binary => f.write_str("binary content (NUL byte)"),
             Self::CaseAlias(first) => write!(f, "case alias of {first:?}"),
         }
     }
@@ -105,10 +120,11 @@ pub struct Listing {
 /// Contents [`WorkspaceDiscovery::load`] read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Loaded {
-    /// `(path, contents)` of every accepted UTF-8 file, sorted by path.
+    /// Declared encodings used while decoding the source files.
+    pub source_encodings: SourceEncodings,
+    /// `(path, contents)` of every decoded text file, sorted by path.
     pub files: Vec<(String, String)>,
-    /// Accepted files whose contents are not UTF-8 (they cannot round-trip through a `String`
-    /// body), sorted.
+    /// Files without a declared legacy encoding whose bytes cannot be decoded as UTF-8, sorted.
     pub non_utf8: Vec<String>,
     /// See [`Listing::non_utf8_names`].
     pub non_utf8_names: usize,
@@ -137,6 +153,24 @@ impl Loaded {
                 "{label}: warning: skipped {large_count} files over the byte cap: {samples:?}"
             );
         }
+        let binary = self
+            .rejected
+            .iter()
+            .filter(|(_, reason)| **reason == Rejection::Binary);
+        let binary_count = binary.clone().count();
+        if binary_count > 0 {
+            let samples: Vec<_> = binary.take(5).map(|(path, _)| path.as_str()).collect();
+            eprintln!("{label}: warning: skipped {binary_count} binary files: {samples:?}");
+        }
+        let unreadable = self
+            .rejected
+            .iter()
+            .filter(|(_, reason)| **reason == Rejection::Unreadable);
+        let unreadable_count = unreadable.clone().count();
+        if unreadable_count > 0 {
+            let samples: Vec<_> = unreadable.take(5).map(|(path, _)| path.as_str()).collect();
+            eprintln!("{label}: warning: skipped {unreadable_count} unreadable files: {samples:?}");
+        }
         if !self.non_utf8.is_empty() {
             let samples: Vec<_> = self.non_utf8.iter().take(5).collect();
             eprintln!(
@@ -159,7 +193,7 @@ type DirPredicate<'a> = Box<dyn Fn(&Path, &str) -> bool + 'a>;
 
 /// The shared discovery service (see the module docs). Build with [`WorkspaceDiscovery::new`]
 /// and the builder methods; the defaults list every file, skip only `.git`, use Git, filter
-/// explicit paths through Git's exclude rules and honour the root `.gitignore` outside Git.
+/// explicit paths through Git's exclude rules and honour local `.gitignore` rules outside Git.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent builder switches, each documented on its setter"
@@ -244,13 +278,13 @@ impl<'a> WorkspaceDiscovery<'a> {
     }
 
     /// Drop explicit paths ([`Self::check`]) that Git's exclude rules hide (tracked files are
-    /// never ignored) or, outside Git, that the root `.gitignore` matches.
+    /// never ignored) or, outside Git, that local `.gitignore` rules match.
     pub fn filter_ignored(mut self, filter: bool) -> Self {
         self.filter_ignored = filter;
         self
     }
 
-    /// Outside a Git work tree, honour the simple patterns of the root `.gitignore`.
+    /// Outside a Git work tree, honour root and nested `.gitignore` rules.
     pub fn root_gitignore(mut self, honour: bool) -> Self {
         self.root_gitignore = honour;
         self
@@ -348,7 +382,7 @@ impl<'a> WorkspaceDiscovery<'a> {
     }
 
     /// Every selected file under the root: inside a Git work tree, Git's view of it (tracked and
-    /// untracked files minus every exclude rule); else a walk honouring the root `.gitignore`
+    /// untracked files minus every exclude rule); else a walk honouring local `.gitignore` rules
     /// (when enabled). Skipped directories, nested repositories and symlinks are never entered.
     pub fn discover(&self) -> Result<Listing, String> {
         if !self.root.is_dir() {
@@ -358,22 +392,12 @@ impl<'a> WorkspaceDiscovery<'a> {
             ));
         }
         if self.git
-            && let Some((code, bytes)) = run_git(
+            && let Some((Some(0), bytes)) = run_git(
                 &self.root,
-                &[
-                    "ls-files",
-                    "-z",
-                    "-t",
-                    "--cached",
-                    "--others",
-                    "--exclude-standard",
-                    "--",
-                    ".",
-                ],
+                worktree_inventory::VISIBLE_WORKTREE_ARGS,
                 None,
                 self.git_timeout,
             )
-            && code == Some(0)
         {
             return self.filter_git_listing(&bytes);
         }
@@ -389,39 +413,36 @@ impl<'a> WorkspaceDiscovery<'a> {
             ));
         }
 
-        let mut listing = self.walk()?;
-        if self.root_gitignore {
-            retain_non_git_paths(&self.root, &mut listing, self.git_timeout);
+        let mut listing = self.walk(&self.read_filesystem_sace_ignore()?, |_| {})?;
+        if let Some(aliases) = crate::source_aliases() {
+            worktree_inventory::exclude_aliases(&mut listing, |path| {
+                aliases.target(path).is_some()
+            });
         }
-        self.apply_sace_ignore(&mut listing)?;
         Ok(listing)
     }
 
     fn filter_git_listing(&self, raw: &[u8]) -> Result<Listing, String> {
         let mut listing = Listing::default();
         let mut candidates = BTreeMap::new();
-        for row in raw.split(|byte| *byte == 0).filter(|row| !row.is_empty()) {
-            let Some(path) = row.get(2..) else { continue };
+        for (path, mode) in worktree_inventory::visible_rows(raw) {
             let Ok(path) = std::str::from_utf8(path) else {
                 listing.non_utf8_names += 1;
                 continue;
             };
             if (self.select)(path) {
-                let tracked = row[0] != b'?';
-                candidates
-                    .entry(path)
-                    .and_modify(|value| *value |= tracked)
-                    .or_insert(tracked);
+                let visible = candidates.entry(path).or_insert(mode);
+                *visible = (*visible).max(mode);
             }
         }
         let mut structural = BTreeMap::new();
         let mut directories = BTreeMap::new();
-        for (rel, tracked) in candidates {
+        for (&rel, &mode) in &candidates {
             let reason = self
                 .check_candidate(rel, &mut directories)
                 .err()
                 .or_else(|| {
-                    if tracked {
+                    if mode.tracked() {
                         None
                     } else {
                         policy::structural_ancestor(&self.root, rel, false, &mut structural)
@@ -435,123 +456,31 @@ impl<'a> WorkspaceDiscovery<'a> {
             }
         }
         self.apply_sace_ignore(&mut listing)?;
+        if let Some(aliases) = crate::source_aliases() {
+            worktree_inventory::exclude_aliases(&mut listing, |path| {
+                aliases.target(path).is_some()
+            });
+        } else if candidates
+            .values()
+            .any(|mode| *mode == worktree_inventory::Visibility::TrackedSymlink)
+            && worktree_inventory::checkout_links_are_files(&self.root, self.git_timeout)
+        {
+            worktree_inventory::exclude_aliases(&mut listing, |path| {
+                candidates.get(path) == Some(&worktree_inventory::Visibility::TrackedSymlink)
+            });
+        }
         Ok(listing)
     }
 
     fn apply_sace_ignore(&self, listing: &mut Listing) -> Result<(), String> {
-        let mut rules = policy::sace_ignore_matches(&self.root, &listing.paths, self.git_timeout)?;
-        listing.paths.retain(|path| {
-            if let Some(rule) = rules
-                .remove(path)
-                .filter(|rule| !rule.pattern.starts_with('!'))
-            {
-                record(
-                    &mut listing.rejected,
-                    path.clone(),
-                    Rejection::SaceIgnored(rule),
-                );
-                false
-            } else {
-                true
-            }
-        });
+        let rules = if self.git {
+            policy::sace_ignore_matches(&self.root, &listing.paths, self.git_timeout)?
+        } else {
+            let rules = self.read_filesystem_sace_ignore()?;
+            policy::native_sace_ignore_matches(&rules, &listing.paths)
+        };
+        apply_sace_matches(listing, rules);
         Ok(())
-    }
-
-    fn walk(&self) -> Result<Listing, String> {
-        let mut listing = Listing::default();
-        if let Some(marker) = structural_directory(&self.root, "") {
-            record(
-                &mut listing.rejected,
-                "./".into(),
-                Rejection::StructuralDirectory(marker.into()),
-            );
-            return Ok(listing);
-        }
-        let mut directories = vec![String::new()];
-        let mut saw_gitignore = false;
-        while !directories.is_empty() {
-            let mut children = Vec::new();
-            for directory in directories {
-                saw_gitignore |= self.walk_directory(&directory, &mut listing, &mut children)?;
-            }
-            let mut pending_dirs = Listing {
-                paths: children,
-                ..Listing::default()
-            };
-            if self.root_gitignore && saw_gitignore {
-                retain_non_git_paths(&self.root, &mut pending_dirs, self.git_timeout);
-            }
-            self.apply_sace_ignore(&mut pending_dirs)?;
-            listing.rejected.extend(pending_dirs.rejected);
-            directories = pending_dirs
-                .paths
-                .into_iter()
-                .map(|dir| dir.trim_end_matches('/').to_owned())
-                .collect();
-        }
-        listing.paths.sort();
-        Ok(listing)
-    }
-
-    fn walk_directory(
-        &self,
-        dir: &str,
-        listing: &mut Listing,
-        children: &mut Vec<String>,
-    ) -> Result<bool, String> {
-        let abs = self.root.join(dir);
-        let entries =
-            std::fs::read_dir(&abs).map_err(|e| format!("cannot read `{}`: {e}", abs.display()))?;
-        let mut saw_gitignore = false;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("cannot read `{}`: {e}", abs.display()))?;
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let Ok(name) = entry.file_name().into_string() else {
-                listing.non_utf8_names += 1;
-                continue;
-            };
-            if policy::vcs_metadata(&name) {
-                continue;
-            }
-            saw_gitignore |= name == ".gitignore" && kind.is_file();
-            let rel = if dir.is_empty() {
-                name
-            } else {
-                format!("{dir}/{name}")
-            };
-            if kind.is_dir() {
-                if self.skips_dir(&rel) {
-                    continue;
-                }
-                if let Some(marker) = structural_directory(&entry.path(), &rel) {
-                    record(
-                        &mut listing.rejected,
-                        format!("{rel}/"),
-                        Rejection::StructuralDirectory(marker.into()),
-                    );
-                } else if is_nested_repository(&entry.path()) {
-                    record(
-                        &mut listing.rejected,
-                        format!("{rel}/"),
-                        Rejection::NestedRepository,
-                    );
-                } else if plain_relative(&rel) {
-                    children.push(format!("{rel}/"));
-                }
-            } else if (self.select)(&rel) {
-                if kind.is_symlink() {
-                    record(&mut listing.rejected, rel, Rejection::Symlink);
-                } else if !plain_relative(&rel) {
-                    record(&mut listing.rejected, rel, Rejection::InvalidPath);
-                } else if kind.is_file() {
-                    listing.paths.push(rel);
-                }
-            }
-        }
-        Ok(saw_gitignore)
     }
 
     /// The explicit `paths` (normalised: `./` prefix dropped, `\` read as `/`) that
@@ -597,7 +526,7 @@ impl<'a> WorkspaceDiscovery<'a> {
                     }
                 });
             } else if self.root_gitignore {
-                retain_non_git_paths(&self.root, &mut listing, self.git_timeout);
+                retain_non_git_paths(&self.root, &mut listing);
             }
         }
         let mut structural = BTreeMap::new();
@@ -628,20 +557,23 @@ impl<'a> WorkspaceDiscovery<'a> {
             false
         });
         self.apply_sace_ignore(&mut listing)?;
+        self.reject_checkout_aliases(&mut listing)?;
         Ok(listing)
     }
 
     /// Read the selected `paths` (normalised as in [`Self::check`]; each re-checked with
     /// [`Self::check_path`], so a link swapped in after discovery is still refused). Files over
-    /// the byte cap and case aliases of an earlier spelling are rejected; files whose bytes are
-    /// not UTF-8 are reported in [`Loaded::non_utf8`]. Only a read failure of an accepted
-    /// regular file is an error.
+    /// the byte cap, unreadable files and case aliases of an earlier spelling are rejected.
+    /// Files without a matching text encoding are reported in [`Loaded::non_utf8`].
     pub fn load(&self, paths: &[String]) -> Result<Loaded, String> {
         self.load_files(paths)
     }
 
     fn load_checked(&self, paths: &[String]) -> Result<Loaded, String> {
-        let mut loaded = Loaded::default();
+        let mut loaded = Loaded {
+            source_encodings: SourceEncodings::load(&self.root)?,
+            ..Loaded::default()
+        };
         let mut spellings: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for rel in normalized(paths).filter(|rel| (self.select)(rel)) {
             if let Err(why) = self.check_path(&rel) {
@@ -665,15 +597,27 @@ impl<'a> WorkspaceDiscovery<'a> {
                 continue;
             }
             seen.push(rel.clone());
-            let bytes = read_capped(&abs, self.max_file_bytes)
-                .map_err(|e| format!("cannot read `{rel}`: {e}"))?;
-            let Some(bytes) = bytes else {
-                record(&mut loaded.rejected, rel, Rejection::TooLarge);
-                continue;
+            let bytes = match read_capped(&abs, self.max_file_bytes) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    record(&mut loaded.rejected, rel, Rejection::TooLarge);
+                    continue;
+                }
+                Err(error) => {
+                    record(
+                        &mut loaded.rejected,
+                        rel,
+                        policy::metadata_rejection(&error),
+                    );
+                    continue;
+                }
             };
-            match String::from_utf8(bytes) {
+            match loaded.source_encodings.for_path(&rel).decode(bytes) {
                 Ok(text) => loaded.files.push((rel, text)),
-                Err(_) => loaded.non_utf8.push(rel),
+                Err(SourceDecodeError::Binary(_)) => {
+                    record(&mut loaded.rejected, rel, Rejection::Binary);
+                }
+                Err(SourceDecodeError::InvalidUtf8(_)) => loaded.non_utf8.push(rel),
             }
         }
         Ok(loaded)
@@ -734,35 +678,44 @@ impl WorkspaceDiscovery<'_> {
                 record(&mut loaded.rejected, rel, Rejection::TooLarge);
                 continue;
             }
+            if content.as_bytes().contains(&0) {
+                record(&mut loaded.rejected, rel, Rejection::Binary);
+                continue;
+            }
             loaded.files.push((rel, content.to_string()));
         }
         loaded
     }
 }
 
-fn retain_non_git_paths(root: &Path, listing: &mut Listing, timeout: Duration) {
-    if listing.paths.is_empty() {
-        return;
-    }
-    let matched = policy::non_git_matches(root, &listing.paths, timeout);
-    let fallback = matched.is_none().then(|| RootGitignore::load(root));
+fn retain_non_git_paths(root: &Path, listing: &mut Listing) {
+    let matched = gitignore_fallback::workspace_matches(root, &listing.paths);
     listing.paths.retain(|path| {
-        let ignored = matched.as_ref().map_or_else(
-            || {
-                fallback
-                    .as_ref()
-                    .is_some_and(|rules| rules.ignores_path(path))
-            },
-            |rules| {
-                rules
-                    .get(path)
-                    .is_some_and(|rule| !rule.pattern.starts_with('!'))
-            },
-        );
+        let ignored = matched
+            .get(path)
+            .is_some_and(|rule| !rule.pattern.starts_with('!'));
         if ignored {
             record(&mut listing.rejected, path.clone(), Rejection::Ignored);
         }
         !ignored
+    });
+}
+
+fn apply_sace_matches(listing: &mut Listing, mut rules: BTreeMap<String, IgnoreMatch>) {
+    listing.paths.retain(|path| {
+        if let Some(rule) = rules
+            .remove(path)
+            .filter(|rule| !rule.pattern.starts_with('!'))
+        {
+            record(
+                &mut listing.rejected,
+                path.clone(),
+                Rejection::SaceIgnored(rule),
+            );
+            false
+        } else {
+            true
+        }
     });
 }
 
@@ -788,7 +741,7 @@ fn normalized(paths: &[String]) -> impl Iterator<Item = String> {
 }
 
 /// Whether `rel` is a plain relative `/`-separated path (see [`Rejection::InvalidPath`]).
-fn plain_relative(rel: &str) -> bool {
+pub(super) fn plain_relative(rel: &str) -> bool {
     !rel.is_empty()
         && !rel.contains(['\0', '\\', ':'])
         && !rel.starts_with('/')

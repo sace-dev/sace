@@ -5,8 +5,7 @@ use super::{GitTarget, PrExportHost};
 use crate::{
     GitBridgeError, GitRefName, GitRemote, GitRev, PullOptions, PullOutcome, PullReport,
     SyncOptions, TempWorktree, WorktreeSync, advance_worktree, clean_head_sha, git, git_ok,
-    git_show_prefix, merge_tracking_once, rev_parse_commit, rev_parse_str,
-    sync_from_git_with_options,
+    merge_tracking_once, rev_parse_commit, rev_parse_str, sync_from_git_with_options,
 };
 use sace_engine::{LanguageAdapter, ObjectStore, StoreError};
 use std::io::ErrorKind;
@@ -95,11 +94,6 @@ fn apply_pulled_tip(
         }
         Err(error) => return Err(error.into()),
     }
-    let exact_prefix = store.get_ref(opts.tracking_ref).ok().and_then(|head| {
-        let prefix = git_show_prefix(repo)?;
-        let prov = store.git_checkout_provenance(&head).ok()??;
-        (prov.0 == from_sha.to_ascii_lowercase() && prov.1 == prefix).then_some(prefix)
-    });
     let sync = sync_from_git_with_options(
         store,
         adapter,
@@ -110,15 +104,7 @@ fn apply_pulled_tip(
         None,
         SyncOptions::default(),
     )?;
-    let tracking_commit_id = match &sync.commit {
-        Some(c) => c.commit_id.clone(),
-        None => store.get_ref(opts.tracking_ref)?,
-    };
-    store.record_git_sha(&sync.git_to, &tracking_commit_id)?;
-    if let Some(prefix) = &exact_prefix {
-        store.record_git_checkout_provenance(&tracking_commit_id, &sync.git_to, prefix)?;
-    }
-    store.record_git_ref_cursor(opts.tracking_ref, &sync.git_to, &tracking_commit_id)?;
+    let tracking_commit_id = sync.head_commit_id.clone();
 
     let mut report = PullReport {
         fetched: opts.fetch,

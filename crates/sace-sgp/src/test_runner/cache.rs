@@ -51,6 +51,7 @@ const TOOLCHAIN_PROBE_TTL: Duration = Duration::from_secs(30);
 /// Canonical root files hashed from `repo_root` on disk ONLY when absent from the snapshot.
 pub(super) const DISK_ROOT_CANDIDATES: &[&str] = &[
     "sace.toml",
+    sace_host::SOURCE_ENCODINGS_PATH,
     ".sace/config.toml",
     "Cargo.toml",
     "Cargo.lock",

@@ -135,6 +135,7 @@ impl<'a> ScratchStore<'a> {
         &mut self,
         landing: GitSyncLanding<'_>,
         git_sha: &str,
+        checkout_prefix: Option<&str>,
     ) -> Result<CommitId, StoreError> {
         let GitSyncLanding::Ref {
             ref_name,
@@ -145,9 +146,18 @@ impl<'a> ScratchStore<'a> {
             return Err(refused("commit_delta_full"));
         };
         let sha = crate::store::normalized_git_sha(git_sha)?;
+        let binding = if let Some(prefix) = checkout_prefix {
+            super::trait_def::needs_checkout_binding(self, commit_id, &sha, prefix)?
+                .then_some(prefix)
+        } else {
+            None
+        };
         self.swap_ref(ref_name, expected, commit_id.to_owned())?;
         self.record_git_sha(&sha, commit_id)?;
         self.record_git_ref_cursor(ref_name, &sha, commit_id)?;
+        if let Some(prefix) = binding {
+            self.record_git_checkout_provenance(commit_id, &sha, prefix)?;
+        }
         Ok(commit_id.to_owned())
     }
 }
@@ -178,6 +188,9 @@ crate::delegate_object_store! {
     }
     fn get_snapshot_shared(&self, id: &str) -> Result<Arc<Snapshot>, StoreError> {
         self.holding(id).get_snapshot_shared(id)
+    }
+    fn snapshot_id_with_delta(&self, id: &str, delta: &SnapshotDelta) -> Result<SnapshotId, StoreError> {
+        self.holding(id).snapshot_id_with_delta(id, delta)
     }
     fn has_snapshot(&self, id: &str) -> bool {
         self.holding(id).has_snapshot(id)
@@ -211,6 +224,9 @@ crate::delegate_object_store! {
     }
     fn container_members_in_snapshot(&self, snapshot_id: &str, container_id: &str) -> Result<Vec<SymbolVersion>, StoreError> {
         self.holding(snapshot_id).container_members_in_snapshot(snapshot_id, container_id)
+    }
+    fn visit_live_snapshot_symbols(&self, snapshot_id: &str, visit: &mut dyn FnMut(SymbolVersion)) -> Result<(), StoreError> {
+        self.holding(snapshot_id).visit_live_snapshot_symbols(snapshot_id, visit)
     }
     fn container_paths_in_snapshot(&self, snapshot_id: &str) -> Result<BTreeSet<String>, StoreError> {
         self.holding(snapshot_id).container_paths_in_snapshot(snapshot_id)
@@ -306,7 +322,10 @@ crate::delegate_object_store! {
         self.scratch.objects.record_git_ref_cursor(ref_name, git_sha, commit_id)
     }
     fn commit_git_sync(&mut self, landing: GitSyncLanding<'_>, git_sha: &str) -> Result<CommitId, StoreError> {
-        self.land_git_sync(landing, git_sha)
+        self.land_git_sync(landing, git_sha, None)
+    }
+    fn commit_git_sync_with_checkout(&mut self, landing: GitSyncLanding<'_>, git_sha: &str, checkout_prefix: Option<&str>) -> Result<CommitId, StoreError> {
+        self.land_git_sync(landing, git_sha, checkout_prefix)
     }
     fn pin_snapshot(&mut self, _pin_id: &str, _snapshot_id: SnapshotId) -> Result<(), StoreError> {
         Ok(())
@@ -323,9 +342,35 @@ crate::delegate_object_store! {
 #[cfg(test)]
 mod tests {
     use super::{Scratch, ScratchStore};
-    use crate::store::{MemoryStore, ObjectStore, StoreError};
+    use crate::store::{GitSyncLanding, MemoryStore, ObjectStore, StoreError};
     use sace_model::{Commit, Snapshot, SymbolVersion};
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn git_checkout_binding_stays_in_scratch() {
+        let sha = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
+        let (base, root) = MemoryStore::init_with_root(Snapshot::default(), "main");
+        let mut scratch = Scratch::default();
+        let mut store = ScratchStore::new(&base, &mut scratch);
+        let landing = GitSyncLanding::Ref {
+            ref_name: "main",
+            expected: Some(&root),
+            commit_id: &root,
+        };
+        store
+            .commit_git_sync_with_checkout(landing, sha, Some("packages/app/"))
+            .unwrap();
+        assert_eq!(
+            store.git_checkout_provenance(&root).unwrap(),
+            Some((sha.into(), "packages/app/".into()))
+        );
+        assert!(
+            store
+                .commit_git_sync_with_checkout(landing, sha, Some("packages/other/"))
+                .is_err()
+        );
+        assert_eq!(base.git_checkout_provenance(&root).unwrap(), None);
+    }
 
     #[test]
     fn writes_stay_in_the_scratch_and_read_back_over_the_base() {

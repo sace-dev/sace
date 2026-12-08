@@ -5,20 +5,28 @@ use crate::{
     GitBridgeError, GitRev, TempWorktree, git_ok, plumbing, pr, rev_parse_commit, rev_parse_str,
 };
 use sace_engine::slice::{GitChanges, container_meta_eq, parse_name_status_z, same_record};
-use sace_engine::{ExportProvenance, LanguageAdapter, ObjectStore, StoreError, apply_overlay};
+use sace_engine::{ExportProvenance, LanguageAdapter, ObjectStore, StoreError};
 use sace_model::{Commit, CommitId, Container, ContainerId, Snapshot, SymbolId, SymbolVersion};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+mod fresh_delta;
 mod ignore;
+mod import_batches;
 mod relink;
+mod source_revision;
+mod sparse_commit;
+mod stable;
+mod topology;
 
 pub(crate) use ignore::is_ignore_sync;
 pub use ignore::{
     IgnorePaths, IgnoreSyncPlan, IgnoreSyncReport, ignore_policy_message, read_ignore_policy,
 };
 use relink::{Importers, link_without_deleted};
+use sparse_commit::{Rewrite, commit_rewrite};
+use stable::previous_with_preserved_links;
 
 pub fn git_changed_files(
     repo: &Path,
@@ -91,8 +99,11 @@ pub struct SyncReport {
     pub git_to: String,
     pub target_ref: String,
     pub changes: GitChanges,
-    /// Files actually handed to the adapter for re-import.
+    /// Changed paths considered for incremental analysis.
     pub reimported_files: Vec<String>,
+    /// The adapter needed a clean-tree reconciliation of resolver state.
+    #[serde(default)]
+    pub reconciled_entire_tree: bool,
     pub containers_written: BTreeSet<ContainerId>,
     pub containers_removed: BTreeSet<ContainerId>,
     pub symbols_written: BTreeSet<SymbolId>,
@@ -101,6 +112,8 @@ pub struct SyncReport {
     #[serde(default)]
     pub provenance_restored: BTreeSet<SymbolId>,
     pub commit: Option<Commit>,
+    #[serde(default)]
+    pub head_commit_id: CommitId,
     pub snapshot_id: String,
 }
 
@@ -143,92 +156,6 @@ fn restorable_provenance(
         }
     }
     Ok(out)
-}
-
-/// Commit `writes` + replaced/removed containers on top of `head` (same provenance stamping and
-/// `sym_ver` bump as `CommitEngine::commit`, so open transactions see a write conflict).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal commit builder taking the exact provenance tuple sync_from_git computed"
-)]
-fn commit_rewrite(
-    store: &mut dyn ObjectStore,
-    target_ref: &str,
-    expected: &Commit,
-    head_snap: &Snapshot,
-    writes: &BTreeMap<SymbolId, SymbolVersion>,
-    containers: &BTreeMap<ContainerId, Container>,
-    removed_containers: &BTreeSet<ContainerId>,
-    restored: &BTreeMap<SymbolId, ExportProvenance>,
-    (agent, message): (&str, Option<String>),
-    git_sha: Option<&str>,
-) -> Result<Commit, GitBridgeError> {
-    let mut base = head_snap.clone();
-    for cid in removed_containers {
-        base.containers.remove(cid);
-    }
-    for (cid, c) in containers {
-        base.containers.insert(cid.clone(), c.clone());
-    }
-    let touched: BTreeSet<ContainerId> = containers.keys().cloned().collect();
-    let empty = BTreeMap::new();
-    let written: BTreeSet<SymbolId> = writes.keys().cloned().collect();
-    let mut provisional = apply_overlay(&base, writes, &empty, &touched, expected.seq + 1, None);
-    let landed = if git_sha.is_some() {
-        landed_export_commits(store, expected, &provisional, restored)?
-    } else {
-        Vec::new()
-    };
-    let mut parents = vec![expected.commit_id.clone()];
-    let mut max_seq = expected.seq;
-    for parent in landed {
-        max_seq = max_seq.max(parent.seq);
-        parents.push(parent.commit_id);
-    }
-    let next_seq = max_seq + 1;
-    if max_seq != expected.seq {
-        for id in &touched {
-            if let Some(container) = provisional.containers.get_mut(id) {
-                container.order_ver = next_seq;
-                container.rehash();
-            }
-        }
-        provisional.compute_id();
-    }
-    // Only the id is still needed: free the provisional copy before building the final one.
-    let provisional_id = std::mem::take(&mut provisional.snapshot_id);
-    drop(provisional);
-    let provisional_commit =
-        Commit::new(parents, provisional_id, agent, next_seq, written).with_meta(message, None);
-    let mut final_snap = apply_overlay(
-        &base,
-        writes,
-        &empty,
-        &touched,
-        next_seq,
-        Some(&provisional_commit.commit_id),
-    );
-    // #56: exact round-trips of an exported version keep their export provenance (never part of
-    // `version_hash` or the snapshot id, so the snapshot id is unchanged).
-    for (sid, prov) in restored {
-        if let Some(sv) = final_snap.symbols.get_mut(sid) {
-            sv.body_commit.clone_from(&prov.body_commit);
-            sv.meta_commit.clone_from(&prov.meta_commit);
-            sv.last_commit.clone_from(&prov.last_commit);
-        }
-    }
-    // O(k) delta commit onto `expected` (#79): only the rewritten symbols / containers reach the
-    // store, so `SqliteStore` advances its HEAD indexes instead of rebuilding them. With a Git
-    // SHA the commit, the ref CAS, `git_sha -> commit` and the cursor of `target_ref` land in ONE
-    // store transaction (#246): a lost CAS or a crash leaves none of them behind.
-    Ok(sace_engine::store::commit_snapshot_onto_recording_git(
-        store,
-        target_ref,
-        Some((expected, head_snap)),
-        final_snap,
-        provisional_commit,
-        git_sha,
-    )?)
 }
 
 /// Incremental Git → SACE sync.
@@ -314,6 +241,14 @@ fn import_source(
     if head.as_deref() == Some(sha) && git_ok(repo, &["diff", "--quiet", "HEAD", "--", "."]) {
         return Ok((repo.to_path_buf(), None));
     }
+    let (root, guard) = detached_import_source(repo, sha)?;
+    Ok((root, Some(guard)))
+}
+
+fn detached_import_source(
+    repo: &Path,
+    sha: &str,
+) -> Result<(PathBuf, TempWorktree), GitBridgeError> {
     let prefix = pr::git_line(repo, &["rev-parse", "--show-prefix"])?;
     // Match the registered checkout's conversion, including worktree-local config.
     let worktree = TempWorktree::add(
@@ -322,7 +257,7 @@ fn import_source(
         &["--detach", sha],
         &pr::line_ending_config(repo),
     )?;
-    Ok((worktree.dir.join(prefix), Some(worktree)))
+    Ok((worktree.dir.join(prefix), worktree))
 }
 
 /// The SACE head to sync onto, forking `target_ref` from `parent_ref` when it does not exist.
@@ -435,7 +370,8 @@ fn changed_records(
         .collect();
     for (sid, sv) in &partial.symbols {
         match head.symbols.get(sid) {
-            Some(existing) if same_record(existing, sv) => {}
+            Some(existing)
+                if same_record(existing, sv) && existing.source_line == sv.source_line => {}
             _ => {
                 writes.insert(sid.clone(), sv.clone());
             }
@@ -456,9 +392,8 @@ fn changed_records(
 
 /// [`sync_from_git`] with explicit [`SyncOptions`].
 ///
-/// The full HEAD snapshot is loaded only once the sync is known to touch something: a diff that
-/// re-imports nothing (or only files no adapter imports) and deletes nothing returns from the
-/// commit record alone, without reading a single symbol (#220 M8).
+/// Diffs with no graph changes can use the HEAD commit record alone. An adapter that certifies
+/// unchanged resolution inputs can link same-path edits using only the affected containers.
 #[expect(
     clippy::too_many_arguments,
     reason = "sync_from_git's argument tuple plus its options; mirrors the SGP tool parameters"
@@ -526,6 +461,24 @@ pub(crate) fn sync_git_sources(
 
     let (import_root, worktree_guard) = import_source(&repo, to_sha.as_deref(), index.is_some())?;
     let expected = sync_head(store, target_ref, parent_ref)?;
+    let source_prefix = if let Some(index) = index {
+        to_sha
+            .as_deref()
+            .and_then(|sha| index.exact_source_prefix(sha))
+            .map(str::to_owned)
+    } else if to_sha.is_some() {
+        crate::git_show_prefix(&repo)
+    } else {
+        None
+    };
+    let checkout_prefix = if options.allow_clobber {
+        None
+    } else {
+        store
+            .git_checkout_provenance(&expected.commit_id)?
+            .filter(|(sha, prefix)| sha == &from_sha && source_prefix.as_ref() == Some(prefix))
+            .map(|(_, prefix)| prefix)
+    };
 
     let mut reimport: Vec<String> = changes
         .added
@@ -533,53 +486,237 @@ pub(crate) fn sync_git_sources(
         .chain(changes.modified.iter())
         .cloned()
         .collect();
-    reimport.sort();
-    let mut partial = if reimport.is_empty() {
-        Snapshot::default()
-    } else if let Some(index) = index {
-        index.import_files(adapter, &reimport)?
+    let touches_encoding = reimport
+        .iter()
+        .chain(&changes.deleted)
+        .any(|path| path == sace_host::SOURCE_ENCODINGS_PATH);
+    let encoding_changed = if touches_encoding {
+        source_revision::encoding_changes(&repo, &import_root, &from_sha, to_sha.as_deref())?
     } else {
-        adapter
-            .import_files(&import_root.to_string_lossy(), &reimport)
-            .map_err(GitBridgeError::Adapter)?
+        BTreeSet::new()
     };
-    // Nothing imported and nothing deleted: no container is replaced or retired and no symbol is
-    // written, so the sync is a no-op whatever HEAD holds. Answer without loading it.
-    if partial.containers.is_empty() && partial.symbols.is_empty() && changes.deleted.is_empty() {
+    reimport.extend(encoding_changed.iter().cloned());
+    reimport.sort();
+    reimport.dedup();
+    let worktree_sources = if !reimport.is_empty() && index.is_none() {
+        Some(import_batches::WorktreeSources::new(
+            &import_root,
+            &reimport,
+        )?)
+    } else {
+        None
+    };
+    let index_ignored = index
+        .map(|index| index.ignored_import_paths(&reimport))
+        .transpose()?
+        .unwrap_or_default();
+    let mut skipped = BTreeSet::new();
+    let mut partial = import_batches::import_batches(
+        &reimport,
+        |path| {
+            let size = if let Some(index) = index {
+                if index_ignored.contains(path) {
+                    None
+                } else {
+                    index.import_source_len(path)?
+                }
+            } else if let Some(sources) = &worktree_sources {
+                sources.source_len(path)?
+            } else {
+                None
+            };
+            if size.is_none() {
+                skipped.insert(path.to_owned());
+            }
+            Ok(size)
+        },
+        |paths, source_bytes| match index {
+            Some(index) => index.import_files(adapter, paths, source_bytes),
+            None => adapter
+                .import_files(&import_root.to_string_lossy(), paths)
+                .map_err(GitBridgeError::Adapter),
+        },
+    )?;
+    let mut retired_paths = BTreeSet::new();
+    for path in &skipped {
+        if (index_ignored.contains(path)
+            || (index.is_none() && import_root.join(path).symlink_metadata().is_ok()))
+            && store
+                .find_container_by_path_in_snapshot(&expected.snapshot_id, path)?
+                .is_some()
+        {
+            retired_paths.insert(path.clone());
+        }
+    }
+    let previous = if changes.added.is_empty() && changes.deleted.is_empty() && !touches_encoding {
+        previous_with_preserved_links(
+            store,
+            adapter,
+            &expected.snapshot_id,
+            &reimport,
+            &mut partial,
+        )?
+    } else {
+        None
+    };
+    let link_changes = if previous.is_none() {
+        let touched: Vec<_> = reimport.iter().chain(&changes.deleted).cloned().collect();
+        source_revision::link_changes(&repo, &from_sha, to_sha.as_deref(), &touched)?
+    } else {
+        source_revision::LinkChanges::default()
+    };
+    let resolver_changed = previous.is_none()
+        && (link_changes.changed
+            || reimport
+                .iter()
+                .chain(&changes.deleted)
+                .any(|path| adapter.is_import_resolution_input(path)));
+
+    // A raw-only Git revision can advance without hydrating any graph records.
+    if partial.containers.is_empty()
+        && partial.symbols.is_empty()
+        && changes.deleted.is_empty()
+        && !resolver_changed
+        && encoding_changed.is_empty()
+        && retired_paths.is_empty()
+    {
+        let commit = source_revision::commit_source_revision(
+            store,
+            &expected,
+            target_ref,
+            &from_sha,
+            to_sha.as_deref(),
+            checkout_prefix.as_deref(),
+        )?;
         return Ok(SyncReport {
             git_from: from_sha,
             git_to: to_sha.unwrap_or_else(|| "WORKTREE".into()),
             target_ref: target_ref.to_string(),
             changes,
             reimported_files: reimport,
+            reconciled_entire_tree: false,
             containers_written: BTreeSet::new(),
             containers_removed: BTreeSet::new(),
             symbols_written: BTreeSet::new(),
             provenance_restored: BTreeSet::new(),
-            commit: None,
+            head_commit_id: commit.as_ref().map_or_else(
+                || expected.commit_id.clone(),
+                |commit| commit.commit_id.clone(),
+            ),
+            commit,
             snapshot_id: expected.snapshot_id,
         });
     }
-    let mut head_snap = store.get_snapshot(&expected.snapshot_id)?;
-    check_container_owners(&head_snap, &partial, &changes)?;
-    let (old_ctrs, removed_containers) = replaced_containers(&head_snap, &partial, &changes);
-    let retired = retired_symbols(&head_snap, &old_ctrs, &partial);
-    // Unchanged files still pointing at a retired symbol are re-linked with the changed ones.
-    let importers = Importers::find(&head_snap, &old_ctrs, &retired);
-    importers.lend(&head_snap, &mut partial);
-    if !reimport.is_empty() || !importers.is_empty() {
-        link_without_deleted(
+    if previous.is_none()
+        && (resolver_changed || !changes.added.is_empty())
+        && index.is_none()
+        && let Some(revision) = &to_sha
+        && store.supports_delta_commit()
+        && let Some(prefix) = checkout_prefix.as_deref()
+    {
+        drop(partial);
+        let detached;
+        let reconcile_root = if worktree_guard.is_some() {
+            &import_root
+        } else {
+            // A tracked-clean local checkout can still have untracked or sparse paths.
+            // Reconciliation enumerates the whole tree, so use an isolated pinned checkout.
+            detached = detached_import_source(&repo, revision)?;
+            &detached.0
+        };
+        return topology::reconcile(
+            store,
             adapter,
-            &mut head_snap,
-            &changes.deleted,
-            &mut partial,
-            &import_root,
-        )?;
+            (&repo, reconcile_root),
+            &expected,
+            prefix,
+            SyncReport {
+                git_from: from_sha,
+                git_to: revision.clone(),
+                target_ref: target_ref.to_string(),
+                changes,
+                reimported_files: reimport,
+                reconciled_entire_tree: true,
+                containers_written: BTreeSet::new(),
+                containers_removed: BTreeSet::new(),
+                symbols_written: BTreeSet::new(),
+                provenance_restored: BTreeSet::new(),
+                commit: None,
+                head_commit_id: expected.commit_id.clone(),
+                snapshot_id: expected.snapshot_id.clone(),
+            },
+        );
     }
-    drop(worktree_guard);
-    let relinked = importers.reclaim(&head_snap, &mut partial, &retired);
+    let full_previous = previous.is_none();
+    let mut head_snap = match previous {
+        Some(previous) => previous,
+        None => store.get_snapshot(&expected.snapshot_id)?,
+    };
+    let mut graph_changes = changes.clone();
+    graph_changes.deleted.extend(retired_paths);
+    if !link_changes.replacements.is_empty() {
+        partial
+            .containers
+            .retain(|_, container| !link_changes.replacements.contains(&container.path_meta));
+        partial
+            .symbols
+            .retain(|_, symbol| partial.containers.contains_key(&symbol.container_id));
+        graph_changes.deleted.extend(link_changes.replacements);
+    }
 
-    let (mut writes, containers) = changed_records(&head_snap, &partial, &retired);
+    let imported_paths: BTreeSet<&str> = partial
+        .containers
+        .values()
+        .map(|c| c.path_meta.as_str())
+        .collect();
+    graph_changes.deleted.extend(
+        encoding_changed
+            .into_iter()
+            .filter(|path| !imported_paths.contains(path.as_str())),
+    );
+    graph_changes.deleted.sort();
+    graph_changes.deleted.dedup();
+    check_container_owners(&head_snap, &partial, &graph_changes)?;
+    let (old_ctrs, removed_containers) = replaced_containers(&head_snap, &partial, &graph_changes);
+    let retired = retired_symbols(&head_snap, &old_ctrs, &partial);
+    let (relinked, linked_containers) = if full_previous {
+        let mut importers = Importers::find(&head_snap, &old_ctrs, &retired);
+        importers.include_dep_order_users(&head_snap, &removed_containers);
+        // An unresolved import has no reverse edge. A newly visible module can also
+        // take precedence over a previously resolved path.
+        if resolver_changed || !graph_changes.added.is_empty() {
+            importers.include_all_live(&head_snap, &old_ctrs);
+        }
+        importers.lend(&head_snap, &mut partial);
+        if !reimport.is_empty() || !importers.is_empty() {
+            let link = || {
+                link_without_deleted(
+                    adapter,
+                    &mut head_snap,
+                    &graph_changes.deleted,
+                    &mut partial,
+                    &import_root,
+                )
+            };
+            let aliases = if let Some(revision) = &to_sha {
+                crate::git_source_aliases(&repo, revision, &import_root)?
+            } else {
+                sace_host::WorkspaceDiscovery::new(import_root.clone())
+                    .git_worktree_inventory()
+                    .map_err(GitBridgeError::Adapter)?
+                    .source_aliases()
+            };
+            sace_host::with_source_aliases(aliases, link)?;
+        }
+        let linked_containers = importers.linked_containers(&head_snap, &partial);
+        let relinked = importers.reclaim(&head_snap, &mut partial, &retired);
+        (relinked, linked_containers)
+    } else {
+        (BTreeMap::new(), BTreeMap::new())
+    };
+    drop(worktree_guard);
+    let (mut writes, mut containers) = changed_records(&head_snap, &partial, &retired);
+    containers.extend(linked_containers);
 
     let mut report = SyncReport {
         git_from: from_sha.clone(),
@@ -587,15 +724,31 @@ pub(crate) fn sync_git_sources(
         target_ref: target_ref.to_string(),
         changes,
         reimported_files: reimport,
+        reconciled_entire_tree: false,
         containers_written: containers.keys().cloned().collect(),
         containers_removed: removed_containers.clone(),
         symbols_written: writes.keys().cloned().collect(),
         provenance_restored: BTreeSet::new(),
         commit: None,
+        head_commit_id: expected.commit_id.clone(),
         snapshot_id: head_snap.snapshot_id.clone(),
     };
-    // Edges are not part of a snapshot id, so re-linked edges only land with a real change.
-    if writes.is_empty() && containers.is_empty() && removed_containers.is_empty() {
+    if writes.is_empty()
+        && relinked.is_empty()
+        && containers.is_empty()
+        && removed_containers.is_empty()
+    {
+        report.commit = source_revision::commit_source_revision(
+            store,
+            &expected,
+            target_ref,
+            &from_sha,
+            to_sha.as_deref(),
+            checkout_prefix.as_deref(),
+        )?;
+        if let Some(commit) = &report.commit {
+            report.head_commit_id.clone_from(&commit.commit_id);
+        }
         return Ok(report);
     }
     // Restore provenance BEFORE adding re-linked symbols: their canonical version still matches
@@ -606,154 +759,24 @@ pub(crate) fn sync_git_sources(
     let agent = format!("git-sync:{}", report.git_to);
     let commit = commit_rewrite(
         store,
-        target_ref,
-        &expected,
-        &head_snap,
-        &writes,
-        &containers,
-        &removed_containers,
-        &restored,
-        (&agent, None),
-        to_sha.as_deref(),
+        &Rewrite {
+            target_ref,
+            expected: &expected,
+            previous: &head_snap,
+            full_previous,
+            writes: &writes,
+            containers: &containers,
+            removed_containers: &removed_containers,
+            restored: &restored,
+            agent: &agent,
+            message: None,
+            git_sha: to_sha.as_deref(),
+            git_prefix: checkout_prefix.as_deref(),
+        },
     )?;
     report.provenance_restored = restored.into_keys().collect();
     report.snapshot_id.clone_from(&commit.snapshot_id);
+    report.head_commit_id.clone_from(&commit.commit_id);
     report.commit = Some(commit);
     Ok(report)
-}
-
-/// Compare projected records, ignoring version counters and provenance. A dead symbol and
-/// an absent symbol both project as an absence.
-fn export_delta_is_present(base: &Snapshot, exported: &Snapshot, incoming: &Snapshot) -> bool {
-    let same_symbol = |a: Option<&SymbolVersion>, b: Option<&SymbolVersion>| match (
-        a.filter(|sv| sv.alive),
-        b.filter(|sv| sv.alive),
-    ) {
-        (Some(a), Some(b)) => same_record(a, b),
-        (None, None) => true,
-        _ => false,
-    };
-    let same_container = |a: Option<&Container>, b: Option<&Container>| match (a, b) {
-        (Some(a), Some(b)) => a.members == b.members && container_meta_eq(a, b),
-        (None, None) => true,
-        _ => false,
-    };
-    base.symbols
-        .keys()
-        .chain(exported.symbols.keys())
-        .all(|id| {
-            let version = exported.symbols.get(id);
-            same_symbol(base.symbols.get(id), version)
-                || same_symbol(incoming.symbols.get(id), version)
-        })
-        && base
-            .containers
-            .keys()
-            .chain(exported.containers.keys())
-            .all(|id| {
-                let container = exported.containers.get(id);
-                same_container(base.containers.get(id), container)
-                    || same_container(incoming.containers.get(id), container)
-            })
-}
-
-/// A matching symbol receipt identifies a possible export, including older exports without
-/// branch metadata. Link a commit only if the incoming snapshot covers its full delta from
-/// the fork, so a selected export or a reviewer edit cannot mark missing work as merged.
-///
-/// When the store bounds the fork -> tip delta ([`ObjectStore::changed_containers_between`]),
-/// only those containers and their live members are read from both ends, never two full
-/// snapshots per candidate tip (#220 M8). This relies on the bound covering the container of
-/// every symbol or container RECORD that differs between fork and tip (refs included), as
-/// `SqliteStore`'s delta-chain walk does: records outside it are then identical at both ends
-/// and pass [`export_delta_is_present`] trivially. Stores that cannot bound the delta keep the
-/// full-snapshot comparison.
-fn landed_export_commits(
-    store: &dyn ObjectStore,
-    expected: &Commit,
-    incoming: &Snapshot,
-    restored: &BTreeMap<SymbolId, ExportProvenance>,
-) -> Result<Vec<Commit>, StoreError> {
-    /// The live members of `changed` plus those container records, read from `snapshot_id`.
-    fn delta_slice(
-        store: &dyn ObjectStore,
-        snapshot_id: &str,
-        changed: &BTreeSet<ContainerId>,
-    ) -> Result<Snapshot, StoreError> {
-        let mut slice = Snapshot {
-            snapshot_id: snapshot_id.to_owned(),
-            containers: store.get_containers_in_snapshot(snapshot_id, changed)?,
-            ..Snapshot::default()
-        };
-        for cid in changed {
-            for sv in store.container_members_in_snapshot(snapshot_id, cid)? {
-                slice.symbols.insert(sv.symbol_id.clone(), sv);
-            }
-        }
-        Ok(slice)
-    }
-
-    if restored.is_empty() {
-        return Ok(Vec::new());
-    }
-    let existing = store.ancestors(&expected.commit_id)?;
-    let origins: BTreeSet<CommitId> = restored
-        .values()
-        .map(|prov| &prov.last_commit)
-        .filter(|id| !existing.contains(*id))
-        .cloned()
-        .collect();
-    if origins.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut candidates = origins.clone();
-    candidates.extend(store.list_refs().into_values());
-    let mut landed = BTreeMap::new();
-    for id in candidates.difference(&existing) {
-        let ancestry = store.ancestors(id)?;
-        if ancestry.is_disjoint(&origins) {
-            continue;
-        }
-        let tip = store.get_commit(id)?;
-        let base = ancestry
-            .intersection(&existing)
-            .map(|cid| store.get_commit(cid))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .max_by(|a, b| (a.seq, &a.commit_id).cmp(&(b.seq, &b.commit_id)));
-        let Some(base) = base else {
-            continue;
-        };
-        let missing_is_none = |loaded: Result<Snapshot, StoreError>| match loaded {
-            Ok(snap) => Ok(Some(snap)),
-            Err(StoreError::SnapshotNotFound(_)) => Ok(None),
-            Err(err) => Err(err),
-        };
-        let pair = match store.changed_containers_between(&base.snapshot_id, &tip.snapshot_id)? {
-            Some(changed) => (
-                missing_is_none(delta_slice(store, &base.snapshot_id, &changed))?,
-                missing_is_none(delta_slice(store, &tip.snapshot_id, &changed))?,
-            ),
-            None => (
-                missing_is_none(store.get_snapshot(&base.snapshot_id))?,
-                missing_is_none(store.get_snapshot(&tip.snapshot_id))?,
-            ),
-        };
-        let (Some(base), Some(exported)) = pair else {
-            continue;
-        };
-        if export_delta_is_present(&base, &exported, incoming) {
-            landed.insert(id.clone(), (tip, ancestry));
-        }
-    }
-    Ok(landed
-        .iter()
-        .filter(|(id, _)| {
-            !landed
-                .iter()
-                .any(|(other, (_, ancestry))| other != *id && ancestry.contains(*id))
-        })
-        .map(|(_, (tip, _))| tip.clone())
-        .collect())
 }

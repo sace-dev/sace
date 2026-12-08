@@ -3,6 +3,7 @@
 use super::{FULL_PROJECTION_MAX_CONTAINERS, LoadSet};
 use sace_engine::ObjectStore;
 use sace_engine::slice::text_changed_containers;
+use sace_host::SOURCE_ENCODINGS_PATH;
 use sace_model::{ContainerId, Snapshot};
 use std::collections::BTreeSet;
 
@@ -131,6 +132,12 @@ pub fn plan_delta(
         text_changed_containers(&disk, &now)
     };
     seeds.extend(extra);
+    if let Some(config) = store
+        .find_container_by_path_in_snapshot(snapshot_id, SOURCE_ENCODINGS_PATH)
+        .map_err(|error| error.to_string())?
+    {
+        seeds.insert(config);
+    }
     let snapshot = load(&seeds)?;
     let project: BTreeSet<ContainerId> = seeds
         .iter()

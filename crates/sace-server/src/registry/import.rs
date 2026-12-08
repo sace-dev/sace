@@ -12,6 +12,16 @@ use super::persistence::{db_path_in, fsync_dir, load_entries, open_store};
 use super::types::{ImportOutcome, RegistryError, validate_repo_id};
 use super::{RepoEntry, RepoRegistry};
 
+pub(super) mod sources;
+
+use sources::NativeSourceImport;
+
+struct ImportSources<'a> {
+    git_sha: Option<&'a str>,
+    ignore_rules: Option<&'a [u8]>,
+    native: Option<NativeSourceImport>,
+}
+
 impl RepoRegistry {
     /// Register `repo_id` and import `repo_root` into its isolated DB with the configured
     /// `default_adapters`; the root `main` commit is authored by `agent_id`.
@@ -61,7 +71,7 @@ impl RepoRegistry {
             || sace_sgp::repo_config::GitBridge::default().export_target_for_repo(repo_root),
             |config| config.git.export_target_for_repo(repo_root),
         );
-        let (snapshot, git_sha, manifest, ignore_rules) =
+        let (snapshot, git_sha, manifest, ignore_rules, native) =
             sace_git::pr::with_import_baseline(repo_root, &target, |import_root, git_sha| {
                 let read_ignore_rules = || {
                     sace_git::read_ignore_policy(import_root)
@@ -78,14 +88,41 @@ impl RepoRegistry {
                     None,
                     &layout,
                 )?;
+                let mut native = if git_sha.is_none() {
+                    let source = if sace_git::git_show_prefix(import_root).is_some() {
+                        NativeSourceImport::capture_worktree(import_root)
+                    } else {
+                        NativeSourceImport::capture(import_root)
+                    };
+                    Some(source.map_err(RegistryError::Adapter)?)
+                } else {
+                    None
+                };
                 let root = import_root.to_string_lossy();
-                let snapshot = adapter.import_repo(&root).map_err(|error| {
+                let aliases = match (git_sha, &native) {
+                    (Some(sha), _) => Some(
+                        sace_git::git_source_aliases(repo_root, sha, import_root)
+                            .map_err(|error| RegistryError::Adapter(error.to_string()))?,
+                    ),
+                    (None, Some(sources)) => Some(sources.aliases()),
+                    (None, None) => None,
+                };
+                let links =
+                    aliases.map_or_else(Default::default, sace_host::SourceAliases::into_links);
+                let imported = adapter.import_with_source_aliases(&root, None, &links);
+                let snapshot = imported.map_err(|error| {
                     RegistryError::Adapter(format!(
                         "failed to import `{}`: {error}",
                         import_root.display()
                     ))
                 })?;
                 check_imported_config(&layout, &snapshot)?;
+                if let Some(sources) = &mut native {
+                    sources.verify_unchanged().map_err(RegistryError::Adapter)?;
+                    sources.classify(&snapshot, |path| {
+                        builtin_import_limit(&*adapter, &entry.adapters, path)
+                    });
+                }
                 let manifest = crate::import_manifest::ImportManifest::census(
                     import_root,
                     &snapshot,
@@ -97,22 +134,34 @@ impl RepoRegistry {
                         ".saceignore changed during initial import; rerun setup".into(),
                     ));
                 }
+                if import_root == repo_root
+                    && let Some(sha) = git_sha
+                    && sace_git::clean_head_sha(import_root).as_deref() != Some(sha)
+                {
+                    return Err(RegistryError::Adapter(
+                        "Git checkout changed during initial import; rerun setup".into(),
+                    ));
+                }
                 Ok::<_, RegistryError>((
                     snapshot,
                     git_sha.map(str::to_owned),
                     manifest,
                     ignore_rules.unwrap_or_default(),
+                    native,
                 ))
             })
             .map_err(|error| RegistryError::Adapter(error.to_string()))??;
         entry.import_manifest = Some(Arc::new(manifest));
-        self.finish_import(
+        self.finish_import_with_sources(
             entry,
             agent_id,
             snapshot,
-            git_sha.as_deref(),
             started,
-            Some(&ignore_rules),
+            ImportSources {
+                git_sha: git_sha.as_deref(),
+                ignore_rules: Some(&ignore_rules),
+                native,
+            },
         )
     }
 
@@ -177,10 +226,35 @@ impl RepoRegistry {
         &self,
         entry: RepoEntry,
         agent_id: &str,
-        mut snapshot: Snapshot,
+        snapshot: Snapshot,
         git_sha: Option<&str>,
         started: Option<Instant>,
         ignore_rules: Option<&[u8]>,
+    ) -> Result<ImportOutcome, RegistryError> {
+        self.finish_import_with_sources(
+            entry,
+            agent_id,
+            snapshot,
+            started,
+            ImportSources {
+                git_sha,
+                ignore_rules,
+                native: None,
+            },
+        )
+    }
+
+    fn finish_import_with_sources(
+        &self,
+        entry: RepoEntry,
+        agent_id: &str,
+        mut snapshot: Snapshot,
+        started: Option<Instant>,
+        ImportSources {
+            git_sha,
+            ignore_rules,
+            native,
+        }: ImportSources<'_>,
     ) -> Result<ImportOutcome, RegistryError> {
         let sqlite_started = started.map(|_| import_timing_now());
         let marker = self.import_lock(&entry.repo_id)?;
@@ -226,13 +300,25 @@ impl RepoRegistry {
         // `proofs/SACE/DynamicRepoOnboard.lean` (`s.files = []`). Pre-existing DBs take the
         // durable `synchronous = NORMAL` incremental path.
         let commit_id = if rollback.is_some() {
-            store
-                .bulk_initial_import(snapshot, root, "main")
-                .map_err(store_err)?
-                .1
+            match native {
+                Some(inventory) => store.bulk_initial_import_with_sources(
+                    snapshot,
+                    root,
+                    "main",
+                    inventory.inputs(),
+                ),
+                None => store.bulk_initial_import(snapshot, root, "main"),
+            }
+            .map_err(store_err)?
+            .1
         } else {
             store.put_snapshot(snapshot).map_err(store_err)?;
             let commit_id = store.put_commit(root).map_err(store_err)?;
+            if let Some(inventory) = native {
+                store
+                    .record_initial_sources(&commit_id, inventory.inputs())
+                    .map_err(store_err)?;
+            }
             store
                 .cas_ref("main", None, commit_id.clone())
                 .map_err(store_err)?;
@@ -309,7 +395,7 @@ impl RepoRegistry {
 
 /// Built-in file adapters whose importer enforces a size limit. Other adapters' omissions remain
 /// visible in the tracked path inventory without assigning a reason their route did not supply.
-fn builtin_import_limit(
+pub(super) fn builtin_import_limit(
     adapter: &dyn sace_engine::LanguageAdapter,
     routes: &[(String, Vec<String>)],
     path: &str,

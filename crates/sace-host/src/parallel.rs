@@ -12,10 +12,13 @@ const DEFAULT_MIN_PARALLEL_ITEMS: usize = 8;
 
 /// Worker count for CPU-bound import/extraction tasks.
 ///
-/// Respects `SACE_IMPORT_JOBS` when set to a positive integer; otherwise uses
-/// [`thread::available_parallelism`] (falling back to `1`).
+/// Source syncs use one parser worker per admitted batch. Other imports respect
+/// `SACE_IMPORT_JOBS` when it is a positive integer, then use available parallelism.
 #[must_use]
 pub fn worker_count() -> usize {
+    if crate::sync_memory::is_scoped() {
+        return 1;
+    }
     if let Ok(raw) = std::env::var("SACE_IMPORT_JOBS")
         && let Ok(parsed) = raw.trim().parse::<usize>()
         && parsed >= 1

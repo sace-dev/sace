@@ -499,13 +499,37 @@ impl LanguageAdapter for MarkdownOverlay {
     }
 
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
+        self.import_with_source_aliases(repo_root, None, &BTreeMap::new())
+    }
+
+    fn import_with_source_aliases(
+        &self,
+        repo_root: &str,
+        paths: Option<&[String]>,
+        aliases: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<Snapshot, String> {
+        if let Some(paths) = paths {
+            let (mut md, code): (Vec<String>, Vec<String>) = paths
+                .iter()
+                .cloned()
+                .partition(|path| is_markdown_path(path));
+            md.retain(|path| self.admits(path));
+            let docs = self.md.import_files(repo_root, &md)?;
+            return match self.inner.as_deref() {
+                Some(inner) if !code.is_empty() => Self::merge(
+                    inner.import_with_source_aliases(repo_root, Some(&code), aliases)?,
+                    docs,
+                ),
+                _ => Ok(docs),
+            };
+        }
         let paths = crate::discover(std::path::Path::new(repo_root))?;
         let selected: Vec<_> = paths.into_iter().filter(|path| self.admits(path)).collect();
         let docs = self.scoped(self.md.import_files(repo_root, &selected)?);
         let Some(inner) = self.inner.as_deref() else {
             return Ok(docs);
         };
-        let code = inner.import_repo(repo_root)?;
+        let code = inner.import_with_source_aliases(repo_root, None, aliases)?;
         let mut merged = Self::merge(code, docs)?;
         // Second pass: doc -> code edges need the code symbols.
         self.md
@@ -514,16 +538,7 @@ impl LanguageAdapter for MarkdownOverlay {
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
-        let (mut md, code): (Vec<String>, Vec<String>) =
-            rel_paths.iter().cloned().partition(|p| is_markdown_path(p));
-        md.retain(|p| self.admits(p));
-        let docs = self.md.import_files(repo_root, &md)?;
-        match self.inner.as_deref() {
-            Some(inner) if !code.is_empty() => {
-                Self::merge(inner.import_files(repo_root, &code)?, docs)
-            }
-            _ => Ok(docs),
-        }
+        self.import_with_source_aliases(repo_root, Some(rel_paths), &BTreeMap::new())
     }
 
     /// Mirrors [`Self::import_files`] of the one path: Markdown in memory, code through the
@@ -618,6 +633,27 @@ impl LanguageAdapter for MarkdownOverlay {
             Some(_) => self.md.module_requests(symbol),
             None => Vec::new(),
         }
+    }
+
+    fn is_import_resolution_input(&self, path: &str) -> bool {
+        self.inner
+            .as_deref()
+            .is_some_and(|inner| inner.is_import_resolution_input(path))
+    }
+
+    fn preserve_import_links(
+        &self,
+        previous: &Snapshot,
+        partial: &mut Snapshot,
+    ) -> Result<bool, String> {
+        if partial.containers.values().any(|c| c.language == LANGUAGE)
+            || partial.symbols.values().any(|sv| sv.language == LANGUAGE)
+        {
+            return Ok(false);
+        }
+        self.inner.as_deref().map_or(Ok(false), |inner| {
+            inner.preserve_import_links(previous, partial)
+        })
     }
 
     fn link_partial_import(

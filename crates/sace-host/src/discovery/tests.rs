@@ -342,17 +342,13 @@ fn root_gitignore_globs() {
     assert!(!glob(b"*.html", b"a/y.html"));
     assert!(glob(b"docs/**", b"docs/a/b.md"));
     assert!(!glob(b"src/?.ts", b"src/ab.ts"));
-    let rules = RootGitignore {
-        rules: vec![("tmp".into(), false, true), ("a/b.txt".into(), true, false)],
-    };
+    let rules = RootGitignore::parse("tmp/\na/b.txt");
     assert!(rules.ignores_path("x/tmp/y.txt"));
     assert!(!rules.ignores_path("x/tmp"));
     assert!(rules.ignored("a/b.txt", false));
     // The patterns the Markdown adapter's matcher was tested with (moved here with it).
     let file = |pattern: &str, path: &str| {
-        let rules = RootGitignore {
-            rules: vec![(pattern.into(), pattern.contains('/'), false)],
-        };
+        let rules = RootGitignore::parse(pattern);
         rules.ignored(path, false)
     };
     assert!(file("crates/**/*.rs", "crates/a/src/lib.rs"));
@@ -480,5 +476,437 @@ fn non_git_walk_does_not_open_ignored_directories() {
     assert!(matches!(
         listing.rejected.get("hidden-by-sace/"),
         Some(Rejection::SaceIgnored(_))
+    ));
+}
+
+#[test]
+fn native_ignore_rules_preserve_directory_and_negation_boundaries_without_git() {
+    let dir = Dir::new("native-rules");
+    dir.write(
+        ".gitignore",
+        b"*.txt\nclosed/\n!closed/kept.txt\n\\#scratch\nignored\\ \n",
+    );
+    dir.write("nested/.gitignore", b"!kept.txt\n");
+    dir.write(
+        ".saceignore",
+        b"# shared rules\n/whole/\n**/drop[0-9].bin\n!nested/drop0.bin\n/reopen/**\n!/reopen/keep.rs\n",
+    );
+    for path in [
+        "closed/kept.txt",
+        "nested/kept.txt",
+        "nested/excluded.txt",
+        "nested/drop0.bin",
+        "nested/drop2.bin",
+        "nested/whole/a.rs",
+        "whole/a.rs",
+        "reopen/drop.rs",
+        "reopen/keep.rs",
+        "#scratch",
+        "ignored ",
+    ] {
+        dir.write(path, b"content");
+    }
+    let discovery = WorkspaceDiscovery::new(&dir.0).git(false);
+    let listing = discovery.discover().unwrap();
+    assert_eq!(
+        listing.paths,
+        [
+            ".gitignore",
+            ".saceignore",
+            "nested/.gitignore",
+            "nested/drop0.bin",
+            "nested/kept.txt",
+            "nested/whole/a.rs",
+            "reopen/keep.rs",
+        ]
+    );
+    assert_eq!(listing.rejected["closed/"], Rejection::Ignored);
+    assert_eq!(listing.rejected["#scratch"], Rejection::Ignored);
+    assert_eq!(listing.rejected["ignored "], Rejection::Ignored);
+    let Rejection::SaceIgnored(rule) = &listing.rejected["nested/drop2.bin"] else {
+        panic!("expected .saceignore match");
+    };
+    assert_eq!(rule.line, 3);
+    assert_eq!(rule.pattern, "**/drop[0-9].bin");
+    assert_eq!(
+        discovery
+            .try_check(&strings(&["closed/kept.txt", "nested/kept.txt"]))
+            .unwrap()
+            .paths,
+        ["nested/kept.txt"]
+    );
+}
+
+#[test]
+fn native_ignore_engine_agrees_with_git_on_glob_semantics() {
+    let dir = Dir::new("fallback-git-equivalence");
+    dir.git(&["init", "-q"]);
+    dir.write(
+        ".gitignore",
+        b"\\!literal\n/a?/abc[0-3].txt\n**/obj/*.o\ntail/**\n*.php\nignored\\ \n          cache/\n!cache/exception\n/some/*\n!/some/kept/\n",
+    );
+    dir.write("nested/.gitignore", b"!*.php\n*.cache\n");
+    let paths = strings(&[
+        "!literal",
+        "ax/abc1.txt",
+        "a/abc1.txt",
+        "x/ax/abc2.txt",
+        "ax/abc4.txt",
+        "obj/a.o",
+        "src/obj/a.o",
+        "src/obj/x/a.o",
+        "tail/s",
+        "tail/s/t",
+        "top.php",
+        "nested/file.php",
+        "nested/sub/file.cache",
+        "ignored ",
+        "ignored",
+        "cache/exception",
+        "some/kept/file",
+        "some/dropped/file",
+    ]);
+    let expected = crate::git_check_ignore(&dir.0, &paths, super::DEFAULT_GIT_TIMEOUT).unwrap();
+    let actual = super::gitignore_fallback::workspace_matches(&dir.0, &paths)
+        .into_iter()
+        .filter_map(|(path, rule)| (!rule.pattern.starts_with('!')).then_some(path))
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn source_inventory_read_is_byte_exact_and_rejects_changed_or_partial_files() {
+    use std::io::Read as _;
+
+    let dir = Dir::new("inventory-source-read");
+    dir.write("data/raw.bin", b"\x00\xff\x90");
+    dir.write("long.bin", b"12345");
+    dir.write(".saceignore", b"/ignored/\n");
+    dir.write("ignored/file.rs", b"some code");
+    fs::create_dir(dir.0.join("empty")).unwrap();
+    let discovery = WorkspaceDiscovery::new(&dir.0).git(false).max_file_bytes(4);
+    let inventory = discovery.filesystem_inventory().unwrap();
+    assert!(matches!(
+        inventory.entries["empty"].kind,
+        crate::FilesystemKind::Directory
+    ));
+    assert!(!inventory.entries.contains_key("ignored/file.rs"));
+    assert!(matches!(
+        inventory.entries["ignored"].rejection,
+        Some(Rejection::SaceIgnored(_))
+    ));
+    assert_eq!(
+        inventory.entries["long.bin"].rejection,
+        Some(Rejection::TooLarge)
+    );
+    let expected = &inventory.entries["data/raw.bin"];
+    let stream = discovery
+        .open_inventory_file("data/raw.bin", expected)
+        .unwrap();
+    assert!(stream.verify_unchanged().is_err());
+    let mut stream = discovery
+        .open_inventory_file("data/raw.bin", expected)
+        .unwrap();
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"\x00\xff\x90");
+    stream.verify_unchanged().unwrap();
+
+    let mut stream = discovery
+        .open_inventory_file("data/raw.bin", expected)
+        .unwrap();
+    dir.write("data/raw.bin", b"changed bytes");
+    let mut output = Vec::new();
+    stream.read_to_end(&mut output).unwrap();
+    assert_eq!(output.len(), 3, "inventory caps the in-flight read");
+    assert!(stream.verify_unchanged().is_err());
+    assert!(
+        discovery
+            .open_inventory_file("data/raw.bin", expected)
+            .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn filesystem_inventory_records_link_bytes_and_keeps_previous_alias_topology() {
+    use crate::{FilesystemKind, PathResolution};
+
+    let dir = Dir::new("inventory-link");
+    dir.write("src/code.rs", b"fn live() {}");
+    crate::link_any(Path::new("src"), &dir.0.join("alias")).unwrap();
+    crate::link_any(Path::new("../outside"), &dir.0.join("external")).unwrap();
+    crate::link_any(Path::new("alias"), &dir.0.join("chain")).unwrap();
+    crate::link_any(Path::new("not-here"), &dir.0.join("dangling")).unwrap();
+
+    let discovery = WorkspaceDiscovery::new(&dir.0).git(false);
+    let old = discovery.filesystem_inventory().unwrap();
+    assert_eq!(
+        old.entries["alias"].kind,
+        FilesystemKind::Symlink {
+            target: b"src".to_vec()
+        }
+    );
+    assert!(!old.entries.contains_key("alias/code.rs"));
+    assert_eq!(
+        old.resolve("chain/code.rs"),
+        PathResolution::File("src/code.rs".into())
+    );
+    assert_eq!(old.resolve("external"), PathResolution::External);
+    assert_eq!(
+        old.resolve("dangling"),
+        PathResolution::Missing("not-here".into())
+    );
+
+    fs::remove_file(dir.0.join("alias")).unwrap();
+    crate::link_any(Path::new("chain"), &dir.0.join("alias")).unwrap();
+    let newer = discovery.filesystem_inventory().unwrap();
+    assert_eq!(
+        newer.resolve("chain/code.rs"),
+        PathResolution::Cycle("chain".into())
+    );
+    assert_eq!(
+        old.resolve("chain/code.rs"),
+        PathResolution::File("src/code.rs".into())
+    );
+    let expected = &old.entries["src/code.rs"];
+    fs::remove_file(dir.0.join("src/code.rs")).unwrap();
+    crate::link_any(Path::new("../../external.txt"), &dir.0.join("src/code.rs")).unwrap();
+    assert!(
+        discovery
+            .open_inventory_file("src/code.rs", expected)
+            .is_err()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn filesystem_inventory_preserves_non_utf8_names_as_raw_path_boundaries() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dir = Dir::new("inventory-raw-path");
+    fs::create_dir(dir.0.join("src")).unwrap();
+    let raw_name = OsStr::from_bytes(b"\xff.txt");
+    fs::write(dir.0.join("src").join(raw_name), b"not a valid graph key").unwrap();
+    let inventory = WorkspaceDiscovery::new(&dir.0)
+        .filesystem_inventory()
+        .unwrap();
+    assert_eq!(inventory.non_utf8_names, 1);
+    assert_eq!(
+        inventory.non_utf8[b"src/\xff.txt".as_slice()].rejection,
+        Some(Rejection::InvalidPath)
+    );
+}
+
+#[test]
+fn snapshot_aliases_follow_component_order_and_reject_malformed_targets() {
+    use crate::{PathResolution, SnapshotPath, resolve_snapshot_path};
+
+    let resolve = |path| {
+        resolve_snapshot_path(path, |path| match path {
+            "root" | "root/child" => Some(SnapshotPath::Directory),
+            "root/file" => Some(SnapshotPath::File),
+            "first" => Some(SnapshotPath::Symlink(b"root/child")),
+            "second" => Some(SnapshotPath::Symlink(b"first/../file")),
+            "third" => Some(SnapshotPath::Symlink(b"./first/../../first/../file")),
+            "not_dir" => Some(SnapshotPath::Symlink(b"root/file/")),
+            "malformed" => Some(SnapshotPath::Symlink(b"\xff")),
+            "forbidden" => Some(SnapshotPath::Symlink(b".git/config")),
+            "root_link" => Some(SnapshotPath::Symlink(b".")),
+            _ => None,
+        })
+    };
+    assert_eq!(resolve("second"), PathResolution::File("root/file".into()));
+    assert_eq!(resolve("third"), PathResolution::File("root/file".into()));
+    assert_eq!(
+        resolve("root_link/root/child"),
+        PathResolution::Directory("root/child".into())
+    );
+    assert_eq!(
+        resolve("not_dir"),
+        PathResolution::NotDirectory("root/file".into())
+    );
+    assert_eq!(resolve("malformed"), PathResolution::InvalidTarget);
+    assert_eq!(resolve("forbidden"), PathResolution::InvalidTarget);
+    assert_eq!(resolve("C:\\System"), PathResolution::External);
+}
+
+#[test]
+fn dirty_git_inventory_respects_index_visibility_and_reads_worktree_bytes() {
+    use std::io::Read as _;
+
+    let dir = Dir::new("dirty-worktree-inventory");
+    dir.git(&["init", "-q"]);
+    dir.write(".gitignore", b"/ignored/\n/node_modules/\n");
+    dir.write(".saceignore", b"/node_modules/excluded.ts\n");
+    dir.write("ignored/children/a.rs", b"ignored");
+    dir.write("node_modules/tracked.ts", b"index version");
+    dir.write("node_modules/excluded.ts", b"tracked but graph-excluded");
+    dir.write("node_modules/ignored.ts", b"untracked and ignored");
+    dir.write("gone.rs", b"delete me");
+    dir.git(&[
+        "add",
+        "-f",
+        "--",
+        "node_modules/tracked.ts",
+        "node_modules/excluded.ts",
+        "gone.rs",
+    ]);
+    dir.write("node_modules/tracked.ts", b"worktree version");
+    dir.write("visible.rs", b"untracked but visible");
+    fs::remove_file(dir.0.join("gone.rs")).unwrap();
+
+    let workspace = WorkspaceDiscovery::new(&dir.0);
+    let inventory = workspace.git_worktree_inventory().unwrap();
+    let tracked = &inventory.entries["node_modules/tracked.ts"];
+    assert_eq!(tracked.rejection, None);
+    assert!(matches!(
+        inventory.entries["node_modules/excluded.ts"].rejection,
+        Some(Rejection::SaceIgnored(_))
+    ));
+    assert_eq!(
+        inventory.entries["node_modules/ignored.ts"].rejection,
+        Some(Rejection::Ignored)
+    );
+    assert_eq!(
+        inventory.entries["gone.rs"].rejection,
+        Some(Rejection::Missing)
+    );
+    assert_eq!(inventory.entries["visible.rs"].rejection, None);
+    assert_eq!(
+        inventory.entries["ignored"].rejection,
+        Some(Rejection::Ignored)
+    );
+    assert!(!inventory.entries.contains_key("ignored/children/a.rs"));
+
+    let mut stream = workspace
+        .open_inventory_file("node_modules/tracked.ts", tracked)
+        .unwrap();
+    let mut worktree = Vec::new();
+    stream.read_to_end(&mut worktree).unwrap();
+    stream.verify_unchanged().unwrap();
+    assert_eq!(worktree, b"worktree version");
+}
+
+#[test]
+fn checkout_without_symlink_privilege_keeps_aliases_out_of_source_discovery() {
+    use crate::{FilesystemKind, PathResolution};
+    use std::process::Stdio;
+
+    let dir = Dir::new("checkout-emulated-symlinks");
+    dir.git(&["init", "-q"]);
+    dir.git(&["config", "core.symlinks", "false"]);
+    let alias = "alias[a].ts";
+    let oversized = "oversized.ts";
+    for path in [alias, oversized] {
+        dir.write(path, b"real.ts");
+        dir.git(&["--literal-pathspecs", "add", "--", path]);
+        let output = crate::command("git")
+            .arg("-C")
+            .arg(&dir.0)
+            .args(["rev-parse", &format!(":{path}")])
+            .stderr(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let oid = std::str::from_utf8(&output.stdout).unwrap().trim();
+        dir.git(&[
+            "update-index",
+            "--cacheinfo",
+            &format!("120000,{oid},{path}"),
+        ]);
+        fs::remove_file(dir.0.join(path)).unwrap();
+        dir.git(&["checkout-index", "--", path]);
+        assert!(fs::symlink_metadata(dir.0.join(path)).unwrap().is_file());
+    }
+    dir.write(oversized, &vec![b'a'; 65_537]);
+    dir.write("real.ts", b"export const real = 1;");
+    dir.write("aliasa.ts", b"export const similarly_named = 1;");
+
+    let workspace = WorkspaceDiscovery::new(&dir.0);
+    let listed = workspace.discover().unwrap();
+    assert_eq!(listed.paths, ["aliasa.ts", "real.ts"]);
+    assert_eq!(listed.rejected[alias], Rejection::Symlink);
+    assert_eq!(listed.rejected[oversized], Rejection::Symlink);
+
+    let explicit = workspace
+        .try_check(&strings(&[alias, "aliasa.ts"]))
+        .unwrap();
+    assert_eq!(explicit.paths, ["aliasa.ts"]);
+    assert_eq!(explicit.rejected[alias], Rejection::Symlink);
+    let uppercase_alias = alias.to_ascii_uppercase();
+    if dir.0.join(&uppercase_alias).is_file() {
+        let explicit = workspace
+            .try_check(std::slice::from_ref(&uppercase_alias))
+            .unwrap();
+        assert_eq!(explicit.rejected[&uppercase_alias], Rejection::Symlink);
+    }
+    assert!(
+        workspace
+            .load_files(&strings(&[alias]))
+            .unwrap()
+            .files
+            .is_empty()
+    );
+
+    let inventory = workspace.git_worktree_inventory().unwrap();
+    assert_eq!(
+        inventory.entries[alias].kind,
+        FilesystemKind::Symlink {
+            target: b"real.ts".to_vec()
+        }
+    );
+    assert_eq!(
+        inventory.resolve(alias),
+        PathResolution::File("real.ts".into())
+    );
+    assert_eq!(inventory.entries[oversized].size, Some(65_537));
+    assert_eq!(
+        inventory.entries[oversized].rejection,
+        Some(Rejection::TooLarge)
+    );
+    let aliases = inventory.source_aliases();
+    assert_eq!(aliases.target(alias), Some(b"real.ts".as_slice()));
+    assert_eq!(aliases.target(oversized), Some(b"".as_slice()));
+
+    // In a checkout that supports symlinks these regular files are genuine worktree
+    // type changes. The filesystem takes precedence over the old tracked mode.
+    dir.git(&["config", "core.symlinks", "true"]);
+    let changed = workspace.try_check(&strings(&[alias])).unwrap();
+    assert_eq!(changed.paths, [alias]);
+}
+
+#[cfg(unix)]
+#[test]
+fn inventoried_permissions_are_distinguished_from_replaced_files() {
+    use crate::InventoryOpenError;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = Dir::new("unreadable-source");
+    let file = dir.0.join("unreadable.bin");
+    dir.write("unreadable.bin", b"private data");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    let workspace = WorkspaceDiscovery::new(&dir.0).git(false);
+    let inventory = workspace.filesystem_inventory().unwrap();
+    let original = &inventory.entries["unreadable.bin"];
+    let os_denied = fs::File::open(&file)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
+    let result = workspace.open_inventory_file("unreadable.bin", original);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    if os_denied {
+        assert!(matches!(result, Err(InventoryOpenError::Unreadable(_))));
+    } else {
+        assert!(
+            result.is_ok(),
+            "a privileged process can read mode-000 files"
+        );
+    }
+
+    // A file disappearing or becoming readable is a stale snapshot, even when the original
+    // capture was unreadable and the new file still has the same length.
+    assert!(matches!(
+        workspace.open_inventory_file("unreadable.bin", original),
+        Err(InventoryOpenError::Changed(_))
     ));
 }

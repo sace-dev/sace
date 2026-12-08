@@ -1,6 +1,9 @@
 mod files;
 mod lookup;
 mod semantic;
+mod stable_links;
+
+pub(crate) use stable_links::preserve_import_links;
 
 #[cfg(test)]
 mod tests;
@@ -47,6 +50,7 @@ struct Index<'a> {
     hierarchy: TypeHierarchy,
     value_resolver: ResolverGeneric<GraphFiles>,
     type_resolver: ResolverGeneric<GraphFiles>,
+    files: GraphFiles,
     root: PathBuf,
 }
 
@@ -113,7 +117,7 @@ impl<'a> Index<'a> {
         }
         let files = GraphFiles::new(repo_root.map(|_| root.clone()), known_files, configs);
         let configured_project = configured_project.map(|path| root.join(path));
-        let (value_resolver, type_resolver) = module_resolver(files, configured_project);
+        let (value_resolver, type_resolver) = module_resolver(files.clone(), configured_project);
         Ok(Self {
             snapshot,
             paths,
@@ -125,6 +129,7 @@ impl<'a> Index<'a> {
             hierarchy: TypeHierarchy::default(),
             value_resolver,
             type_resolver,
+            files,
             root,
         })
     }

@@ -73,6 +73,11 @@ impl Index<'_> {
         match resolver.resolve_file(from, specifier) {
             Ok(resolution) => {
                 let path = resolution.into_path_buf();
+                let path = match self.files.pinned_alias(&path) {
+                    Some(Ok(canonical)) => canonical,
+                    Some(Err(_)) => return ResolvedModule::Missing,
+                    None => path,
+                };
                 if self.paths.contains_key(&path) {
                     ResolvedModule::Graph(path)
                 } else {

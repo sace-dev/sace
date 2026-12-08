@@ -667,6 +667,7 @@ const REGISTER_ADAPTER: &str =
     "register an adapter for this language (sace-sgp --adapter <lang>=<cmd>)";
 
 mod adapter_impl;
+mod import_links;
 
 pub use adapter_impl::{DiscoverImportPaths, move_language};
 

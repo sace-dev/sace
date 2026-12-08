@@ -183,8 +183,7 @@ impl Imports {
         while let Some(token) = stream.next() {
             if let Token::Word(word) = token {
                 if word == "import"
-                    && let Some(Token::Literal(path)) = stream.peek()
-                    && is_style(path, false)
+                    && let Some(path) = stylesheet_literal(stream.peek().copied())
                 {
                     out.extend(sheets.edges(&relative_path(file, path), None));
                 } else if previous != Some(Token::Punct('.'))
@@ -220,6 +219,39 @@ impl Imports {
         }
         out
     }
+}
+
+fn stylesheet_literal(next: Option<Token<'_>>) -> Option<&str> {
+    if let Some(Token::Literal(path)) = next
+        && is_style(path, false)
+    {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// A script with a stylesheet import can create cross-language edges when its bodies change.
+/// Use the same token scanner as the linker, including side-effect imports.
+pub fn has_script_stylesheet_imports(snapshot: &Snapshot, container_id: &str) -> bool {
+    let Some(container) = snapshot.containers.get(container_id) else {
+        return false;
+    };
+    let members = snapshot.live_symbols_in_container(container_id);
+    !Imports::scan(&container.path_meta, members.iter().copied())
+        .bindings
+        .is_empty()
+        || members.into_iter().any(|symbol| {
+            let mut stream = tokens(&symbol.body).peekable();
+            while let Some(token) = stream.next() {
+                if token == Token::Word("import")
+                    && stylesheet_literal(stream.peek().copied()).is_some()
+                {
+                    return true;
+                }
+            }
+            false
+        })
 }
 
 fn is_style(path: &str, module: bool) -> bool {

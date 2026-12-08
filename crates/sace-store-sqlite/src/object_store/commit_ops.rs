@@ -266,6 +266,7 @@ impl SqliteStore {
         &mut self,
         landing: GitSyncLanding<'_>,
         git_sha: &str,
+        checkout_prefix: Option<&str>,
     ) -> Result<CommitId, StoreError> {
         let sha = sace_engine::normalized_git_sha(git_sha)?;
         if let GitSyncLanding::Delta(delta) = landing {
@@ -276,7 +277,23 @@ impl SqliteStore {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(backend)?;
         let commit_id = match landing {
-            GitSyncLanding::Delta(delta) => Self::commit_delta_in_tx(&tx, delta)?,
+            GitSyncLanding::Delta(delta) => {
+                // A canonical address may have been published by another ref while this
+                // sync prepared its delta. Never overwrite the records visible at that address.
+                let occupied: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM snapshots WHERE snapshot_id = ?1)",
+                        [delta.new_snapshot_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(backend)?;
+                if occupied {
+                    return Err(StoreError::SnapshotAddressConflict(
+                        delta.new_snapshot_id.to_owned(),
+                    ));
+                }
+                Self::commit_delta_in_tx(&tx, delta)?
+            }
             GitSyncLanding::Ref {
                 ref_name,
                 expected,
@@ -288,6 +305,20 @@ impl SqliteStore {
         };
         Self::record_git_sha_in(&tx, &sha, &commit_id)?;
         Self::record_git_ref_cursor_in(&tx, landing.ref_name(), &sha, &commit_id)?;
+        if let Some(prefix) = checkout_prefix {
+            let bound = tx.execute(
+                "INSERT INTO git_checkout_provenance(commit_id, git_sha, prefix) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(commit_id) DO UPDATE SET git_sha = excluded.git_sha, prefix = excluded.prefix \
+                 WHERE git_checkout_provenance.git_sha = excluded.git_sha \
+                   AND git_checkout_provenance.prefix = excluded.prefix",
+                params![commit_id, sha, prefix],
+            ).map_err(backend)?;
+            if bound == 0 {
+                return Err(StoreError::Backend(format!(
+                    "commit {commit_id} already has a different Git checkout binding"
+                )));
+            }
+        }
         tx.commit().map_err(backend)?;
         Ok(commit_id)
     }

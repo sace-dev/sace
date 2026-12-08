@@ -909,3 +909,153 @@ module plumbing_export_real {
 module plumbing_export_bug_skip_prefix {
   import plumbing_export_core(BUG_SKIP_PREFIX = true).*
 }
+
+// Two writers can derive the same legacy address from equal body and metadata roots even
+// when their stored edges differ. Delta publication checks address vacancy under the same
+// writer transaction as the ref CAS. Repointing to a known commit preserves its payload.
+module git_snapshot_address_core {
+  const BUG_OVERWRITE_ADDRESS: bool
+
+  pure val Addrs = Set(0, 1, 2)
+  pure val Writers = Set("left", "right")
+  pure val Payloads = Set(1, 2)
+  pure val NoPayload = -1
+
+  var snapshots: int -> int
+  var firstPayload: int -> int
+  var refs: str -> int
+  var cursors: str -> int
+
+  action init = all {
+    snapshots' = Addrs.mapBy(a => if (a == 0) 0 else NoPayload),
+    firstPayload' = Addrs.mapBy(a => if (a == 0) 0 else NoPayload),
+    refs' = Writers.mapBy(_ => 0),
+    cursors' = Writers.mapBy(_ => 0),
+  }
+
+  action publish(writer, expected, addr, payload) = all {
+    refs.get(writer) == expected,
+    addr != 0,
+    addr != expected,
+    snapshots.get(addr) == NoPayload or BUG_OVERWRITE_ADDRESS,
+    snapshots' = snapshots.set(addr, payload),
+    firstPayload' = if (firstPayload.get(addr) == NoPayload)
+      firstPayload.set(addr, payload)
+    else firstPayload,
+    refs' = refs.set(writer, addr),
+    cursors' = cursors.set(writer, addr),
+  }
+
+  action repoint(writer, expected, addr) = all {
+    refs.get(writer) == expected,
+    snapshots.get(addr) != NoPayload,
+    snapshots' = snapshots,
+    firstPayload' = firstPayload,
+    refs' = refs.set(writer, addr),
+    cursors' = cursors.set(writer, addr),
+  }
+
+  action step = {
+    nondet writer = Writers.oneOf()
+    nondet expected = Addrs.oneOf()
+    nondet addr = Addrs.oneOf()
+    nondet payload = Payloads.oneOf()
+    any {
+      publish(writer, expected, addr, payload),
+      repoint(writer, expected, addr),
+    }
+  }
+
+  val invAddressImmutable = snapshots == firstPayload
+  val invRefCursorAddress = Writers.forall(r =>
+    refs.get(r) == cursors.get(r) and snapshots.get(refs.get(r)) != NoPayload)
+}
+
+module git_snapshot_address_real {
+  import git_snapshot_address_core(BUG_OVERWRITE_ADDRESS = false).*
+}
+
+module git_snapshot_address_bug_overwrite {
+  import git_snapshot_address_core(BUG_OVERWRITE_ADDRESS = true).*
+}
+
+// An optional exact checkout binding shares the ref CAS, SHA mapping, and cursor transaction.
+// A different binding for the same SACE commit, or a stale expected ref, rejects the landing.
+module git_checkout_landing_core {
+  const BUG_TORN_CHECKOUT: bool
+
+  type Binding = { sha: int, prefix: int }
+  type Landing = { commit: int, sha: int, prefix: int }
+  type Store = {
+    ref: int,
+    cursor: { sha: int, commit: int },
+    gitCommits: int -> int,
+    checkout: int -> Binding,
+  }
+
+  pure val Commits = Set(0, 1)
+  pure val Shas = Set(0, 1)
+  pure val Prefixes = Set(-1, 0, 1)
+  pure val Unbound: Binding = { sha: -1, prefix: -1 }
+  pure val Initial: Store = {
+    ref: 0,
+    cursor: { sha: 0, commit: 0 },
+    gitCommits: Map(0 -> 0, 1 -> -1),
+    checkout: Commits.mapBy(_ => Unbound),
+  }
+
+  var store: Store
+  var before: Store
+  var attempted: Landing
+  var succeeded: bool
+
+  action init = all {
+    store' = Initial,
+    before' = Initial,
+    attempted' = { commit: 0, sha: 0, prefix: -1 },
+    succeeded' = true,
+  }
+
+  action step = {
+    nondet expected = Commits.oneOf()
+    nondet commit = Commits.oneOf()
+    nondet sha = Shas.oneOf()
+    nondet prefix = Prefixes.oneOf()
+    val old = store.checkout.get(commit)
+    val binding = { sha: sha, prefix: prefix }
+    val bindingValid = prefix == -1 or old == Unbound or old == binding
+    val accepted = store.ref == expected and bindingValid
+    all {
+      before' = store,
+      attempted' = { commit: commit, sha: sha, prefix: prefix },
+      succeeded' = accepted,
+      store' = if (accepted or (BUG_TORN_CHECKOUT and store.ref == expected)) {
+        ref: commit,
+        cursor: { sha: sha, commit: commit },
+        gitCommits: store.gitCommits.set(sha, commit),
+        checkout: if (prefix != -1 and bindingValid) store.checkout.set(commit, binding)
+                  else store.checkout,
+      } else store,
+    }
+  }
+
+  val invCheckoutLandingAtomic = if (succeeded)
+    store.ref == attempted.commit and
+    store.cursor == { sha: attempted.sha, commit: attempted.commit } and
+    store.gitCommits.get(attempted.sha) == attempted.commit and
+    (attempted.prefix == -1 or
+      store.checkout.get(attempted.commit) == { sha: attempted.sha, prefix: attempted.prefix })
+  else store == before
+
+  val invCheckoutBindingImmutable = Commits.forall(c =>
+    before.checkout.get(c) == Unbound or
+      store.checkout.get(c) == before.checkout.get(c))
+}
+
+module git_checkout_landing_real {
+  import git_checkout_landing_core(BUG_TORN_CHECKOUT = false).*
+}
+
+module git_checkout_landing_bug_torn {
+  import git_checkout_landing_core(BUG_TORN_CHECKOUT = true).*
+}

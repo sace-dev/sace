@@ -3,9 +3,8 @@
 //! Opt-in (`--adapter text=builtin` or `text=builtin:<pattern>,...`) home for plain-text files
 //! no dedicated adapter owns: notes, templates, Nix / NSIS scripts, INI-style configs, CSV data.
 //! Each selected file becomes ONE container holding ONE whole-file `document` symbol whose body
-//! is the file's exact bytes (BOM, CRLF and a missing final newline included), so text files
-//! commit and `export_git` atomically alongside code symbols and every untouched file
-//! round-trips byte for byte.
+//! holds the source text, including any BOM, CRLF and missing final newline. Exports encode
+//! the text using the project's source encoding policy.
 //!
 //! - Selection: [`DEFAULT_PATTERNS`], or the comma / whitespace separated patterns of
 //!   `SACE_TEXT_EXTENSIONS` (replaces the defaults; a leading `+` appends to them). A pattern is
@@ -15,8 +14,8 @@
 //!   (`RouterAdapter::register_fallback`): a file a configured specific adapter (`rust`,
 //!   `config`, the Markdown overlay, ...) owns stays with that adapter even when a pattern
 //!   also selects it.
-//! - Safety: files over [`TextAdapter::MAX_FILE_BYTES`] (8 MiB), non-UTF-8 files and binary
-//!   files (any NUL byte) are skipped on import.
+//! - Safety: files over [`TextAdapter::MAX_FILE_BYTES`] (8 MiB), files with no applicable
+//!   text encoding, and binary files (any NUL byte) are skipped on import.
 //! - Validation (fail closed): a text container must sit at a selected path and hold at most one
 //!   live symbol; its body must be non-empty, NUL-free and within the size cap. Otherwise the
 //!   file would not re-import to the same symbol.
@@ -27,6 +26,7 @@ pub use pattern::{Pattern, glob_match};
 use sace_engine::{
     CompatClass, LanguageAdapter, ParsedSymbol, SoundnessMode, SymbolAnalysis, SyntaxError,
 };
+use sace_host::{SOURCE_ENCODINGS_PATH, SourceEncoding, SourceEncodings};
 use sace_model::{
     Container, ContainerId, Contract, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer,
     Snapshot, SymbolId, SymbolMapEntry, SymbolVersion,
@@ -38,6 +38,8 @@ pub mod pattern;
 
 /// Adapter language identifier for `sace-adapter-text`.
 pub const LANGUAGE: &str = "text";
+
+const LATIN1_CONTAINER_KIND: &str = "latin-1-text";
 
 /// Environment variable holding custom patterns (see the crate docs).
 pub const PATTERNS_ENV: &str = "SACE_TEXT_EXTENSIONS";
@@ -222,7 +224,8 @@ impl TextAdapter {
         &self.patterns
     }
 
-    /// Whether repo-relative `rel` is a file this adapter imports.
+    /// Whether repo-relative `rel` is the root source encoding policy or matches configured
+    /// text paths.
     pub fn matches(&self, rel: &str) -> bool {
         let rel = rel.replace('\\', "/");
         let rel = rel.trim_start_matches("./");
@@ -231,7 +234,8 @@ impl TextAdapter {
                 return false;
             }
         }
-        !Path::new(rel).is_absolute() && self.patterns.iter().any(|p| p.matches(rel))
+        !Path::new(rel).is_absolute()
+            && (rel == SOURCE_ENCODINGS_PATH || self.patterns.iter().any(|p| p.matches(rel)))
     }
 
     /// Check `bytes` against the byte cap, binary (NUL) content and UTF-8.
@@ -336,38 +340,25 @@ impl TextAdapter {
         self.discovery(root).discover().map(|listing| listing.paths)
     }
 
-    /// Import the files [`Self::discovery`] loaded: binary or non-UTF-8 content cannot
-    /// round-trip through a `String` body, so it stays out.
+    /// Import decoded source text from workspace discovery.
     fn import_loaded(loaded: &sace_host::Loaded) -> Result<Snapshot, String> {
         loaded.report("sace-adapter-text");
         let extracted = sace_host::parallel_map(&loaded.files, |(rel, text)| {
-            if text.as_bytes().contains(&0) {
-                return None;
-            }
             let path_slug = sace_model::sha256_hex(rel.as_bytes());
-            Some(Self::build_file(rel, text, &path_slug))
+            let (mut container, symbols) = Self::build_file(rel, text, &path_slug);
+            if loaded.source_encodings.for_path(rel) == SourceEncoding::Latin1 {
+                container.kind = LATIN1_CONTAINER_KIND.into();
+                container.rehash();
+            }
+            (container, symbols)
         })?;
         let mut snap = Snapshot::default();
-        let mut binary_count = 0;
-        let mut binary_samples = Vec::new();
-        for ((path, _), file) in loaded.files.iter().zip(extracted) {
-            if let Some((container, symbols)) = file {
-                for symbol in symbols {
-                    snap.symbols.insert(symbol.symbol_id.clone(), symbol);
-                }
-                snap.containers
-                    .insert(container.container_id.clone(), container);
-            } else {
-                binary_count += 1;
-                if binary_samples.len() < 5 {
-                    binary_samples.push(path.as_str());
-                }
+        for (container, symbols) in extracted {
+            for symbol in symbols {
+                snap.symbols.insert(symbol.symbol_id.clone(), symbol);
             }
-        }
-        if binary_count > 0 {
-            eprintln!(
-                "sace-adapter-text: warning: skipped {binary_count} binary files: {binary_samples:?}"
-            );
+            snap.containers
+                .insert(container.container_id.clone(), container);
         }
         snap.compute_id();
         Ok(snap)
@@ -399,7 +390,11 @@ impl TextAdapter {
     }
 
     /// Body-level problems of one symbol (`None` when it is a valid whole-file body).
-    fn body_issue(&self, body: &str) -> Option<(u32, String, &'static str)> {
+    fn body_issue(
+        &self,
+        body: &str,
+        encoding: SourceEncoding,
+    ) -> Option<(u32, String, &'static str)> {
         if body.is_empty() {
             return Some((
                 1,
@@ -407,29 +402,34 @@ impl TextAdapter {
                 "delete_symbol to empty the file, or write some content",
             ));
         }
-        match self.check_bytes(body.as_bytes()) {
-            Ok(()) => None,
-            Err(Rejection::TooLarge) => Some((
-                1,
-                format!(
-                    "body is {} bytes, over the text adapter's {}-byte cap (the file would not re-import)",
-                    body.len(),
-                    self.max_file_bytes
-                ),
-                "split the content across several files",
-            )),
-            Err(Rejection::Binary(at)) => Some((
+        if let Some(at) = body.as_bytes().iter().position(|byte| *byte == 0) {
+            return Some((
                 Self::line_of(body, at),
                 "binary content: body holds a NUL byte (binary files are not imported)".into(),
                 "remove the NUL byte; keep binary files out of text containers",
-            )),
-            // Unreachable for a `&str`, kept for exhaustiveness.
-            Err(Rejection::NotUtf8(at)) => Some((
-                Self::line_of(body, at),
-                "body is not valid UTF-8".into(),
-                "re-encode the content as UTF-8",
-            )),
+            ));
         }
+        let bytes = match encoding.encoded_len(body) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return Some((
+                    Self::line_of(body, error.offset),
+                    error.to_string(),
+                    "use characters representable in the file's declared encoding",
+                ));
+            }
+        };
+        if u64::try_from(bytes).unwrap_or(u64::MAX) > self.max_file_bytes {
+            return Some((
+                1,
+                format!(
+                    "body encodes to {bytes} bytes, over the text adapter's {}-byte cap (the file would not re-import)",
+                    self.max_file_bytes
+                ),
+                "split the content across several files",
+            ));
+        }
+        None
     }
 
     /// Validate one text container: selected path, at most one live symbol, valid body.
@@ -440,10 +440,17 @@ impl TextAdapter {
         to_check: &BTreeSet<SymbolId>,
     ) -> Vec<Diagnostic> {
         let mems = Self::members(snap, cid);
-        let path = snap
-            .containers
-            .get(cid)
-            .map_or(cid, |c| c.path_meta.as_str());
+        let (path, encoding) =
+            snap.containers
+                .get(cid)
+                .map_or((cid, SourceEncoding::Utf8), |container| {
+                    let encoding = if container.kind == LATIN1_CONTAINER_KIND {
+                        SourceEncoding::Latin1
+                    } else {
+                        SourceEncoding::Utf8
+                    };
+                    (container.path_meta.as_str(), encoding)
+                });
         let mut out = Vec::new();
         if !self.matches(path) {
             let patterns: Vec<String> = self.patterns.iter().map(ToString::to_string).collect();
@@ -473,12 +480,21 @@ impl TextAdapter {
             }
         }
         for sv in mems.iter().filter(|sv| to_check.contains(&sv.symbol_id)) {
-            if let Some((line, message, suggestion)) = self.body_issue(&sv.body) {
+            if let Some((line, message, suggestion)) = self.body_issue(&sv.body, encoding) {
                 out.push(Self::diag(
                     &sv.symbol_id,
                     line,
                     format!("`{path}`: {message}"),
                     suggestion,
+                ));
+            } else if path == SOURCE_ENCODINGS_PATH
+                && let Err(error) = SourceEncodings::from_bytes(sv.body.as_bytes())
+            {
+                out.push(Self::diag(
+                    &sv.symbol_id,
+                    1,
+                    error,
+                    "declare one exact source path per latin-1 rule",
                 ));
             }
         }
@@ -614,7 +630,7 @@ impl LanguageAdapter for TextAdapter {
 
     /// Any non-empty, NUL-free body within the byte cap is one whole-file `document`.
     fn parse_symbol(&self, body: &str) -> Result<ParsedSymbol, String> {
-        if let Some((line, message, _)) = self.body_issue(body) {
+        if let Some((line, message, _)) = self.body_issue(body, SourceEncoding::Utf8) {
             return Ok(ParsedSymbol {
                 ok: false,
                 syntax_error: Some(SyntaxError { line, message }),

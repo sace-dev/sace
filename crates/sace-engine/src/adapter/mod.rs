@@ -335,6 +335,36 @@ macro_rules! __language_adapter_methods {
                     Ok(())
                 }
 
+                /// Import with snapshot-relative links captured by the host. The context
+                /// can cross adapter worker threads without consulting the working directory.
+                fn import_with_source_aliases(
+                    &self,
+                    repo_root: &str,
+                    paths: Option<&[String]>,
+                    _aliases: &BTreeMap<String, Vec<u8>>,
+                ) -> Result<Snapshot, String> {
+                    match paths {
+                        Some(paths) => self.import_files(repo_root, paths),
+                        None => self.import_repo(repo_root),
+                    }
+                }
+
+                /// Whether a path is an input to resolution outside its own container.
+                fn is_import_resolution_input(&self, _path: &str) -> bool {
+                    false
+                }
+
+                /// Certify that replacing these same-path containers leaves all dependency
+                /// resolution inputs unchanged. On success, restore the existing link data in
+                /// `partial`. An adapter that cannot prove locality must decline.
+                fn preserve_import_links(
+                    &self,
+                    _previous: &Snapshot,
+                    _partial: &mut Snapshot,
+                ) -> Result<bool, String> {
+                    Ok(false)
+                }
+
                 /// Finish a partial import with the same checkout used by `import_files`.
                 /// Adapters that resolve from the snapshot alone can use `link_partial_import`.
                 fn link_partial_import_at(

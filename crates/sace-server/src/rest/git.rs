@@ -434,6 +434,8 @@ pub(super) fn pull_on_runtime(
     };
     let adapter = Arc::clone(handle.adapter());
     let pull = fetch.and_then(|tip| {
+        let permit = reserve_source_sync(state)?;
+        let _batch_scope = permit.source_sync_scope();
         let report = if let Some(tip) = tip {
             sace_git::pr::apply_fetched_branch(
                 &mut crate::cli::git::RepoGitHost(&handle),
@@ -559,6 +561,8 @@ pub(super) fn export_pr_on_runtime(
             )));
         }
     };
+    let permit = reserve_source_sync(state)?;
+    let _batch_scope = permit.source_sync_scope();
     let report = sace_sgp::SgpServer::export_pr_checked(
         &mut crate::cli::git::RepoGitHost(&handle),
         handle.adapter().as_ref(),
@@ -571,6 +575,23 @@ pub(super) fn export_pr_on_runtime(
     report
         .map(|(report, ())| report)
         .map_err(|error| export_pr_error(&error))
+}
+
+fn reserve_source_sync(state: &AppState) -> Result<crate::scheduler::BudgetPermit, RestError> {
+    state
+        .registry
+        .config()
+        .scheduler
+        .try_admit_source_sync()
+        .map_err(|error| {
+            let detail = error.data().as_object().cloned().unwrap_or_default();
+            RestError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "overloaded",
+                error.to_string(),
+            )
+            .with_detail(detail)
+        })
 }
 
 fn export_pr_error(error: &GitBridgeError) -> RestError {

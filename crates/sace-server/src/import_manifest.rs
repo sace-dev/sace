@@ -1,7 +1,8 @@
 //! Coverage of the checkout used for an initial import. Counts come from the imported graph.
 
 use sace_host::{
-    DEFAULT_GIT_TIMEOUT, Rejection, WorkspaceDiscovery, git_ls_files, structural_directory,
+    DEFAULT_GIT_TIMEOUT, Rejection, SourceEncoding, SourceEncodings, WorkspaceDiscovery,
+    git_ls_files, structural_directory,
 };
 use sace_model::Snapshot;
 use serde::{Deserialize, Serialize};
@@ -148,6 +149,7 @@ impl ImportManifest {
             .map(String::as_str)
             .filter(|path| !graph_paths.contains(path))
             .collect::<Vec<_>>();
+        let encodings = SourceEncodings::load(root).unwrap_or_default();
         let mut binary = Vec::new();
         let mut over_limit = Vec::new();
         let mut filesystem_rejected = Vec::new();
@@ -179,7 +181,7 @@ impl ImportManifest {
                 })
             {
                 over_limit.push(path);
-            } else if safe && binary_or_non_utf8(root, path) {
+            } else if safe && binary_or_non_utf8(root, path, encodings.for_path(path)) {
                 binary.push(path);
             } else {
                 other.push(path);
@@ -247,8 +249,8 @@ fn summarize<'a>(paths: impl IntoIterator<Item = &'a str>, unprintable: usize) -
     summary
 }
 
-/// Warn only when the first bytes alone prove this path is binary or cannot be read as UTF-8.
-fn binary_or_non_utf8(root: &Path, path: &str) -> bool {
+/// Warn only when the first bytes prove this path cannot be decoded with its source encoding.
+fn binary_or_non_utf8(root: &Path, path: &str, encoding: SourceEncoding) -> bool {
     let path = root.join(path);
     if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
         return false;
@@ -257,8 +259,7 @@ fn binary_or_non_utf8(root: &Path, path: &str) -> bool {
     std::fs::File::open(path)
         .and_then(|file| file.take(8192).read_to_end(&mut prefix))
         .is_ok()
-        && (prefix.contains(&0)
-            || std::str::from_utf8(&prefix).is_err_and(|err| err.error_len().is_some()))
+        && encoding.is_opaque_prefix(&prefix)
 }
 
 /// Advisory only. Large buckets are flagged for review even if their contents are intentional.

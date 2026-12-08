@@ -23,6 +23,7 @@ use super::{
     path_error, target_dir_outside_repo,
 };
 use sace_engine::LanguageAdapter;
+use sace_host::{SOURCE_ENCODINGS_PATH, SourceEncoding, SourceEncodings};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
@@ -346,8 +347,26 @@ pub(super) fn materialize_with_adapter(
             }
         }
     }
+    let encodings = if let Some(text) = files.get(SOURCE_ENCODINGS_PATH) {
+        SourceEncodings::from_bytes(text.as_bytes())?
+    } else if deleted.contains(SOURCE_ENCODINGS_PATH) {
+        SourceEncodings::default()
+    } else {
+        repo_root
+            .map(SourceEncodings::load)
+            .transpose()?
+            .unwrap_or_default()
+    };
     for (rel, text) in files {
-        overlay.write_projected(ws, rel, text)?;
+        match encodings.for_path(rel) {
+            SourceEncoding::Utf8 => overlay.write_projected(ws, rel, text.as_bytes())?,
+            encoding => {
+                let bytes = encoding
+                    .encode(text.clone())
+                    .map_err(|error| format!("cannot encode {rel:?}: {error}"))?;
+                overlay.write_projected(ws, rel, &bytes)?;
+            }
+        }
     }
     overlay.apply_deferred_links()?;
     overlay.sweep_warm_slot(ws)?;
