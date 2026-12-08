@@ -219,16 +219,14 @@ fn indexed_and_fresh_pinned_markdown_use_the_exact_git_spelling() {
 #[cfg(unix)]
 #[test]
 fn indexed_markdown_and_fresh_import_follow_internal_links_and_reject_external_links() {
-    use std::os::unix::fs::symlink;
-
     let scratch = ScratchDir::new("git-sync-markdown-symlink-boundary").unwrap();
     let repo = scratch.path().join("repo");
     init_repo(&repo);
     let external = scratch.path().join("outside.dat");
     fs::write(&external, b"outside").unwrap();
     fs::write(repo.join("inside.dat"), b"inside").unwrap();
-    symlink("inside.dat", repo.join("internal.dat")).unwrap();
-    symlink(&external, repo.join("external.dat")).unwrap();
+    sace_host::link_any(Path::new("inside.dat"), &repo.join("internal.dat")).unwrap();
+    sace_host::link_any(&external, &repo.join("external.dat")).unwrap();
     fs::write(repo.join(".saceignore"), b"internal.dat\n").unwrap();
     fs::write(
         repo.join("README.md"),

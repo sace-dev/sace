@@ -6,7 +6,7 @@ use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::{fs, io, sync::Arc};
 
-fn raw_call(repo: &RepoHandle, session: &str, tool: &str, params: Value) -> io::Result<Value> {
+fn raw_call(repo: &RepoHandle, session: &str, tool: &str, params: &Value) -> io::Result<Value> {
     let request = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -19,7 +19,7 @@ fn raw_call(repo: &RepoHandle, session: &str, tool: &str, params: Value) -> io::
     tool_response(&reply).ok_or_else(|| io::Error::other(format!("{tool}: {reply}")))
 }
 
-fn call(repo: &RepoHandle, session: &str, tool: &str, params: Value) -> io::Result<Value> {
+fn call(repo: &RepoHandle, session: &str, tool: &str, params: &Value) -> io::Result<Value> {
     let response = raw_call(repo, session, tool, params)?;
     assert_eq!(response["ok"], true, "{tool}: {response}");
     Ok(response["result"].clone())
@@ -37,7 +37,7 @@ fn stage_replace(
         repo,
         session,
         "replace_in_symbol",
-        json!({"tx_id": tx_id, "symbol_id": symbol, "old": old, "new": new}),
+        &json!({"tx_id": tx_id, "symbol_id": symbol, "old": old, "new": new}),
     )
 }
 
@@ -70,11 +70,11 @@ fn pinned_latin1_sgp_commit(pooled: bool) -> Result<(), Box<dyn std::error::Erro
         &repo,
         "agent",
         "read_container",
-        json!({"path": "invoice.txt"}),
+        &json!({"path": "invoice.txt"}),
     )?;
     let symbol = &outline["outline"][0]["symbol_id"];
     assert!(symbol.is_string(), "{outline}");
-    let begin = call(&repo, "agent", "begin_tx", json!({}))?;
+    let begin = call(&repo, "agent", "begin_tx", &json!({}))?;
     let tx = &begin["tx_id"];
     stage_replace(&repo, "agent", tx, symbol, "Café", "Café amended")?;
 
@@ -87,7 +87,7 @@ fn pinned_latin1_sgp_commit(pooled: bool) -> Result<(), Box<dyn std::error::Erro
         &repo,
         "agent",
         "commit",
-        json!({"tx_id": tx, "message": "Fix total"}),
+        &json!({"tx_id": tx, "message": "Fix total"}),
     )?;
     assert_eq!(reply.get("two_phase").is_some(), pooled, "{reply}");
     let head = store.get_ref("main")?;
@@ -109,7 +109,7 @@ fn pinned_latin1_sgp_commit(pooled: bool) -> Result<(), Box<dyn std::error::Erro
     );
     assert_eq!(fs::read(root.join("invoice.txt"))?, b"stale worktree copy");
 
-    let invalid = call(&repo, "agent", "begin_tx", json!({}))?;
+    let invalid = call(&repo, "agent", "begin_tx", &json!({}))?;
     let invalid_tx = &invalid["tx_id"];
     stage_replace(
         &repo,
@@ -119,7 +119,7 @@ fn pinned_latin1_sgp_commit(pooled: bool) -> Result<(), Box<dyn std::error::Erro
         "Total = 18",
         "Total = €",
     )?;
-    let refused = raw_call(&repo, "agent", "commit", json!({"tx_id": invalid_tx}))?;
+    let refused = raw_call(&repo, "agent", "commit", &json!({"tx_id": invalid_tx}))?;
     assert_eq!(refused["ok"], false, "{refused}");
     assert!(refused.to_string().contains("ISO-8859-1"), "{refused}");
     assert_eq!(store.get_ref("main")?, head);
@@ -161,7 +161,7 @@ fn disjoint_same_file_edits_compose_and_stale_source_replacement_refuses() {
         .unwrap();
     let repo = registry.open_or_get("workspace").unwrap();
     let store = SqliteStore::open(&imported.entry.db_path, 1).unwrap();
-    let outline = call(&repo, "a", "read_container", json!({"path": "lib.md"})).unwrap();
+    let outline = call(&repo, "a", "read_container", &json!({"path": "lib.md"})).unwrap();
     let symbols = outline["outline"].as_array().unwrap();
     let symbol = |name: &str| {
         &symbols
@@ -172,14 +172,14 @@ fn disjoint_same_file_edits_compose_and_stale_source_replacement_refuses() {
     let first = symbol("First");
     let second = symbol("Second");
 
-    let a = call(&repo, "a", "begin_tx", json!({})).unwrap();
-    let b = call(&repo, "b", "begin_tx", json!({})).unwrap();
-    let overwrite = call(&repo, "overwrite", "begin_tx", json!({})).unwrap();
+    let a = call(&repo, "a", "begin_tx", &json!({})).unwrap();
+    let b = call(&repo, "b", "begin_tx", &json!({})).unwrap();
+    let overwrite = call(&repo, "overwrite", "begin_tx", &json!({})).unwrap();
     call(
         &repo,
         "overwrite",
         "write_file",
-        json!({
+        &json!({
             "tx_id": overwrite["tx_id"],
             "path": "lib.md",
             "content": initial.replace("Intro  ", "Intro   "),
@@ -205,7 +205,7 @@ fn disjoint_same_file_edits_compose_and_stale_source_replacement_refuses() {
         "Second total 202",
     )
     .unwrap();
-    let stale = call(&repo, "stale", "begin_tx", json!({})).unwrap();
+    let stale = call(&repo, "stale", "begin_tx", &json!({})).unwrap();
     stage_replace(
         &repo,
         "stale",
@@ -215,8 +215,8 @@ fn disjoint_same_file_edits_compose_and_stale_source_replacement_refuses() {
         "First total 303",
     )
     .unwrap();
-    let result_a = call(&repo, "a", "commit", json!({"tx_id": a["tx_id"]})).unwrap();
-    let result_b = call(&repo, "b", "commit", json!({"tx_id": b["tx_id"]})).unwrap();
+    let result_a = call(&repo, "a", "commit", &json!({"tx_id": a["tx_id"]})).unwrap();
+    let result_b = call(&repo, "b", "commit", &json!({"tx_id": b["tx_id"]})).unwrap();
     let head_a = result_a["commit_id"].as_str().unwrap();
     let head_b = result_b["commit_id"].as_str().unwrap();
     let a_only = initial.replace("First total 11", "First total 101");
@@ -230,13 +230,13 @@ fn disjoint_same_file_edits_compose_and_stale_source_replacement_refuses() {
             .replace("Second total 22", "Second total 202")
             .as_bytes()
     );
-    let refused = raw_call(&repo, "stale", "commit", json!({"tx_id": stale["tx_id"]})).unwrap();
+    let refused = raw_call(&repo, "stale", "commit", &json!({"tx_id": stale["tx_id"]})).unwrap();
     assert_eq!(refused["ok"], false, "{refused}");
     let refused = raw_call(
         &repo,
         "overwrite",
         "commit",
-        json!({"tx_id": overwrite["tx_id"]}),
+        &json!({"tx_id": overwrite["tx_id"]}),
     )
     .unwrap();
     assert_eq!(refused["ok"], false, "{refused}");
@@ -267,15 +267,15 @@ fn native_write_move_and_delete_keep_exact_historical_files() {
     let repo = registry.open_or_get("workspace").unwrap();
     let store = SqliteStore::open(&imported.entry.db_path, 1).unwrap();
     let original = "Intro with two spaces  \r\n\r\n# Manually laid out\r\n\r\nSome text.  \r\n\r\n";
-    let tx = call(&repo, "writer", "begin_tx", json!({})).unwrap();
+    let tx = call(&repo, "writer", "begin_tx", &json!({})).unwrap();
     call(
         &repo,
         "writer",
         "write_file",
-        json!({"tx_id": tx["tx_id"], "path": "added.md", "content": original}),
+        &json!({"tx_id": tx["tx_id"], "path": "added.md", "content": original}),
     )
     .unwrap();
-    let written = call(&repo, "writer", "commit", json!({"tx_id": tx["tx_id"]})).unwrap();
+    let written = call(&repo, "writer", "commit", &json!({"tx_id": tx["tx_id"]})).unwrap();
     let written_id = written["commit_id"].as_str().unwrap();
     assert_eq!(
         store.read_source(written_id, b"added.md", 2048).unwrap(),
@@ -283,18 +283,18 @@ fn native_write_move_and_delete_keep_exact_historical_files() {
     );
     assert!(!root.join("added.md").exists());
 
-    let tx = call(&repo, "writer", "begin_tx", json!({})).unwrap();
+    let tx = call(&repo, "writer", "begin_tx", &json!({})).unwrap();
     call(
         &repo,
         "writer",
         "move_containers",
-        json!({
+        &json!({
             "tx_id": tx["tx_id"],
             "moves": [{"from_path": "added.md", "to_path": "moved.md"}]
         }),
     )
     .unwrap();
-    let moved = call(&repo, "writer", "commit", json!({"tx_id": tx["tx_id"]})).unwrap();
+    let moved = call(&repo, "writer", "commit", &json!({"tx_id": tx["tx_id"]})).unwrap();
     let moved_id = moved["commit_id"].as_str().unwrap();
     assert!(
         store
@@ -307,19 +307,19 @@ fn native_write_move_and_delete_keep_exact_historical_files() {
         original.as_bytes()
     );
 
-    let tx = call(&repo, "writer", "begin_tx", json!({})).unwrap();
+    let tx = call(&repo, "writer", "begin_tx", &json!({})).unwrap();
     call(
         &repo,
         "writer",
         "delete_container",
-        json!({
+        &json!({
             "tx_id": tx["tx_id"],
             "path": "moved.md",
             "cascade_symbols": true
         }),
     )
     .unwrap();
-    let deleted = call(&repo, "writer", "commit", json!({"tx_id": tx["tx_id"]})).unwrap();
+    let deleted = call(&repo, "writer", "commit", &json!({"tx_id": tx["tx_id"]})).unwrap();
     assert!(
         store
             .source_record(deleted["commit_id"].as_str().unwrap(), b"moved.md")
