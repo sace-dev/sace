@@ -3,10 +3,11 @@
 
 use sace_adapter_ts::TsAdapter;
 use sace_engine::{LanguageAdapter, MemoryStore, ObjectStore, StoreError};
-use sace_model::Snapshot;
+use sace_model::{Commit, Snapshot};
 use sace_sgp::{SgpServer, ToolRequest};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 type Position = (String, usize, usize);
@@ -81,6 +82,58 @@ fn store_of(files: &[(&str, String)]) -> IndexedOnly {
     IndexedOnly(MemoryStore::init_with_root(snapshot, "main").0)
 }
 
+pub(super) fn git(root: &Path, args: &[&str]) -> String {
+    let output = sace_host::command("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+pub(super) fn committed_checkout(files: &[(&str, String)]) -> (sace_host::ScratchDir, String) {
+    let dir = sace_host::ScratchDir::new("sace-lsp-refs-parity").unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    for (path, source) in files {
+        std::fs::write(dir.path().join(path), source).unwrap();
+    }
+    git(dir.path(), &["init", "-q"]);
+    git(dir.path(), &["add", "."]);
+    git(
+        dir.path(),
+        &[
+            "-c",
+            "user.name=SACE",
+            "-c",
+            "user.email=sace@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "initial",
+        ],
+    );
+    let sha = git(dir.path(), &["rev-parse", "HEAD"]);
+    (dir, sha)
+}
+
+pub(super) fn verified_server(
+    store: &mut dyn ObjectStore,
+    files: &[(&str, String)],
+) -> (SgpServer, sace_host::ScratchDir) {
+    let (dir, sha) = committed_checkout(files);
+    let main = store.get_ref("main").unwrap();
+    store
+        .record_git_checkout_provenance(&main, &sha, "")
+        .unwrap();
+    (SgpServer::new(2, 32).with_repo_root(dir.path()), dir)
+}
+
 /// `(path, 1-based line, UTF-16 column)` of `needle` inside the first line containing `line`.
 fn position(files: &[(&str, String)], path: &str, line: &str, needle: &str) -> Position {
     let source = &files.iter().find(|(p, _)| *p == path).unwrap().1;
@@ -135,11 +188,15 @@ fn symbol(store: &mut IndexedOnly, adapter: &FakeLsp, name: &str) -> String {
         .to_owned()
 }
 
-fn callers_of(store: &mut IndexedOnly, adapter: &FakeLsp, name: &str) -> Value {
+fn callers_of(
+    server: &mut SgpServer,
+    store: &mut IndexedOnly,
+    adapter: &FakeLsp,
+    name: &str,
+) -> Value {
     let id = symbol(store, adapter, name);
-    let mut server = SgpServer::new(2, 32);
     call(
-        &mut server,
+        server,
         store,
         adapter,
         "callers",
@@ -198,7 +255,8 @@ fn doc_commented_callers_are_probed_at_the_exact_call_site() {
         ..FakeLsp::default()
     };
     let mut store = store_of(&files);
-    let reply = callers_of(&mut store, &adapter, "MeshSession.isOpen");
+    let (mut server, _checkout) = verified_server(&mut store.0, &files);
+    let reply = callers_of(&mut server, &mut store, &adapter, "MeshSession.isOpen");
     let mut probed = adapter.defined.lock().unwrap().clone();
     probed.sort_unstable();
     assert_eq!(probed, [open, speaks], "{reply:#}");
@@ -332,8 +390,9 @@ fn references_to_type_properties_and_parameter_properties_reach_the_calling_meth
     let files = service_files();
     let adapter = service_lsp(&files);
     let mut store = store_of(&files);
+    let (mut server, _checkout) = verified_server(&mut store.0, &files);
 
-    let reply = callers_of(&mut store, &adapter, "Deps");
+    let reply = callers_of(&mut server, &mut store, &adapter, "Deps");
     assert_eq!(names(&reply, "callers"), ["Service.run"], "{reply:#}");
     let caller = &reply["callers"][0];
     assert_eq!(caller["provenance"], json!(["lsp"]));
@@ -350,11 +409,11 @@ fn references_to_type_properties_and_parameter_properties_reach_the_calling_meth
         ]
     );
 
-    let reply = callers_of(&mut store, &adapter, "Service.constructor");
+    let reply = callers_of(&mut server, &mut store, &adapter, "Service.constructor");
     assert_eq!(names(&reply, "callers"), ["Service.run"], "{reply:#}");
     assert_eq!(reply["callers"][0]["call_site"]["file_line"], 9);
 
-    let reply = callers_of(&mut store, &adapter, "Service.retry");
+    let reply = callers_of(&mut server, &mut store, &adapter, "Service.retry");
     assert_eq!(
         names(&reply, "callers"),
         ["Service.retry"],
@@ -363,11 +422,11 @@ fn references_to_type_properties_and_parameter_properties_reach_the_calling_meth
     assert_eq!(reply["candidate_callers"], json!([]));
 
     for name in ["fakeSocket", "Service.run"] {
-        let reply = callers_of(&mut store, &adapter, name);
+        let reply = callers_of(&mut server, &mut store, &adapter, name);
         assert_eq!(reply["callers"], json!([]), "{name}: {reply:#}");
     }
 
-    let reply = callers_of(&mut store, &adapter, "render");
+    let reply = callers_of(&mut server, &mut store, &adapter, "render");
     assert_eq!(names(&reply, "callers"), ["render"], "{reply:#}");
     assert_eq!(reply["callers"][0]["call_site"]["line"], 2);
 }
@@ -378,18 +437,193 @@ fn references_are_ignored_when_the_referring_file_differs_on_disk() {
     let adapter = service_lsp(&files);
     let mut store = store_of(&files);
     let id = symbol(&mut store, &adapter, "Deps");
-    let dir = sace_host::ScratchDir::new("sace-lsp-refs-parity").unwrap();
-    std::fs::create_dir_all(dir.path().join("src")).unwrap();
-    for (path, source) in &files {
-        std::fs::write(dir.path().join(path), source).unwrap();
-    }
-    let mut server = SgpServer::new(2, 32).with_repo_root(dir.path());
+    let (mut server, dir) = verified_server(&mut store.0, &files);
     let params = json!({ "symbol_id": id });
     let clean = call(&mut server, &mut store, &adapter, "callers", params.clone());
     assert_eq!(names(&clean, "callers"), ["Service.run"], "{clean:#}");
     std::fs::write(dir.path().join("src/service.ts"), "// dirty\n").unwrap();
     let dirty = call(&mut server, &mut store, &adapter, "callers", params);
     assert_eq!(dirty["callers"], json!([]), "{dirty:#}");
+}
+
+#[test]
+fn aliased_references_require_clean_checkout_provenance_for_dependencies() {
+    let files = [
+        (
+            "src/session.ts",
+            concat!(
+                "export class A {\n  isOpen() { return true; }\n}\n",
+                "export class B {\n  isOpen() { return false; }\n}\n",
+            )
+            .into(),
+        ),
+        (
+            "src/factory.ts",
+            "export { A as Session } from './session';\n".into(),
+        ),
+        (
+            "src/caller.ts",
+            concat!(
+                "import type { Session } from './factory';\n",
+                "export function run(session: Session) {\n  session.isOpen();\n}\n",
+            )
+            .into(),
+        ),
+    ];
+    let definition = position(&files, "src/session.ts", "return true", "isOpen");
+    let usage = position(&files, "src/caller.ts", "session.isOpen", "isOpen");
+    let adapter = FakeLsp {
+        definitions: BTreeMap::from([(usage.clone(), site(&definition))]),
+        references: Some(BTreeMap::from([(definition, vec![site(&usage)])])),
+        ..FakeLsp::default()
+    };
+    let (dir, sha) = committed_checkout(&files);
+    let mut store = store_of(&files);
+    let main = store.0.get_ref("main").unwrap();
+    store.0.cas_ref("origin-main", None, main.clone()).unwrap();
+    let id = symbol(&mut store, &adapter, "A.isOpen");
+    let mut server = SgpServer::new(2, 32).with_repo_root(dir.path());
+    let mut query = |store: &mut IndexedOnly| {
+        call(
+            &mut server,
+            store,
+            &adapter,
+            "callers",
+            json!({ "symbol_id": id, "ref": "origin-main" }),
+        )
+    };
+
+    store
+        .0
+        .record_git_checkout_provenance(&main, &sha, "")
+        .unwrap();
+    let clean = query(&mut store);
+    assert_eq!(names(&clean, "callers"), ["run"], "{clean:#}");
+    assert_eq!(clean["callers"][0]["provenance"], json!(["lsp"]));
+    let probes = adapter.referenced.lock().unwrap().len();
+    let definitions = adapter.defined.lock().unwrap().len();
+    assert!(probes > 0 || definitions > 0);
+
+    let factory = dir.path().join("src/factory.ts");
+    std::fs::write(&factory, "export { B as Session } from './session';\n").unwrap();
+    let dirty_dependency = query(&mut store);
+    assert_eq!(
+        dirty_dependency["callers"],
+        json!([]),
+        "{dirty_dependency:#}"
+    );
+    std::fs::write(factory, &files[1].1).unwrap();
+    let untracked_declaration = dir.path().join("src/other.d.ts");
+    std::fs::write(&untracked_declaration, "declare const test: unknown;\n").unwrap();
+    let untracked_dependency = query(&mut store);
+    assert_eq!(
+        untracked_dependency["callers"],
+        json!([]),
+        "{untracked_dependency:#}"
+    );
+    std::fs::remove_file(untracked_declaration).unwrap();
+    let mut unmapped = store_of(&files);
+    unmapped.0.cas_ref("origin-main", None, main).unwrap();
+    let without_provenance = query(&mut unmapped);
+    assert_eq!(
+        without_provenance["callers"],
+        json!([]),
+        "{without_provenance:#}"
+    );
+    assert_eq!(adapter.referenced.lock().unwrap().len(), probes);
+    assert_eq!(adapter.defined.lock().unwrap().len(), definitions);
+}
+
+#[test]
+fn rootless_server_skips_a_rooted_adapters_compiler_results() {
+    let files = service_files();
+    let (dir, sha) = committed_checkout(&files);
+    let adapter = FakeLsp {
+        ts: TsAdapter::with_repo_root(dir.path().to_path_buf()),
+        ..service_lsp(&files)
+    };
+    let mut store = store_of(&files);
+    let main = store.0.get_ref("main").unwrap();
+    store.0.cas_ref("origin-main", None, main.clone()).unwrap();
+    store
+        .0
+        .record_git_checkout_provenance(&main, &sha, "")
+        .unwrap();
+    let id = symbol(&mut store, &adapter, "Deps");
+    let mut server = SgpServer::new(2, 32);
+    let result = call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "callers",
+        json!({ "symbol_id": id, "ref": "origin-main" }),
+    );
+    assert_eq!(result["callers"], json!([]), "{result:#}");
+    assert!(adapter.referenced.lock().unwrap().is_empty());
+    assert!(adapter.defined.lock().unwrap().is_empty());
+}
+
+#[test]
+fn references_follow_the_main_snapshot_across_aliases_and_skip_diverged_refs() {
+    let files = service_files();
+    let adapter = service_lsp(&files);
+    let mut store = store_of(&files);
+    let id = symbol(&mut store, &adapter, "Deps");
+    let (main, mut next) = store.0.head_snapshot("main").unwrap();
+    store
+        .0
+        .cas_ref("origin-main", None, main.commit_id.clone())
+        .unwrap();
+    let parsed = adapter
+        .parse_in_memory("src/new-file.ts", "export const changed = 42;\n")
+        .unwrap();
+    next.symbols.extend(parsed.symbols);
+    next.containers.extend(parsed.containers);
+    next.compute_id();
+    let snapshot = store.0.put_snapshot(next).unwrap();
+    let diverged = Commit::new(
+        vec![main.commit_id],
+        snapshot,
+        "test",
+        main.seq + 1,
+        Default::default(),
+    );
+    let diverged = store.0.put_commit(diverged).unwrap();
+    store.0.cas_ref("feature", None, diverged).unwrap();
+
+    let (mut server, _checkout) = verified_server(&mut store.0, &files);
+    let alias = call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "callers",
+        json!({ "symbol_id": id, "ref": "origin-main" }),
+    );
+    assert_eq!(names(&alias, "callers"), ["Service.run"], "{alias:#}");
+    assert_eq!(alias["callers"][0]["provenance"], json!(["lsp"]));
+
+    let probes = adapter.referenced.lock().unwrap().len();
+    assert!(probes > 0);
+    let branch = call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "callers",
+        json!({ "symbol_id": id, "ref": "feature" }),
+    );
+    assert_eq!(branch["callers"], json!([]), "{branch:#}");
+    assert_eq!(adapter.referenced.lock().unwrap().len(), probes);
+
+    store.0.delete_ref("main").unwrap();
+    let without_main = call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "callers",
+        json!({ "symbol_id": id, "ref": "origin-main" }),
+    );
+    assert_eq!(without_main["callers"], json!([]), "{without_main:#}");
+    assert_eq!(adapter.referenced.lock().unwrap().len(), probes);
 }
 
 #[test]
@@ -412,7 +646,8 @@ fn a_reference_past_the_candidate_probe_cap_is_confirmed() {
         ..FakeLsp::default()
     };
     let mut store = store_of(&files);
-    let reply = callers_of(&mut store, &adapter, "ReopenOrder.execute");
+    let (mut server, _checkout) = verified_server(&mut store.0, &files);
+    let reply = callers_of(&mut server, &mut store, &adapter, "ReopenOrder.execute");
     assert_eq!(names(&reply, "callers"), ["f39"], "{reply:#}");
     let candidates = names(&reply, "candidate_callers");
     assert_eq!(candidates.len(), 29, "{reply:#}");
@@ -453,7 +688,9 @@ fn a_doc_comment_does_not_stretch_a_member_over_the_next_declaration() {
         ..FakeLsp::default()
     };
     let mut store = store_of(&files);
-    let reply = callers_of(&mut store, &adapter, "MeshSession.isOpen");
+    let (mut server, _checkout) = verified_server(&mut store.0, &files);
+    let reply = callers_of(&mut server, &mut store, &adapter, "MeshSession.isOpen");
+    assert!(!adapter.defined.lock().unwrap().is_empty());
     // The call resolves to a type property, not to another method: it stays a candidate.
     assert_eq!(names(&reply, "candidate_callers"), ["check"], "{reply:#}");
 }

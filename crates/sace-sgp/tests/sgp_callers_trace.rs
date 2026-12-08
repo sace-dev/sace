@@ -13,7 +13,7 @@
 mod refs;
 
 use sace_adapter_ts::TsAdapter;
-use sace_engine::{CompatClass, LanguageAdapter, MemoryStore, SoundnessMode};
+use sace_engine::{CompatClass, LanguageAdapter, MemoryStore, ObjectStore, SoundnessMode};
 use sace_model::{
     Container, ContainerId, Contract, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer,
     Snapshot, SymbolId, SymbolVersion,
@@ -645,19 +645,13 @@ fn ts_repro_candidate_callers_respects_package_arity_and_tx_overlay() {
 #[test]
 fn callers_on_main_lsp_promotes_confirmed_and_discards_different_class_method() {
     use std::sync::atomic::Ordering::Relaxed;
-    let (mut store, root_commit, adapter, _) = build_lsp_callers_fixture(true);
-    let mut server = SgpServer::new(2, 32);
+    let (mut store, root_commit, adapter, files) = build_lsp_callers_fixture(true);
+    let (mut server, _checkout) = refs::verified_server(&mut store, &files);
     let req = |r: &str| ToolRequest {
         session_id: "t".into(),
         tool: "callers".into(),
         params: json!({ "symbol_id": "sym_session_is_open", "ref": r }),
     };
-
-    let sha_reply = server
-        .handle(&mut store, &adapter, &req(&root_commit))
-        .result;
-    assert_eq!(adapter.resolve_calls.load(Relaxed), 0);
-    assert_eq!(sha_reply["candidate_callers"].as_array().unwrap().len(), 3);
 
     let main_reply = server.handle(&mut store, &adapter, &req("main")).result;
     assert!(adapter.resolve_calls.load(Relaxed) >= 2);
@@ -672,6 +666,15 @@ fn callers_on_main_lsp_promotes_confirmed_and_discards_different_class_method() 
     assert_eq!(ids("callers"), vec!["confirmedCaller"]);
     assert_eq!(main_reply["callers"][0]["provenance"], json!(["lsp"]));
     assert_eq!(ids("candidate_callers"), vec!["inconclusiveCaller"]);
+
+    let sha_reply = server
+        .handle(&mut store, &adapter, &req(&root_commit))
+        .result;
+    assert_eq!(sha_reply["callers"], main_reply["callers"]);
+    assert_eq!(
+        sha_reply["candidate_callers"],
+        main_reply["candidate_callers"]
+    );
 }
 
 #[test]
@@ -781,11 +784,23 @@ fn audit_bloat_suppresses_orphan_for_package_scoped_unresolved_member_call() {
 #[test]
 fn callers_on_main_skips_lsp_when_disk_differs_from_snapshot() {
     use std::sync::atomic::Ordering::SeqCst;
-    let dir = std::env::temp_dir().join(format!("sace-lsp-disk-parity-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("src")).unwrap();
-    let (mut store, _, adapter, files) = build_lsp_callers_fixture(false);
-    let mut server = SgpServer::new(2, 32).with_repo_root(&dir);
+    let (mut store, main, adapter, files) = build_lsp_callers_fixture(false);
+    let (dir, sha) = refs::committed_checkout(&files);
+    store
+        .record_git_checkout_provenance(&main, &sha, "")
+        .unwrap();
+    // Hide these file changes from Git to exercise per-file parity after checkout verification.
+    refs::git(
+        dir.path(),
+        &[
+            "update-index",
+            "--assume-unchanged",
+            "src/session.ts",
+            "src/c1.ts",
+            "src/door.ts",
+        ],
+    );
+    let mut server = SgpServer::new(2, 32).with_repo_root(dir.path());
     let req = ToolRequest {
         session_id: "t".into(),
         tool: "callers".into(),
@@ -794,7 +809,7 @@ fn callers_on_main_skips_lsp_when_disk_differs_from_snapshot() {
     let write_all = |dirty: &[&str], tag: &str| {
         for (p, t) in &files {
             std::fs::write(
-                dir.join(p),
+                dir.path().join(p),
                 if dirty.contains(p) { tag } else { t.as_str() },
             )
             .unwrap();
@@ -818,7 +833,6 @@ fn callers_on_main_skips_lsp_when_disk_differs_from_snapshot() {
     let r = server.handle(&mut store, &adapter, &req);
     assert!(r.ok && r.result["candidate_callers"].as_array().unwrap().is_empty());
     assert_eq!(r.result["callers"][0]["symbol_id"], "confirmedCaller");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn mk_ts_sym(

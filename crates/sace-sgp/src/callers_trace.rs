@@ -1,6 +1,7 @@
 //! Honest `callers` coverage and bounded multi-hop caller tracing (issue #61).
 //!
-//! `callers` lists RESOLVED (indexed + bridged) edges only. Its `coverage.status` says how far
+//! `callers` lists resolved index and bridge edges, plus compiler-confirmed callers for the
+//! `main` snapshot when a verified repository checkout matches it. Its `coverage.status` says how far
 //! that static answer can be trusted for the target's language: `incomplete` (an unresolved
 //! edge names the target), `partial_dynamic` (dynamic / indirect dispatch the index cannot
 //! observe), `static_complete` (statically typed, no unresolved edge names the target),
@@ -278,7 +279,6 @@ impl SgpServer {
         adapter: &dyn LanguageAdapter,
         params: &Value,
         ref_name: &str,
-        on_main: bool,
         reads: &mut BTreeSet<SymbolId>,
     ) -> Result<Value, String> {
         let depth = callers_depth(params)?;
@@ -339,12 +339,18 @@ impl SgpServer {
             traced.iter().map(|t| t.sv.symbol_id.clone()).collect();
         confirmed_ids.insert(sid.clone());
         let candidate_list = if let Some(t) = &target {
+            let use_lsp = Self::resolve_commit(store, "main").is_ok_and(|main| {
+                main.snapshot_id == snap_id
+                    && self.repo_root.as_deref().is_some_and(|root| {
+                        sace_git::checkout_matches_commit(root, store, &main.commit_id, None)
+                    })
+            });
             append_ref_member_candidates(
                 store,
                 adapter,
                 &snap_id,
                 self.repo_root.as_deref(),
-                on_main,
+                use_lsp,
                 t,
                 &confirmed_ids,
                 reads,
@@ -431,7 +437,7 @@ fn append_ref_member_candidates(
     adapter: &dyn LanguageAdapter,
     snap_id: &str,
     repo_root: Option<&std::path::Path>,
-    on_main: bool,
+    use_lsp: bool,
     target: &SymbolVersion,
     confirmed_ids: &BTreeSet<SymbolId>,
     reads: &mut BTreeSet<SymbolId>,
@@ -453,7 +459,7 @@ fn append_ref_member_candidates(
         target_range: None,
     };
     let mut confirmed_ids = confirmed_ids.clone();
-    if on_main {
+    if use_lsp {
         confirmed_ids.extend(append_reference_callers(&ctx, reads, list)?);
     }
     let mut pkg_scope = PackageScope::default();
@@ -469,7 +475,7 @@ fn append_ref_member_candidates(
     )?;
     let cand_refs: Vec<&SymbolVersion> = raw_candidates.iter().map(|c| &c.sv).collect();
     let cand_locs = SgpServer::hit_locations(store, adapter, snap_id, &cand_refs)?;
-    let split = if on_main {
+    let split = if use_lsp {
         if !raw_candidates.is_empty()
             && let Some(path) = target_path
         {

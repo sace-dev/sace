@@ -1,4 +1,4 @@
-//! `callers` on `main` from the language server's reference oracle: where the target's
+//! `callers` on a snapshot matching `main`, using the language server's reference oracle: where the target's
 //! identifiers are declared in the committed file, which symbol encloses each reference, and
 //! exact file lines for both (a symbol body starts at its doc comment, above its declaration).
 
