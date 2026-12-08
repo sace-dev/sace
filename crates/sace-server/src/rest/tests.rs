@@ -1856,20 +1856,19 @@ mod import_route_tests {
     }
 
     /// Real `AppState` whose registry imports with the builtin config adapter, an admin token, a
-    /// source tree holding two config files and a tree `bad/` the adapter cannot list.
-    #[cfg(unix)]
+    /// source tree holding two config files and a tree `bad/` with an invalid encoding rule.
     fn real_state(name: &str) -> (AppState, String, PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir()
             .join("sace-rest-import-tests")
             .join(format!("{name}-{}", std::process::id()));
-        let locked = dir.join("bad").join("locked");
-        if locked.exists() {
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&locked).unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let bad = dir.join("bad");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(
+            bad.join(sace_host::SOURCE_ENCODINGS_PATH),
+            "utf-16 app.toml\n",
+        )
+        .unwrap();
         let src = dir.join("src");
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("app.toml"), "[server]\nport = 8080\n").unwrap();
@@ -1890,10 +1889,9 @@ mod import_route_tests {
             .mint_token("admin", Role::Admin, vec!["*".to_string()])
             .unwrap()
             .token;
-        (state, token, src, dir.join("bad"))
+        (state, token, src, bad)
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn app_state_imports_sync_and_async_and_fails_closed() {
         let (state, token, src, bad) = real_state("real");
@@ -1927,7 +1925,10 @@ mod import_route_tests {
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let body = wait_for_state(&app, &state, "gone", &token, "failed").await;
         assert!(
-            body["import"]["error"].as_str().unwrap().contains("locked"),
+            body["import"]["error"]
+                .as_str()
+                .unwrap()
+                .contains(".sace-encodings:1: expected `latin-1 PATH`"),
             "{body}"
         );
         assert!(state.registry.get_entry("gone").is_none());

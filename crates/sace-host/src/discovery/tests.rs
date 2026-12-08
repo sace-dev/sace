@@ -502,10 +502,12 @@ fn native_ignore_rules_preserve_directory_and_negation_boundaries_without_git() 
         "reopen/drop.rs",
         "reopen/keep.rs",
         "#scratch",
-        "ignored ",
     ] {
         dir.write(path, b"content");
     }
+    // Win32 strips the trailing space from a filename created through normal file APIs.
+    #[cfg(not(windows))]
+    dir.write("ignored ", b"content");
     let discovery = WorkspaceDiscovery::new(&dir.0).git(false);
     let listing = discovery.discover().unwrap();
     assert_eq!(
@@ -522,7 +524,11 @@ fn native_ignore_rules_preserve_directory_and_negation_boundaries_without_git() 
     );
     assert_eq!(listing.rejected["closed/"], Rejection::Ignored);
     assert_eq!(listing.rejected["#scratch"], Rejection::Ignored);
+    #[cfg(not(windows))]
     assert_eq!(listing.rejected["ignored "], Rejection::Ignored);
+    let escaped_space = RootGitignore::parse("ignored\\ \n");
+    assert!(escaped_space.ignored("ignored ", false));
+    assert!(!escaped_space.ignored("ignored", false));
     let Rejection::SaceIgnored(rule) = &listing.rejected["nested/drop2.bin"] else {
         panic!("expected .saceignore match");
     };
