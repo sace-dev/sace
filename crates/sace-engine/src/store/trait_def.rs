@@ -1,5 +1,5 @@
 use super::{
-    CachedTestResult, DeltaCommit, ExportProvenance, GitSyncLanding, StoreError,
+    CachedTestResult, DeltaCommit, ExportProvenance, GitSyncLanding, SnapshotDelta, StoreError,
     check_cacheable_test_result, normalized_git_sha,
 };
 use crate::graph_audit::{ContainerTally, UnresolvedEdge};
@@ -9,6 +9,21 @@ use sace_model::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+pub(super) fn needs_checkout_binding(
+    store: &(impl ObjectStore + ?Sized),
+    commit_id: &str,
+    sha: &str,
+    prefix: &str,
+) -> Result<bool, StoreError> {
+    match store.git_checkout_provenance(commit_id)? {
+        None => Ok(true),
+        Some((old_sha, old_prefix)) if old_sha == sha && old_prefix == prefix => Ok(false),
+        Some(_) => Err(StoreError::Backend(format!(
+            "commit {commit_id} already has a different Git checkout binding"
+        ))),
+    }
+}
 
 /// Every [`ObjectStore`] method, written ONCE (#296). The trait below and
 /// [`delegate_object_store!`](crate::delegate_object_store) both expand this list, so a wrapper
@@ -46,6 +61,23 @@ macro_rules! __object_store_methods {
                     /// Read an immutable snapshot, sharing its backing allocation when the store caches it.
                     fn get_snapshot_shared(&self, id: &str) -> Result<Arc<Snapshot>, StoreError> {
                         self.get_snapshot(id).map(Arc::new)
+                    }
+
+                    /// Compute the canonical content address after applying these records.
+                    /// This reads a snapshot and does not modify it, create an object, or move a ref.
+                    fn snapshot_id_with_delta(
+                        &self,
+                        snapshot_id: &str,
+                        delta: &SnapshotDelta,
+                    ) -> Result<SnapshotId, StoreError> {
+                        let mut snapshot = self.get_snapshot(snapshot_id)?;
+                        for container_id in &delta.deleted_containers {
+                            snapshot.containers.remove(container_id);
+                        }
+                        snapshot.containers.extend(delta.containers.clone());
+                        snapshot.symbols.extend(delta.symbols.clone());
+                        snapshot.compute_id();
+                        Ok(snapshot.snapshot_id)
                     }
 
                     fn get_symbol_in_snapshot(
@@ -130,6 +162,21 @@ macro_rules! __object_store_methods {
                             .filter(|(_, sv)| sv.container_id == container_id)
                             .map(|(_, sv)| sv.clone())
                             .collect())
+                    }
+
+                    /// Visit each live symbol in the snapshot. The callback must not call into this
+                    /// store, and iteration order is backend-specific.
+                    fn visit_live_snapshot_symbols(
+                        &self,
+                        snapshot_id: &str,
+                        visit: &mut dyn FnMut(SymbolVersion),
+                    ) -> Result<(), StoreError> {
+                        for container in self.list_containers_in_snapshot(snapshot_id, "")? {
+                            for symbol in self.container_members_in_snapshot(snapshot_id, &container.container_id)? {
+                                visit(symbol);
+                            }
+                        }
+                        Ok(())
                     }
 
                     /// Every container `path_meta` of `snapshot_id` (`SqliteStore`: one indexed column scan on a
@@ -638,6 +685,28 @@ macro_rules! __object_store_methods {
                         self.record_git_ref_cursor(landing.ref_name(), &sha, &commit_id)?;
                         Ok(commit_id)
                     }
+
+                    /// Land a Git sync and optionally bind its commit to the exact checkout prefix.
+                    /// Durable stores include the binding in the same transaction as the ref and cursor.
+                    /// A commit with an existing binding may only be re-landed at that same source.
+                    fn commit_git_sync_with_checkout(
+                        &mut self,
+                        landing: GitSyncLanding<'_>,
+                        git_sha: &str,
+                        checkout_prefix: Option<&str>,
+                    ) -> Result<CommitId, StoreError> {
+                        let Some(prefix) = checkout_prefix else {
+                            return self.commit_git_sync(landing, git_sha);
+                        };
+                        let sha = normalized_git_sha(git_sha)?;
+                        let bind = needs_checkout_binding(self, landing.commit_id(), &sha, prefix)?;
+                        let commit_id = self.commit_git_sync(landing, &sha)?;
+                        if bind {
+                            self.record_git_checkout_provenance(&commit_id, &sha, prefix)?;
+                        }
+                        Ok(commit_id)
+                    }
+
                     /// Persist a passing test result (`models/test_cache.qnt` `NoCachedFailure`).
                     fn put_cached_test_result(&mut self, _cache_key: &str, entry: &CachedTestResult) -> Result<(), StoreError> {
                         check_cacheable_test_result(entry)
@@ -693,7 +762,7 @@ pub trait ObjectStore: Send + Sync {
 #[doc(hidden)]
 pub mod delegate_prelude {
     pub use super::super::{
-        CachedTestResult, DeltaCommit, ExportProvenance, GitSyncLanding, StoreError,
+        CachedTestResult, DeltaCommit, ExportProvenance, GitSyncLanding, SnapshotDelta, StoreError,
     };
     pub use crate::graph_audit::{ContainerTally, UnresolvedEdge};
     pub use sace_model::{

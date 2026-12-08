@@ -20,7 +20,7 @@ const EXPORT_LEDGER_HEADER: &str = "sace-export-ledger v1";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExportLedgerEntry {
     /// Bytes at the path before SACE first touched it (`None`: the path did not exist).
-    pub(crate) original: Option<String>,
+    pub(crate) original: Option<Vec<u8>>,
     /// SHA-256 of the bytes SACE last left at the path (`None`: SACE deleted it).
     pub(crate) exported_sha: Option<String>,
 }
@@ -37,26 +37,24 @@ pub(crate) struct ExportLedger {
     pub(crate) paths: BTreeMap<String, ExportLedgerEntry>,
 }
 
-/// Lowercase hex of `text`'s UTF-8 bytes (keeps ledger fields free of spaces and newlines).
-fn hex_encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() * 2);
-    for b in text.as_bytes() {
+/// Lowercase hex keeps byte fields free of spaces and newlines.
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
         let _ = write!(out, "{b:02x}");
     }
     out
 }
 
-/// Inverse of [`hex_encode`]; `None` on malformed hex or non-UTF-8 bytes.
-fn hex_decode(hex: &str) -> Option<String> {
-    let bytes = hex
-        .as_bytes()
+/// Inverse of [`hex_encode`]; `None` on malformed hex.
+fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+    hex.as_bytes()
         .chunks(2)
         .map(|pair| {
             let pair = std::str::from_utf8(pair).ok().filter(|p| p.len() == 2)?;
             u8::from_str_radix(pair, 16).ok()
         })
-        .collect::<Option<Vec<u8>>>()?;
-    String::from_utf8(bytes).ok()
+        .collect()
 }
 
 impl ExportLedger {
@@ -92,7 +90,7 @@ impl ExportLedger {
             };
             let exported_sha = (sha != "-").then(|| sha.to_owned());
             paths.insert(
-                hex_decode(rel)?,
+                String::from_utf8(hex_decode(rel)?).ok()?,
                 ExportLedgerEntry {
                     original,
                     exported_sha,
@@ -112,7 +110,7 @@ impl ExportLedger {
             let _ = writeln!(
                 out,
                 "{} {} {}",
-                hex_encode(rel),
+                hex_encode(rel.as_bytes()),
                 entry.exported_sha.as_deref().unwrap_or("-"),
                 entry
                     .original
@@ -137,15 +135,12 @@ impl ExportLedger {
                 self.paths.remove(&rel);
                 continue;
             };
-            let original_sha = entry
-                .original
-                .as_deref()
-                .map(|text| sace_model::sha256_hex(text.as_bytes()));
+            let original_sha = entry.original.as_deref().map(sace_model::sha256_hex);
             if original_sha != entry.exported_sha
                 && disk_matches(&dest, entry.exported_sha.as_deref())
             {
                 match &entry.original {
-                    Some(text) => write_file(out_dir, &rel, text)?,
+                    Some(bytes) => write_file(out_dir, &rel, bytes)?,
                     None => fs::remove_file(&dest)?,
                 }
                 restored.insert(rel.clone());
@@ -161,11 +156,7 @@ impl ExportLedger {
             return Ok(());
         }
         let original = match fs::read(checked_export_path(out_dir, rel)?) {
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(text) => Some(text),
-                // Not UTF-8: not recordable, so never restored (the pre-#94 behaviour).
-                Err(_) => return Ok(()),
-            },
+            Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
@@ -184,12 +175,12 @@ impl ExportLedger {
         &mut self,
         out_dir: &Path,
         rel: &str,
-        content: &str,
+        content: &[u8],
     ) -> Result<(), GitBridgeError> {
         self.before_touch(out_dir, rel)?;
         write_file(out_dir, rel, content)?;
         if let Some(entry) = self.paths.get_mut(rel) {
-            entry.exported_sha = Some(sace_model::sha256_hex(content.as_bytes()));
+            entry.exported_sha = Some(sace_model::sha256_hex(content));
         }
         Ok(())
     }

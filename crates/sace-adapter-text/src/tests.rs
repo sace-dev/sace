@@ -769,3 +769,89 @@ fn import_preserves_distinct_case_paths() {
         assert_eq!(snapshot.symbols[&container.members[0]].body, expected);
     }
 }
+
+#[test]
+fn declared_latin1_fixture_is_imported_as_text() {
+    let bytes = b"GLI;Poids net;caf\xe9\r\n";
+    let rel = "fixtures/tickets-out-agris-fil.golden.FIL";
+    let root = fixture(
+        "declared-latin1",
+        &[
+            (
+                ".sace-encodings",
+                b"latin-1 fixtures/tickets-out-agris-fil.golden.FIL\nlatin-1 fixtures/binary.FIL\n",
+            ),
+            (rel, bytes),
+            ("fixtures/binary.FIL", b"\xe9\0"),
+            ("fixtures/undeclared.FIL", bytes),
+        ],
+    );
+    let adapter = TextAdapter::from_spec("**").unwrap();
+    let snap = adapter.import_repo(root.to_str().unwrap()).unwrap();
+    assert_eq!(
+        projected(&adapter, &snap, rel).files[rel],
+        "GLI;Poids net;café\r\n"
+    );
+    assert!(snap.containers.values().all(|container| !matches!(
+        container.path_meta.as_str(),
+        "fixtures/undeclared.FIL" | "fixtures/binary.FIL"
+    )));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn explicit_text_patterns_keep_the_source_encoding_policy() {
+    let root = fixture(
+        "explicit-source-encoding",
+        &[
+            (".sace-encodings", b"latin-1 legacy.txt\n"),
+            ("legacy.txt", b"caf\xe9\r\n"),
+        ],
+    );
+    for adapter in [
+        TextAdapter::new(),
+        TextAdapter::with_patterns([".txt"]).unwrap(),
+    ] {
+        let snapshot = adapter.import_repo(root.to_str().unwrap()).unwrap();
+        assert_eq!(
+            projected(&adapter, &snapshot, ".sace-encodings").files[".sace-encodings"],
+            "latin-1 legacy.txt\n"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn validates_legacy_edits_by_encoded_bytes_and_repertoire() {
+    let root = fixture(
+        "legacy-source-size-validation",
+        &[
+            (".sace-encodings", b"latin-1 legacy.txt\n"),
+            ("legacy.txt", &[0xe9; 64]),
+        ],
+    );
+    let adapter = TextAdapter::new().with_max_file_bytes(64);
+    let snap = adapter.import_repo(root.to_str().unwrap()).unwrap();
+    let ctr = container_of(&snap, "legacy.txt");
+    let sym = &snap.symbols[&ctr.members[0]];
+    let check = BTreeSet::from([sym.symbol_id.clone()]);
+    let mut scoped = snap.clone();
+    scoped.containers.retain(|id, _| id == &ctr.container_id);
+    scoped.symbols.retain(|id, _| id == &sym.symbol_id);
+    assert_eq!(sym.body.len(), 128);
+    assert!(adapter.validate_scoped(&scoped, &check).is_ok());
+
+    let over = with_symbol(&scoped, edited(sym, &"é".repeat(65)));
+    let diagnostics = adapter.validate_scoped(&over, &check).unwrap_err();
+    assert!(diagnostics[0].message.contains("encodes to 65 bytes"));
+
+    let invalid = with_symbol(&scoped, edited(sym, "é\n🚜"));
+    let diagnostics = adapter.validate_scoped(&invalid, &check).unwrap_err();
+    assert_eq!(diagnostics[0].line, 2);
+    assert!(
+        diagnostics[0]
+            .message
+            .contains("cannot be written in ISO-8859-1")
+    );
+    fs::remove_dir_all(root).unwrap();
+}

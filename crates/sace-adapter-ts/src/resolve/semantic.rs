@@ -48,7 +48,7 @@ pub(super) enum MemberAccess {
     Typed,
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub(super) struct Module {
     pub(super) fatal_parse_error: bool,
     pub(super) exports: BTreeMap<String, Target>,

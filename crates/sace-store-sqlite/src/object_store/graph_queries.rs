@@ -8,6 +8,42 @@ use sace_model::{Container, ContainerId, EdgeKind, ScopeKey, Snapshot, SymbolId,
 use std::collections::{BTreeMap, BTreeSet};
 
 impl SqliteStore {
+    pub(crate) fn os_visit_live_snapshot_symbols(
+        &self,
+        snapshot_id: &str,
+        visit: &mut dyn FnMut(SymbolVersion),
+    ) -> Result<(), StoreError> {
+        let mut conn = self.read_conn();
+        conn.pin_transaction()?;
+        let Some(index) = Self::head_idx(&conn, snapshot_id)? else {
+            drop(conn);
+            for (_, symbol) in self.get_snapshot_shared(snapshot_id)?.live_symbols() {
+                visit(symbol.clone());
+            }
+            return Ok(());
+        };
+        let (query, overlay) = match index.ov {
+            Some(overlay) => (VISIT_OVERLAY_SYMBOLS, Some(overlay)),
+            None => (VISIT_MATERIALIZED_SYMBOLS, None),
+        };
+        let mut stmt = conn.prepare_cached(query).map_err(backend)?;
+        let mut rows = if let Some(overlay) = overlay {
+            stmt.query(params![index.key, overlay, MASK_SYM])
+        } else {
+            stmt.query(params![index.key])
+        }
+        .map_err(backend)?;
+        while let Some(row) = rows.next().map_err(backend)? {
+            let payload = row
+                .get_ref(1)
+                .map_err(backend)?
+                .as_blob()
+                .map_err(backend)?;
+            visit(decode_blob(payload)?);
+        }
+        Ok(())
+    }
+
     pub(crate) fn os_changed_containers_between(
         &self,
         base_snapshot_id: &str,
@@ -795,3 +831,19 @@ impl SqliteStore {
         })
     }
 }
+
+const VISIT_MATERIALIZED_SYMBOLS: &str = "SELECT s.symbol_id, b.payload FROM head_symbols s
+     LEFT JOIN symbol_blobs b ON b.version_hash = s.version_hash
+     WHERE s.ref_name = ?1 AND s.alive = 1 ORDER BY s.symbol_id";
+
+const VISIT_OVERLAY_SYMBOLS: &str = "SELECT s.symbol_id, b.payload FROM head_symbols s
+     LEFT JOIN symbol_blobs b ON b.version_hash = s.version_hash
+     WHERE s.ref_name = ?1 AND s.alive = 1 AND NOT EXISTS (
+         SELECT 1 FROM head_overlay_masks m
+         WHERE m.ov_key = ?2 AND m.kind = ?3 AND m.id = s.symbol_id
+     )
+     UNION ALL
+     SELECT s.symbol_id, b.payload FROM head_symbols s
+     LEFT JOIN symbol_blobs b ON b.version_hash = s.version_hash
+     WHERE s.ref_name = ?2 AND s.alive = 1
+     ORDER BY 1";

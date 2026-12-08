@@ -137,6 +137,12 @@ fn sync_one(
         cancel,
     )
     .map_err(|error| ("fetch", error))?;
+    let permit = registry
+        .config()
+        .scheduler
+        .try_admit_source_sync()
+        .map_err(|error| ("memory admission", error.to_string()))?;
+    let _batch_scope = permit.source_sync_scope();
     let opts = sace_git::PullOptions {
         remote: &target.remote,
         remote_branch: &target.branch,

@@ -77,18 +77,7 @@ pub(super) fn refresh_pr_base(
         None,
         SyncOptions::default(),
     )?;
-    let base = match sync.commit {
-        Some(commit) => commit.commit_id,
-        None => store.get_ref(tracking)?,
-    };
-    if exact_parent {
-        store.record_git_sha(git_sha, &base)?;
-        if parent_provenance {
-            store.record_git_checkout_provenance(&base, git_sha, &subdir.replace('\\', "/"))?;
-        }
-    }
-    store.record_git_ref_cursor(tracking, git_sha, &base)?;
-    Ok((base, parent_provenance))
+    Ok((sync.head_commit_id, parent_provenance))
 }
 
 pub(super) fn pr_target(

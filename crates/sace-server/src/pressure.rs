@@ -13,7 +13,8 @@
 //! * Red (`< 15%`, or high memory PSI): heavy admission budget `0` (every `Compile` / `Test`
 //!   request gets `429 + Retry-After`), `FastAst` stays open.
 //!
-//! Hosts without these files (macOS, Windows) sample nothing and the budget stays static. All
+//! Hosts without these files (macOS, Windows) start with the static budget for compilation and
+//! tests. Source syncs use a conservative ceiling when no pressure readings are available. All
 //! arithmetic is integer: PSI percentages are hundredths (`12.34%` -> `1234`).
 
 use crate::scheduler::LaneScheduler;
@@ -695,12 +696,15 @@ impl PressureController {
         self.level
     }
 
-    /// Classify `sample` (no sample = Green) and move the effective budget:
-    /// Green adds one step up to the static budget; Yellow cuts it to 70% per tick down to
-    /// [`YELLOW_FLOOR_PCT`] of the static budget (or climbs back toward that floor, one step per
-    /// tick, after Red); Red sets it to `0`.
+    /// Classify `sample` and adjust the effective budget. Green adds one step up to the static
+    /// budget. Yellow cuts it to 70% per tick, with a floor of [`YELLOW_FLOOR_PCT`] of the static
+    /// budget. After Red, Yellow climbs toward that floor one step per tick. Red sets the budget
+    /// to `0`. A missing sample keeps the last decision.
     pub fn tick(&mut self, sample: Option<&PressureSample>) -> PressureLevel {
-        let level = sample.map_or(PressureLevel::Green, |s| self.thresholds.classify(s));
+        let Some(sample) = sample else {
+            return self.level;
+        };
+        let level = self.thresholds.classify(sample);
         let current = self.effective_budget_mb;
         self.effective_budget_mb = match level {
             PressureLevel::Green => current
@@ -730,7 +734,7 @@ impl PressureController {
         scheduler: &LaneScheduler,
     ) -> PressureLevel {
         let level = self.tick(sample);
-        scheduler.set_pressure(level, self.effective_budget_mb);
+        scheduler.set_pressure_sampled(level, self.effective_budget_mb, sample.is_some());
         level
     }
 }

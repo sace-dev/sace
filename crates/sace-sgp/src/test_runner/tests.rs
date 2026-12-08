@@ -263,7 +263,7 @@ mod isolation_tests {
                 &sources,
             )
             .unwrap();
-        write_new_file(ws.path(), "pkg/src/edited.ts", "export const a = 2;\n").unwrap();
+        write_new_file(ws.path(), "pkg/src/edited.ts", b"export const a = 2;\n").unwrap();
         // Every sibling is its own inode: nothing in a touched dir is linked to repo_root.
         assert_eq!(overlay.hardlinked_files, 0);
         assert_eq!((overlay.cloned_files, overlay.copied_files), (2, 3));

@@ -486,6 +486,18 @@ impl LanguageAdapter for RouterAdapter {
     /// discovered upfront, the fallback runs in the same parallel scope on its disjoint partition
     /// and is still filtered against `claimed` after join.
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
+        self.import_with_source_aliases(repo_root, None, &BTreeMap::new())
+    }
+
+    fn import_with_source_aliases(
+        &self,
+        repo_root: &str,
+        paths: Option<&[String]>,
+        aliases: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<Snapshot, String> {
+        if let Some(paths) = paths {
+            return self.import_source_files(repo_root, paths, aliases);
+        }
         let fallback = self.fallback.as_deref();
         let discovery = self
             .routes
@@ -517,9 +529,11 @@ impl LanguageAdapter for RouterAdapter {
                     .filter(|path| self.language_of_path(path) == Some(lang.as_str()))
                     .cloned()
                     .collect();
-                r.adapter.import_files(repo_root, &selected)
+                r.adapter
+                    .import_with_source_aliases(repo_root, Some(&selected), aliases)
             } else {
-                r.adapter.import_repo(repo_root)
+                r.adapter
+                    .import_with_source_aliases(repo_root, None, aliases)
             };
             let part = imported.map_err(|e| format!("`{lang}` import_repo failed: {e}"))?;
             if is_fallback {
@@ -591,9 +605,11 @@ impl LanguageAdapter for RouterAdapter {
                     })
                     .cloned()
                     .collect();
-                r.adapter.import_files(repo_root, &selected)
+                r.adapter
+                    .import_with_source_aliases(repo_root, Some(&selected), aliases)
             } else {
-                r.adapter.import_repo(repo_root)
+                r.adapter
+                    .import_with_source_aliases(repo_root, None, aliases)
             };
             let part = imported.map_err(|e| format!("`{lang}` import_repo failed: {e}"))?;
             parts.push((
@@ -605,21 +621,7 @@ impl LanguageAdapter for RouterAdapter {
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
-        let mut by_lang: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-        for p in rel_paths {
-            if let Some(lang) = self.language_of_path(p) {
-                by_lang.entry(lang).or_default().push(p.clone());
-            }
-        }
-        let mut parts = Vec::new();
-        for (lang, paths) in by_lang {
-            let part = self
-                .route(lang)?
-                .import_files(repo_root, &paths)
-                .map_err(|e| format!("`{lang}` import_files failed: {e}"))?;
-            parts.push((lang.to_string(), part));
-        }
-        Self::merge_language_snapshots(parts)
+        self.import_source_files(repo_root, rel_paths, &BTreeMap::new())
     }
 
     fn language_for_path(&self, path: &str) -> Option<String> {
@@ -667,6 +669,22 @@ impl LanguageAdapter for RouterAdapter {
         partial: &mut Snapshot,
     ) -> Result<(), String> {
         self.link_partial_import_at(context, partial, None)
+    }
+
+    fn is_import_resolution_input(&self, path: &str) -> bool {
+        path == crate::bridges::RULES_PATH
+            || self
+                .routes
+                .values()
+                .any(|route| route.adapter.is_import_resolution_input(path))
+    }
+
+    fn preserve_import_links(
+        &self,
+        previous: &Snapshot,
+        partial: &mut Snapshot,
+    ) -> Result<bool, String> {
+        self.preserve_local_import_links(previous, partial)
     }
 
     fn link_partial_import_at(

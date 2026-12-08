@@ -331,17 +331,17 @@ impl SlotPlacement {
         Ok(())
     }
 
-    /// Write the projected `text` at `ws/rel` as a brand-new file ([`write_new_file`]). A warm
+    /// Write the projected `bytes` at `ws/rel` as a brand-new file ([`write_new_file`]). A warm
     /// slot first makes every parent a real directory, and keeps its copy of a byte-identical
     /// file as it is (inode and mtime: Cargo sees no change).
     pub(in crate::test_runner) fn write_projected(
         &mut self,
         ws: &Path,
         rel: &str,
-        text: &str,
+        bytes: &[u8],
     ) -> Result<(), String> {
         if self.slot.is_none() {
-            return write_new_file(ws, rel, text);
+            return write_new_file(ws, rel, bytes);
         }
         if self.warm() {
             let parents: Vec<&Path> = Path::new(rel)
@@ -361,14 +361,14 @@ impl SlotPlacement {
             }
         }
         let dst = ws.join(rel);
-        let hash = sace_model::sha256_hex(text.as_bytes());
+        let hash = sace_model::sha256_hex(bytes);
         let same_bytes =
             || fs::read(&dst).is_ok_and(|bytes| sace_model::sha256_hex(&bytes) == hash);
         let want = SlotWant::Projected(hash.clone());
         if self.reuse_slot_entry(&dst, &want, same_bytes)? {
             return Ok(());
         }
-        write_new_file(ws, rel, text)?;
+        write_new_file(ws, rel, bytes)?;
         self.record_slot_entry(&dst, want);
         Ok(())
     }

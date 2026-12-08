@@ -6,6 +6,7 @@
 //!   - `models/delta.qnt`  + `proofs/SACE/Delta.lean`  (delta equivalence, HEAD/edge coherence, delta-GC closure)
 
 use rusqlite::Connection;
+use sace_engine::store::SnapshotDelta;
 use sace_engine::{
     DeltaCommit, ExportProvenance, GitSyncLanding, ObjectStore, ScoredSymbol, SearchFilter,
     StoreError,
@@ -32,6 +33,7 @@ mod object_store;
 mod read_pool;
 mod schema;
 mod snapshot_cache;
+pub mod source_inventory;
 mod status;
 pub mod test_cache;
 mod test_gate;
@@ -394,6 +396,14 @@ impl ObjectStore for SqliteStore {
         self.os_get_snapshot_shared(id)
     }
 
+    fn snapshot_id_with_delta(
+        &self,
+        id: &str,
+        delta: &SnapshotDelta,
+    ) -> Result<SnapshotId, StoreError> {
+        self.os_snapshot_id_with_delta(id, delta)
+    }
+
     fn has_snapshot(&self, id: &str) -> bool {
         self.os_has_snapshot(id)
     }
@@ -554,6 +564,14 @@ impl ObjectStore for SqliteStore {
         container_id: &str,
     ) -> Result<Vec<SymbolVersion>, StoreError> {
         self.os_container_members_in_snapshot(snapshot_id, container_id)
+    }
+
+    fn visit_live_snapshot_symbols(
+        &self,
+        snapshot_id: &str,
+        visit: &mut dyn FnMut(SymbolVersion),
+    ) -> Result<(), StoreError> {
+        self.os_visit_live_snapshot_symbols(snapshot_id, visit)
     }
 
     fn get_containers_in_snapshot(
@@ -771,8 +789,18 @@ impl ObjectStore for SqliteStore {
         landing: GitSyncLanding<'_>,
         git_sha: &str,
     ) -> Result<CommitId, StoreError> {
-        self.os_commit_git_sync(landing, git_sha)
+        self.os_commit_git_sync(landing, git_sha, None)
     }
+
+    fn commit_git_sync_with_checkout(
+        &mut self,
+        landing: GitSyncLanding<'_>,
+        git_sha: &str,
+        checkout_prefix: Option<&str>,
+    ) -> Result<CommitId, StoreError> {
+        self.os_commit_git_sync(landing, git_sha, checkout_prefix)
+    }
+
     fn commit_delta_chain_cas(
         &mut self,
         deltas: &[DeltaCommit<'_>],

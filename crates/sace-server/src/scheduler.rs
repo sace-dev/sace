@@ -5,8 +5,9 @@
 //! * [`JobLane::FastAst`]: in-process AST reads and `stage_batch` edits. Weight `0`, no slot, no
 //!   precondition: it is never refused and never waits on the heavy lanes
 //!   (`scheduler_fast_lane_nonblocking`, `invNoFastHolBlocking`).
-//! * [`JobLane::Compile`]: `commit` / `preview_tx` (`validate_scoped`). Reserves
-//!   [`COMPILE_WEIGHT_MB`] AND an exclusive worker slot `0..compile_slots`, atomically.
+//! * [`JobLane::Compile`]: validation and source sync. Validation reserves [`COMPILE_WEIGHT_MB`].
+//!   Source sync reserves an adaptive share of the budget. Both take an exclusive worker slot
+//!   `0..compile_slots` as part of admission.
 //! * [`JobLane::Test`]: `run_tests`. Reserves its [`TestClass`] weight (no slot).
 //!
 //! A heavy request the budget (or, for `Compile`, the slot table) cannot cover is refused AT ONCE
@@ -22,6 +23,8 @@
 //! shrinks below what running jobs already hold, `used_mb` may exceed it until they end; no NEW
 //! heavy job is admitted until `used_mb + weight <= effective_budget_mb` again.
 
+use self::sync::MemoryRequest;
+pub(crate) use self::sync::git_tool_may_sync_sources;
 use crate::pressure::PressureLevel;
 use crate::sgp_http::{rpc_code, rpc_error};
 use sace_engine::{ObjectStore, StoreError, TxHandle};
@@ -302,6 +305,7 @@ struct LaneState {
     /// Current admission budget, `<= static_budget_mb`.
     effective_budget_mb: u64,
     level: PressureLevel,
+    pressure_sampled: bool,
     /// Free `Compile` worker slots (`slotHeld == FREE`).
     free_slots: BTreeSet<usize>,
     active_heavy: usize,
@@ -406,6 +410,7 @@ impl LaneScheduler {
                 used_mb: 0,
                 effective_budget_mb: static_budget_mb,
                 level: PressureLevel::Green,
+                pressure_sampled: false,
                 free_slots: (0..compile_slots).collect(),
                 active_heavy: 0,
                 heavy_compile_active: 0,
@@ -451,7 +456,17 @@ impl LaneScheduler {
     /// Publish the pressure controller's decision: the level and the effective budget (clamped
     /// to the static budget). Running jobs are never revoked.
     pub fn set_pressure(&self, level: PressureLevel, effective_budget_mb: u64) {
+        self.set_pressure_sampled(level, effective_budget_mb, true);
+    }
+
+    pub(crate) fn set_pressure_sampled(
+        &self,
+        level: PressureLevel,
+        effective_budget_mb: u64,
+        sampled: bool,
+    ) {
         let mut state = self.state();
+        state.pressure_sampled = sampled;
         state.level = level;
         state.effective_budget_mb = effective_budget_mb.min(self.static_budget_mb);
         drop(state);
@@ -483,7 +498,7 @@ impl LaneScheduler {
         self: &Arc<Self>,
         class: TestClass,
     ) -> Result<BudgetPermit, AdmissionRejected> {
-        self.try_admit_heavy(JobLane::Test, None, class.weight_mb(), true)
+        self.try_admit_heavy(JobLane::Test, None, class.weight_mb().into(), true)
     }
 
     /// Admit `lane` with an explicit weight (`FastAst` ignores it and is never refused).
@@ -495,9 +510,9 @@ impl LaneScheduler {
         match lane {
             JobLane::FastAst => Ok(self.admit_fast()),
             JobLane::Compile => {
-                self.try_admit_heavy(lane, Some(CompileClass::Express), weight_mb, true)
+                self.try_admit_heavy(lane, Some(CompileClass::Express), weight_mb.into(), true)
             }
-            JobLane::Test => self.try_admit_heavy(lane, None, weight_mb, true),
+            JobLane::Test => self.try_admit_heavy(lane, None, weight_mb.into(), true),
         }
     }
 
@@ -506,12 +521,12 @@ impl LaneScheduler {
         self: &Arc<Self>,
         lane: JobLane,
         compile_class: Option<CompileClass>,
-        requested_mb: u64,
+        request: MemoryRequest,
         record_refusal: bool,
     ) -> Result<BudgetPermit, AdmissionRejected> {
-        let weight_mb = requested_mb.clamp(1, self.static_budget_mb);
         let max_heavy = self.max_heavy_compile_slots();
         let mut state = self.state();
+        let weight_mb = request.weight(&state, self.static_budget_mb);
         let reserve_mb = if lane == JobLane::Test && state.level == PressureLevel::Yellow {
             COMPILE_WEIGHT_MB.min(state.effective_budget_mb)
         } else if compile_class == Some(CompileClass::Heavy)
@@ -695,7 +710,12 @@ impl LaneScheduler {
         self: &Arc<Self>,
         class: CompileClass,
     ) -> Result<BudgetPermit, AdmissionRejected> {
-        self.try_admit_heavy(JobLane::Compile, Some(class), COMPILE_WEIGHT_MB, true)
+        self.try_admit_heavy(
+            JobLane::Compile,
+            Some(class),
+            COMPILE_WEIGHT_MB.into(),
+            true,
+        )
     }
 }
 
@@ -931,7 +951,7 @@ pub(crate) fn try_admit_queued_test(
     class: TestClass,
 ) -> Option<BudgetPermit> {
     scheduler
-        .try_admit_heavy(JobLane::Test, None, class.weight_mb(), false)
+        .try_admit_heavy(JobLane::Test, None, class.weight_mb().into(), false)
         .ok()
 }
 
@@ -942,3 +962,4 @@ mod admission_tests;
 mod tests;
 
 mod classify;
+mod sync;

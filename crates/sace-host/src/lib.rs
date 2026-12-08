@@ -43,13 +43,18 @@ mod path;
 mod process;
 mod program;
 mod scratch;
+mod source_aliases;
+mod source_encoding;
 mod spawn;
+pub mod sync_memory;
 
 pub use discovery::{
-    DEFAULT_GIT_TIMEOUT, GitListing, IgnoreMatch, Listing, Loaded, PathExplanation, Rejection,
-    RootGitignore, WorkspaceDiscovery, explain_path, git_check_ignore, git_ls_files,
-    is_structural_directory, read_sace_ignore, sace_ignored_paths, sace_ignored_paths_with_rules,
-    structural_directory, under_skipped_dir,
+    DEFAULT_GIT_TIMEOUT, FilesystemEntry, FilesystemInventory, FilesystemKind, GitListing,
+    IgnoreMatch, InventoryFile, InventoryOpenError, Listing, Loaded, PathExplanation,
+    PathResolution, Rejection, RootGitignore, SnapshotPath, WorkspaceDiscovery, explain_path,
+    git_check_ignore, git_ls_files, is_structural_directory, read_sace_ignore,
+    resolve_filesystem_path, resolve_snapshot_path, sace_ignored_paths,
+    sace_ignored_paths_with_rules, structural_directory, under_skipped_dir,
 };
 pub use disk::{available_disk_bytes, parse_df_pk_available_bytes};
 pub use link::{junction, link_any};
@@ -67,6 +72,11 @@ pub use path::{
 pub use process::{PidLiveness, pid_alive, pid_liveness};
 pub use program::{ProjectBins, command, find_program, program_command, resolve_program};
 pub use scratch::ScratchDir;
+pub use source_aliases::{SourceAliases, source_aliases, with_source_aliases};
+pub use source_encoding::{
+    SOURCE_ENCODINGS_MAX_BYTES, SOURCE_ENCODINGS_PATH, SourceDecodeError, SourceEncodeError,
+    SourceEncoding, SourceEncodings,
+};
 pub use spawn::{
     BoundedExit, kill_group_args, kill_tree, spawn_bounded, spawn_in_group,
     spawn_in_group_with_stdin, timeout_from_env, timeout_from_value, wait_bounded,

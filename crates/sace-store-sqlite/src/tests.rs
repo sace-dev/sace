@@ -3035,7 +3035,7 @@ mod git_sync_atomic_tests {
     //! cursor in ONE `BEGIN IMMEDIATE` transaction: all of it or none of it.
 
     use super::*;
-    use sace_engine::store::commit_snapshot_onto_recording_git;
+    use sace_engine::store::{commit_snapshot_onto_recording_git, snapshot_delta};
     use sace_model::Contract;
 
     const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -3130,7 +3130,96 @@ mod git_sync_atomic_tests {
         );
         assert_eq!(
             store.resolve_git_sha(SHA_B).unwrap(),
-            Some(landed.commit_id)
+            Some(landed.commit_id.clone())
+        );
+        assert_eq!(
+            store.git_checkout_provenance(&landed.commit_id).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_checkout_binding_failure_rolls_back_the_entire_git_landing() {
+        let (mut store, root, root_snap) = synced_store();
+        let (next, commit) = next_commit(&root);
+        let delta = snapshot_delta(&root_snap, &next).unwrap();
+        let landing = GitSyncLanding::Delta(DeltaCommit {
+            ref_name: TRACKING,
+            expected_parent_commit: &root.commit_id,
+            parent_snapshot_id: &root.snapshot_id,
+            new_snapshot_id: &next.snapshot_id,
+            commit: &commit,
+            delta_symbols: &delta.symbols,
+            delta_containers: &delta.containers,
+            deleted_containers: &delta.deleted_containers,
+            pins: CommitPins::NONE,
+        });
+        store
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER reject_checkout_binding BEFORE INSERT ON git_checkout_provenance \
+                 BEGIN SELECT RAISE(ABORT, 'injected checkout binding failure'); END;",
+            )
+            .unwrap();
+        let error = store
+            .commit_git_sync_with_checkout(landing, SHA_B, Some("packages/app/"))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("injected checkout binding failure")
+        );
+        assert_untouched(&store, &root.commit_id, &root.commit_id, &commit.commit_id);
+        assert!(!store.has_snapshot(&next.snapshot_id));
+        assert_eq!(
+            store.git_checkout_provenance(&commit.commit_id).unwrap(),
+            None
+        );
+
+        store
+            .conn()
+            .execute_batch("DROP TRIGGER reject_checkout_binding;")
+            .unwrap();
+        let landed = store
+            .commit_git_sync_with_checkout(landing, SHA_B, Some("packages/app/"))
+            .unwrap();
+        assert_eq!(store.get_ref(TRACKING).unwrap(), landed);
+        assert_eq!(
+            store.get_git_ref_cursor(TRACKING).unwrap(),
+            Some((SHA_B.to_owned(), landed.clone()))
+        );
+        assert_eq!(
+            store.git_checkout_provenance(&landed).unwrap(),
+            Some((SHA_B.to_owned(), "packages/app/".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_ref_landing_cannot_rebind_an_existing_checkout() {
+        let (mut store, root, _) = synced_store();
+        store
+            .record_git_checkout_provenance(&root.commit_id, SHA_A, "packages/app/")
+            .unwrap();
+        let landing = GitSyncLanding::Ref {
+            ref_name: "side",
+            expected: None,
+            commit_id: &root.commit_id,
+        };
+        let error = store
+            .commit_git_sync_with_checkout(landing, SHA_A, Some("packages/other/"))
+            .unwrap_err();
+        assert!(error.to_string().contains("different Git checkout binding"));
+        assert!(store.get_ref("side").is_err());
+        assert_eq!(store.get_git_ref_cursor("side").unwrap(), None);
+        assert_eq!(
+            store.git_checkout_provenance(&root.commit_id).unwrap(),
+            Some((SHA_A.to_owned(), "packages/app/".to_owned()))
+        );
+        assert_eq!(
+            store
+                .commit_git_sync_with_checkout(landing, SHA_A, Some("packages/app/"))
+                .unwrap(),
+            root.commit_id
         );
     }
 

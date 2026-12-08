@@ -16,6 +16,7 @@ mod handle;
 mod import;
 mod persistence;
 mod promote;
+mod source_refresh;
 mod types;
 
 #[cfg(test)]

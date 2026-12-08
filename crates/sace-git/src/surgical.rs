@@ -10,12 +10,15 @@ use sace_engine::slice::{
     splice_projection, strip_banner, text_changed_indexed,
 };
 use sace_engine::{ExportProvenance, LanguageAdapter, SplicePolicy};
+use sace_host::{
+    SOURCE_ENCODINGS_MAX_BYTES, SOURCE_ENCODINGS_PATH, SourceEncoding, SourceEncodings,
+};
 use sace_model::{ContainerId, Snapshot, SymbolId, SymbolVersion, VersionHash};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::process::Stdio;
 
@@ -94,7 +97,7 @@ fn full_projection_files(
         .collect())
 }
 
-pub(crate) fn write_file(out_dir: &Path, rel: &str, content: &str) -> Result<(), GitBridgeError> {
+pub(crate) fn write_file(out_dir: &Path, rel: &str, content: &[u8]) -> Result<(), GitBridgeError> {
     let dest = checked_export_path(out_dir, rel)?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
@@ -147,12 +150,20 @@ pub fn export_surgical_scoped(
     let mut ledger = ExportLedger::load(ledger_path.as_deref(), &base.snapshot_id);
     // Phase 1 (pure / read-only): plan every write/delete/skip before touching disk.
     // On any splice miss or invalid path, return Err with zero files written or restored.
+    let policy = effective_base_file(base_dir, out_dir, SOURCE_ENCODINGS_PATH, &ledger)?
+        .map_or_else(
+            || Ok(SourceEncodings::default()),
+            |bytes| SourceEncodings::from_bytes(&bytes),
+        )
+        .map_err(GitBridgeError::Invalid)?;
     let source = DiskExportSource {
         base_dir,
         out_dir,
         ledger: &ledger,
+        policy: &policy,
     };
     let ops = export_changed_containers(adapter, base, target, candidates, &source)?;
+    let ops = encode_source_ops(ops, &policy, &source)?;
     // Phase 2 (apply): restore previously exported paths, then apply every planned op.
     let result = ledger.restore(out_dir).and_then(|restored| {
         let report = apply_planned_export(base, target, out_dir, ops, &mut ledger)?;
@@ -330,6 +341,7 @@ struct DiskExportSource<'a> {
     base_dir: &'a Path,
     out_dir: &'a Path,
     ledger: &'a ExportLedger,
+    policy: &'a SourceEncodings,
 }
 
 impl ExportSource for DiskExportSource<'_> {
@@ -338,21 +350,30 @@ impl ExportSource for DiskExportSource<'_> {
     }
 
     fn read(&self, path: &str) -> Result<Option<String>, GitBridgeError> {
-        effective_base_file(self.base_dir, self.out_dir, path, self.ledger)
+        effective_base_file(self.base_dir, self.out_dir, path, self.ledger)?
+            .map(|bytes| decode_source(self.policy.for_path(path), path, bytes))
+            .transpose()
     }
 
     fn read_for_removal(&self, path: &str) -> Result<Option<String>, GitBridgeError> {
         let out_path = checked_export_path(self.out_dir, path)?;
         match self.read(path)? {
             None if !self.in_place() && out_path.is_file() => {
-                Ok(Some(fs::read_to_string(out_path)?))
+                decode_source(self.policy.for_path(path), path, fs::read(out_path)?).map(Some)
             }
             text => Ok(text),
         }
     }
 
     fn clean_matches(&self, path: &str, projected: &str) -> bool {
-        git_clean_blob_matches_head(self.base_dir, path, projected)
+        match self.policy.for_path(path) {
+            SourceEncoding::Utf8 => {
+                git_clean_blob_matches_head(self.base_dir, path, projected.as_bytes())
+            }
+            encoding => encoding
+                .encode(projected.to_owned())
+                .is_ok_and(|bytes| git_clean_blob_matches_head(self.base_dir, path, &bytes)),
+        }
     }
 
     fn in_place(&self) -> bool {
@@ -573,7 +594,7 @@ pub(crate) fn export_changed_containers(
 /// Distinguishes Git `.gitattributes` smudge filters (e.g. `ident` expanding `$Id$`) from real
 /// disk drift: a drifted working tree or newer Git commit has a different `HEAD:<rel>` blob or
 /// dirty status and always returns `false` (#307).
-fn git_clean_blob_matches_head(base_dir: &Path, rel: &str, base_projected: &str) -> bool {
+fn git_clean_blob_matches_head(base_dir: &Path, rel: &str, base_projected: &[u8]) -> bool {
     if !git_ok(base_dir, &["diff", "--quiet", "HEAD", "--", rel]) {
         return false;
     }
@@ -602,7 +623,7 @@ fn git_clean_blob_matches_head(base_dir: &Path, rel: &str, base_projected: &str)
         return false;
     };
     if let Some(mut stdin) = child.stdin.take()
-        && stdin.write_all(base_projected.as_bytes()).is_err()
+        && stdin.write_all(base_projected).is_err()
     {
         let _ = child.wait();
         return false;
@@ -619,7 +640,7 @@ fn apply_planned_export(
     base: &Snapshot,
     target: &Snapshot,
     out_dir: &Path,
-    ops: Vec<PlannedExportOp>,
+    ops: Vec<PlannedExportOp<Vec<u8>>>,
     ledger: &mut ExportLedger,
 ) -> Result<SurgicalExportReport, GitBridgeError> {
     let mut report = SurgicalExportReport {
@@ -656,7 +677,7 @@ fn effective_base_file(
     out_dir: &Path,
     rel: &str,
     ledger: &ExportLedger,
-) -> Result<Option<String>, GitBridgeError> {
+) -> Result<Option<Vec<u8>>, GitBridgeError> {
     let base_path = checked_export_path(base_dir, rel)?;
     if out_dir == base_dir
         && let Some(entry) = ledger.paths.get(rel)
@@ -667,14 +688,103 @@ fn effective_base_file(
     if !base_path.is_file() {
         return Ok(None);
     }
-    Ok(Some(fs::read_to_string(&base_path)?))
+    if rel == SOURCE_ENCODINGS_PATH {
+        let mut bytes = Vec::new();
+        fs::File::open(&base_path)?
+            .take(SOURCE_ENCODINGS_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > SOURCE_ENCODINGS_MAX_BYTES {
+            return Err(GitBridgeError::Invalid(format!(
+                "{SOURCE_ENCODINGS_PATH} exceeds {SOURCE_ENCODINGS_MAX_BYTES} bytes"
+            )));
+        }
+        return Ok(Some(bytes));
+    }
+    Ok(Some(fs::read(&base_path)?))
+}
+
+pub(crate) fn decode_source(
+    encoding: SourceEncoding,
+    rel: &str,
+    bytes: Vec<u8>,
+) -> Result<String, GitBridgeError> {
+    encoding
+        .decode(bytes)
+        .map_err(|error| GitBridgeError::Invalid(format!("cannot decode {rel:?}: {error}")))
+}
+
+fn encode_source(
+    policy: &SourceEncodings,
+    rel: &str,
+    text: String,
+) -> Result<Vec<u8>, GitBridgeError> {
+    policy
+        .for_path(rel)
+        .encode(text)
+        .map_err(|error| GitBridgeError::Invalid(format!("cannot encode {rel:?}: {error}")))
+}
+
+/// Encode every planned write before starting an export that can change source files.
+pub(crate) fn encode_source_ops(
+    ops: Vec<PlannedExportOp>,
+    policy: &SourceEncodings,
+    source: &impl ExportSource,
+) -> Result<Vec<PlannedExportOp<Vec<u8>>>, GitBridgeError> {
+    let next_policy = ops
+        .iter()
+        .find_map(|op| match op {
+            PlannedExportOp::Write { rel, text, .. } if rel == SOURCE_ENCODINGS_PATH => {
+                Some(SourceEncodings::from_bytes(text.as_bytes()))
+            }
+            PlannedExportOp::Remove(rel) if rel == SOURCE_ENCODINGS_PATH => {
+                Some(Ok(SourceEncodings::default()))
+            }
+            _ => None,
+        })
+        .transpose()
+        .map_err(GitBridgeError::Invalid)?;
+    let next_policy = next_policy.as_ref().unwrap_or(policy);
+    if next_policy != policy {
+        let writes: BTreeSet<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                PlannedExportOp::Write { rel, .. } | PlannedExportOp::Remove(rel) => {
+                    Some(rel.as_str())
+                }
+                PlannedExportOp::SkipIdentical(_) => None,
+            })
+            .collect();
+        for path in policy.paths().chain(next_policy.paths()) {
+            if policy.for_path(path) != next_policy.for_path(path)
+                && !writes.contains(path)
+                && source.read(path)?.is_some_and(|text| !text.is_ascii())
+            {
+                return Err(GitBridgeError::Invalid(format!(
+                    "changing {SOURCE_ENCODINGS_PATH} would reinterpret {path:?}; update that file's physical encoding and the policy together, then sync"
+                )));
+            }
+        }
+    }
+    ops.into_iter()
+        .map(|op| {
+            Ok(match op {
+                PlannedExportOp::Write { rel, text, kind } => PlannedExportOp::Write {
+                    text: encode_source(next_policy, &rel, text)?,
+                    rel,
+                    kind,
+                },
+                PlannedExportOp::Remove(rel) => PlannedExportOp::Remove(rel),
+                PlannedExportOp::SkipIdentical(rel) => PlannedExportOp::SkipIdentical(rel),
+            })
+        })
+        .collect()
 }
 
 /// One disk operation planned in Phase 1 of [`export_surgical_scoped`].
-pub(crate) enum PlannedExportOp {
+pub(crate) enum PlannedExportOp<T = String> {
     Write {
         rel: String,
-        text: String,
+        text: T,
         kind: PlannedWriteKind,
     },
     Remove(String),
@@ -696,6 +806,19 @@ pub fn export_full(
     strip_generated_banner: bool,
 ) -> Result<Vec<String>, GitBridgeError> {
     let idx = MemberIndex::new(snap);
+    let policy = snap
+        .containers
+        .values()
+        .find(|container| container.path_meta == SOURCE_ENCODINGS_PATH)
+        .map(|container| {
+            let files = full_projection_files(adapter, &idx, &container.container_id)?;
+            let text = files.get(SOURCE_ENCODINGS_PATH).ok_or_else(|| {
+                GitBridgeError::Invalid(format!("projection omitted {SOURCE_ENCODINGS_PATH}"))
+            })?;
+            SourceEncodings::from_bytes(text.as_bytes()).map_err(GitBridgeError::Invalid)
+        })
+        .transpose()?
+        .unwrap_or_default();
     let mut written = Vec::new();
     for cid in snap.containers.keys() {
         let proj = idx.project(adapter, cid).map_err(GitBridgeError::Adapter)?;
@@ -705,7 +828,7 @@ pub fn export_full(
             } else {
                 text
             };
-            write_file(out_dir, &rel, &text)?;
+            write_file(out_dir, &rel, &encode_source(&policy, &rel, text)?)?;
             written.push(rel);
         }
     }

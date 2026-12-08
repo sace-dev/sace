@@ -581,6 +581,34 @@ impl LanguageAdapter for TsAdapter {
         self.link_partial_import_at(context, partial, None)
     }
 
+    fn import_with_source_aliases(
+        &self,
+        repo_root: &str,
+        paths: Option<&[String]>,
+        aliases: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<Snapshot, String> {
+        sace_host::with_source_aliases(sace_host::SourceAliases::new(aliases.clone()), || {
+            match paths {
+                Some(paths) => self.import_files(repo_root, paths),
+                None => self.import_repo(repo_root),
+            }
+        })
+    }
+
+    fn is_import_resolution_input(&self, path: &str) -> bool {
+        // A tsconfig can extend an arbitrarily named JSON file.
+        project::source_type(path).is_some()
+            || Path::new(path).extension().is_some_and(|ext| ext == "json")
+    }
+
+    fn preserve_import_links(
+        &self,
+        previous: &Snapshot,
+        partial: &mut Snapshot,
+    ) -> Result<bool, String> {
+        resolve::preserve_import_links(previous, partial)
+    }
+
     fn link_partial_import_at(
         &self,
         context: &Snapshot,

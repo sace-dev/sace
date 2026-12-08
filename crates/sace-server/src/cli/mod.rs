@@ -7,6 +7,7 @@ use std::path::PathBuf;
 mod client;
 mod daemon;
 mod deps_cmd;
+mod files;
 mod hook_guard;
 mod ignore;
 mod impacted;
@@ -54,7 +55,7 @@ pub async fn entry(args: &[String]) -> ExitCode {
         "down" if args.is_empty() => {}
         "doctor" | "status" | "stats" | "up" | "init" | "connect" | "pr" | "diff" | "share"
         | "join" | "service" | "uninstall" | "cache" | "new" | "deps" | "ui" | "dashboard"
-        | "sgp" | "agent" | "ignore" => {}
+        | "sgp" | "agent" | "ignore" | "files" => {}
         _ => {
             eprintln!("sace: unknown command or arguments. See sace --help.");
             return ExitCode::from(2);
@@ -113,6 +114,8 @@ sace <command> [options]\n\n\
                   Preview or commit .saceignore changes to the graph\n\
   ignore explain <path> [--root <dir>] [--json]\n\
                   Show the rule governing a workspace path\n\
+  files list | files read <path> | files refresh [--ref <revision>] [--repo <id>]\n\
+                  List, read, or refresh the source inventory\n\
   status [--json] List repositories on the local daemon\n\
   ui [--url <url>] [--data-dir <dir>] [--token <tok>] [--no-open] [--copy] [--json]\n\
                   Open the Swarm Observatory dashboard (alias: dashboard)\n\
@@ -137,6 +140,7 @@ async fn run(command: &str, args: &[String]) -> Result<()> {
         // @sace-calls run
         "cache" => cache::run(&home, args).await?,
         "ignore" => ignore::run(&home, args).await?,
+        "files" => files::run(&home, args).await?,
         "up" | "init" => {
             let options = Options::parse(
                 args,

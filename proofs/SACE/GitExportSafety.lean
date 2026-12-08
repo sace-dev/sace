@@ -1196,3 +1196,134 @@ theorem plumbing_export_matches_surgical_tree (user : UserState Entry)
 end Plumbing
 
 end SACE.GitExportSafety
+
+namespace SACE.GitSnapshotAddress
+
+/-! A Git landing installs a fresh snapshot under the ref CAS, or shares an existing immutable
+snapshot. An occupied address rejects a delta before any payload or ref is changed. -/
+
+structure State (Address Ref Payload : Type) where
+  snapshots : Address → Option Payload
+  refs : Ref → Address
+  cursors : Ref → Address
+
+variable {Address Ref Payload : Type} [DecidableEq Address] [DecidableEq Ref]
+
+inductive Step : State Address Ref Payload → State Address Ref Payload → Prop where
+  | delta (s : State Address Ref Payload) (r : Ref) (expected dest : Address) (payload : Payload)
+      (cas : s.refs r = expected) (vacant : s.snapshots dest = none) :
+      Step s
+        { snapshots := GitExportSafety.upd s.snapshots dest (some payload)
+          refs := GitExportSafety.upd s.refs r dest
+          cursors := GitExportSafety.upd s.cursors r dest }
+  | repoint (s : State Address Ref Payload) (r : Ref) (expected dest : Address) (payload : Payload)
+      (cas : s.refs r = expected) (present : s.snapshots dest = some payload) :
+      Step s
+        { s with
+          refs := GitExportSafety.upd s.refs r dest
+          cursors := GitExportSafety.upd s.cursors r dest }
+
+inductive Run : State Address Ref Payload → State Address Ref Payload → Prop where
+  | zero (s : State Address Ref Payload) : Run s s
+  | next {s t u : State Address Ref Payload} : Run s t → Step t u → Run s u
+
+theorem step_preserves_present {s t : State Address Ref Payload} (step : Step s t)
+    {addr : Address} {payload : Payload} (present : s.snapshots addr = some payload) :
+    t.snapshots addr = some payload := by
+  cases step with
+  | delta _ _ dest _ _ vacant =>
+    have other : addr ≠ dest := by
+      intro equal
+      subst dest
+      rw [vacant] at present
+      cases present
+    simpa [GitExportSafety.upd, other] using present
+  | repoint => exact present
+
+theorem snapshot_payload_immutable {s t : State Address Ref Payload} (run : Run s t)
+    {addr : Address} {payload : Payload} (present : s.snapshots addr = some payload) :
+    t.snapshots addr = some payload := by
+  induction run with
+  | zero => exact present
+  | next _ step ih => exact step_preserves_present step ih
+
+theorem step_preserves_cursor {s t : State Address Ref Payload} (step : Step s t)
+    (paired : ∀ r, s.refs r = s.cursors r) :
+    ∀ r, t.refs r = t.cursors r := by
+  cases step with
+  | delta =>
+      intro r
+      simp [GitExportSafety.upd, paired]
+  | repoint =>
+      intro r
+      simp [GitExportSafety.upd, paired]
+
+theorem ref_cursor_atomic {s t : State Address Ref Payload} (run : Run s t)
+    (paired : ∀ r, s.refs r = s.cursors r) :
+    ∀ r, t.refs r = t.cursors r := by
+  induction run with
+  | zero => exact paired
+  | next _ step ih => exact step_preserves_cursor step ih
+
+end SACE.GitSnapshotAddress
+
+namespace SACE.GitCheckoutLanding
+
+/-! The SQLite write transaction either installs all four publication coordinates, or
+leaves them intact. A checkout can be bound once, and retrying the same tuple is allowed.
+The graph delta's own CAS and address checks are represented by the success guard. -/
+
+structure Store (Commit Sha Prefix : Type) where
+  reference : Commit
+  cursor : Sha × Commit
+  gitCommits : Sha → Option Commit
+  checkout : Commit → Option (Sha × Prefix)
+
+variable {Commit Sha Prefix : Type} [DecidableEq Commit] [DecidableEq Sha] [DecidableEq Prefix]
+
+def compatible (old : Option (Sha × Prefix)) (entry : Sha × Prefix) : Prop :=
+  old = none ∨ old = some entry
+
+def publish (s : Store Commit Sha Prefix) (expected commit : Commit) (sha : Sha)
+    (choice : Option Prefix) : Store Commit Sha Prefix :=
+  if s.reference = expected then
+    let advanced :=
+      { s with
+        reference := commit
+        cursor := (sha, commit)
+        gitCommits := GitExportSafety.upd s.gitCommits sha (some commit) }
+    match choice with
+    | none => advanced
+    | some path =>
+        if s.checkout commit = none ∨ s.checkout commit = some (sha, path) then
+          { advanced with checkout := GitExportSafety.upd s.checkout commit (some (sha, path)) }
+        else s
+  else s
+
+theorem stale_keeps_all_tables (s : Store Commit Sha Prefix) (expected commit : Commit)
+    (sha : Sha) (choice : Option Prefix) (stale : s.reference ≠ expected) :
+    publish s expected commit sha choice = s := by
+  simp [publish, stale]
+
+theorem conflicting_binding_rolls_back (s : Store Commit Sha Prefix) (expected commit : Commit)
+    (sha : Sha) (path : Prefix) (conflict : ¬ compatible (s.checkout commit) (sha, path)) :
+    publish s expected commit sha (some path) = s := by
+  by_cases cas : s.reference = expected
+  · change ¬ (s.checkout commit = none ∨ s.checkout commit = some (sha, path)) at conflict
+    simp [publish, cas, conflict]
+  · simp [publish, cas]
+
+theorem successful_binding_is_atomic (s : Store Commit Sha Prefix) (expected commit : Commit)
+    (sha : Sha) (path : Prefix) (cas : s.reference = expected)
+    (allowed : compatible (s.checkout commit) (sha, path)) :
+    let next := publish s expected commit sha (some path)
+    next.reference = commit ∧ next.cursor = (sha, commit) ∧
+      next.gitCommits sha = some commit ∧ next.checkout commit = some (sha, path) := by
+  change s.checkout commit = none ∨ s.checkout commit = some (sha, path) at allowed
+  simp [publish, cas, allowed]
+
+theorem no_binding_keeps_checkout (s : Store Commit Sha Prefix) (expected commit : Commit)
+    (sha : Sha) : (publish s expected commit sha none).checkout = s.checkout := by
+  by_cases cas : s.reference = expected <;> simp [publish, cas]
+
+end SACE.GitCheckoutLanding

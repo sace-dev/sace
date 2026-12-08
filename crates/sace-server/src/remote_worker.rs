@@ -652,6 +652,15 @@ impl LanguageAdapter for RemoteCompilerAdapter {
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
         self.local.import_repo(repo_root)
     }
+    fn import_with_source_aliases(
+        &self,
+        repo_root: &str,
+        paths: Option<&[String]>,
+        aliases: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<Snapshot, String> {
+        self.local
+            .import_with_source_aliases(repo_root, paths, aliases)
+    }
     fn language_for_path(&self, path: &str) -> Option<String> {
         self.local.language_for_path(path)
     }
@@ -670,6 +679,16 @@ impl LanguageAdapter for RemoteCompilerAdapter {
     }
     fn module_requests(&self, symbol: &SymbolVersion) -> Vec<String> {
         self.local.module_requests(symbol)
+    }
+    fn is_import_resolution_input(&self, path: &str) -> bool {
+        self.local.is_import_resolution_input(path)
+    }
+    fn preserve_import_links(
+        &self,
+        previous: &Snapshot,
+        partial: &mut Snapshot,
+    ) -> Result<bool, String> {
+        self.local.preserve_import_links(previous, partial)
     }
     fn link_partial_import(
         &self,

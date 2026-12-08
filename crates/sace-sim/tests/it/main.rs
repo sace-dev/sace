@@ -45,6 +45,7 @@ mod scale_and_discovery_e2e;
 mod scope_parent_dst;
 mod server_scheduler_lanes_dst;
 mod sfc_adapter_e2e;
+mod source_inventory_dst;
 mod storage_and_tsgo_bench;
 mod swarm_e2e;
 mod swift_adapter_e2e;

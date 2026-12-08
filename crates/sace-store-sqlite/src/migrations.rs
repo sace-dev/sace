@@ -118,6 +118,11 @@ const REQUIRED_TABLES_V2: &[&str] = &[
     "idempotency_keys",
     "sgp_tx_seq",
     "sgp_txs",
+    "source_revisions",
+    "source_chunks",
+    "source_blobs",
+    "source_blob_chunks",
+    "source_entries",
 ];
 
 /// Required explicit secondary indexes at [`CURRENT_SCHEMA_VERSION`].
@@ -171,6 +176,8 @@ fn apply_baseline_schema_in_tx(tx: &Transaction<'_>) -> Result<(), StoreError> {
 
 fn apply_v2_additive_schema_in_tx(tx: &Transaction<'_>) -> Result<(), StoreError> {
     apply_baseline_schema_in_tx(tx)?;
+    tx.execute_batch(crate::source_inventory::DDL)
+        .map_err(backend)?;
     if !table_has_column(tx, "tx_test_gates", "tested_scope")? {
         tx.execute_batch("ALTER TABLE tx_test_gates ADD COLUMN tested_scope TEXT")
             .map_err(backend)?;

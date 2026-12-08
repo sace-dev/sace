@@ -82,7 +82,8 @@ impl ClosureDigest {
     #[must_use]
     pub fn is_global_root(raw_path: &str) -> bool {
         let path = raw_path.strip_prefix("./").unwrap_or(raw_path);
-        if path.starts_with(".sace/")
+        if path == sace_host::SOURCE_ENCODINGS_PATH
+            || path.starts_with(".sace/")
             || path.starts_with(".cargo/")
             || GLOBAL_ROOT_FILES
                 .split_ascii_whitespace()

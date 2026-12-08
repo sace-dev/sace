@@ -71,6 +71,17 @@ directory rules. VCS metadata and explicitly ignored paths are excluded.
 For a local folder outside Git, setup applies `.gitignore`, `.saceignore`, and the
 structural directory rules directly.
 
+Source text is UTF-8 by default. To index a file written in ISO-8859-1, commit
+a root `.sace-encodings` file with one exact, case-sensitive path per line.
+
+```text
+latin-1 fixtures/tickets-out-agris-fil.golden.FIL
+```
+
+SACE decodes the file for analysis and writes its source using the declared
+encoding. Lines beginning with `#` are comments. Files containing NUL bytes
+remain opaque even with an encoding declaration.
+
 Setup prints the import counts, tracked files missing from the graph, and suggested
 rules for tracked generated output. `sace status` shows the initial import manifest.
 Pass `sace init --add-suggested-ignores` to append the suggested rules before first
@@ -82,6 +93,12 @@ import, or review the rules when setup prompts in an interactive terminal.
 - `sace ignore sync --prune` sweeps reclaimable data. Pruned snapshot contents may be
   unavailable for recovery.
 - `sgp dep read 'package::Symbol'` reads declarations from a locally installed dependency.
+
+Use `sace files list --ref <revision>` to inspect the recorded source paths and their
+indexing status. `sace files read <path> --ref <revision>` writes the original bytes to
+stdout. Add `--follow` to resolve an internal symlink within that revision.
+`sace files refresh` imports changes in a registered plain folder and publishes its
+source inventory and symbol graph in one SACE commit.
 
 Existing `sace.toml` adapter scopes and explicit repo exclusions still apply.
 

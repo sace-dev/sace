@@ -18,20 +18,20 @@ use crate::resolve::without_occurrence;
 /// Hard bound on visited type nodes per hierarchy traversal (cycle & fan-out guard).
 const MAX_HIERARCHY_VISITS: usize = 512;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::resolve) struct ModuleRelations {
     pub(in crate::resolve) interfaces: BTreeMap<SymbolId, InterfaceInfo>,
     pub(in crate::resolve) classes: BTreeMap<SymbolId, ClassInfo>,
     pub(in crate::resolve) aliases: BTreeMap<SymbolId, Vec<Target>>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::resolve) struct InterfaceInfo {
     pub(in crate::resolve) extends: Vec<Target>,
     pub(in crate::resolve) members: BTreeSet<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::resolve) struct ClassInfo {
     pub(in crate::resolve) extends: Option<Target>,
     pub(in crate::resolve) implements: Vec<Target>,

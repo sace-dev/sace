@@ -86,6 +86,40 @@ fn error_code(reply: &Value) -> Option<i64> {
     reply.pointer("/error/code").and_then(Value::as_i64)
 }
 
+#[test]
+fn git_pr_admission_rejects_export_and_slicing_during_red_pressure() {
+    use crate::rest::RestBackend as _;
+
+    let (_clock, registry, handle, dir) = repo("git-pr-admission");
+    registry
+        .config()
+        .scheduler
+        .set_pressure(crate::pressure::PressureLevel::Red, 0);
+    for tool in ["export_pr", "slice_pr"] {
+        let reply = call(&handle, tool, &json!({}));
+        assert_eq!(
+            error_code(&reply),
+            Some(rpc_code::OVERLOADED),
+            "{tool}: {reply}"
+        );
+        assert_eq!(reply["error"]["data"]["reason"], "pressure_red");
+    }
+    let state = crate::AppState::new(
+        crate::ServerConfig::default(),
+        Arc::new(crate::auth::TokenStore::new()),
+        Arc::new(registry),
+        Arc::new(crate::metrics::ServerMetrics::new()),
+    );
+    let request = sace_git::pr::ExportPrRequest {
+        export_dir: Some(dir.join("not-created").to_string_lossy().into_owned()),
+        ..sace_git::pr::ExportPrRequest::default()
+    };
+    let error = state.git_pr("r", &request).unwrap_err();
+    assert_eq!(error.status, http::StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(error.detail.unwrap()["reason"], "pressure_red");
+    assert!(!dir.join("not-created").exists());
+}
+
 /// `begin_tx` for `vm-1` with `lease_ms`; returns `(engine tx id, durable tx id)`.
 fn begin(handle: &RepoHandle, lease_ms: u64) -> (u64, String) {
     let reply = call(

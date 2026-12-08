@@ -1,8 +1,8 @@
 //! Reconcile the live graph with an explicit change to the workspace's ignore rules.
 
 use super::{
-    Importers, changed_records, check_container_owners, commit_rewrite, link_without_deleted,
-    retired_symbols,
+    Importers, Rewrite, changed_records, check_container_owners, commit_rewrite,
+    link_without_deleted, retired_symbols,
 };
 use crate::{GitBridgeError, git_bytes, git_ok};
 use sace_engine::slice::GitChanges;
@@ -351,21 +351,23 @@ impl IgnoreSyncPlan {
         }
         let commit = commit_rewrite(
             store,
-            TARGET_REF,
-            &self.expected,
-            &self.head,
-            &self.writes,
-            &self.containers,
-            &self.removed,
-            &BTreeMap::new(),
-            (
-                &format!("{IGNORE_AUTHOR_PREFIX}{agent}"),
-                Some(ignore_policy_message(
+            &Rewrite {
+                target_ref: TARGET_REF,
+                expected: &self.expected,
+                previous: &self.head,
+                full_previous: true,
+                writes: &self.writes,
+                containers: &self.containers,
+                removed_containers: &self.removed,
+                restored: &BTreeMap::new(),
+                agent: &format!("{IGNORE_AUTHOR_PREFIX}{agent}"),
+                message: Some(ignore_policy_message(
                     "Reconcile .saceignore with the graph",
                     self.ignore_file.as_deref().unwrap_or_default(),
                 )),
-            ),
-            None,
+                git_sha: None,
+                git_prefix: None,
+            },
         )?;
         self.report.commit_id = Some(commit.commit_id.clone());
         self.report.commit = Some(commit);

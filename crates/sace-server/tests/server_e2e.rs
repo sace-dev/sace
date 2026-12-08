@@ -3388,6 +3388,73 @@ fn git_sync_uses_the_target_commits_tsconfig_for_import_aliases() {
     );
 }
 
+#[test]
+fn git_sync_resolves_a_new_export_in_an_existing_module() {
+    use sace_adapter_md::{MarkdownAdapter, MarkdownOverlay};
+    use sace_engine::{LanguageAdapter, RouterAdapter};
+    use sace_model::{EdgeKind, Snapshot};
+    use sace_store_sqlite::SqliteStore;
+
+    let scratch = sace_host::ScratchDir::new("git-new-export").unwrap();
+    let repo = scratch.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("producer.ts"), "function added() { return 1; }\n").unwrap();
+    std::fs::write(
+        repo.join("consumer.ts"),
+        "import { added } from './producer';\nexport function caller() { return added(); }\n",
+    )
+    .unwrap();
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-qm", "base"]);
+    let from = run_git(&repo, &["rev-parse", "HEAD"]);
+    let router = RouterAdapter::new().with(
+        "typescript",
+        Box::new(sace_adapter_ts::TsAdapter::with_repo_root(repo.clone())),
+    );
+    let adapter = MarkdownOverlay::new(Box::new(router), MarkdownAdapter::new());
+    let root = repo.to_str().unwrap();
+    let previous = adapter.import_repo(root).unwrap();
+    let caller = previous
+        .live_symbols()
+        .find(|(_, symbol)| symbol.display_name == "caller")
+        .unwrap()
+        .1;
+    assert!(
+        caller
+            .refs
+            .iter()
+            .any(|edge| edge.kind == EdgeKind::Unresolved)
+    );
+    let caller_id = caller.symbol_id.clone();
+    let mut store = SqliteStore::open(scratch.path().join("sace.db"), 8).unwrap();
+    store.ensure_root(previous, "main").unwrap();
+
+    std::fs::write(
+        repo.join("producer.ts"),
+        "export function added() { return 1; }\n",
+    )
+    .unwrap();
+    run_git(&repo, &["commit", "-qam", "add export"]);
+    let to = run_git(&repo, &["rev-parse", "HEAD"]);
+    sace_git::sync_from_git(&mut store, &adapter, &repo, &from, Some(&to), "main", None).unwrap();
+    let (_, synced) = store.head_snapshot("main").unwrap();
+    assert!(
+        synced.symbols[&caller_id]
+            .refs
+            .iter()
+            .any(|edge| edge.kind == EdgeKind::Calls)
+    );
+    let full = adapter.import_repo(root).unwrap();
+    let graph = |snapshot: &Snapshot| {
+        snapshot
+            .live_symbols()
+            .map(|(id, symbol)| (id.clone(), symbol.refs.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(graph(&synced), graph(&full));
+}
+
 /// A teammate's merged GitHub PR: in their own clone, rewrite `sym_NN` of `app.py` to return
 /// `value`, commit and push to the bare `origin`. Returns the pushed SHA.
 fn teammate_push(clone: &Path, i: usize, value: usize) -> String {

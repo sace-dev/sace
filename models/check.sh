@@ -1144,6 +1144,10 @@ check_scratch_gc() {
 
 check_git_export_safety() {
   local f=git_export_safety.qnt
+  tlc $f "real: ref, cursor, SHA map, checkout binding land together" git_checkout_landing_real "invCheckoutLandingAtomic invCheckoutBindingImmutable" ok
+  tlc $f "bug: conflicting checkout leaves a partial landing" git_checkout_landing_bug_torn "invCheckoutLandingAtomic" violation
+  tlc $f "real: Git snapshot addresses remain immutable" git_snapshot_address_real "invAddressImmutable invRefCursorAddress" ok
+  tlc $f "bug: overwrite occupied snapshot address" git_snapshot_address_bug_overwrite "invAddressImmutable" violation
   tlc $f "real: private index and guarded ref publication" plumbing_export_real "invUserStatePreserved invUnsafePathsRejected invPublishedTreeExact" ok
   tlc $f "bug: plumbing skips unsafe ancestor mode" plumbing_export_bug_skip_prefix "invUnsafePathsRejected" violation
   local R="invReceiptRequiresLandedExport" O="invOwnerIsolatedForcePush" L="invOffLockNoLostCommits"
@@ -1195,6 +1199,12 @@ check_bound_review_merge() {
   tlc "$f" "reachable: stale_source rejected" bound_review_merge_real "not(obsRejectedStaleSource)" violation
   tlc "$f" "reachable: stale_policy rejected" bound_review_merge_real "not(obsRejectedStalePolicy)" violation
   tlc "$f" "reachable: replay rejected" bound_review_merge_real "not(obsRejectedReplay)" violation; echo
+}
+check_source_inventory() {
+  local f=source_inventory.qnt
+  tlc "$f" "source and graph revisions are atomic" source_inventory_real "invPaired" ok
+  tlc "$f" "bug: publish graph before source failure" source_inventory_torn "invPaired" violation
+  tlc "$f" "reachable: three source revisions publish" source_inventory_real "not(obsPublished)" violation
 }
 check_test_cache() { local f=test_cache.qnt; source ./check_test_cache.sh; }
 check_test_cache_eviction() { local f=test_cache_eviction.qnt; source ./check_test_cache_eviction.sh; }
@@ -1258,10 +1268,11 @@ case "$which" in
   test_cache) check_test_cache ;;
   test_cache_eviction) check_test_cache_eviction ;;
   test_cache_scale) check_test_cache_scale ;;
+  source_inventory) check_source_inventory ;;
   branch_policy) check_branch_policy ;;
   pr_dry_run) check_pr_dry_run ;;
-  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_scratch_gc; check_blob_gc; check_pinned_indexes; check_test_gate; check_git_export_safety; check_bound_review_merge; check_test_cache; check_test_cache_eviction; check_test_cache_scale; check_branch_policy; check_pr_dry_run; check_merge; check_merge_layout; check_commit; check_warnings; check_itf ;;
-  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, scratch_gc, blob_gc, pinned_indexes, test_gate, git_export_safety, bound_review_merge, test_cache, test_cache_eviction, test_cache_scale, branch_policy, pr_dry_run, merge, merge_layout, commit, warnings, traces, itf or all)"; exit 2 ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_scratch_gc; check_blob_gc; check_pinned_indexes; check_test_gate; check_git_export_safety; check_bound_review_merge; check_test_cache; check_test_cache_eviction; check_test_cache_scale; check_source_inventory; check_branch_policy; check_pr_dry_run; check_merge; check_merge_layout; check_commit; check_warnings; check_itf ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, scratch_gc, blob_gc, pinned_indexes, test_gate, git_export_safety, bound_review_merge, test_cache, test_cache_eviction, test_cache_scale, source_inventory, branch_policy, pr_dry_run, merge, merge_layout, commit, warnings, traces, itf or all)"; exit 2 ;;
 esac
     [ "$failed" -eq 0 ] || status=1
   done

@@ -60,6 +60,7 @@ mod directive_scanner_tests;
 #[cfg(test)]
 mod http_tests;
 
+pub use assets::has_script_stylesheet_imports;
 pub(crate) use linker::ContractLinker;
 pub use schema::extract_schema;
 use schema::{blank_comments, find_word, is_ident_char};

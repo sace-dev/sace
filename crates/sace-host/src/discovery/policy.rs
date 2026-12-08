@@ -1,7 +1,8 @@
 //! The workspace inclusion policy and the provenance of each ignore decision.
 
 use super::{
-    DEFAULT_GIT_TIMEOUT, Rejection, WorkspaceDiscovery, git_ls_files, is_nested_repository, run_git,
+    DEFAULT_GIT_TIMEOUT, Rejection, RootGitignore, WorkspaceDiscovery, git_ls_files,
+    gitignore_fallback::workspace_matches, is_nested_repository, run_git,
 };
 use crate::ScratchDir;
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,7 +44,7 @@ pub(super) fn vcs_metadata(name: &str) -> bool {
 }
 
 pub(super) fn check_file(path: &Path) -> Result<(), Rejection> {
-    let metadata = fs::symlink_metadata(path).map_err(|_| Rejection::Missing)?;
+    let metadata = fs::symlink_metadata(path).map_err(|err| metadata_rejection(&err))?;
     if metadata.file_type().is_symlink() {
         Err(Rejection::Symlink)
     } else if metadata.is_file() {
@@ -54,7 +55,7 @@ pub(super) fn check_file(path: &Path) -> Result<(), Rejection> {
 }
 
 pub(super) fn check_directory(path: &Path) -> Result<(), Rejection> {
-    let metadata = fs::symlink_metadata(path).map_err(|_| Rejection::Missing)?;
+    let metadata = fs::symlink_metadata(path).map_err(|err| metadata_rejection(&err))?;
     if metadata.file_type().is_symlink() {
         Err(Rejection::Symlink)
     } else if !metadata.is_dir() {
@@ -63,6 +64,14 @@ pub(super) fn check_directory(path: &Path) -> Result<(), Rejection> {
         Err(Rejection::NestedRepository)
     } else {
         Ok(())
+    }
+}
+
+pub(super) fn metadata_rejection(err: &std::io::Error) -> Rejection {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        Rejection::Missing
+    } else {
+        Rejection::Unreadable
     }
 }
 
@@ -230,20 +239,38 @@ fn matches_with_rules(
     if rules.is_empty() || paths.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let scratch = isolated_git(timeout)?;
+    let Ok(scratch) = isolated_git(timeout) else {
+        return Ok(native_sace_ignore_matches(rules, paths));
+    };
     fs::write(scratch.path().join(".gitignore"), rules)
         .map_err(|err| format!("prepare .saceignore matcher: {err}"))?;
-    let mut matched = verbose_matches(
+    let Some(mut matched) = verbose_matches(
         scratch.path(),
         &["-c", "core.excludesFile=.git/sace-ignore-empty"],
         paths,
         timeout,
-    )
-    .ok_or_else(|| "Git could not evaluate .saceignore".to_owned())?;
+    ) else {
+        return Ok(native_sace_ignore_matches(rules, paths));
+    };
     for rule in matched.values_mut() {
         rule.source = ".saceignore".into();
     }
     Ok(matched)
+}
+
+pub(super) fn native_sace_ignore_matches(
+    rules: &[u8],
+    paths: &[String],
+) -> BTreeMap<String, IgnoreMatch> {
+    let rules = RootGitignore::from_bytes(rules);
+    paths
+        .iter()
+        .filter_map(|path| {
+            rules
+                .match_path(path, ".saceignore")
+                .map(|rule| (path.clone(), rule))
+        })
+        .collect()
 }
 
 /// Match the repo-level .saceignore against paths even when they do not exist on disk.
@@ -272,26 +299,6 @@ fn isolated_git(timeout: Duration) -> Result<ScratchDir, String> {
         return Err("could not start isolated Git ignore matcher".into());
     }
     Ok(dir)
-}
-
-pub(super) fn non_git_matches(
-    root: &Path,
-    paths: &[String],
-    timeout: Duration,
-) -> Option<BTreeMap<String, IgnoreMatch>> {
-    let scratch = isolated_git(timeout).ok()?;
-    let git_dir = scratch.path().join(".git");
-    verbose_matches(
-        root,
-        &[
-            "--git-dir",
-            git_dir.to_str()?,
-            "-c",
-            "core.excludesFile=.git/sace-ignore-empty",
-        ],
-        paths,
-        timeout,
-    )
 }
 
 fn verbose_matches(
@@ -388,7 +395,7 @@ pub fn explain_path(root: &Path, relative: &str) -> Result<PathExplanation, Stri
             verbose_matches(root, &[], &paths, DEFAULT_GIT_TIMEOUT)
                 .ok_or("Git could not evaluate the workspace ignore rules")?
         } else {
-            non_git_matches(root, &paths, DEFAULT_GIT_TIMEOUT).unwrap_or_default()
+            workspace_matches(root, &paths)
         };
         if let Some(rule) = matched.get(&input) {
             if !rule.pattern.starts_with('!') {

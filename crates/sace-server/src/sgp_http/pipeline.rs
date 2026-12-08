@@ -269,16 +269,18 @@ fn tx_access<E>(ctx: &SgpCallCtx<E>, tx_id: u64) -> TxAccess {
     }
 }
 
-/// Whether an SGP pipeline has a step that builds whole-repository snapshots.
+/// Whether an SGP pipeline has a step that exports or synchronizes a repository.
 fn is_heavy_pipeline(pipeline: &Value) -> bool {
     pipeline["steps"].as_array().is_some_and(|steps| {
-        steps
-            .iter()
-            .any(|step| matches!(step["op"].as_str(), Some("pr" | "export_git")))
+        steps.iter().any(|step| {
+            step["op"].as_str().is_some_and(|op| {
+                matches!(op, "pr" | "export_git") || crate::scheduler::git_tool_may_sync_sources(op)
+            })
+        })
     })
 }
 
-/// [`execute_sgp_pipeline`] off the async workers: on the heavy-work thread when it exports.
+/// Run [`execute_sgp_pipeline`] off the async workers, using the heavy-work thread for Git jobs.
 pub(super) async fn spawn_sgp_pipeline<E: SgpEnv>(
     ctx: SgpCallCtx<E>,
     pipeline: Value,

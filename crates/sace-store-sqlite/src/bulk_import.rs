@@ -2,6 +2,7 @@
 
 use crate::codec::encode_blobs;
 use crate::schema::INITIAL_IMPORT_INDEXES;
+use crate::source_inventory::{SourceInput, record_initial_in_tx};
 use crate::{EMPTY_MANIFEST, ReadPool, SqliteStore, backend, codec_err};
 use rusqlite::types::{ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params, params_from_iter};
@@ -53,9 +54,35 @@ impl SqliteStore {
     // @sace-calls insert_container_blobs
     pub fn bulk_initial_import(
         &mut self,
+        snapshot: Snapshot,
+        root_commit: Commit,
+        primary_ref: &str,
+    ) -> Result<(SnapshotId, CommitId), StoreError> {
+        self.bulk_import_inner(
+            snapshot,
+            root_commit,
+            primary_ref,
+            None::<std::iter::Empty<_>>,
+        )
+    }
+
+    /// Import the initial graph and the exact raw filesystem inventory in one transaction.
+    pub fn bulk_initial_import_with_sources(
+        &mut self,
+        snapshot: Snapshot,
+        root_commit: Commit,
+        primary_ref: &str,
+        entries: impl IntoIterator<Item = Result<SourceInput, StoreError>>,
+    ) -> Result<(SnapshotId, CommitId), StoreError> {
+        self.bulk_import_inner(snapshot, root_commit, primary_ref, Some(entries))
+    }
+
+    fn bulk_import_inner(
+        &mut self,
         mut snapshot: Snapshot,
         root_commit: Commit,
         primary_ref: &str,
+        entries: Option<impl IntoIterator<Item = Result<SourceInput, StoreError>>>,
     ) -> Result<(SnapshotId, CommitId), StoreError> {
         require_empty(&self.conn())?;
         if snapshot.snapshot_id.is_empty() {
@@ -132,6 +159,9 @@ impl SqliteStore {
                     params![commit_id, commit_json],
                 )
                 .map_err(backend)?;
+                if let Some(entries) = entries {
+                    record_initial_in_tx(&tx, &commit_id, entries)?;
+                }
                 tx.execute(
                     "INSERT INTO refs(name, commit_id) VALUES (?1, ?2)",
                     params![primary_ref, commit_id],

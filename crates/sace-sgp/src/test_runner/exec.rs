@@ -382,7 +382,7 @@ pub(super) fn elapsed_ms(started: Instant) -> u64 {
 
 /// Write `text` to `ws/rel` as a BRAND-NEW file: any pre-existing entry (which can only be a
 /// link if a caller ever broke the overlay invariant) is unlinked first, never written through.
-pub(super) fn write_new_file(ws: &Path, rel: &str, text: &str) -> Result<(), String> {
+pub(super) fn write_new_file(ws: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
     let dest = ws.join(rel);
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| path_error("mkdir", parent, &e))?;
@@ -391,7 +391,7 @@ pub(super) fn write_new_file(ws: &Path, rel: &str, text: &str) -> Result<(), Str
         fs::remove_file(&dest).map_err(|e| format!("unlink {}: {e}", dest.display()))?;
     }
     let mut f = fs::File::create_new(&dest).map_err(|e| path_error("write", &dest, &e))?;
-    f.write_all(text.as_bytes())
+    f.write_all(bytes)
         .map_err(|e| format!("write {}: {e}", dest.display()))
 }
 

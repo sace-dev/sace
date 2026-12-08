@@ -139,6 +139,20 @@ impl LanguageAdapter for LineAdapter {
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
         Ok(snapshot_of(&read_files(Path::new(repo_root), rel_paths)))
     }
+
+    fn preserve_import_links(
+        &self,
+        previous: &Snapshot,
+        partial: &mut Snapshot,
+    ) -> Result<bool, String> {
+        // The test language spells each callee's ID directly in the source.
+        Ok(previous.containers == partial.containers
+            && previous.symbols.keys().eq(partial.symbols.keys())
+            && partial
+                .symbols
+                .iter()
+                .all(|(id, symbol)| previous.symbols[id].refs == symbol.refs))
+    }
 }
 
 fn line_adapter() -> LineAdapter {
@@ -172,6 +186,10 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 fn git(dir: &Path, args: &[&str]) {
+    git_output(dir, args);
+}
+
+fn git_output(dir: &Path, args: &[&str]) -> String {
     let out = sace_host::command("git")
         .arg("-C")
         .arg(dir)
@@ -183,6 +201,7 @@ fn git(dir: &Path, args: &[&str]) {
         "git {args:?} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
 fn write_files(repo: &Path, files: &BTreeMap<String, String>) {
@@ -661,4 +680,190 @@ fn git_imported_inserts_above_untouched_symbols_merge_without_conflicts() {
         assert_eq!(head.symbols[sid].body, root.symbols[sid].body, "{sid}");
     }
     let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn interleaved_git_delta_publications_preserve_the_first_snapshot_at_the_shared_address() {
+    use sace_engine::{CommitPins, DeltaCommit, GitSyncLanding, StoreError};
+
+    let initial = snapshot_of(&BTreeMap::from([
+        ("src/a.txt".into(), "work\n".into()),
+        ("src/first.txt".into(), "target\n".into()),
+        ("src/second.txt".into(), "target\n".into()),
+    ]));
+    let mut store = SqliteStore::open_in_memory(4).unwrap();
+    let root = store.ensure_root(initial.clone(), "origin-main").unwrap();
+    store.cas_ref("origin-other", None, root.clone()).unwrap();
+
+    let mut first = initial.symbols["a::work"].clone();
+    first.body.push_str(" updated");
+    first.refs.insert(DependencyEdge {
+        to: "first::target".into(),
+        kind: EdgeKind::Calls,
+    });
+    first.rehash();
+    let first_write = BTreeMap::from([(first.symbol_id.clone(), first.clone())]);
+    let mut second = first.clone();
+    second.refs = BTreeSet::from([DependencyEdge {
+        to: "second::target".into(),
+        kind: EdgeKind::Calls,
+    }]);
+    assert_eq!(first.version_hash, second.version_hash);
+    let second_write = BTreeMap::from([(second.symbol_id.clone(), second)]);
+    let mut next = initial.clone();
+    next.symbols.extend(first_write.clone());
+    next.compute_id();
+    let address = next.snapshot_id;
+    let left = Commit::new(
+        vec![root.clone()],
+        address.clone(),
+        "git-sync:left",
+        1,
+        first_write.keys().cloned().collect(),
+    );
+    let right = Commit::new(
+        vec![root.clone()],
+        address.clone(),
+        "git-sync:right",
+        1,
+        second_write.keys().cloned().collect(),
+    );
+    let empty_containers = BTreeMap::new();
+    let empty_deletions = BTreeSet::new();
+    let first_delta = DeltaCommit {
+        ref_name: "origin-main",
+        expected_parent_commit: &root,
+        parent_snapshot_id: &initial.snapshot_id,
+        new_snapshot_id: &address,
+        commit: &left,
+        delta_symbols: &first_write,
+        delta_containers: &empty_containers,
+        deleted_containers: &empty_deletions,
+        pins: CommitPins::NONE,
+    };
+    let second_delta = DeltaCommit {
+        ref_name: "origin-other",
+        commit: &right,
+        delta_symbols: &second_write,
+        ..first_delta
+    };
+
+    // Both writers prepared the same canonical address against the root. The first publishes
+    // while the second still holds its prepared delta and its own ref's expected parent.
+    store
+        .commit_git_sync(GitSyncLanding::Delta(first_delta), "abcde123")
+        .unwrap();
+    let error = store
+        .commit_git_sync(GitSyncLanding::Delta(second_delta), "f1234567")
+        .unwrap_err();
+    assert!(matches!(error, StoreError::SnapshotAddressConflict(id) if id == address));
+    assert_eq!(store.get_ref("origin-main").unwrap(), left.commit_id);
+    assert_eq!(store.get_ref("origin-other").unwrap(), root);
+    assert_eq!(store.resolve_git_sha("f1234567").unwrap(), None);
+    assert_eq!(store.get_git_ref_cursor("origin-other").unwrap(), None);
+    assert_eq!(
+        store.get_snapshot(&address).unwrap().symbols["a::work"],
+        first
+    );
+}
+
+struct DeniesFullSnapshotReads(SqliteStore);
+
+fn refuse_non_git_write(op: &str) -> sace_engine::StoreError {
+    sace_engine::StoreError::Backend(format!("unexpected sync write: {op}"))
+}
+
+sace_engine::delegate_object_store! {
+    impl ObjectStore for DeniesFullSnapshotReads => |this| this.0;
+    refuse_writes => refuse_non_git_write;
+
+    fn get_snapshot(&self, id: &str) -> Result<Snapshot, StoreError> {
+        Err(StoreError::Backend(format!("sync read whole snapshot {id}")))
+    }
+    fn get_snapshot_shared(&self, id: &str) -> Result<Arc<Snapshot>, StoreError> {
+        Err(StoreError::Backend(format!("sync read whole shared snapshot {id}")))
+    }
+    fn commit_git_sync(&mut self, landing: GitSyncLanding<'_>, git_sha: &str) -> Result<CommitId, StoreError> {
+        self.0.commit_git_sync(landing, git_sha)
+    }
+    fn commit_git_sync_with_checkout(
+        &mut self,
+        landing: GitSyncLanding<'_>,
+        git_sha: &str,
+        checkout_prefix: Option<&str>,
+    ) -> Result<CommitId, StoreError> {
+        self.0.commit_git_sync_with_checkout(landing, git_sha, checkout_prefix)
+    }
+    fn unpin(&mut self, pin: &str) {
+        self.0.unpin(pin);
+    }
+    fn gc_sweep(&mut self) -> usize {
+        self.0.gc_sweep()
+    }
+}
+
+#[test]
+fn body_only_git_sync_publishes_from_sqlite_without_reading_the_global_graph() {
+    let scratch = sace_host::ScratchDir::new("sqlite-body-only-sync").unwrap();
+    let repo = scratch.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["config", "user.name", "SACE Test"]);
+    git(repo, &["config", "user.email", "sace-test@localhost"]);
+    git(repo, &["config", "commit.gpgsign", "false"]);
+    write_files(repo, &generated_files(60, 50));
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-qm", "base"]);
+
+    let adapter = line_adapter();
+    let initial = adapter.import_repo(repo.to_str().unwrap()).unwrap();
+    let mut sql = SqliteStore::open_in_memory(4).unwrap();
+    let root = sql.ensure_root(initial, "main").unwrap();
+    let base = git_output(repo, &["rev-parse", "HEAD"]);
+    sql.record_git_checkout_provenance(&root, &base, "")
+        .unwrap();
+    sql.record_git_sha(&base, &root).unwrap();
+    sql.record_git_ref_cursor("main", &base, &root).unwrap();
+    let mut store = DeniesFullSnapshotReads(sql);
+    let edit = file_text(20, 60, 50).replacen("s0 f021::s0", "s0   f021::s0", 1);
+    write_files(repo, &BTreeMap::from([("src/f020.txt".to_string(), edit)]));
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-qm", "body only"]);
+
+    let report = sace_git::sync_from_git(
+        &mut store,
+        &adapter,
+        repo,
+        "HEAD~1",
+        Some("HEAD"),
+        "main",
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.reimported_files, ["src/f020.txt".to_string()]);
+    assert_eq!(
+        report.symbols_written,
+        BTreeSet::from(["f020::s0".to_string()])
+    );
+
+    let fresh = adapter.import_repo(repo.to_str().unwrap()).unwrap();
+    let landed = report.commit.unwrap();
+    assert_eq!(report.snapshot_id, fresh.snapshot_id);
+    let graph = store.0.get_snapshot(&landed.snapshot_id).unwrap();
+    assert_eq!(graph.containers, fresh.containers);
+    for (id, symbol) in graph.symbols {
+        assert_eq!(symbol.body, fresh.symbols[&id].body);
+        assert_eq!(symbol.refs, fresh.symbols[&id].refs);
+    }
+    assert_eq!(
+        store.get_git_ref_cursor("main").unwrap(),
+        Some((report.git_to.clone(), landed.commit_id.clone()))
+    );
+    assert_eq!(
+        store.resolve_git_sha(&report.git_to).unwrap(),
+        Some(landed.commit_id.clone())
+    );
+    assert_eq!(
+        store.git_checkout_provenance(&landed.commit_id).unwrap(),
+        Some((report.git_to, String::new()))
+    );
 }

@@ -1,16 +1,17 @@
 //! Surgical commits built via incremental Git tree patching without checking out the repo.
 
+mod source;
 mod tree;
 
-use crate::surgical::scoped_snapshot_for;
+use crate::surgical::{decode_source, encode_source_ops, scoped_snapshot_for};
 use crate::{
     ExportSource, GitBridgeError, PlannedExportOp, PlannedWriteKind, SurgicalExportReport,
     export_changed_containers, git_bytes, git_command, identity_args, pr, validate_export_path,
 };
 use sace_engine::{LanguageAdapter, PrSlice};
-use sace_host::ScratchDir;
+use sace_host::{SOURCE_ENCODINGS_MAX_BYTES, SOURCE_ENCODINGS_PATH, ScratchDir, SourceEncodings};
 use sace_model::{ContainerId, Snapshot};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -40,7 +41,7 @@ enum PreparedOp {
     Write {
         rel: String,
         path: String,
-        text: String,
+        bytes: Vec<u8>,
         kind: PlannedWriteKind,
         existing: Option<Entry>,
     },
@@ -65,6 +66,7 @@ pub(crate) struct SliceIndex {
     directories: RefCell<BTreeMap<String, DirectoryEntries>>,
     pending_dirs: BTreeMap<String, Option<DirectoryEntries>>,
     metadata: RefCell<BTreeSet<String>>,
+    source_encodings: OnceCell<Result<SourceEncodings, String>>,
 }
 
 impl SliceIndex {
@@ -90,6 +92,7 @@ impl SliceIndex {
             directories: RefCell::default(),
             pending_dirs: BTreeMap::new(),
             metadata: RefCell::default(),
+            source_encodings: OnceCell::new(),
         };
         if let Some(directory) = prefix.strip_suffix('/') {
             validate_export_path(directory)?;
@@ -101,6 +104,11 @@ impl SliceIndex {
         }
         phase("git_read_tree", start);
         Ok(index)
+    }
+
+    /// Prefix of an untouched index backed by this exact Git revision.
+    pub(crate) fn exact_source_prefix(&self, revision: &str) -> Option<&str> {
+        (self.parent == revision && self.tree == self.parent_tree).then_some(&self.prefix)
     }
 
     fn command(&self) -> Command {
@@ -440,11 +448,11 @@ impl SliceIndex {
         Ok((oids, !batch_indices.is_empty()))
     }
 
-    fn apply_metadata_ops(&self, ops: &[PlannedExportOp]) -> Result<bool, GitBridgeError> {
+    fn apply_metadata_ops(&self, ops: &[PlannedExportOp<Vec<u8>>]) -> Result<bool, GitBridgeError> {
         let mut touched = false;
         for op in ops {
             let (relative, bytes) = match op {
-                PlannedExportOp::Write { rel, text, .. } => (rel, text.as_bytes()),
+                PlannedExportOp::Write { rel, text, .. } => (rel, text.as_slice()),
                 PlannedExportOp::Remove(rel) => (rel, &[][..]),
                 PlannedExportOp::SkipIdentical(_) => continue,
             };
@@ -463,7 +471,7 @@ impl SliceIndex {
 
     fn prepare_ops(
         &self,
-        ops: Vec<PlannedExportOp>,
+        ops: Vec<PlannedExportOp<Vec<u8>>>,
     ) -> Result<(Vec<PreparedOp>, Vec<String>), GitBridgeError> {
         let mut prepared = Vec::with_capacity(ops.len());
         let mut new_paths = Vec::new();
@@ -478,7 +486,7 @@ impl SliceIndex {
                     prepared.push(PreparedOp::Write {
                         rel,
                         path,
-                        text,
+                        bytes: text,
                         kind,
                         existing,
                     });
@@ -539,6 +547,7 @@ impl SliceIndex {
             }
         }
         let ops = export_changed_containers(adapter, base, target, Some(containers), self)?;
+        let ops = encode_source_ops(ops, self.source_encodings()?, self)?;
         phase("git_splice", start);
         let start = phase_start();
         let metadata_touched = self.apply_metadata_ops(&ops)?;
@@ -549,11 +558,11 @@ impl SliceIndex {
             .filter_map(|op| match op {
                 PreparedOp::Write {
                     path,
-                    text,
+                    bytes,
                     existing,
                     ..
                 } if existing.is_some() || !ignored.contains(path) => {
-                    Some((path.as_str(), text.as_bytes()))
+                    Some((path.as_str(), bytes.as_slice()))
                 }
                 _ => None,
             })
@@ -611,6 +620,7 @@ impl SliceIndex {
         }
         if !mutations.is_empty() {
             self.patch_tree(&mutations)?;
+            self.source_encodings.take();
         }
         if metadata_touched || wrote_temp {
             std::fs::remove_dir_all(&self.attribute_root)?;
@@ -688,38 +698,92 @@ impl SliceIndex {
         String::from_utf8(self.run(&["cat-file", "blob", &entry.oid], None).ok()?).ok()
     }
 
+    fn source_encodings(&self) -> Result<&SourceEncodings, GitBridgeError> {
+        self.source_encodings
+            .get_or_init(|| {
+                self.load_source_encodings()
+                    .map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .map_err(|error| GitBridgeError::Invalid(error.clone()))
+    }
+
+    fn load_source_encodings(&self) -> Result<SourceEncodings, GitBridgeError> {
+        let bytes = self.source_encodings_bytes()?;
+        SourceEncodings::from_bytes(bytes.as_deref().unwrap_or_default())
+            .map_err(GitBridgeError::Invalid)
+    }
+
+    fn source_encodings_bytes(&self) -> Result<Option<Vec<u8>>, GitBridgeError> {
+        let path = self.git_path(SOURCE_ENCODINGS_PATH)?;
+        let Some(entry) = self.file_entry(&path)? else {
+            return Ok(None);
+        };
+        if !matches!(entry.mode.as_str(), "100644" | "100755") {
+            return Err(GitBridgeError::Invalid(format!(
+                "{SOURCE_ENCODINGS_PATH} must be a regular file"
+            )));
+        }
+        let size = self.oid(&["cat-file", "-s", &entry.oid], None)?;
+        if !size
+            .parse::<u64>()
+            .is_ok_and(|size| size <= SOURCE_ENCODINGS_MAX_BYTES)
+        {
+            return Err(GitBridgeError::Invalid(format!(
+                "{SOURCE_ENCODINGS_PATH} exceeds {SOURCE_ENCODINGS_MAX_BYTES} bytes"
+            )));
+        }
+        self.run(&["cat-file", "blob", &entry.oid], None).map(Some)
+    }
+
     pub(crate) fn import_files(
         &self,
         adapter: &dyn LanguageAdapter,
         paths: &[String],
+        mut source_bytes: u64,
     ) -> Result<Snapshot, GitBridgeError> {
         let import = ScratchDir::new("pr-base-import")?;
         let mut files = Vec::new();
+        let encoding_bytes = self.source_encodings_bytes()?;
+        if let Some(bytes) = &encoding_bytes {
+            source_bytes = source_bytes.checked_sub(bytes.len() as u64).ok_or_else(|| {
+                GitBridgeError::Adapter(format!(
+                    "source sync memory budget: {SOURCE_ENCODINGS_PATH} exceeds the remaining {source_bytes} source bytes"
+                ))
+            })?;
+            std::fs::write(import.path().join(SOURCE_ENCODINGS_PATH), bytes)?;
+        }
         for rel in paths {
+            if rel == SOURCE_ENCODINGS_PATH {
+                if encoding_bytes.is_some() {
+                    files.push(rel.clone());
+                }
+                continue;
+            }
             let path = self.git_path(rel)?;
             // The prior import skipped symlinks and submodules. Inspect the tree
             // without resolving either one on disk.
             let Some((directory, name)) = path.rsplit_once('/') else {
-                if self.copy_import_file(import.path(), rel, "", &path)? {
+                if self.copy_import_file(import.path(), rel, "", &path, &mut source_bytes)? {
                     files.push(rel.clone());
                 }
                 continue;
             };
-            if self.copy_import_file(import.path(), rel, directory, name)? {
+            if self.copy_import_file(import.path(), rel, directory, name, &mut source_bytes)? {
                 files.push(rel.clone());
             }
         }
         if files.is_empty() {
             return Ok(Snapshot::default());
         }
-        // A sliced Git base is still an import of tracked files. Preserve their provenance and
-        // read the ignore rules from that base, even when the rules file is outside this slice.
+        // Rules from the pinned base apply even when a rules file is outside the slice.
         if !files.iter().any(|path| path == ".saceignore") {
             self.copy_import_file(
                 import.path(),
                 ".saceignore",
                 "",
                 &self.git_path(".saceignore")?,
+                &mut source_bytes,
             )?;
         }
         git_bytes(import.path(), &["init", "-q", "--template="])?;
@@ -750,6 +814,7 @@ impl SliceIndex {
         rel: &str,
         directory: &str,
         name: &str,
+        source_bytes: &mut u64,
     ) -> Result<bool, GitBridgeError> {
         if !self
             .directory_entry(directory, name)?
@@ -758,12 +823,11 @@ impl SliceIndex {
             return Ok(false);
         }
         let path = self.git_path(rel)?;
-        let bytes = self.checkout_bytes(&path)?;
         let dest = root.join(rel);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(dest, bytes)?;
+        self.write_checkout_import(&path, &dest, source_bytes)?;
         Ok(true)
     }
 }
@@ -775,21 +839,31 @@ impl ExportSource for SliceIndex {
     }
 
     fn read(&self, path: &str) -> Result<Option<String>, GitBridgeError> {
-        let path = self.git_path(path)?;
-        if self.file_entry(&path)?.is_none() {
+        let git_path = self.git_path(path)?;
+        if self.file_entry(&git_path)?.is_none() {
             return Ok(None);
         }
-        let bytes = self.checkout_bytes(&path)?;
-        String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|error| GitBridgeError::Invalid(format!("invalid UTF-8 in {path}: {error}")))
+        let bytes = self.checkout_bytes(&git_path)?;
+        decode_source(self.source_encodings()?.for_path(path), path, bytes).map(Some)
     }
 
     fn clean_matches(&self, path: &str, projected: &str) -> bool {
+        let Ok(policy) = self.source_encodings() else {
+            return false;
+        };
+        let projected = match policy.for_path(path) {
+            sace_host::SourceEncoding::Utf8 => std::borrow::Cow::Borrowed(projected.as_bytes()),
+            encoding => {
+                let Ok(bytes) = encoding.encode(projected.to_owned()) else {
+                    return false;
+                };
+                std::borrow::Cow::Owned(bytes)
+            }
+        };
         self.git_path(path).is_ok_and(|path| {
             self.file_entry(&path).is_ok_and(|entry| {
                 entry.is_some_and(|entry| {
-                    self.hash(&path, projected.as_bytes(), false)
+                    self.hash(&path, &projected, false)
                         .is_ok_and(|oid| oid == entry.oid)
                 })
             })
