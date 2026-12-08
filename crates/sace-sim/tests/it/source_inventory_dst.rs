@@ -293,7 +293,7 @@ fn seeded_same_file_mvcc_lands_original_layout_and_current_sibling_bytes() {
 
 fn publish_native_group(
     store: SqliteStore,
-    adapter: Arc<NativeFixtureAdapter>,
+    adapter: &Arc<NativeFixtureAdapter>,
     engine: &CommitEngine,
     txs: [TxId; 2],
 ) -> GroupCommitReport {
@@ -358,7 +358,7 @@ fn grouped_native_publication_preserves_source_at_each_commit() {
             ["return 101", "return 202"][lane],
         )
     });
-    let report = publish_native_group(store, adapter, &engine, txs);
+    let report = publish_native_group(store, &adapter, &engine, txs);
     let commits = committed_native_group(&report);
     let ref_writes: (i64, Option<String>) = probe
         .query_row(
@@ -368,7 +368,7 @@ fn grouped_native_publication_preserves_source_at_each_commit() {
         )
         .unwrap();
     assert_eq!(ref_writes, (1, Some(commits[1].commit_id.clone())));
-    assert_eq!(commits[0].parents, [root.commit_id.clone()]);
+    assert_eq!(commits[0].parents, std::slice::from_ref(&root.commit_id));
     assert_eq!(commits[1].parents, [commits[0].commit_id.clone()]);
     let reader = SqliteStore::open(&database, 0).unwrap();
     for (commit, want) in [
@@ -460,7 +460,7 @@ fn native_source_only_write_gets_its_own_revision() {
     let (tx, proposed) = stage_native_spacing(&mut store, &mut engine, &adapter, &root, &initial);
     let commit = engine.commit(&mut store, &adapter, tx).unwrap();
     assert_ne!(root.commit_id, commit.commit_id);
-    assert_eq!(commit.parents, [root.commit_id.clone()]);
+    assert_eq!(commit.parents, std::slice::from_ref(&root.commit_id));
     assert_eq!(store.get_ref("main").unwrap(), commit.commit_id);
     for (id, want) in [(&root.commit_id, initial), (&commit.commit_id, proposed)] {
         assert_eq!(
@@ -487,7 +487,7 @@ fn grouped_native_source_only_write_is_published_with_graph_change() {
         "return 22",
         "return 202",
     );
-    let report = publish_native_group(store, adapter, &engine, [layout, edit]);
+    let report = publish_native_group(store, &adapter, &engine, [layout, edit]);
     let commits = committed_native_group(&report);
     assert_eq!(commits[0].parents, [root.commit_id]);
     assert_eq!(commits[1].parents, [commits[0].commit_id.clone()]);
