@@ -10,18 +10,20 @@
 //! - a criss-cross merge, a second-parent history, and a revert-then-remerge behave as specified.
 
 use sace_engine::{
-    CommitEngine, CommitGraph, FastForward, MemoryStore, MergeConflict, MergeEngine, MergeOutcome,
-    ObjectStore, check_commit_seq, classify_fast_forward,
+    CommitEngine, CommitGraph, FastForward, LanguageAdapter, MemoryStore, MergeConflict,
+    MergeEngine, MergeOutcome, ObjectStore, StoreError, check_commit_seq, classify_fast_forward,
 };
 use sace_model::{Commit, Container, Snapshot, SymbolVersion};
 use sace_sim::{MockAdapter, MockBody, make_symbol};
+use sace_store_sqlite::SqliteStore;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 const SYMS: [&str; 6] = ["s0", "s1", "s2", "s3", "s4", "s5"];
 const BRANCHES: [&str; 4] = ["main", "b1", "b2", "b3"];
 
-/// One container `m1` holding `s0..s5` (no cross-symbol calls), with every branch at the root.
-fn repo() -> (MemoryStore, Snapshot) {
+/// One container `m1` holding `s0..s5` (no cross-symbol calls).
+fn root_snapshot() -> Snapshot {
     let mut ctr = Container::new("m1", "mock", "module", "m1.mock", true);
     let mut syms = BTreeMap::new();
     for (rank, sid) in (1u64..).zip(SYMS) {
@@ -39,7 +41,11 @@ fn repo() -> (MemoryStore, Snapshot) {
         ctr.members.push(sid.to_string());
     }
     ctr.rehash();
-    let root = Snapshot::from_maps(syms, BTreeMap::from([("m1".to_string(), ctr)]));
+    Snapshot::from_maps(syms, BTreeMap::from([("m1".to_string(), ctr)]))
+}
+
+fn repo() -> (MemoryStore, Snapshot) {
+    let root = root_snapshot();
     let (mut store, root_id) = MemoryStore::init_with_root(root.clone(), "main");
     for b in &BRANCHES[1..] {
         store.cas_ref(b, None, root_id.clone()).unwrap();
@@ -49,7 +55,7 @@ fn repo() -> (MemoryStore, Snapshot) {
 
 /// Commit `bodies` (`symbol_id -> body`) on `branch` as one engine tx; the new commit.
 fn commit_bodies(
-    store: &mut MemoryStore,
+    store: &mut dyn ObjectStore,
     adapter: &MockAdapter,
     branch: &str,
     bodies: &[(&str, String)],
@@ -291,6 +297,86 @@ fn dst_merge_dag_hardening_invariants() {
             "seed {seed}: merge order independence"
         );
     }
+}
+
+struct SnapshotReads<'a> {
+    store: &'a SqliteStore,
+    order: Mutex<Vec<String>>,
+}
+
+fn refuse_preview_write(method: &str) -> StoreError {
+    StoreError::Backend(format!("merge preview attempted {method}"))
+}
+
+sace_engine::delegate_object_store! {
+    impl ObjectStore for SnapshotReads<'_> => |this| this.store;
+    refuse_writes => refuse_preview_write;
+
+    fn get_snapshot(&self, id: &str) -> Result<Snapshot, StoreError> {
+        self.order.lock().unwrap().push(id.to_owned());
+        self.store.get_snapshot(id)
+    }
+
+    fn get_snapshot_shared(&self, id: &str) -> Result<Arc<Snapshot>, StoreError> {
+        self.order.lock().unwrap().push(id.to_owned());
+        self.store.get_snapshot_shared(id)
+    }
+
+    fn unpin(&mut self, _pin_id: &str) {}
+    fn gc_sweep(&mut self) -> usize { 0 }
+}
+
+#[test]
+fn dst_merge_preview_reads_common_base_before_sibling_snapshots() {
+    let adapter = MockAdapter::sound();
+    let root = root_snapshot();
+    let mut sqlite = SqliteStore::open_in_memory(2).unwrap();
+    let main = sqlite.ensure_root(root.clone(), "main").unwrap();
+    let [left, right] = [("b1", "s1"), ("b2", "s2")].map(|(branch, sid)| {
+        sqlite.cas_ref(branch, None, main.clone()).unwrap();
+        let body = MockBody {
+            locals: BTreeSet::from([branch.to_owned()]),
+            ..MockBody::default()
+        };
+        commit_bodies(&mut sqlite, &adapter, branch, &[(sid, body.encode())])
+    });
+
+    let [forward, reverse] = [[&left, &right], [&right, &left]].map(|tips| {
+        sqlite.shrink_memory();
+        let traced = SnapshotReads {
+            store: &sqlite,
+            order: Mutex::new(Vec::new()),
+        };
+        let tips = tips.map(|tip| tip.commit_id.clone());
+        let MergeOutcome::Merged(merged) =
+            MergeEngine::merge_commits(&traced, &adapter, &tips).unwrap()
+        else {
+            panic!("independent sibling body edits should merge");
+        };
+        let reads = traced.order.into_inner().unwrap();
+        let (first, rest) = reads.split_first().unwrap();
+        assert_eq!(first, &root.snapshot_id);
+        assert_eq!(rest.len(), 2);
+        assert_eq!(
+            rest.iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from([&left.snapshot_id, &right.snapshot_id]),
+        );
+        merged
+    });
+
+    assert_eq!(forward, reverse);
+    assert_eq!(forward.containers, root.containers);
+    for (sid, branch) in [("s1", "b1"), ("s2", "b2")] {
+        assert!(
+            MockBody::decode(&forward.symbols[sid].body)
+                .locals
+                .contains(branch)
+        );
+    }
+    adapter
+        .validate_scoped(&forward, &forward.symbols.keys().cloned().collect())
+        .unwrap();
+    assert_eq!(sqlite.get_ref("main").unwrap(), main);
 }
 
 /// Criss-cross: `b1` and `b2` merge each other; re-merging them finds BOTH earlier heads as

@@ -10,7 +10,8 @@ use crate::store::{ObjectStore, StoreError};
 use sace_model::{
     CommitId, Container, ContainerId, Diagnostic, ScopeKey, Snapshot, SymbolId, SymbolVersion,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::sync::Arc;
 
 /// Symbols the pure merge synthesized (new versions that no parent holds), so that
 /// [`MergeEngine::merge_into_ref_with_resolutions`] stamps their provenance with the merge commit.
@@ -41,7 +42,7 @@ fn sole<'a>(set: &BTreeSet<&'a String>) -> Option<&'a String> {
 /// The record of `sid` when every side holding it holds the same one: it merges to itself,
 /// with no copies and no ancestry walk.
 fn same_on_every_side<'a>(
-    snaps: &'a BTreeMap<CommitId, Snapshot>,
+    snaps: &'a BTreeMap<CommitId, Arc<Snapshot>>,
     sid: &SymbolId,
 ) -> Option<&'a SymbolVersion> {
     let mut sides = snaps.values().filter_map(|snap| snap.symbols.get(sid));
@@ -83,7 +84,7 @@ fn extraneous_resolutions(
 /// reported; an empty parent set tolerates nothing. Symmetric in `a`/`b` and in parent order,
 /// so the merge stays commutative.
 pub(super) fn inherited_scope_collision(
-    parents: &BTreeMap<CommitId, Snapshot>,
+    parents: &BTreeMap<CommitId, Arc<Snapshot>>,
     a: &SymbolId,
     b: &SymbolId,
     key: &ScopeKey,
@@ -109,7 +110,7 @@ impl MergeEngine {
     /// A dangling reference is inherited only when every parent already has the exact
     /// resolved edge from a live caller to a missing or dead target.
     fn inherited_dangling_ref(
-        parents: &BTreeMap<CommitId, Snapshot>,
+        parents: &BTreeMap<CommitId, Arc<Snapshot>>,
         caller: &SymbolId,
         target: &SymbolId,
     ) -> bool {
@@ -126,20 +127,40 @@ impl MergeEngine {
     /// A violation is inherited if every participating parent already had it.
     pub(super) fn core_diagnostics(
         merged: &Snapshot,
-        parents: &BTreeMap<CommitId, Snapshot>,
+        parents: &BTreeMap<CommitId, Arc<Snapshot>>,
     ) -> Vec<Diagnostic> {
+        fn scope(symbol: &SymbolVersion) -> (&str, Option<&str>, &str, &str) {
+            (
+                &symbol.container_id,
+                symbol.parent_id.as_deref(),
+                &symbol.namespace,
+                &symbol.display_name,
+            )
+        }
+
         // Members of different parents (e.g. two `impl` blocks, two classes) never share a
         // scope, even in one container (issue #280): `ScopeKey` carries the `parent_id`. A real
         // duplicate inside one parent, or at the top level, is still a collision.
-        let mut by_scope: BTreeMap<ScopeKey, Vec<&SymbolId>> = BTreeMap::new();
+        let mut by_scope = BTreeMap::new();
         for (sid, sv) in merged.live_symbols() {
-            by_scope.entry(sv.scope_key()).or_default().push(sid);
+            match by_scope.entry(scope(sv)) {
+                Entry::Vacant(entry) => {
+                    entry.insert((sid, Vec::new()));
+                }
+                Entry::Occupied(mut entry) => entry.get_mut().1.push(sid),
+            }
         }
         let mut diags = Vec::new();
         for (sid, sv) in merged.live_symbols() {
-            for dep in sv.resolved_deps() {
-                let dep_alive = merged.symbols.get(&dep).is_some_and(|d| d.alive);
-                if !dep_alive && !Self::inherited_dangling_ref(parents, sid, &dep) {
+            let missing: BTreeSet<&SymbolId> = sv
+                .refs
+                .iter()
+                .filter(|edge| edge.kind.is_resolved())
+                .map(|edge| &edge.to)
+                .filter(|dep| merged.symbols.get(*dep).is_none_or(|target| !target.alive))
+                .collect();
+            for dep in missing {
+                if !Self::inherited_dangling_ref(parents, sid, dep) {
                     diags.push(Diagnostic {
                         symbol_id: sid.clone(),
                         line: 1,
@@ -148,13 +169,16 @@ impl MergeEngine {
                     });
                 }
             }
-            let key = sv.scope_key();
-            let Some(peers) = by_scope.get(&key) else {
+            let Some((first, others)) = by_scope.get(&scope(sv)) else {
                 continue;
             };
-            for other_id in peers
-                .iter()
-                .filter(|o| **o != sid && !inherited_scope_collision(parents, sid, o, &key))
+            if others.is_empty() {
+                continue;
+            }
+            let key = sv.scope_key();
+            for other_id in std::iter::once(*first)
+                .chain(others.iter().copied())
+                .filter(|o| *o != sid && !inherited_scope_collision(parents, sid, o, &key))
             {
                 diags.push(Diagnostic {
                     symbol_id: sid.clone(),
@@ -474,7 +498,7 @@ impl MergeEngine {
         store: &dyn ObjectStore,
         graph: &mut CommitGraph<'_>,
         commits: &BTreeSet<CommitId>,
-    ) -> Option<Vec<Snapshot>> {
+    ) -> Option<Vec<Arc<Snapshot>>> {
         let lcas = graph.merge_bases(commits)?;
         if lcas.is_empty() {
             return None;
@@ -482,7 +506,7 @@ impl MergeEngine {
         let mut out = Vec::with_capacity(lcas.len());
         for lca in &lcas {
             let snap_id = store.get_commit(lca).ok()?.snapshot_id;
-            out.push(store.get_snapshot(&snap_id).ok()?);
+            out.push(store.get_snapshot_shared(&snap_id).ok()?);
         }
         Some(out)
     }
@@ -530,19 +554,19 @@ impl MergeEngine {
             return Ok(MergeOutcome::Merged(snapshot));
         }
 
-        let mut snaps: BTreeMap<CommitId, Snapshot> = BTreeMap::new();
+        // Load ancestors before their descendants so a delta store can hydrate each parent
+        // from the cached base instead of decoding its full ancestry again.
+        let bases = Self::merge_base_snapshots(store, &mut graph, &maximal_cids);
+        let mut snaps: BTreeMap<CommitId, Arc<Snapshot>> = BTreeMap::new();
         let mut all_syms: BTreeSet<SymbolId> = BTreeSet::new();
         let mut all_ctrs: BTreeSet<ContainerId> = BTreeSet::new();
         for cid in &maximal_cids {
             let commit = store.get_commit(cid)?;
-            let snap = store.get_snapshot(&commit.snapshot_id)?;
+            let snap = store.get_snapshot_shared(&commit.snapshot_id)?;
             all_syms.extend(snap.symbols.keys().cloned());
             all_ctrs.extend(snap.containers.keys().cloned());
             snaps.insert(cid.clone(), snap);
         }
-        // The merge bases (issue #280): symbols whose provenance forks are merged by value
-        // against them, layout is merged against their order, and containers 3-way against them.
-        let bases = Self::merge_base_snapshots(store, &mut graph, &maximal_cids);
 
         let mut conflicts = Vec::new();
         let mut merged_syms: BTreeMap<SymbolId, SymbolVersion> = BTreeMap::new();
@@ -725,7 +749,11 @@ impl MergeEngine {
             }
         }
         let no_live: Vec<(&SymbolId, u64)> = Vec::new();
-        let valid_base = synthesized.valid_base.as_ref().and_then(|c| snaps.get(c));
+        let valid_base = synthesized
+            .valid_base
+            .as_ref()
+            .and_then(|c| snaps.get(c))
+            .map(Arc::as_ref);
         let mut ctr_diags: Vec<Diagnostic> = Vec::new();
         let mut merged_ctrs: BTreeMap<ContainerId, Container> = BTreeMap::new();
         let mut used_ctr_resolutions: BTreeSet<&ContainerId> = BTreeSet::new();
@@ -790,7 +818,7 @@ impl MergeEngine {
                     ctr.order_ver = ctr.order_ver.max(order_ver);
                     let layout = match valid_base {
                         Some(base) => inherited_layout(std::iter::once(base), &ctr, live),
-                        None => inherited_layout(snaps.values(), &ctr, live),
+                        None => inherited_layout(snaps.values().map(Arc::as_ref), &ctr, live),
                     };
                     if let Some(layout) = layout {
                         ctr.members.clone_from(layout);
@@ -875,7 +903,7 @@ impl MergeEngine {
         }
         let parents: Vec<&Snapshot> = match valid_base {
             Some(base) => vec![base],
-            None => snaps.values().collect(),
+            None => snaps.values().map(Arc::as_ref).collect(),
         };
         let mut to_check = Self::scoped_check_set(adapter, &merged_snap, &parents);
         // A resolved or line-merged body is new in the merge: always check it and every

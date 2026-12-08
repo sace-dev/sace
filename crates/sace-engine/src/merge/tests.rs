@@ -5,6 +5,7 @@ use crate::adapter::LanguageAdapter;
 use crate::policy::PolicyContext;
 use sace_model::{Container, ContainerId, Contract, SymbolVersion};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 fn sym(id: &str, name: &str, ctr: &str) -> SymbolVersion {
     let mut sv = SymbolVersion {
@@ -42,11 +43,11 @@ fn snap(syms: &[SymbolVersion]) -> Snapshot {
     Snapshot::from_maps(map, BTreeMap::new())
 }
 
-fn parents(snaps: Vec<Snapshot>) -> BTreeMap<CommitId, Snapshot> {
+fn parents(snaps: Vec<Snapshot>) -> BTreeMap<CommitId, Arc<Snapshot>> {
     snaps
         .into_iter()
         .enumerate()
-        .map(|(i, s)| (format!("c{i}"), s))
+        .map(|(i, s)| (format!("c{i}"), Arc::new(s)))
         .collect()
 }
 
@@ -148,6 +149,10 @@ fn inherited_dangling_refs_do_not_hide_new_cross_branch_refs() {
     caller.refs.insert(DependencyEdge {
         to: "target".into(),
         kind: EdgeKind::Calls,
+    });
+    caller.refs.insert(DependencyEdge {
+        to: "target".into(),
+        kind: EdgeKind::References,
     });
     caller.rehash();
     let target = sym("target", "target", "m1");

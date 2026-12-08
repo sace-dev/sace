@@ -1204,4 +1204,96 @@ theorem inheritedOrder_perm (merged : MemberLayout Id) {left right : List (Membe
 
 end ImportedLayout
 
+section LayoutRepair
+
+private theorem eraseDups_of_nodup {Id : Type} [DecidableEq Id]
+    (ids : List Id) (unique : ids.Nodup) : ids.eraseDups = ids := by
+  induction ids with
+  | nil => rfl
+  | cons id rest ih =>
+    obtain ⟨absent, uniqueRest⟩ := List.nodup_cons.mp unique
+    have keepRest : rest.filter (fun other => !(other == id)) = rest := by
+      apply List.filter_eq_self.mpr
+      intro other mem
+      have different : other ≠ id := fun eq => absent (eq ▸ mem)
+      simp [different]
+    rw [List.eraseDups_cons, keepRest, ih uniqueRest]
+
+private def normalizeRepairOrder {Id : Type} [DecidableEq Id]
+    (live requested : List Id) : List Id :=
+  let seen := (requested.filter fun id => decide (id ∈ live)).eraseDups
+  seen ++ live.filter fun id => decide (id ∉ seen)
+
+private def repairRanks {Key : Type} (before : Key → Key → Prop) [DecidableRel before]
+    (bump : Key → Key → Key) (previous : Option Key) : List Key → List Key
+  | [] => []
+  | key :: rest =>
+    let next := match previous with
+      | none => key
+      | some prev => if before prev key then key else bump prev key
+    next :: repairRanks before bump (some next) rest
+
+/-- A strictly sorted projection never hits the rank bump case, including equal ranks
+    disambiguated by symbol ID in the runtime's ordering relation. -/
+private theorem repairRanks_sorted {Key : Type} (before : Key → Key → Prop) [DecidableRel before]
+    (bump : Key → Key → Key) (keys : List Key) (sorted : keys.Pairwise before)
+    (previous : Option Key) (precedes : ∀ prev ∈ previous, ∀ key ∈ keys, before prev key) :
+    repairRanks before bump previous keys = keys := by
+  induction keys generalizing previous with
+  | nil => rfl
+  | cons key rest ih =>
+    obtain ⟨keyBefore, restSorted⟩ := List.pairwise_cons.mp sorted
+    have repairedRest := ih restSorted (some key) (by
+      intro prev mem other otherMem
+      simp at mem
+      subst prev
+      exact keyBefore other otherMem)
+    cases previous with
+    | none => simp [repairRanks, repairedRest]
+    | some prev =>
+      have prevBefore := precedes prev (by simp) key (by simp)
+      simp [repairRanks, prevBefore, repairedRest]
+
+/-- If every maximal branch already projects the merged order, the diff3 fold, live-ID
+    normalization and rank repair all produce their inputs. Branch and symbol counts are
+    unrestricted. The result needs only diff3's equal-side law, regardless of the base order. -/
+theorem unanimous_layout_repair_noop {Id Key : Type} [DecidableEq Id]
+    (diff3 : List Id → List Id → List Id → Option (List Id))
+    (equalSides : ∀ base side, diff3 base side side = some side)
+    (base : List Id) (branches : List (List Id)) (keys : List Key) (id : Key → Id)
+    (before : Key → Key → Prop) [DecidableRel before] (bump : Key → Key → Key)
+    (unique : (keys.map id).Nodup) (sorted : keys.Pairwise before)
+    (unanimous : ∀ order ∈ branches, order = keys.map id) :
+    let current := keys.map id
+    let requested := match branches with
+      | [] => current
+      | first :: rest => rest.foldl (fun a b => (diff3 base a b).getD current) first
+    normalizeRepairOrder current requested = current ∧ repairRanks before bump none keys = keys := by
+  dsimp
+  refine ⟨?_, repairRanks_sorted before bump keys sorted none (by simp)⟩
+  let current := keys.map id
+  have foldEq (rest : List (List Id)) (agrees : ∀ order ∈ rest, order = current) :
+      rest.foldl (fun a b => (diff3 base a b).getD current) current = current := by
+    induction rest with
+    | nil => rfl
+    | cons first rest ih =>
+      have firstEq := agrees first (by simp)
+      rw [List.foldl_cons, firstEq, equalSides]
+      exact ih (fun order mem => agrees order (List.mem_cons_of_mem first mem))
+  have normalized : normalizeRepairOrder current current = current := by
+    have keepAll : current.filter (fun id => decide (id ∈ current)) = current :=
+      List.filter_eq_self.mpr fun _ mem => by simp [mem]
+    rw [normalizeRepairOrder, keepAll, eraseDups_of_nodup current unique]
+    simp
+  cases branches with
+  | nil => exact normalized
+  | cons first rest =>
+    have firstEq := unanimous first (by simp)
+    change normalizeRepairOrder current
+      (rest.foldl (fun a b => (diff3 base a b).getD current) first) = current
+    rw [firstEq, foldEq rest (fun order mem => unanimous order (List.mem_cons_of_mem first mem))]
+    exact normalized
+
+end LayoutRepair
+
 end SACE.Merge

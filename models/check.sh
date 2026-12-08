@@ -202,6 +202,8 @@ check_merge_layout() {
   tlc $f "real: preserve agreement and sort on disagreement" mergeLayoutReal "preservesImportedOrder canonicalOnDisagreement preservesMembership permutationIndependent" ok
   tlc $f "bug: always sort -> untouched layout changed" mergeLayoutAlwaysSort "preservesImportedOrder" violation
   tlc $f "bug: skip membership -> duplicate hides live member" mergeLayoutSkipMembership "preservesMembership" violation
+  tlc $f "real: unanimous fast path agrees with full layout repair" layoutRepairReal "sameRanksAsFullRepair" ok
+  tlc $f "bug: first branch alone -> missed rank repair" layoutRepairFirstOnly "sameRanksAsFullRepair" violation
   echo
 }
 

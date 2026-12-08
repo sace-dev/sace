@@ -384,7 +384,11 @@ impl ObjectStore for SqliteStore {
     }
 
     fn get_snapshot(&self, id: &str) -> Result<Snapshot, StoreError> {
-        self.os_get_snapshot(id)
+        self.get_snapshot_shared(id).map(Arc::unwrap_or_clone)
+    }
+
+    fn get_snapshot_shared(&self, id: &str) -> Result<Arc<Snapshot>, StoreError> {
+        self.os_get_snapshot_shared(id)
     }
 
     fn has_snapshot(&self, id: &str) -> bool {

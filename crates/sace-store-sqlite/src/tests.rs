@@ -3134,6 +3134,7 @@ mod memory_budget_tests {
     };
     use sace_model::{Commit, Container, Contract};
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
 
     fn make_sym(id: &str, body: &str, alive: bool) -> SymbolVersion {
         let mut sv = SymbolVersion {
@@ -3358,6 +3359,24 @@ mod memory_budget_tests {
             Err(sace_engine::StoreError::SnapshotNotFound(message))
                 if message.contains(&expected.symbols["sym_0"].version_hash)
         ));
+    }
+
+    #[test]
+    fn shared_snapshot_reuses_cache_allocation_and_owned_read_is_independent() {
+        let mut store = SqliteStore::open_in_memory(8).unwrap();
+        let original = make_snap(vec![make_sym("a", "fn a() {}", true)]);
+        let id = store.put_snapshot(original.clone()).unwrap();
+        store.cache().clear();
+
+        let cold = store.get_snapshot_shared(&id).unwrap();
+        let warm = store.get_snapshot_shared(&id).unwrap();
+        assert_eq!(*cold, original);
+        assert!(Arc::ptr_eq(&cold, &warm));
+
+        let mut owned = store.get_snapshot(&id).unwrap();
+        assert_eq!(owned, original);
+        owned.symbols.get_mut("a").unwrap().body.clear();
+        assert_eq!(*store.get_snapshot_shared(&id).unwrap(), original);
     }
 
     #[test]

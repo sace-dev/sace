@@ -4,6 +4,7 @@ use sace_model::{
     CommitId, Container, ContainerId, DepOrderEntry, Diagnostic, Snapshot, SymbolId, SymbolVersion,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// A symbol merged by value against one merge base ([`three_way_symbol`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,7 +258,7 @@ fn top_level_orders(
 pub(super) fn repair_layout(
     merged: &mut BTreeMap<SymbolId, SymbolVersion>,
     base: &Snapshot,
-    snaps: &BTreeMap<CommitId, Snapshot>,
+    snaps: &BTreeMap<CommitId, Arc<Snapshot>>,
     synthesized: &mut BTreeSet<SymbolId>,
 ) {
     let base_orders = top_level_orders(&base.symbols);
@@ -270,8 +271,11 @@ pub(super) fn repair_layout(
         let current_orders = top_level_orders(merged);
         let empty: Vec<&SymbolId> = Vec::new();
         for (cid, current) in &current_orders {
-            let base_seq = base_orders.get(cid).unwrap_or(&empty);
             let mut seqs = branch_orders.iter().map(|o| o.get(cid).unwrap_or(&empty));
+            if seqs.clone().all(|sequence| sequence == current) {
+                continue;
+            }
+            let base_seq = base_orders.get(cid).unwrap_or(&empty);
             let Some(first) = seqs.next() else {
                 continue;
             };
@@ -506,7 +510,7 @@ fn merge_container_against(
 /// how to resolve them.
 pub(super) fn merge_container_all_bases(
     ctr_id: &ContainerId,
-    bases: &[Snapshot],
+    bases: &[Arc<Snapshot>],
     versions: &[Option<&Container>],
     fix: Option<&ContainerFix<'_>>,
 ) -> Result<(Option<Container>, bool), Diagnostic> {
