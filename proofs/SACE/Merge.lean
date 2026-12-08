@@ -1110,4 +1110,98 @@ theorem unorderedChunkMerge_keeps_the_conflict :
 
 end UnorderedChunkMerge
 
+section ImportedLayout
+
+/-- A container's ordered members and its live rank map. The merged layout supplies the
+    canonical order and ranks computed by merge. -/
+structure MemberLayout (Id : Type) where
+  members : List Id
+  version : Nat
+  rank : Id → Option Nat
+
+variable {Id : Type} [DecidableEq Id]
+
+def parentAgrees (merged : MemberLayout Id) (order : List Id) (parent : MemberLayout Id) : Bool :=
+  decide (parent.members = order ∧ parent.version = merged.version) &&
+    parent.members.all (fun id =>
+      match parent.rank id with
+      | none => false
+      | some rank => decide (merged.rank id = some rank))
+
+def inheritedOrder (merged : MemberLayout Id) (parents : List (MemberLayout Id)) : Option (List Id) :=
+  match parents with
+  | [] => none
+  | first :: rest =>
+    if first.members.Perm merged.members ∧
+        (first :: rest).all (parentAgrees merged first.members) = true then
+      some first.members
+    else
+      none
+
+/-- The preference for imported order is permitted exactly when every parent has that order
+    and agrees with the merged membership, ranks and order version. -/
+theorem inheritedOrder_some_iff (merged : MemberLayout Id) (parents : List (MemberLayout Id))
+    (order : List Id) :
+    inheritedOrder merged parents = some order ↔
+      parents ≠ [] ∧ order.Perm merged.members ∧
+        ∀ parent ∈ parents, parentAgrees merged order parent = true := by
+  cases parents with
+  | nil => simp [inheritedOrder]
+  | cons first rest =>
+    simp only [inheritedOrder]
+    constructor
+    · intro selected
+      split at selected
+      next agrees =>
+        cases selected
+        exact ⟨List.cons_ne_nil first rest, agrees.1, List.all_eq_true.mp agrees.2⟩
+      next => contradiction
+    · rintro ⟨_, membership, agrees⟩
+      have firstAgrees := agrees first (by simp)
+      simp only [parentAgrees, Bool.and_eq_true, decide_eq_true_eq] at firstAgrees
+      have eqOrder := firstAgrees.1.1
+      subst order
+      rw [ite_eq_left ⟨membership, List.all_eq_true.mpr agrees⟩]
+
+/-- No parent rank, membership, order or version disagreement can be hidden by inheritance. -/
+theorem inheritedOrder_preserves_ranks {merged : MemberLayout Id} {parents : List (MemberLayout Id)}
+    {order : List Id} (h : inheritedOrder merged parents = some order)
+    {parent : MemberLayout Id} (mem : parent ∈ parents) :
+    parent.members = order ∧ parent.version = merged.version ∧
+      ∀ id ∈ order, ∃ rank, parent.rank id = some rank ∧ merged.rank id = some rank := by
+  have agrees := ((inheritedOrder_some_iff merged parents order).mp h).2.2 parent mem
+  simp only [parentAgrees, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at agrees
+  refine ⟨agrees.1.1, agrees.1.2, ?_⟩
+  intro id memOrder
+  have rankMatch := agrees.2 id (agrees.1.1 ▸ memOrder)
+  cases rankEq : parent.rank id with
+  | none => simp [rankEq] at rankMatch
+  | some rank => exact ⟨rank, rfl, by simpa [rankEq] using rankMatch⟩
+
+/-- A repeated member cannot stand in for a missing live member at the same list length. -/
+theorem inheritedOrder_rejects_duplicate {merged : MemberLayout Id}
+    {parents : List (MemberLayout Id)} {parent : MemberLayout Id} (mem : parent ∈ parents)
+    (canonicalUnique : merged.members.Nodup) (duplicates : ¬ parent.members.Nodup) :
+    inheritedOrder merged parents = none := by
+  cases result : inheritedOrder merged parents with
+  | none => rfl
+  | some order =>
+    have membership := ((inheritedOrder_some_iff merged parents order).mp result).2.1
+    have eqOrder := (inheritedOrder_preserves_ranks result mem).1
+    exact (duplicates (by simpa only [eqOrder] using membership.nodup_iff.mpr canonicalUnique)).elim
+
+/-- Swapping any number of parents preserves the inherited preference. The merge uses the
+    same canonical fallback when the preference is absent, so the full choice is commutative. -/
+theorem inheritedOrder_perm (merged : MemberLayout Id) {left right : List (MemberLayout Id)}
+    (p : left.Perm right) : inheritedOrder merged left = inheritedOrder merged right := by
+  apply Option.ext
+  intro order
+  rw [inheritedOrder_some_iff, inheritedOrder_some_iff]
+  exact ⟨fun ⟨hn, size, agrees⟩ =>
+    ⟨fun h => hn ((h ▸ p).eq_nil), size, fun parent mem => agrees parent (p.mem_iff.mpr mem)⟩,
+    fun ⟨hn, size, agrees⟩ =>
+    ⟨fun h => hn ((h ▸ p.symm).eq_nil), size, fun parent mem => agrees parent (p.mem_iff.mp mem)⟩⟩
+
+end ImportedLayout
+
 end SACE.Merge

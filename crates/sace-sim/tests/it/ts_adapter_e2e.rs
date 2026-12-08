@@ -428,6 +428,78 @@ fn tsgo_three_way_merge_succeeds_cleanly() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn imported_typescript_layout_keeps_preexisting_error_out_of_merge_preview() {
+    let scratch = sace_host::ScratchDir::new("sace-ts-merge-layout").unwrap();
+    let root = scratch.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true,"target":"ES2022"},"include":["*.ts"]}"#,
+    )
+    .unwrap();
+    let edits = "export function left(): number { return 1; }\n\nexport function right(): number { return 2; }\n";
+    let untouched = "export class Untouched {\n    getValue(): number {\n        return 'baseline';\n    }\n}\n";
+    fs::write(root.join("edits.ts"), edits).unwrap();
+    fs::write(root.join("untouched.ts"), untouched).unwrap();
+    let modules = workspace_root().join("adapters/ts/node_modules");
+    if modules.is_dir() {
+        crate::symlink(&modules, root.join("node_modules"));
+    }
+    let adapter = sace_adapter_ts::TsAdapter::with_repo_root(root.clone());
+    let initial = adapter.import_repo(root.to_str().unwrap()).unwrap();
+    let method = find_sym(&initial, "Untouched.getValue", "value");
+    let untouched_id = &method.container_id;
+    let baseline = adapter
+        .validate_scoped(&initial, &BTreeSet::from([method.symbol_id.clone()]))
+        .expect_err("the untouched file must contain a real baseline type error");
+    assert!(
+        baseline.iter().any(|diag| diag.message.contains("TS2322")),
+        "{baseline:?}"
+    );
+
+    let mut store = SqliteStore::open(scratch.path().join("merge.db"), 2).unwrap();
+    store.ensure_root(initial.clone(), "main").unwrap();
+    let base = store.get_ref("main").unwrap();
+    let mut engine = CommitEngine::new(1);
+    let mut commits = Vec::new();
+    for (name, old, new) in [
+        ("left", "return 1;", "return 3;"),
+        ("right", "return 2;", "return 4;"),
+    ] {
+        store.cas_ref(name, None, base.clone()).unwrap();
+        let tx = engine.begin_tx(&mut store, name, name).unwrap();
+        let mut edit = find_sym(&initial, name, "value").clone();
+        edit.body = edit.body.replace(old, new);
+        engine
+            .stage_write(&store, &adapter, tx, edit, BTreeSet::new())
+            .unwrap();
+        commits.push(engine.commit(&mut store, &adapter, tx).unwrap().commit_id);
+    }
+
+    let outcome = MergeEngine::merge_commits(&store, &adapter, &commits).unwrap();
+    let MergeOutcome::Merged(merged) = outcome else {
+        panic!("the preview should accept both edits, got {outcome:?}");
+    };
+    assert_eq!(
+        merged.containers[untouched_id],
+        initial.containers[untouched_id]
+    );
+    let untouched_projection = adapter.project_container(&merged, untouched_id).unwrap();
+    assert_eq!(untouched_projection.files["untouched.ts"], untouched);
+    let left = find_sym(&merged, "left", "value");
+    let edited = adapter
+        .project_container(&merged, &left.container_id)
+        .unwrap();
+    assert_eq!(
+        edited.files["edits.ts"],
+        edits
+            .replace("return 1;", "return 3;")
+            .replace("return 2;", "return 4;"),
+    );
+    assert_eq!(store.get_ref("main").unwrap(), base);
+}
+
 /// Angular templates <-> TypeScript `@Component` classes (#64), polyglot, on one `SqliteStore`
 /// and one `SgpServer`: `callers` on a component class finds the template blocks binding to it
 /// (`(click)="onSave()"`) and rendering it (`<app-asset-card>`), and a template block created

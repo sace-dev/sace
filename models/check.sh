@@ -11,6 +11,7 @@
 #        ./check.sh all         all models (gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, merge, commit, warnings)
 #        ./check.sh commit      Model 1: language-agnostic commit protocol
 #        ./check.sh merge       Model 2: N-way causal DAG branch merge
+#        ./check.sh merge_layout Preserve agreed source order during N-way merge
 #        ./check.sh gc          Model 3: snapshot pinning, named refs, guarded delete_ref & offline GC
 #        ./check.sh warnings    Model 4: piggybacked stale warnings
 #        ./check.sh slice       Model 8: PR-ready git bridge (stacked slices + surgical export)
@@ -192,6 +193,15 @@ check_merge() {
   obs $f "reachable: 3-way merge commit created"               sim6  "obsThreeWayMerge"
   obs $f "reachable: 4-way+ merge commit created"              sim6  "obsFourWayMerge"
   obs $f "reachable: content machine merge lands"              contentReal "obsContentMerged" cInit cStep
+  echo
+}
+
+check_merge_layout() {
+  local f=merge_layout.qnt
+  echo "#### Model: preserve agreed merge member order ($f)"
+  tlc $f "real: preserve agreement and sort on disagreement" mergeLayoutReal "preservesImportedOrder canonicalOnDisagreement preservesMembership permutationIndependent" ok
+  tlc $f "bug: always sort -> untouched layout changed" mergeLayoutAlwaysSort "preservesImportedOrder" violation
+  tlc $f "bug: skip membership -> duplicate hides live member" mergeLayoutSkipMembership "preservesMembership" violation
   echo
 }
 
@@ -1202,6 +1212,7 @@ case "$which" in
   itf)       check_itf ;;
   gc)        check_gc ;;
   merge)     check_merge ;;
+  merge_layout) check_merge_layout ;;
   commit)    check_commit ;;
   warnings)  check_warnings ;;
   memory)    check_memory ;;
@@ -1247,8 +1258,8 @@ case "$which" in
   test_cache_scale) check_test_cache_scale ;;
   branch_policy) check_branch_policy ;;
   pr_dry_run) check_pr_dry_run ;;
-  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_scratch_gc; check_blob_gc; check_pinned_indexes; check_test_gate; check_git_export_safety; check_bound_review_merge; check_test_cache; check_test_cache_eviction; check_test_cache_scale; check_branch_policy; check_pr_dry_run; check_merge; check_commit; check_warnings; check_itf ;;
-  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, scratch_gc, blob_gc, pinned_indexes, test_gate, git_export_safety, bound_review_merge, test_cache, test_cache_eviction, test_cache_scale, branch_policy, pr_dry_run, merge, commit, warnings, traces, itf or all)"; exit 2 ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_scratch_gc; check_blob_gc; check_pinned_indexes; check_test_gate; check_git_export_safety; check_bound_review_merge; check_test_cache; check_test_cache_eviction; check_test_cache_scale; check_branch_policy; check_pr_dry_run; check_merge; check_merge_layout; check_commit; check_warnings; check_itf ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, scratch_gc, blob_gc, pinned_indexes, test_gate, git_export_safety, bound_review_merge, test_cache, test_cache_eviction, test_cache_scale, branch_policy, pr_dry_run, merge, merge_layout, commit, warnings, traces, itf or all)"; exit 2 ;;
 esac
     [ "$failed" -eq 0 ] || status=1
   done
