@@ -142,6 +142,19 @@ fn seed_checkout(root: &Path, files: &[(&str, &str)]) {
     );
 }
 
+fn seed_virtualenv(root: &Path, module: &str, source: &str) {
+    let module = root.join(module);
+    let library = module.parent().unwrap();
+    let venv = library.parent().unwrap();
+    fs::create_dir_all(library).unwrap();
+    fs::write(
+        venv.join("pyvenv.cfg"),
+        "include-system-site-packages = false\n",
+    )
+    .unwrap();
+    fs::write(module, source).unwrap();
+}
+
 async fn assert_comment_only_probe_clean(
     router: &mut Router,
     token: &str,
@@ -237,7 +250,6 @@ async fn multi_app_polyglot_round_trip() {
             python,
             "def greeting():\n    return 'hello'\n\n\ndef health():\n    return 'ok'\n",
         ),
-        (venv, "def virtualenv_only():\n    return True\n"),
         (
             "apps/billing/composer.json",
             "{\n  \"name\": \"example/billing\"\n}\n",
@@ -253,6 +265,7 @@ async fn multi_app_polyglot_round_trip() {
         (readme, "# Portal\n\nAccount dashboard.\n"),
     ];
     seed_checkout(&root, &files);
+    seed_virtualenv(&root, venv, "def virtualenv_only():\n    return True\n");
 
     let (mut router, token, session) = layout_sgp(&root, data);
     let session = session.as_str();
@@ -260,7 +273,11 @@ async fn multi_app_polyglot_round_trip() {
     let base = tool(&mut router, &token, session, "head", json!({})).await;
     let imported = tool(&mut router, &token, session, "list_containers", json!({})).await;
     let containers = imported["containers"].as_array().unwrap();
-    assert_eq!(containers.len(), files.len() - 1, "{imported}");
+    assert_eq!(containers.len(), files.len(), "{imported}");
+    assert!(
+        containers.iter().all(|entry| entry["path"] != venv),
+        "{imported}"
+    );
     let mut untouched = Vec::new();
     let mut staged_edits = Vec::new();
     let edits = [
@@ -273,13 +290,6 @@ async fn multi_app_polyglot_round_trip() {
         ),
     ];
     for (path, _) in files {
-        if path == venv {
-            assert!(
-                containers.iter().all(|entry| entry["path"] != venv),
-                "{imported}"
-            );
-            continue;
-        }
         let outline = tool(
             &mut router,
             &token,
@@ -352,12 +362,10 @@ async fn multi_app_python_builtin_round_trip() {
             api_helpers,
             "def format_tag(name: str) -> str:\n    return name.strip().lower()\n",
         ),
-        (api_venv, "def virtualenv_only():\n    return True\n"),
         (
             worker_jobs,
             "def run_job(job_id: int) -> int:\n    return job_id + 1\n",
         ),
-        (worker_venv, "def worker_venv_only():\n    return False\n"),
         (
             "apps/billing/composer.json",
             "{\n  \"name\": \"example/billing\"\n}\n",
@@ -373,6 +381,12 @@ async fn multi_app_python_builtin_round_trip() {
         (readme, "# Portal\n\nAccount dashboard.\n"),
     ];
     seed_checkout(&root, &files);
+    seed_virtualenv(&root, api_venv, "def virtualenv_only():\n    return True\n");
+    seed_virtualenv(
+        &root,
+        worker_venv,
+        "def worker_venv_only():\n    return False\n",
+    );
 
     let (mut router, token, session) = layout_sgp_with_adapters(
         &root,
@@ -388,7 +402,13 @@ async fn multi_app_python_builtin_round_trip() {
     let base = tool(&mut router, &token, session, "head", json!({})).await;
     let imported = tool(&mut router, &token, session, "list_containers", json!({})).await;
     let containers = imported["containers"].as_array().unwrap();
-    assert_eq!(containers.len(), files.len() - 2, "{imported}");
+    assert_eq!(containers.len(), files.len(), "{imported}");
+    for path in [api_venv, worker_venv] {
+        assert!(
+            containers.iter().all(|entry| entry["path"] != path),
+            "{imported}"
+        );
+    }
 
     let mut untouched = Vec::new();
     let mut staged_edits = Vec::new();
@@ -403,13 +423,6 @@ async fn multi_app_python_builtin_round_trip() {
         ),
     ];
     for (path, _) in files {
-        if path == api_venv || path == worker_venv {
-            assert!(
-                containers.iter().all(|entry| entry["path"] != path),
-                "{imported}"
-            );
-            continue;
-        }
         let outline = tool(
             &mut router,
             &token,
