@@ -394,7 +394,11 @@ mod tests {
         let source = ScratchDir::new("sparse-sync-test").unwrap();
         let repo = source.path();
         git(repo, &["init", "-q", "--template="]).unwrap();
-        fs::write(repo.join(".gitattributes"), b"*.md text eol=crlf\n").unwrap();
+        fs::write(
+            repo.join(".gitattributes"),
+            b"* text eol=lf\n*.md text eol=crlf\n",
+        )
+        .unwrap();
         let registered = repo.join("nested");
         fs::create_dir(&registered).unwrap();
         fs::write(registered.join(".saceignore"), b"skipped\n").unwrap();
