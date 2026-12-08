@@ -579,7 +579,6 @@ pub(crate) fn sync_git_sources(
         .map(|index| index.ignored_import_paths(&reimport))
         .transpose()?
         .unwrap_or_default();
-    let mut skipped = BTreeSet::new();
     let (early_previous, mut partial) = if let Some((previous, partial)) = pinned_edit {
         (Some(previous), partial)
     } else {
@@ -588,21 +587,17 @@ pub(crate) fn sync_git_sources(
             import_batches::import_batches(
                 &reimport,
                 |path| {
-                    let size = if let Some(index) = index {
+                    if let Some(index) = index {
                         if index_ignored.contains(path) {
-                            None
+                            Ok(None)
                         } else {
-                            index.import_source_len(path)?
+                            index.import_source_len(path)
                         }
                     } else if let Some(sources) = &worktree_sources {
-                        sources.source_len(path)?
+                        sources.source_len(path)
                     } else {
-                        None
-                    };
-                    if size.is_none() {
-                        skipped.insert(path.to_owned());
+                        Ok(None)
                     }
-                    Ok(size)
                 },
                 |paths, source_bytes| match index {
                     Some(index) => index.import_files(adapter, paths, source_bytes),
@@ -614,12 +609,13 @@ pub(crate) fn sync_git_sources(
         )
     };
     let mut retired_paths = BTreeSet::new();
-    for path in &skipped {
-        if (index_ignored.contains(path)
-            || (index.is_none() && import_root.join(path).symlink_metadata().is_ok()))
-            && store
-                .find_container_by_path_in_snapshot(&expected.snapshot_id, path)?
-                .is_some()
+    let worktree_ignored = worktree_sources
+        .iter()
+        .flat_map(import_batches::WorktreeSources::excluded_by_policy);
+    for path in index_ignored.iter().chain(worktree_ignored) {
+        if store
+            .find_container_by_path_in_snapshot(&expected.snapshot_id, path)?
+            .is_some()
         {
             retired_paths.insert(path.clone());
         }

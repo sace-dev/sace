@@ -61,12 +61,13 @@ fn apply_pulled_tip(
     let tip = rev_parse_str(repo, tip)?;
     // #234: an explicit `from` is validated (never an option such as `--all`) before any `git`.
     let explicit_from = opts.from.map(GitRev::new).transpose()?;
-    let from_rev = match (explicit_from, store.get_git_ref_cursor(opts.tracking_ref)?) {
+    let cursor = store.get_git_ref_cursor(opts.tracking_ref)?;
+    let from_rev = match (explicit_from, &cursor) {
         (Some(from), _) => from,
-        (None, Some((sha, _))) => GitRev::new(&sha)?,
+        (None, Some((sha, _))) => GitRev::new(sha)?,
         (None, None) => GitRev::new(&initial_pull_base(store, repo, opts, &tip)?)?,
     };
-    let from_sha = rev_parse_commit(repo, &from_rev)?;
+    let mut from_sha = rev_parse_commit(repo, &from_rev)?;
     if opts.from.is_none()
         && tip != from_sha
         && git_ok(repo, &["merge-base", "--is-ancestor", &tip, &from_sha])
@@ -77,9 +78,18 @@ fn apply_pulled_tip(
         )));
     }
     match store.get_ref(opts.tracking_ref) {
-        Ok(_) => {}
+        Ok(head) => {
+            // A retry may still need to merge or advance the checkout after landing the tip.
+            if from_sha != tip
+                && cursor
+                    .as_ref()
+                    .is_some_and(|(sha, commit)| sha == &tip && commit == &head)
+                && git_ok(repo, &["merge-base", "--is-ancestor", &from_sha, &tip])
+            {
+                from_sha.clone_from(&tip);
+            }
+        }
         Err(StoreError::RefNotFound(_)) => {
-            let cursor = store.get_git_ref_cursor(opts.tracking_ref)?;
             let base = match cursor.filter(|(sha, _)| *sha == from_sha) {
                 Some((_, cid)) => cid,
                 None => store.resolve_git_sha(&from_sha)?.ok_or_else(|| {

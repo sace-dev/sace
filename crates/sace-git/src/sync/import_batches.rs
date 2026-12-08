@@ -2,7 +2,7 @@
 
 use crate::GitBridgeError;
 use sace_host::sync_memory::{batch_limit_bytes, scope_default_batch_limit};
-use sace_host::{SourceEncodings, WorkspaceDiscovery};
+use sace_host::{Rejection, SourceEncodings, WorkspaceDiscovery};
 use sace_model::{Container, DepOrderEntry, DependencyEdge, Snapshot, SymbolVersion};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +17,7 @@ const OUTPUT_COPIES: u64 = 3;
 pub(super) struct WorktreeSources<'a> {
     root: &'a Path,
     eligible: BTreeSet<String>,
+    excluded_by_policy: BTreeSet<String>,
     encodings: SourceEncodings,
 }
 
@@ -33,8 +34,28 @@ impl<'a> WorktreeSources<'a> {
         Ok(Self {
             root,
             eligible: listing.paths.into_iter().collect(),
+            excluded_by_policy: listing
+                .rejected
+                .into_iter()
+                .filter_map(|(path, reason)| {
+                    matches!(
+                        reason,
+                        Rejection::GitMetadata
+                            | Rejection::SkippedDir
+                            | Rejection::NestedRepository
+                            | Rejection::SaceIgnored(_)
+                            | Rejection::Ignored
+                            | Rejection::StructuralDirectory(_)
+                    )
+                    .then_some(path)
+                })
+                .collect(),
             encodings,
         })
+    }
+
+    pub(super) fn excluded_by_policy(&self) -> &BTreeSet<String> {
+        &self.excluded_by_policy
     }
 
     pub(super) fn source_len(&self, rel: &str) -> Result<Option<u64>, GitBridgeError> {

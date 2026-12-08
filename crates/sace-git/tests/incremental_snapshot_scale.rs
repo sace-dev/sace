@@ -484,6 +484,7 @@ impl Fixture {
         let repo = root.join("repo");
         fs::create_dir_all(repo.join("src")).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "core.autocrlf", "false"]);
         let files: Vec<(String, String)> =
             (0..FILES).map(|i| (file_path(i), file_text(i))).collect();
         for (rel, text) in &files {
