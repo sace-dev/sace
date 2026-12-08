@@ -640,6 +640,24 @@ impl ObjectStore for SqliteStore {
         self.os_visit_live_symbol_names(snapshot_id, visit)
     }
 
+    fn visit_matching_symbol_names(
+        &self,
+        snapshot_id: &str,
+        keys: &BTreeSet<String>,
+        visit: &mut dyn FnMut(&str, &str, &str),
+    ) -> Result<(), StoreError> {
+        self.os_visit_matching_symbol_names(snapshot_id, keys, visit)
+    }
+
+    fn visit_container_symbol_names(
+        &self,
+        snapshot_id: &str,
+        containers: &BTreeSet<ContainerId>,
+        visit: &mut dyn FnMut(&str, &str, &str),
+    ) -> Result<(), StoreError> {
+        self.os_visit_container_symbol_names(snapshot_id, containers, visit)
+    }
+
     fn get_container_slice(
         &self,
         snapshot_id: &str,

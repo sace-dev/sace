@@ -140,6 +140,8 @@ const REQUIRED_INDEXES_V2: &[&str] = &[
     "idx_hs_ctr",
     "idx_hs_scope",
     "idx_hs_name",
+    "idx_hs_dot_name",
+    "idx_hs_scope_name",
     "idx_hc_path",
     "idx_he_rev",
     "idx_active_txs_lease",
@@ -179,6 +181,9 @@ fn apply_baseline_schema_in_tx(tx: &Transaction<'_>) -> Result<(), StoreError> {
 
 fn apply_v2_additive_schema_in_tx(tx: &Transaction<'_>) -> Result<(), StoreError> {
     apply_baseline_schema_in_tx(tx)?;
+    for ddl in crate::object_store::QUALIFIED_NAME_INDEXES {
+        tx.execute_batch(ddl).map_err(backend)?;
+    }
     tx.execute_batch(crate::source_inventory::DDL)
         .map_err(backend)?;
     tx.execute_batch(crate::incremental_semantics::DDL)
@@ -719,6 +724,21 @@ mod tests {
             cookie_before
         );
         assert_eq!(conn.total_changes(), changes_before);
+
+        conn.execute_batch(
+            "DROP INDEX idx_hs_dot_name;
+             DROP INDEX idx_hs_scope_name;
+             INSERT INTO head_symbols VALUES ('main', 'member', 'version', 'Nested.Type::member',
+                                              'value', 'container', 1);",
+        )?;
+        let repaired = ensure_schema_ready(&mut conn)?;
+        assert!(repaired.repaired_additive_schema);
+        assert_eq!(repaired.final_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            conn.query_row::<String, _, _>("SELECT symbol_id FROM head_symbols", [], |r| r.get(0))?,
+            "member"
+        );
+        assert!(!ensure_schema_ready(&mut conn)?.repaired_additive_schema);
 
         conn.execute("DELETE FROM sgp_tx_seq", [])?;
         assert!(verify_schema_invariants(&conn).is_err());

@@ -66,6 +66,56 @@ impl TypeHierarchy {
         extend_map(&mut self.interface_members, other.interface_members);
         extend_map(&mut self.aliases, other.aliases);
     }
+
+    /// Find the types whose dispatch may change in either hierarchy.
+    ///
+    /// Look in both directions: a new implementor changes callers of its interface,
+    /// while a new base changes callers of its subclasses. An edge removed from the
+    /// new hierarchy can still affect both ends of its previous connection.
+    pub(in crate::resolve) fn affected_types(
+        &self,
+        previous: &Self,
+        mut affected: BTreeSet<SymbolId>,
+    ) -> BTreeSet<SymbolId> {
+        fn changed_keys<T: Eq>(
+            before: &BTreeMap<SymbolId, T>,
+            after: &BTreeMap<SymbolId, T>,
+            changed: &mut BTreeSet<SymbolId>,
+        ) {
+            for (id, value) in before {
+                if after.get(id) != Some(value) {
+                    changed.insert(id.clone());
+                }
+            }
+            changed.extend(after.keys().filter(|id| !before.contains_key(*id)).cloned());
+        }
+
+        changed_keys(&previous.supertypes, &self.supertypes, &mut affected);
+        changed_keys(&previous.class_extends, &self.class_extends, &mut affected);
+        changed_keys(
+            &previous.interface_members,
+            &self.interface_members,
+            &mut affected,
+        );
+        changed_keys(&previous.aliases, &self.aliases, &mut affected);
+
+        let mut pending: VecDeque<_> = affected.iter().cloned().collect();
+        while let Some(id) = pending.pop_front() {
+            for graph in [
+                &previous.supertypes,
+                &previous.subtypes,
+                &self.supertypes,
+                &self.subtypes,
+            ] {
+                for neighbor in graph.get(&id).into_iter().flatten() {
+                    if affected.insert(neighbor.clone()) {
+                        pending.push_back(neighbor.clone());
+                    }
+                }
+            }
+        }
+        affected
+    }
 }
 
 pub(in crate::resolve) type TargetResolver<'a> =

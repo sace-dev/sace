@@ -230,6 +230,12 @@ crate::delegate_object_store! {
     fn visit_live_symbol_names(&self, snapshot_id: &str, visit: &mut dyn FnMut(&str, &str, &str)) -> Result<(), StoreError> {
         self.holding(snapshot_id).visit_live_symbol_names(snapshot_id, visit)
     }
+    fn visit_matching_symbol_names(&self, snapshot_id: &str, keys: &BTreeSet<String>, visit: &mut dyn FnMut(&str, &str, &str)) -> Result<(), StoreError> {
+        self.holding(snapshot_id).visit_matching_symbol_names(snapshot_id, keys, visit)
+    }
+    fn visit_container_symbol_names(&self, snapshot_id: &str, containers: &BTreeSet<ContainerId>, visit: &mut dyn FnMut(&str, &str, &str)) -> Result<(), StoreError> {
+        self.holding(snapshot_id).visit_container_symbol_names(snapshot_id, containers, visit)
+    }
     fn load_incremental_semantics(&self, source: &str, adapter: &str) -> Result<Option<BTreeMap<String, Vec<u8>>>, StoreError> {
         self.base.load_incremental_semantics(source, adapter)
     }

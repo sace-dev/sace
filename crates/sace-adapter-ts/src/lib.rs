@@ -601,6 +601,14 @@ impl LanguageAdapter for TsAdapter {
             || Path::new(path).extension().is_some_and(|ext| ext == "json")
     }
 
+    fn supports_sparse_indexed_import(&self) -> bool {
+        true
+    }
+
+    fn sparse_indexed_import_auxiliary_file(&self, path: &str) -> bool {
+        resolve::is_disk_resolution_input(Path::new(path))
+    }
+
     fn reconcile_indexed_import(
         &self,
         input: &sace_engine::IndexedImport<'_>,

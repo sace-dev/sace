@@ -93,6 +93,7 @@ pub(super) fn reconcile(
     request: IndexedSync<'_>,
     mut partial: Snapshot,
     mut report: SyncReport,
+    target_inventory: Option<GitSourceInventory>,
 ) -> Result<Option<SyncReport>, GitBridgeError> {
     if source_policy_changed(request.graph_changes) {
         return Ok(None);
@@ -133,7 +134,10 @@ pub(super) fn reconcile(
             aliases,
         })
     };
-    let target = GitSourceInventory::read(request.repo, &GitRev::new(&report.git_to)?)?;
+    let target = match target_inventory {
+        Some(inventory) => inventory,
+        None => GitSourceInventory::read(request.repo, &GitRev::new(&report.git_to)?)?,
+    };
     let aliases =
         crate::source_inventory::inventory_aliases(&target, request.repo, request.target_root)?
             .into_links();

@@ -1,6 +1,7 @@
 //! `ObjectStore` snapshot, commit, ref, pin, and GC implementations for [`SqliteStore`].
 
 mod bulk_reads;
+pub(crate) use bulk_reads::QUALIFIED_NAME_INDEXES;
 mod commit_ops;
 mod graph_queries;
 mod search_grep;

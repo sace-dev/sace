@@ -16,6 +16,8 @@ test = true
 sace-model.workspace = true
 sace-engine.workspace = true
 sace-host.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

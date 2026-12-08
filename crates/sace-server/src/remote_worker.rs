@@ -683,6 +683,14 @@ impl LanguageAdapter for RemoteCompilerAdapter {
     fn import_links_are_file_local(&self) -> bool {
         self.local.import_links_are_file_local()
     }
+    fn supports_sparse_indexed_import(&self) -> bool {
+        self.local.supports_sparse_indexed_import()
+    }
+
+    fn sparse_indexed_import_auxiliary_file(&self, path: &str) -> bool {
+        self.local.sparse_indexed_import_auxiliary_file(path)
+    }
+
     fn reconcile_indexed_import(
         &self,
         input: &sace_engine::IndexedImport<'_>,

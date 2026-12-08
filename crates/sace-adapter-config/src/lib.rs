@@ -835,6 +835,10 @@ impl LanguageAdapter for ConfigAdapter {
         true
     }
 
+    fn supports_sparse_indexed_import(&self) -> bool {
+        true
+    }
+
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
         let loaded = Self::discovery(Path::new(repo_root)).load_files(rel_paths)?;
         Self::import_loaded(&loaded)

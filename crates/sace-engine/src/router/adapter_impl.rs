@@ -671,6 +671,18 @@ impl LanguageAdapter for RouterAdapter {
         self.link_partial_import_at(context, partial, None)
     }
 
+    fn supports_sparse_indexed_import(&self) -> bool {
+        self.routes
+            .values()
+            .all(|route| route.adapter.supports_sparse_indexed_import())
+    }
+
+    fn sparse_indexed_import_auxiliary_file(&self, path: &str) -> bool {
+        self.routes
+            .values()
+            .any(|route| route.adapter.sparse_indexed_import_auxiliary_file(path))
+    }
+
     fn reconcile_indexed_import(
         &self,
         input: &crate::IndexedImport<'_>,

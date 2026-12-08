@@ -537,9 +537,14 @@ mod bridge_command_tests {
         command
             .args(["-c", "sleep 60 & echo $! > \"$1\"; wait", "sh"])
             .arg(&pid_file);
-        let error = run_bridge_command_within(command, "fake fetch", Duration::from_millis(400))
-            .unwrap_err()
-            .to_string();
+        let error = run_bridge_command_within(
+            command,
+            "fake fetch",
+            Duration::from_millis(400),
+            Stdio::null(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("timed out after 400 ms"), "{error}");
         let grandchild = fs::read_to_string(&pid_file).unwrap();
         let grandchild = grandchild.trim();
@@ -560,14 +565,15 @@ mod bridge_command_tests {
         let mut ok = sace_host::command("sh");
         ok.args(["-c", "printf hello"]);
         assert_eq!(
-            run_bridge_command_within(ok, "echo", Duration::from_secs(30)).unwrap(),
+            run_bridge_command_within(ok, "echo", Duration::from_secs(30), Stdio::null()).unwrap(),
             "hello"
         );
         let mut failing = sace_host::command("sh");
         failing.args(["-c", "echo boom >&2; exit 3"]);
-        let error = run_bridge_command_within(failing, "fail", Duration::from_secs(30))
-            .unwrap_err()
-            .to_string();
+        let error =
+            run_bridge_command_within(failing, "fail", Duration::from_secs(30), Stdio::null())
+                .unwrap_err()
+                .to_string();
         assert!(
             error.contains("fail failed") && error.contains("boom"),
             "{error}"

@@ -20,7 +20,7 @@ pub use pull::{
 };
 pub(crate) use transport::{
     checkout_command, git_command, git_line, git_utf8, gitlinks, line_ending_config,
-    run_bridge_command, scrub_git_error,
+    run_bridge_command, run_bridge_command_with_input, scrub_git_error,
 };
 
 use crate::forge::{CliForge, ForgeKind, parse_forge_host, parse_forge_remote};

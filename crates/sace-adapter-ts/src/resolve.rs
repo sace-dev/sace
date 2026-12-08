@@ -28,6 +28,10 @@ use self::lookup::{ModulePathMemo, ResolvedModule, class_members, without_occurr
 use self::semantic::interfaces::{self, MemberLookup, TypeHierarchy};
 use self::semantic::{MemberAccess, Module, Request, Target, Usage, analyze_module};
 
+pub(crate) fn is_disk_resolution_input(path: &Path) -> bool {
+    GraphFiles::is_disk_resolution_input(path)
+}
+
 type Projection<'a> =
     dyn Fn(&Snapshot, &ContainerId) -> Result<ProjectedContainer, String> + Sync + 'a;
 

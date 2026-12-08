@@ -30,7 +30,8 @@ impl SqliteStore {
         if symbol_ids.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let conn = self.read_conn();
+        let mut conn = self.read_conn();
+        conn.pin_transaction()?;
         Self::symbols_at(&conn, snapshot_id, symbol_ids)
     }
 
@@ -40,8 +41,15 @@ impl SqliteStore {
         symbol_ids: &BTreeSet<SymbolId>,
     ) -> Result<BTreeMap<SymbolId, SymbolVersion>, StoreError> {
         let mut out = BTreeMap::new();
+        if symbol_ids.is_empty() {
+            return Ok(out);
+        }
+        if let Some(index) = Self::head_idx(conn, snapshot_id)? {
+            return Self::indexed_symbols_at(conn, &index, symbol_ids);
+        }
+        let chain = Self::delta_chain(conn, snapshot_id)?;
         for sid in symbol_ids {
-            if let Some(vh) = Self::resolve_sym_hash(conn, snapshot_id, sid)? {
+            if let Some(vh) = Self::resolve_sym_hash_on_chain(conn, &chain, sid)? {
                 out.insert(sid.clone(), Self::load_sym_blob(conn, &vh)?);
             }
         }

@@ -189,6 +189,16 @@ macro_rules! __object_store_methods {
                         })
                     }
 
+                    /// Visit names matching an exact or qualified suffix key.
+                    fn visit_matching_symbol_names(&self, snapshot_id: &str, keys: &BTreeSet<String>, visit: &mut dyn FnMut(&str, &str, &str)) -> Result<(), StoreError> {
+                        $crate::store::visit_matching_symbol_names(self, snapshot_id, keys, visit)
+                    }
+
+                    /// Visit names of live members in the selected containers.
+                    fn visit_container_symbol_names(&self, snapshot_id: &str, containers: &BTreeSet<ContainerId>, visit: &mut dyn FnMut(&str, &str, &str)) -> Result<(), StoreError> {
+                        $crate::store::visit_container_symbol_names(self, snapshot_id, containers, visit)
+                    }
+
                     /// Complete opaque per-path analysis facts for an immutable source identity and
                     /// versioned adapter key. A missing cache is distinct from an empty repository.
                     fn load_incremental_semantics(
