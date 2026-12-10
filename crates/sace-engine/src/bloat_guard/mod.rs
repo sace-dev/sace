@@ -34,8 +34,8 @@ pub use detectors::{
     base_name, container_line_count, helper_normalization_keys, line_count, name_tokens,
 };
 use detectors::{
-    container_path, detect_duplicate_helpers, detect_growth_guardrails, detect_orphan_symbols,
-    is_helper_kind, matches_prefix,
+    container_path, detect_duplicate_helpers, detect_growth_guardrails, detect_micro_spillovers,
+    detect_orphan_symbols, is_helper_kind, is_spillover_candidate_path, matches_prefix,
 };
 
 /// Kind of symbol-graph bloat signal detected across a diff or commit.
@@ -51,6 +51,8 @@ pub enum BloatSignalKind {
     ContainerGrowth,
     /// A symbol grew strictly larger while exceeding `max_symbol_lines`.
     SymbolGrowth,
+    /// A newly created tiny non-entrypoint container sits next to a near-cap sibling container.
+    MicroSpillover,
 }
 
 impl BloatSignalKind {
@@ -62,6 +64,7 @@ impl BloatSignalKind {
             Self::OrphanSymbol => "orphan_symbol",
             Self::ContainerGrowth => "max_container_lines",
             Self::SymbolGrowth => "max_symbol_lines",
+            Self::MicroSpillover => "min_spillover_lines",
         }
     }
 }
@@ -103,6 +106,8 @@ pub struct BloatCounts {
     pub orphan_symbols: usize,
     pub container_growth: usize,
     pub symbol_growth: usize,
+    #[serde(default)]
+    pub micro_spillovers: usize,
     pub total: usize,
 }
 
@@ -130,6 +135,7 @@ pub struct BloatPolicyOptions {
     pub max_symbol_lines: Option<usize>,
     pub warn_container_lines: Option<usize>,
     pub warn_symbol_lines: Option<usize>,
+    pub min_spillover_lines: Option<usize>,
     pub path_prefix: String,
 }
 
@@ -147,6 +153,7 @@ impl BloatPolicyOptions {
             max_symbol_lines: policy.max_symbol_lines,
             warn_container_lines: policy.warn_container_lines,
             warn_symbol_lines: policy.warn_symbol_lines,
+            min_spillover_lines: policy.min_spillover_lines,
             path_prefix: String::new(),
         }
     }
@@ -176,6 +183,7 @@ impl BloatPolicyOptions {
             || self.max_symbol_lines.is_some()
             || self.warn_container_lines.is_some()
             || self.warn_symbol_lines.is_some()
+            || self.min_spillover_lines.is_some()
     }
 }
 
@@ -244,6 +252,27 @@ pub fn analyze_diff_with_store(
             .collect();
         peers.containers = store.get_containers_in_snapshot(&after.snapshot_id, &container_ids)?;
     }
+    if options.min_spillover_lines.is_some()
+        && (options.max_container_lines.is_some() || options.warn_container_lines.is_some())
+        && !after.snapshot_id.is_empty()
+        && after.containers.iter().any(|(cid, container)| {
+            !before.containers.contains_key(cid)
+                && matches_prefix(&container.path_meta, &options.path_prefix)
+                && is_spillover_candidate_path(&container.path_meta)
+        })
+    {
+        let full = store.get_snapshot(&after.snapshot_id)?;
+        for (cid, container) in full.containers {
+            if !after.containers.contains_key(&cid) {
+                peers.containers.entry(cid).or_insert(container);
+            }
+        }
+        for (sid, symbol) in full.symbols {
+            if !after.symbols.contains_key(&sid) {
+                peers.symbols.entry(sid).or_insert(symbol);
+            }
+        }
+    }
     Ok(analyze_with_candidates(
         Some(store),
         before,
@@ -280,6 +309,9 @@ fn analyze_with_candidates(
         ));
     }
     signals.extend(detect_growth_guardrails(before, after, options, severity));
+    signals.extend(detect_micro_spillovers(
+        before, after, peers, options, severity,
+    ));
 
     signals.sort_by(|a, b| {
         (a.kind, &a.container_paths, &a.symbol_ids, &a.summary).cmp(&(
@@ -296,6 +328,7 @@ fn analyze_with_candidates(
             BloatSignalKind::OrphanSymbol => counts.orphan_symbols += 1,
             BloatSignalKind::ContainerGrowth => counts.container_growth += 1,
             BloatSignalKind::SymbolGrowth => counts.symbol_growth += 1,
+            BloatSignalKind::MicroSpillover => counts.micro_spillovers += 1,
         }
     }
     let total_signals = signals.len();

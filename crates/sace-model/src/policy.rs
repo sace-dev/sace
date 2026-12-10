@@ -56,6 +56,9 @@ pub struct RepoPolicy {
     /// Advisory threshold for symbol growth.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warn_symbol_lines: Option<usize>,
+    /// Minimum line count for newly created non-entrypoint source containers next to a near-cap sibling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_spillover_lines: Option<usize>,
 }
 
 /// Prohibits dependency prefixes in matching repository-relative paths.
@@ -306,6 +309,7 @@ impl RepoPolicy {
             || self.max_symbol_lines.is_some()
             || self.warn_container_lines.is_some()
             || self.warn_symbol_lines.is_some()
+            || self.min_spillover_lines.is_some()
     }
 
     /// Effective enforcement mode for bloat guardrails (`Warn` unless configured as `Error`).
@@ -344,6 +348,7 @@ impl RepoPolicy {
             || self.max_symbol_lines.is_some()
             || self.warn_container_lines.is_some()
             || self.warn_symbol_lines.is_some()
+            || self.min_spillover_lines.is_some()
     }
 }
 
