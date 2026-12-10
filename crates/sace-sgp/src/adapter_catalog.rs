@@ -272,6 +272,20 @@ pub const CATALOG: &[BuiltinAdapterSpec] = &[
         ],
         project_markers: &["Cargo.toml"],
     },
+    BuiltinAdapterSpec {
+        language: "sal",
+        extensions: &["sal"],
+        detection: Detection::OnExtensions,
+        builtin: None,
+        sidecar: Some(SidecarLauncher {
+            executable: "sace-adapter-sal",
+            script: None,
+        }),
+        soundness: StaticSound,
+        shared_across_workers: true,
+        auxiliary_files: &[],
+        project_markers: &[],
+    },
     sidecar("javascript", DynamicPartial, true),
     sidecar("ruby", DynamicPartial, true),
     sidecar("php", DynamicPartial, true),
@@ -282,9 +296,76 @@ pub const CATALOG: &[BuiltinAdapterSpec] = &[
     sidecar("swift", StaticSound, false),
 ];
 
+fn extra_builtins() -> &'static std::sync::RwLock<Vec<&'static BuiltinAdapterSpec>> {
+    static EXTRA: std::sync::OnceLock<std::sync::RwLock<Vec<&'static BuiltinAdapterSpec>>> =
+        std::sync::OnceLock::new();
+    EXTRA.get_or_init(|| std::sync::RwLock::new(Vec::new()))
+}
+
+/// Register an additional in-process [`BuiltinAdapterSpec`] at host startup (for example,
+/// a bundled host adapter such as `sal=builtin`). Overrides a sidecar-only catalog entry
+/// with the same language and is idempotent by `spec.language`.
+pub fn register_extra_builtin(spec: &'static BuiltinAdapterSpec) {
+    let mut guard = extra_builtins()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(slot) = guard
+        .iter_mut()
+        .find(|existing| existing.language == spec.language)
+    {
+        *slot = spec;
+    } else {
+        guard.push(spec);
+    }
+}
+
+fn merge_specs(
+    base: &'static [BuiltinAdapterSpec],
+    extras: &[&'static BuiltinAdapterSpec],
+) -> Vec<&'static BuiltinAdapterSpec> {
+    let mut specs = Vec::with_capacity(base.len() + extras.len());
+    for item in base {
+        let resolved = extras
+            .iter()
+            .copied()
+            .find(|extra| extra.language == item.language)
+            .unwrap_or(item);
+        specs.push(resolved);
+    }
+    for extra in extras {
+        if !base.iter().any(|item| item.language == extra.language) {
+            specs.push(*extra);
+        }
+    }
+    specs
+}
+
+fn lookup_spec(
+    base: &'static [BuiltinAdapterSpec],
+    extras: &[&'static BuiltinAdapterSpec],
+    language: &str,
+) -> Option<&'static BuiltinAdapterSpec> {
+    extras
+        .iter()
+        .copied()
+        .find(|spec| spec.language == language)
+        .or_else(|| base.iter().find(|spec| spec.language == language))
+}
+
+/// Every built-in and registered extra catalog spec, in catalog order.
+pub fn all_specs() -> Vec<&'static BuiltinAdapterSpec> {
+    let guard = extra_builtins()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    merge_specs(CATALOG, &guard)
+}
+
 /// The catalog entry of `language`.
 pub fn spec(language: &str) -> Option<&'static BuiltinAdapterSpec> {
-    CATALOG.iter().find(|spec| spec.language == language)
+    let guard = extra_builtins()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    lookup_spec(CATALOG, &guard, language)
 }
 
 /// The in-process wiring `<language>=builtin` selects, if any.
@@ -296,8 +377,8 @@ pub fn builtin_wiring(language: &str) -> Option<Wiring> {
 
 /// Languages `<language>=builtin` accepts, in catalog order.
 pub fn builtin_languages() -> impl Iterator<Item = &'static str> {
-    CATALOG
-        .iter()
+    all_specs()
+        .into_iter()
         .filter(|spec| spec.accepts_plain_builtin())
         .map(|spec| spec.language)
 }
@@ -324,7 +405,46 @@ pub fn auxiliary_files(language: &str) -> &'static [&'static str] {
 
 /// Whether `file_name` marks a project root of any cataloged language.
 pub fn is_project_marker(file_name: &str) -> bool {
-    CATALOG
-        .iter()
+    all_specs()
+        .into_iter()
         .any(|spec| spec.project_markers.contains(&file_name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn test_builtin(
+        language: &'static str,
+        extensions: &'static [&'static str],
+    ) -> BuiltinAdapterSpec {
+        BuiltinAdapterSpec {
+            language,
+            extensions,
+            detection: Detection::OnExtensions,
+            builtin: Some(Wiring::Python),
+            sidecar: None,
+            soundness: StaticSound,
+            shared_across_workers: true,
+            auxiliary_files: &[],
+            project_markers: &[],
+        }
+    }
+
+    static OVERRIDE_SAL: BuiltinAdapterSpec = test_builtin("sal", &["sal"]);
+    static CUSTOM_LANG: BuiltinAdapterSpec = test_builtin("custom_extra", &["cxt"]);
+
+    #[test]
+    fn sal_is_in_catalog_and_extra_builtins_override_without_duplicates() {
+        let sal = spec("sal").expect("sal catalog entry");
+        assert_eq!(sal.extensions, &["sal"]);
+        assert_eq!(sal.soundness, StaticSound);
+        assert_eq!(sal.sidecar.map(|s| s.executable), Some("sace-adapter-sal"));
+
+        let extras = [&OVERRIDE_SAL, &CUSTOM_LANG];
+        let merged = merge_specs(CATALOG, &extras);
+        assert_eq!(merged.iter().filter(|s| s.language == "sal").count(), 1);
+        assert!(lookup_spec(CATALOG, &extras, "sal").is_some_and(|s| s.builtin.is_some()));
+        assert!(lookup_spec(CATALOG, &extras, "custom_extra").is_some());
+    }
 }
