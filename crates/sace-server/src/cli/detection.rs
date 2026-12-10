@@ -132,8 +132,8 @@ fn detect_paths<'a>(
     for path in paths {
         if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
             claimed.extend(
-                adapter_catalog::CATALOG
-                    .iter()
+                adapter_catalog::all_specs()
+                    .into_iter()
                     .filter(|spec| spec.claims_extension(extension))
                     .map(|spec| spec.language),
             );
@@ -151,8 +151,8 @@ fn detect_paths<'a>(
             });
         }
     }
-    let enabled = adapter_catalog::CATALOG
-        .iter()
+    let enabled = adapter_catalog::all_specs()
+        .into_iter()
         .filter(|spec| match spec.detection {
             Trigger::Always => true,
             Trigger::OnExtensions => claimed.contains(spec.language),
