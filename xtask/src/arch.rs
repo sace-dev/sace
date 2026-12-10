@@ -95,6 +95,11 @@ const GLOBAL_STATIC_ALLOWLIST: &[Allow] = &[
         "process-start epoch for relative last-use timestamps (immutable once set)",
     ),
     (
+        "crates/sace-sgp/src/adapter_catalog.rs",
+        "EXTRA",
+        "process-startup host-bundled built-in adapter specs shared across every repository",
+    ),
+    (
         "crates/sace-sgp/src/affected_tests.rs",
         "TEMP_ID",
         "monotonic counter for unique temporary file names",
