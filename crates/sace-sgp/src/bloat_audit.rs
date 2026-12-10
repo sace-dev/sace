@@ -40,6 +40,7 @@ pub(crate) fn extend_bloat_audit_schemas(tools: &mut Value) {
                 "include_exported_orphans": { "type": "boolean" },
                 "max_container_lines": { "type": "integer", "minimum": 1 },
                 "max_symbol_lines": { "type": "integer", "minimum": 1 },
+                "min_spillover_lines": { "type": "integer", "minimum": 1 },
                 "enforcement": { "type": "string", "enum": ["warn", "error"] }
             }
         }
@@ -249,6 +250,12 @@ fn apply_param_overrides(options: &mut BloatPolicyOptions, params: &Value) -> Re
             return Err("max_symbol_lines must be at least 1".into());
         }
         options.max_symbol_lines = Some(usize_param(limit));
+    }
+    if let Some(limit) = params.get("min_spillover_lines").and_then(Value::as_u64) {
+        if limit == 0 {
+            return Err("min_spillover_lines must be at least 1".into());
+        }
+        options.min_spillover_lines = Some(usize_param(limit));
     }
     if let Some(mode) = str_param(params, "enforcement") {
         options.enforcement = match mode {

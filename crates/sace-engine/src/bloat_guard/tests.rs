@@ -917,3 +917,192 @@ fn check_tx_bloat_policy_suppresses_unresolved_member_call_before_truncation() {
             .any(|s| s.symbol_ids.iter().any(|id| id == "sym_is_open"))
     );
 }
+
+#[test]
+fn micro_spillover_flags_tiny_new_file_only_next_to_near_cap_sibling() {
+    let body = |n: usize| {
+        (0..n)
+            .map(|i| format!("let v{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let mut before = Snapshot::default();
+    before.containers.insert(
+        "ctr_big".into(),
+        make_container("ctr_big", "src/gen/heap_ast.rs", &["sym_big"]),
+    );
+    before.symbols.insert(
+        "sym_big".into(),
+        make_symbol(
+            "sym_big",
+            "ctr_big",
+            "function",
+            "big",
+            "public",
+            &body(90),
+            &[],
+        ),
+    );
+    before.containers.insert(
+        "ctr_small_dir".into(),
+        make_container("ctr_small_dir", "src/other/normal.rs", &["sym_small_dir"]),
+    );
+    before.symbols.insert(
+        "sym_small_dir".into(),
+        make_symbol(
+            "sym_small_dir",
+            "ctr_small_dir",
+            "function",
+            "normal",
+            "public",
+            &body(30),
+            &[],
+        ),
+    );
+    before.containers.insert(
+        "ctr_existing_tiny".into(),
+        make_container(
+            "ctr_existing_tiny",
+            "src/gen/legacy_tiny.rs",
+            &["sym_legacy"],
+        ),
+    );
+    before.symbols.insert(
+        "sym_legacy".into(),
+        make_symbol(
+            "sym_legacy",
+            "ctr_existing_tiny",
+            "function",
+            "legacy",
+            "public",
+            &body(5),
+            &[],
+        ),
+    );
+
+    let options = BloatPolicyOptions {
+        enforcement: PolicyEnforcement::Error,
+        max_container_lines: Some(100),
+        min_spillover_lines: Some(20),
+        ..BloatPolicyOptions::default()
+    };
+
+    // Case 1: Tiny new spillover file next to 90-line sibling (cap 100, near_cap 85) -> blocked.
+    let mut spillover = before.clone();
+    spillover.containers.insert(
+        "ctr_spill".into(),
+        make_container("ctr_spill", "src/gen/heap_decimal.rs", &["sym_spill"]),
+    );
+    spillover.symbols.insert(
+        "sym_spill".into(),
+        make_symbol(
+            "sym_spill",
+            "ctr_spill",
+            "function",
+            "dec",
+            "public",
+            &body(6),
+            &[],
+        ),
+    );
+    let rep = analyze_snapshots(&before, &spillover, None, &options);
+    assert!(rep.blocked, "expected micro-spillover block: {rep:?}");
+    assert_eq!(rep.counts.micro_spillovers, 1);
+    assert_eq!(rep.signals[0].kind, BloatSignalKind::MicroSpillover);
+    assert_eq!(rep.signals[0].kind.code(), "min_spillover_lines");
+    assert_eq!(
+        rep.signals[0].container_paths,
+        vec!["src/gen/heap_decimal.rs", "src/gen/heap_ast.rs"]
+    );
+
+    // Case 2: Balanced split (big shrinks to 50, new half has 45) -> passes cleanly.
+    let mut balanced = before.clone();
+    balanced.symbols.get_mut("sym_big").unwrap().body = body(50);
+    balanced.containers.insert(
+        "ctr_half".into(),
+        make_container("ctr_half", "src/gen/heap_decimal.rs", &["sym_half"]),
+    );
+    balanced.symbols.insert(
+        "sym_half".into(),
+        make_symbol(
+            "sym_half",
+            "ctr_half",
+            "function",
+            "dec",
+            "public",
+            &body(45),
+            &[],
+        ),
+    );
+    let rep = analyze_snapshots(&before, &balanced, None, &options);
+    assert!(!rep.blocked, "balanced split must pass: {rep:?}");
+    assert_eq!(rep.counts.micro_spillovers, 0);
+
+    // Case 3: Small file in directory with no near-cap sibling -> passes cleanly.
+    let mut calm_dir = before.clone();
+    calm_dir.containers.insert(
+        "ctr_err".into(),
+        make_container("ctr_err", "src/other/error.rs", &["sym_err"]),
+    );
+    calm_dir.symbols.insert(
+        "sym_err".into(),
+        make_symbol(
+            "sym_err",
+            "ctr_err",
+            "function",
+            "err",
+            "public",
+            &body(6),
+            &[],
+        ),
+    );
+    let rep = analyze_snapshots(&before, &calm_dir, None, &options);
+    assert_eq!(rep.counts.micro_spillovers, 0);
+
+    // Case 4: Entrypoint (mod.rs) and test file next to near-cap sibling -> exempt.
+    let mut exempt = before.clone();
+    exempt.containers.insert(
+        "ctr_mod".into(),
+        make_container("ctr_mod", "src/gen/mod.rs", &["sym_mod"]),
+    );
+    exempt.symbols.insert(
+        "sym_mod".into(),
+        make_symbol(
+            "sym_mod",
+            "ctr_mod",
+            "function",
+            "reexport",
+            "public",
+            &body(3),
+            &[],
+        ),
+    );
+    exempt.containers.insert(
+        "ctr_test".into(),
+        make_container("ctr_test", "src/gen/heap_tests.rs", &["sym_t"]),
+    );
+    exempt.symbols.insert(
+        "sym_t".into(),
+        make_symbol(
+            "sym_t",
+            "ctr_test",
+            "function",
+            "t",
+            "private",
+            &body(5),
+            &[],
+        ),
+    );
+    let rep = analyze_snapshots(&before, &exempt, None, &options);
+    assert_eq!(rep.counts.micro_spillovers, 0);
+
+    // Case 5: No container cap configured -> no-op (zero false alarms).
+    let no_cap = BloatPolicyOptions {
+        enforcement: PolicyEnforcement::Error,
+        min_spillover_lines: Some(20),
+        ..BloatPolicyOptions::default()
+    };
+    let rep = analyze_snapshots(&before, &spillover, None, &no_cap);
+    assert_eq!(rep.counts.micro_spillovers, 0);
+}

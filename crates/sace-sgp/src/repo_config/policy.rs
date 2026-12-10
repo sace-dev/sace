@@ -199,6 +199,21 @@ pub(super) mod parser {
                 ));
             }
         }
+        if let Some(min_lines) = policy.min_spillover_lines {
+            if min_lines == 0 {
+                issues.push(ConfigIssue::new(
+                    "policy.min_spillover_lines",
+                    "must be at least 1",
+                ));
+            } else if let Some(cap) = policy.max_container_lines.or(policy.warn_container_lines)
+                && min_lines.saturating_mul(2) > cap
+            {
+                issues.push(ConfigIssue::new(
+                    "policy.min_spillover_lines",
+                    "must be at most half of the configured container line cap",
+                ));
+            }
+        }
         policy
     }
 

@@ -945,3 +945,130 @@ fn opt_in_default_emits_no_unsolicited_bloat_signals_without_policy() {
         1
     );
 }
+
+#[test]
+fn error_mode_blocks_micro_spillover_and_allows_balanced_split() {
+    let (cfg_c, cfg_s) = sace_toml_entries(
+        r#"
+[policy]
+enforcement = "error"
+duplicate_helpers = false
+orphan_symbols = false
+max_container_lines = 20
+min_spillover_lines = 8
+"#,
+    );
+    let lines = |n: usize| {
+        (0..n)
+            .map(|i| format!("let v{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let big_c = make_container("ctr_big", "generic", "src/gen/big.rs", &["sym_big"]);
+    let big_s = make_symbol(
+        "sym_big",
+        "ctr_big",
+        "generic",
+        "fn",
+        "big_fn",
+        "public",
+        &lines(18),
+        &[],
+    );
+
+    let (mut store, _root, mut server) = init_store(vec![cfg_c, big_c], vec![cfg_s, big_s]);
+
+    let (ok, begin) = call_tool(
+        &mut server,
+        &mut store,
+        "agent-spill",
+        "begin_tx",
+        json!({ "ref": "main", "agent_id": "agent-spill" }),
+    );
+    assert!(ok);
+    let tx_id = begin["tx_id"].as_u64().unwrap();
+
+    assert!(
+        call_tool(
+            &mut server,
+            &mut store,
+            "agent-spill",
+            "create_container",
+            json!({
+                "tx_id": tx_id,
+                "container_id": "ctr_spill",
+                "language": "generic",
+                "path": "src/gen/spill.rs"
+            })
+        )
+        .0
+    );
+    assert!(
+        call_tool(
+            &mut server,
+            &mut store,
+            "agent-spill",
+            "create_symbol",
+            json!({
+                "tx_id": tx_id,
+                "container_id": "ctr_spill",
+                "display_name": "tiny_helper",
+                "kind": "fn",
+                "visibility": "public",
+                "body": lines(3)
+            })
+        )
+        .0
+    );
+
+    let (ok, refused) = call_tool(
+        &mut server,
+        &mut store,
+        "agent-spill",
+        "commit",
+        json!({ "tx_id": tx_id, "message": "tiny spillover" }),
+    );
+    assert!(!ok, "expected micro-spillover denial: {refused}");
+    assert_eq!(refused["error_code"], "POLICY_DENIED");
+    assert_eq!(refused["policy_violation"]["code"], "min_spillover_lines");
+
+    // Re-balance the split: shrink big.rs to 10 lines and give spill.rs 9 lines.
+    assert!(
+        call_tool(
+            &mut server,
+            &mut store,
+            "agent-spill",
+            "write_symbol",
+            json!({
+                "tx_id": tx_id,
+                "symbol_id": "sym_big",
+                "body": lines(10)
+            })
+        )
+        .0
+    );
+    let (ok, created) = call_tool(
+        &mut server,
+        &mut store,
+        "agent-spill",
+        "create_symbol",
+        json!({
+            "tx_id": tx_id,
+            "container_id": "ctr_spill",
+            "display_name": "balanced_half",
+            "kind": "fn",
+            "visibility": "public",
+            "body": lines(9)
+        }),
+    );
+    assert!(ok, "{created}");
+
+    let (ok, landed) = call_tool(
+        &mut server,
+        &mut store,
+        "agent-spill",
+        "commit",
+        json!({ "tx_id": tx_id, "message": "balanced split" }),
+    );
+    assert!(ok, "expected balanced split to commit: {landed}");
+}

@@ -1126,3 +1126,25 @@ enforcement = "error"
         );
     }
 }
+
+#[test]
+fn policy_validates_min_spillover_lines() {
+    let ok = RepoConfig::parse("[policy]\nmax_container_lines = 450\nmin_spillover_lines = 70\n")
+        .unwrap();
+    assert_eq!(ok.policy.min_spillover_lines, Some(70));
+    assert!(ok.policy.bloat_policy_enabled());
+    assert!(ok.policy.has_active_bloat_checks());
+
+    assert_issue(
+        "[policy]\nmax_container_lines = 450\nmin_spillover_lines = 0\n",
+        "policy.min_spillover_lines",
+        "at least 1",
+    );
+    assert_issue(
+        "[policy]\nmax_container_lines = 100\nmin_spillover_lines = 51\n",
+        "policy.min_spillover_lines",
+        "at most half",
+    );
+    let neg = issues("[policy]\nmin_spillover_lines = -5\n");
+    assert!(neg[0].contains("line 2"), "{neg:?}");
+}

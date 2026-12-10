@@ -661,23 +661,63 @@ fn growth_threshold(
 ///
 /// Growing a container/symbol above its configured limit fires; leaving it unchanged or shrinking
 /// an already-oversized container/symbol always passes.
+fn container_body_lines(snapshot: &Snapshot) -> BTreeMap<&str, usize> {
+    let mut lines_by_container: BTreeMap<&str, usize> = BTreeMap::new();
+    for (_, sv) in snapshot.live_symbols() {
+        let entry = lines_by_container
+            .entry(sv.container_id.as_str())
+            .or_insert(0);
+        *entry = entry.saturating_add(line_count(&sv.body));
+    }
+    lines_by_container
+}
+
+fn normalized_parent_dir(path: &str) -> &str {
+    let clean = path.trim_start_matches("./");
+    clean.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+fn is_entrypoint_container(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        file,
+        "lib.rs"
+            | "main.rs"
+            | "mod.rs"
+            | "build.rs"
+            | "index.js"
+            | "index.jsx"
+            | "index.ts"
+            | "index.tsx"
+            | "index.mjs"
+            | "index.cjs"
+            | "__init__.py"
+            | "__main__.py"
+            | "doc.go"
+            | "package.go"
+    )
+}
+
+fn is_test_container_file(path: &str) -> bool {
+    if is_test_path(path) {
+        return true;
+    }
+    let lower = path.to_ascii_lowercase();
+    let file = lower.rsplit(['/', '\\']).next().unwrap_or("");
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    matches!(stem, "test" | "tests") || stem.ends_with("_tests")
+}
+
+pub(super) fn is_spillover_candidate_path(path: &str) -> bool {
+    !is_test_container_file(path) && !is_entrypoint_container(path)
+}
+
 pub(super) fn detect_growth_guardrails(
     before: &Snapshot,
     after: &Snapshot,
     options: &BloatPolicyOptions,
     severity: BloatSeverity,
 ) -> Vec<BloatSignal> {
-    fn container_body_lines(snapshot: &Snapshot) -> BTreeMap<&str, usize> {
-        let mut lines_by_container: BTreeMap<&str, usize> = BTreeMap::new();
-        for (_, sv) in snapshot.live_symbols() {
-            let entry = lines_by_container
-                .entry(sv.container_id.as_str())
-                .or_insert(0);
-            *entry = entry.saturating_add(line_count(&sv.body));
-        }
-        lines_by_container
-    }
-
     let mut signals = Vec::new();
 
     if options.max_container_lines.is_some() || options.warn_container_lines.is_some() {
@@ -769,5 +809,126 @@ pub(super) fn detect_growth_guardrails(
         }
     }
 
+    signals
+}
+
+fn record_sibling<'a>(
+    by_dir: &mut BTreeMap<&'a str, (&'a str, usize)>,
+    path: &'a str,
+    lines: usize,
+    near_cap: usize,
+) {
+    if is_test_container_file(path) || lines < near_cap {
+        return;
+    }
+    let dir = normalized_parent_dir(path);
+    match by_dir.get(dir) {
+        Some(&(best_path, best_lines))
+            if best_lines > lines || (best_lines == lines && best_path <= path) => {}
+        _ => {
+            by_dir.insert(dir, (path, lines));
+        }
+    }
+}
+
+/// Detector 4: Narrow micro-spillover guardrail (`O(C + S)`).
+///
+/// Fires only when a newly created non-test, non-entrypoint container has fewer than
+/// `min_spillover_lines` lines AND sits in the same directory as an existing non-test sibling
+/// container at or above 85% of the configured container line cap.
+pub(super) fn detect_micro_spillovers(
+    before: &Snapshot,
+    after: &Snapshot,
+    peers: &Snapshot,
+    options: &BloatPolicyOptions,
+    severity: BloatSeverity,
+) -> Vec<BloatSignal> {
+    let (Some(min_lines), Some(cap)) = (
+        options.min_spillover_lines,
+        options.max_container_lines.or(options.warn_container_lines),
+    ) else {
+        return Vec::new();
+    };
+    let near_cap = (cap.saturating_mul(85) / 100).max(1);
+    let after_body_lines = container_body_lines(after);
+
+    let mut candidates: Vec<(&str, &str, usize)> = Vec::new();
+    for (cid, container) in &after.containers {
+        if before.containers.contains_key(cid) {
+            continue;
+        }
+        let path = container.path_meta.as_str();
+        if !matches_prefix(path, &options.path_prefix) || !is_spillover_candidate_path(path) {
+            continue;
+        }
+        let lines = container
+            .external_imports
+            .len()
+            .saturating_add(after_body_lines.get(cid.as_str()).copied().unwrap_or(0));
+        if lines > 0 && lines < min_lines {
+            candidates.push((cid.as_str(), path, lines));
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let peer_body_lines = if peers.containers.is_empty() {
+        BTreeMap::new()
+    } else {
+        container_body_lines(peers)
+    };
+    let mut near_cap_by_dir: BTreeMap<&str, (&str, usize)> = BTreeMap::new();
+    for (cid, container) in &after.containers {
+        if !before.containers.contains_key(cid) {
+            continue;
+        }
+        let lines = container
+            .external_imports
+            .len()
+            .saturating_add(after_body_lines.get(cid.as_str()).copied().unwrap_or(0));
+        record_sibling(
+            &mut near_cap_by_dir,
+            container.path_meta.as_str(),
+            lines,
+            near_cap,
+        );
+    }
+    for (cid, container) in &peers.containers {
+        if after.containers.contains_key(cid) {
+            continue;
+        }
+        let lines = container
+            .external_imports
+            .len()
+            .saturating_add(peer_body_lines.get(cid.as_str()).copied().unwrap_or(0));
+        record_sibling(
+            &mut near_cap_by_dir,
+            container.path_meta.as_str(),
+            lines,
+            near_cap,
+        );
+    }
+
+    let mut signals = Vec::new();
+    for (_cid, path, lines) in candidates {
+        let dir = normalized_parent_dir(path);
+        let Some(&(sib_path, sib_lines)) = near_cap_by_dir.get(dir) else {
+            continue;
+        };
+        signals.push(BloatSignal {
+            kind: BloatSignalKind::MicroSpillover,
+            severity,
+            summary: format!(
+                "New container `{path}` ({lines} lines) is a micro-spillover next to near-cap sibling `{sib_path}` ({sib_lines} lines; cap {cap})"
+            ),
+            container_paths: vec![path.to_owned(), sib_path.to_owned()],
+            symbol_ids: Vec::new(),
+            related_symbol_ids: Vec::new(),
+            fix_hint: format!(
+                "Split `{sib_path}` by responsibility into balanced modules (>= {min_lines} lines each) instead of creating a tiny spillover file."
+            ),
+        });
+    }
     signals
 }
