@@ -355,10 +355,17 @@ fn body_bigrams(symbol: &SymbolVersion) -> BTreeSet<(&str, &str)> {
     tokens.windows(2).map(|pair| (pair[0], pair[1])).collect()
 }
 
+/// Body-bigram Jaccard check for a name-colliding helper pair.
+///
+/// Same-directory (or same-container) collisions need `>= 2/3` similarity. Cross-directory
+/// collisions need `>= 4/5`, so unrelated helpers that merely share a name across sibling
+/// directories (e.g. `elem_addr` in `src/llvm/` vs `src/jit/`) are only flagged when they are
+/// near copy-pastes.
 fn has_similar_implementation(
     new_symbol: &SymbolVersion,
     new_body: &BTreeSet<(&str, &str)>,
     existing: &SymbolVersion,
+    same_dir: bool,
 ) -> bool {
     if new_symbol.language != existing.language
         || new_symbol.contract.language != existing.contract.language
@@ -370,10 +377,14 @@ fn has_similar_implementation(
     let existing_body = body_bigrams(existing);
     let shared = new_body.intersection(&existing_body).count();
     let union = new_body.len() + existing_body.len() - shared;
-    shared >= 2 && shared >= union - union / 3
+    let (num, den) = if same_dir { (2, 3) } else { (4, 5) };
+    shared >= 2 && shared * den >= union * num
 }
 
 /// Detector 1: Whole-repo duplicate-helper detection (`O(N_index + N_new * k)`).
+///
+/// A normalized-name collision only counts when the bodies are similar; the similarity bar is
+/// stricter across directories than within one (see `has_similar_implementation`).
 pub(super) fn detect_duplicate_helpers(
     before: &Snapshot,
     after: &Snapshot,
@@ -453,8 +464,11 @@ pub(super) fn detect_duplicate_helpers(
                 if !existed_in_before && existing_sv.symbol_id >= new_sv.symbol_id {
                     continue;
                 }
+                let same_dir = new_sv.container_id == existing_sv.container_id
+                    || new_path.rsplit_once('/').map(|(dir, _)| dir)
+                        == existing_path.rsplit_once('/').map(|(dir, _)| dir);
                 if matched.contains_key(existing_sv.symbol_id.as_str())
-                    || !has_similar_implementation(new_sv, &new_body, existing_sv)
+                    || !has_similar_implementation(new_sv, &new_body, existing_sv, same_dir)
                 {
                     continue;
                 }

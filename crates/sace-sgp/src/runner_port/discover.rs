@@ -44,6 +44,7 @@ pub(super) fn suite(name: &str, command: &[&str]) -> ResolvedSuite {
         cwd: None,
         env: Vec::new(),
         cacheable: true,
+        timeout_secs: None,
     }
 }
 

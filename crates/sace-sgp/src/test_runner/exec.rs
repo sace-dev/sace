@@ -170,7 +170,10 @@ pub(super) fn execute(
             let (summary, commands) = execute_batch(batch, spec, &run_dir, repo_root)?;
             (summary, Some(commands))
         }
-        None => (spawn_and_wait(spec, &run_dir, repo_root)?, None),
+        None => (
+            spawn_and_wait(spec, &run_dir, repo_root)?.noting_timeout(spec),
+            None,
+        ),
     };
     let report = TestRunReport {
         commands,
@@ -238,8 +241,8 @@ pub(super) fn execute_batch(
         command_spec.args.clone_from(args);
         let actual_spec = with_local_runner(command_spec, repo_root);
         let started = wall_clock_now();
-        let outcome =
-            spawn_and_wait(&actual_spec, run_dir, repo_root).unwrap_or_else(|mut error| {
+        let outcome = spawn_and_wait(&actual_spec, run_dir, repo_root).map_or_else(
+            |mut error| {
                 let truncated = error.len() > actual_spec.max_output_bytes;
                 error.truncate(error.floor_char_boundary(actual_spec.max_output_bytes));
                 Outcome {
@@ -251,7 +254,9 @@ pub(super) fn execute_batch(
                     stderr: error,
                     truncated,
                 }
-            });
+            },
+            |outcome| outcome.noting_timeout(&actual_spec),
+        );
         let passed = outcome.success && !outcome.timed_out;
         reports.push(CommandRunReport {
             command: command.clone(),
@@ -942,4 +947,47 @@ pub(super) fn cargo_profile_debug_defaults(
         })
         .map(|key| (key, "0"))
         .collect()
+}
+
+impl Outcome {
+    /// Append [`timeout_message`] to stderr when the run hit its deadline, so a killed run never
+    /// reads as silently empty output.
+    pub(super) fn noting_timeout(mut self, spec: &TestRunSpec) -> Self {
+        // @sace-calls timeout_message
+        if self.timed_out {
+            let command = std::iter::once(spec.command.as_str())
+                .chain(spec.args.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !self.stderr.is_empty() && !self.stderr.ends_with('\n') {
+                self.stderr.push('\n');
+            }
+            self.stderr.push_str(&timeout_message(
+                &command,
+                spec.timeout_ms,
+                spec.config.max_timeout_ms,
+            ));
+            self.stderr.push('\n');
+        }
+        self
+    }
+}
+
+/// The line a timed-out `run_tests` command gets on stderr: it was killed at the deadline (so its
+/// output may be cut short or empty), and how a slow suite opts into a longer limit.
+pub(super) fn timeout_message(command: &str, timeout_ms: u64, max_timeout_ms: u64) -> String {
+    let shown = |ms: u64| {
+        if ms.is_multiple_of(1_000) {
+            format!("{}s", ms / 1_000)
+        } else {
+            format!("{ms}ms")
+        }
+    };
+    format!(
+        "sace: TIMED OUT after {}: `{command}` was killed (its output may be incomplete or \
+         empty). A slow suite can set `timeout_secs = <n>` in its sace.toml `[tests.<name>]` \
+         table (server ceiling {}).",
+        shown(timeout_ms),
+        shown(max_timeout_ms)
+    )
 }

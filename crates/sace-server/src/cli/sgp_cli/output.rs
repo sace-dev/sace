@@ -530,7 +530,13 @@ fn render_test(result: &Value, out: &mut String) -> bool {
             }
         }
     }
-    let verdict = if passed { "passed" } else { "failed" };
+    let verdict = if passed {
+        "passed"
+    } else if result["timed_out"] == true {
+        "failed (TIMED OUT)"
+    } else {
+        "failed"
+    };
     if result["cached"] == true {
         if let Some(original_ms) = result["original_duration_ms"].as_u64() {
             let _ = writeln!(out, "test {verdict} [cached, original {original_ms}ms]");

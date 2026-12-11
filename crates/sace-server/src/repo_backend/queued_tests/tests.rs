@@ -211,3 +211,49 @@ fn hosted_staged_test_waits_for_budget_without_blocking_staging()
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn a_failing_check_blocks_the_commit_until_that_same_check_passes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!(
+        "sace-queued-outcomes-{}-{}",
+        std::process::id(),
+        sace_sgp::SystemClock.now_ms()
+    ));
+    fs::create_dir_all(&root)?;
+    let queue = Queue::new(Arc::new(SqliteStore::open(root.join("repo.sqlite"), 4)?));
+    let (suite_a, suite_b) = (json!({"suite":"a"}), json!({"suite":"b"}));
+    // Ungated (immediate) runs: A fails, then a DIFFERENT suite B passes.
+    queue.record_outcome(7, "r1", &suite_a, false);
+    queue.record_outcome(7, "r1", &suite_b, true);
+    let refusal = queue.commit_gate(7, "r1", "base").unwrap_err();
+    assert_eq!(refusal["code"], "test_gate_failed");
+    assert_eq!(refusal["failing_tests"], json!(["--suite a"]));
+    queue.record_outcome(7, "r1", &suite_a, true);
+    assert_eq!(queue.commit_gate(7, "r1", "base"), Ok(None));
+    // Gated (queued) runs: B's passing job replaces A's failed one, yet A still blocks.
+    let a = queue.register(7, "owner", "r1".into(), "base", "a".into(), None)?;
+    queue.update(&a, Status::Failed, Some(json!({"passed":false})));
+    queue.record_outcome(7, "r1", &suite_a, false);
+    let b = queue.register(7, "owner", "r1".into(), "base", "b".into(), None)?;
+    queue.update(&b, Status::Passed, Some(json!({"passed":true})));
+    queue.record_outcome(7, "r1", &suite_b, true);
+    assert_eq!(
+        queue.commit_gate(7, "r1", "base").unwrap_err()["failing_tests"],
+        json!(["--suite a"])
+    );
+    let a = queue.register(7, "owner", "r1".into(), "base", "a".into(), None)?;
+    queue.update(&a, Status::Passed, Some(json!({"passed":true})));
+    queue.record_outcome(7, "r1", &suite_a, true);
+    assert!(matches!(queue.commit_gate(7, "r1", "base"), Ok(Some(_))));
+    // A new staged edit (another revision) invalidates every earlier pass.
+    assert_eq!(
+        queue.commit_gate(7, "r2", "base").unwrap_err()["code"],
+        "test_stale"
+    );
+    queue.close(7);
+    assert_eq!(queue.commit_gate(7, "r1", "base"), Ok(None));
+    drop(queue);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

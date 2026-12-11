@@ -128,6 +128,8 @@ struct State {
     waiting: VecDeque<Waiting>,
     /// A dispatcher thread is alive and will look at `waiting` again.
     dispatching: bool,
+    /// The latest pass/fail of each suite / command per tx (the per-check commit gate).
+    outcomes: outcomes::Outcomes,
 }
 
 /// A passing queued test a commit may rely on: the job and the snapshot it tested, which
@@ -303,7 +305,8 @@ impl Queue {
     /// May `tx_id` (staged `revision` on `base_snapshot`) commit? `Ok(None)`: ungated.
     /// `Ok(Some(pass))`: gated and its passing test covers exactly this revision and base;
     /// Phase 2 checks the tested base and any certified disjoint ancestry under the commit lock.
-    /// `Err`: a `test_pending` / `test_stale` / `test_gate_failed` refusal.
+    /// `Err`: a `test_pending` / `test_stale` / `test_gate_failed` refusal, the latter also
+    /// whenever the latest run of ANY suite / command on `revision` failed (ungated or not).
     pub(super) fn commit_gate(
         &self,
         tx_id: u64,
@@ -311,6 +314,8 @@ impl Queue {
         base_snapshot: &str,
     ) -> Result<Option<GatePass>, Value> {
         let state = self.lock();
+        // @sace-calls check
+        state.outcomes.check(tx_id, revision)?;
         let gate = self.gates.get_scoped_tx_test_gate(tx_id).map_err(|error| {
             json!({
                 "code":"test_gate_failed", "tx_id":tx_id, "tx_alive":true,
@@ -360,6 +365,8 @@ impl Queue {
     pub(super) fn close(&self, tx_id: u64) {
         let mut state = self.lock();
         state.jobs_by_tx.remove(&tx_id);
+        // @sace-calls forget
+        state.outcomes.forget(tx_id);
         state.waiting.retain(|waiting| waiting.key.tx_id != tx_id);
         if let Err(error) = self.gates.clear_tx_test_gate(tx_id) {
             // Fail closed: a leftover gate only ever refuses a commit, and the tx row's
@@ -661,6 +668,8 @@ fn run(
     } else {
         Status::Failed
     };
+    // @sace-calls record_outcome
+    queue.record_outcome(key.tx_id, &key.revision, args, status == Status::Passed);
     queue.update(key, status, Some(response.result.clone()));
     response
 }
@@ -669,6 +678,7 @@ fn finish_and_cache_immediate(
     handle: &crate::registry::RepoHandle,
     call: &super::ToolCall<'_>,
     tx_id: u64,
+    revision: &str,
     pending: sace_sgp::test_runner::RunTestsCall,
     slot: Option<&super::WarmTestSlot<'_>>,
 ) -> Value {
@@ -680,6 +690,12 @@ fn finish_and_cache_immediate(
         Some(slot) if !pending.is_cache_hit() => super::finish_warm_test(handle, pending, slot),
         _ => pending.finish(handle.adapter().as_ref()),
     };
+    handle.test_queue().record_outcome(
+        tx_id,
+        revision,
+        call.args,
+        response.ok && response.result["passed"] == true,
+    );
     if response.ok
         && let Some(key) = cache_key
     {
@@ -765,7 +781,7 @@ pub(super) fn schedule(
         if !has_gate && (cache_hit || immediate.is_some()) {
             drop(inner);
             let slot = immediate.as_ref().map(|(_, s)| s);
-            return finish_and_cache_immediate(handle, call, tx_id, pending, slot);
+            return finish_and_cache_immediate(handle, call, tx_id, &revision, pending, slot);
         }
         if !cache_hit && immediate.is_none() && !queue.has_room() {
             return queue_full(call, tx_id);
@@ -808,6 +824,7 @@ pub(super) fn schedule(
                 return refusal;
             }
             let response = pending.finish(handle.adapter().as_ref());
+            queue.record_outcome(tx_id, &key.revision, call.args, true);
             queue.update(&key, Status::Passed, Some(response.result.clone()));
             return reply(call, response);
         }
@@ -875,6 +892,8 @@ pub(super) fn status(
         ),
     }
 }
+
+mod outcomes;
 
 #[cfg(test)]
 mod tests;

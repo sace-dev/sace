@@ -172,6 +172,10 @@ pub struct TestSuite {
     /// content-addressed test cache (`models/test_cache.qnt`). Default: `true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cacheable: Option<bool>,
+    /// Per-suite `run_tests` timeout in whole seconds (`timeout_secs`, positive). Unset keeps
+    /// the server default; always capped by the server's timeout ceiling.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 /// `[sandbox]`.
@@ -314,6 +318,8 @@ pub struct LocalSuite {
     pub env: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cacheable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 /// A suite resolved for one run: committed suite, local overrides and machine values.
@@ -327,6 +333,9 @@ pub struct ResolvedSuite {
     pub cwd: Option<String>,
     pub env: Vec<(String, String)>,
     pub cacheable: bool,
+    /// `timeout_secs` (local override, else committed); `None` uses the server default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 /// Local file name of `repo_id`'s `local.toml` inside the data dir.
@@ -539,6 +548,7 @@ impl RepoConfig {
                 .and_then(|s| s.cacheable)
                 .or(base.cacheable)
                 .unwrap_or(true),
+            timeout_secs: overrides.and_then(|s| s.timeout_secs).or(base.timeout_secs),
         })
     }
 
@@ -642,6 +652,7 @@ impl LocalConfig {
                     .unwrap_or_default();
                 let runner = suite_runner(&mut f, &mut issues);
                 let narrow = narrow_template(&mut f, &mut issues);
+                let timeout_secs = parse::suite_timeout_secs(&mut f, &mut issues);
                 let cacheable = match f.take("cacheable") {
                     None => None,
                     Some(Value::Bool(b)) => Some(b),
@@ -662,6 +673,7 @@ impl LocalConfig {
                         "runner",
                         "narrow",
                         "cacheable",
+                        "timeout_secs",
                     ],
                     &mut issues,
                 );
@@ -675,6 +687,7 @@ impl LocalConfig {
                         narrow,
                         env,
                         cacheable,
+                        timeout_secs,
                     },
                 );
             }

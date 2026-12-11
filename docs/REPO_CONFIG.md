@@ -53,6 +53,7 @@ cwd = "backend/django"                  # working directory in the run_tests san
 match = ["backend/django/**/test_*.py"] # the test files this suite runs
 env = { DJANGO_ENV = "local_test" }
 requires_local = ["DJANGO_LOCAL_TEST_PG_PORT"]  # each machine provides it; never committed
+timeout_secs = 180                      # optional: this suite's run_tests limit (default 60s, capped by the server ceiling)
 
 [codegen.tokens]
 command = "python3"
@@ -73,7 +74,9 @@ forge_host = "ghe.corp.internal:8443"   # optional: the forge's web host when it
 
 Paths are repo-relative with `/` separators on every OS. Globs use the text adapter's syntax: `*`
 (within a segment), `?`, `**` (any depth); a glob without `/` matches the file name. Only strings,
-booleans, arrays and tables are accepted, with an unsigned decimal integer for `codegen.<name>.timeout_ms`.
+booleans, arrays and tables are accepted, with an unsigned decimal integer for `codegen.<name>.timeout_ms`
+and a positive whole number of seconds for `tests.<name>.timeout_secs`. A run that hits its limit is
+killed, fails (it is never cached), and its stderr ends with `TIMED OUT after <n>s`.
 Unknown keys are refused with the list of valid ones.
 
 ### What each section does
@@ -324,7 +327,7 @@ command = ["venv_django/Scripts/python.exe", "-m", "pytest", "--reuse-db"]
 remote = "upstream"
 ```
 
-It accepts `[env]`, `[tests.<name>]` (`command`, `cwd`, `match`, `env`, `runner`, `narrow`; a suite that exists only
+It accepts `[env]`, `[tests.<name>]` (`command`, `cwd`, `match`, `env`, `runner`, `narrow`, `cacheable`, `timeout_secs`; a suite that exists only
 locally must set `command`) and `[bridges.git]`. It refuses `[repo]` and `[[adapters]]`: they change
 the graph, and every machine must import the same snapshot. A `requires_local` value comes only
 from this file, never from the server's own environment: a suite can be staged in an uncommitted

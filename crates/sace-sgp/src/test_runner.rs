@@ -707,6 +707,8 @@ struct CommandBatch {
     commands: Vec<(String, Vec<String>)>,
     fail_fast: bool,
     pub cacheable: bool,
+    /// Longest `timeout_secs` of the suites batched by a default run (#298), else `None`.
+    timeout_secs: Option<u64>,
 }
 
 impl PreparedTestRun {
@@ -972,3 +974,6 @@ pub fn run_tests(
 ) -> Result<TestRunReport, String> {
     prepare_tests(store, repo_root, target, spec.clone())?.run(adapter)
 }
+
+#[cfg(test)]
+mod timeout_tests;

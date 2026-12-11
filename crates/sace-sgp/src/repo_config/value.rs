@@ -189,11 +189,13 @@ impl Parser<'_> {
                         .map_err(|_| self.error("expected an unsigned decimal timeout_ms"))?;
                     // Keep this field's decimal digits in the parser's existing scalar format.
                     Value::String(millis.to_string())
-                } else if matches!(full.as_slice(), [section, key]
+                } else if (matches!(full.as_slice(), [section, key]
                     if section == "policy"
                         && matches!(key.as_str(), "max_container_lines" | "max_symbol_lines"
                             | "warn_container_lines" | "warn_symbol_lines"
                             | "min_spillover_lines"))
+                    || matches!(full.as_slice(), [section, _, key]
+                        if section == "tests" && key == "timeout_secs"))
                     && self
                         .peek()
                         .is_some_and(|b| b.is_ascii_digit() || b == b'+' || b == b'-')

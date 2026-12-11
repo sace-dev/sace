@@ -2,14 +2,14 @@ use super::*;
 use sace_model::EdgeKind;
 use sace_model::{Container, Contract, DependencyEdge};
 
-fn make_container(id: &str, path: &str, members: &[&str]) -> Container {
+pub(super) fn make_container(id: &str, path: &str, members: &[&str]) -> Container {
     let mut c = Container::new(id, "generic", "module", path, false);
     c.members = members.iter().map(|s| (*s).to_owned()).collect();
     c.rehash();
     c
 }
 
-fn make_symbol(
+pub(super) fn make_symbol(
     id: &str,
     container_id: &str,
     kind: &str,
@@ -51,7 +51,7 @@ fn make_symbol(
     sv
 }
 
-fn snapshot_from(containers: Vec<Container>, symbols: Vec<SymbolVersion>) -> Snapshot {
+pub(super) fn snapshot_from(containers: Vec<Container>, symbols: Vec<SymbolVersion>) -> Snapshot {
     let cmap = containers
         .into_iter()
         .map(|c| (c.container_id.clone(), c))

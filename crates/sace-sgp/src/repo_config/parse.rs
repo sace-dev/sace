@@ -291,6 +291,8 @@ fn test_suite(mut f: Fields, issues: &mut Vec<ConfigIssue>) -> TestSuite {
     }
     let runner = suite_runner(&mut f, issues);
     let narrow = narrow_template(&mut f, issues);
+    // @sace-calls suite_timeout_secs
+    let timeout_secs = suite_timeout_secs(&mut f, issues);
     let cacheable = match f.take("cacheable") {
         None => None,
         Some(Value::Bool(b)) => Some(b),
@@ -312,6 +314,7 @@ fn test_suite(mut f: Fields, issues: &mut Vec<ConfigIssue>) -> TestSuite {
             "runner",
             "narrow",
             "cacheable",
+            "timeout_secs",
         ],
         issues,
     );
@@ -324,6 +327,7 @@ fn test_suite(mut f: Fields, issues: &mut Vec<ConfigIssue>) -> TestSuite {
         runner,
         narrow,
         cacheable,
+        timeout_secs,
     }
 }
 
@@ -913,4 +917,24 @@ pub fn extract_repo_excludes_best_effort(toml_text: &str) -> Vec<String> {
     repo.remove("exclude").map_or_else(Vec::new, |value| {
         glob_list("repo.exclude", value, &mut Vec::new())
     })
+}
+
+/// Optional `[tests.<name>] timeout_secs`: a positive whole number of seconds this suite's
+/// `run_tests` may run before it is killed (the value parser already refused non-integers with
+/// their line); `0` is refused here.
+pub(super) fn suite_timeout_secs(f: &mut Fields, issues: &mut Vec<ConfigIssue>) -> Option<u64> {
+    match f.take("timeout_secs")? {
+        Value::Integer(secs) if secs > 0 => Some(secs),
+        other => {
+            let found = match other {
+                Value::Integer(n) => n.to_string(),
+                other => other.kind().to_owned(),
+            };
+            issues.push(ConfigIssue::new(
+                f.key("timeout_secs"),
+                format!("must be a positive whole number of seconds, not {found}"),
+            ));
+            None
+        }
+    }
 }

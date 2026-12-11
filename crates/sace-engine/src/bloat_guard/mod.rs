@@ -418,3 +418,6 @@ pub fn check_tx_bloat_policy(
 mod tests;
 
 mod member_calls;
+
+#[cfg(test)]
+mod duplicate_scope_tests;

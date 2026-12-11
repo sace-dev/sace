@@ -96,6 +96,7 @@ fn default_test_run(
                     .collect(),
                 fail_fast: true,
                 cacheable: many.iter().all(|s| s.cacheable),
+                timeout_secs: many.iter().filter_map(|s| s.timeout_secs).max(),
             }),
         )),
     }
@@ -152,6 +153,7 @@ fn parse_command_batch(params: &Value) -> Result<Option<CommandBatch>, String> {
         commands,
         fail_fast,
         cacheable: true,
+        timeout_secs: None,
     }))
 }
 
@@ -215,6 +217,14 @@ impl SgpServer {
         if let Some(first) = batch.as_ref().and_then(|batch| batch.commands.first()) {
             (command, args) = first.clone();
         }
+        // An explicit `timeout_ms` wins; else the suite's (or batched suites') `timeout_secs`.
+        let timeout_ms = timeout_ms.or_else(|| {
+            suite
+                .as_ref()
+                .and_then(|s| s.timeout_secs)
+                .or_else(|| batch.as_ref().and_then(|b| b.timeout_secs))
+                .map(|secs| secs.saturating_mul(1_000))
+        });
         let mut spec = TestRunSpec::new(command, args, timeout_ms, max_out);
         if let Some(suite) = &suite {
             spec.env.clone_from(&suite.env);

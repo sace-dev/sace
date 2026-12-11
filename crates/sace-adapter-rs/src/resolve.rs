@@ -517,3 +517,6 @@ mod workspace_dependency_tests;
 
 #[cfg(test)]
 mod pkg_siblings_tests;
+
+#[cfg(test)]
+mod use_import_call_tests;
