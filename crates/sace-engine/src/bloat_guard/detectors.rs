@@ -1,4 +1,5 @@
 use super::member_calls::{MemberCallSite, has_unresolved_member_caller};
+use super::relocation::is_relocated_container;
 use super::{BloatPolicyOptions, BloatSeverity, BloatSignal, BloatSignalKind};
 use crate::adapter::{LanguageAdapter, visibility_is_one_of};
 use crate::graph_audit::{declaration_covers, symbol_declared_targets};
@@ -849,7 +850,8 @@ fn record_sibling<'a>(
 ///
 /// Fires only when a newly created non-test, non-entrypoint container has fewer than
 /// `min_spillover_lines` lines AND sits in the same directory as an existing non-test sibling
-/// container at or above 85% of the configured container line cap.
+/// container at or above 85% of the configured container line cap. An existing file relocated
+/// by a move (every member comes from a container that no longer exists) is not new.
 pub(super) fn detect_micro_spillovers(
     before: &Snapshot,
     after: &Snapshot,
@@ -857,6 +859,7 @@ pub(super) fn detect_micro_spillovers(
     options: &BloatPolicyOptions,
     severity: BloatSeverity,
 ) -> Vec<BloatSignal> {
+    // @sace-calls is_relocated_container
     let (Some(min_lines), Some(cap)) = (
         options.min_spillover_lines,
         options.max_container_lines.or(options.warn_container_lines),
@@ -879,7 +882,7 @@ pub(super) fn detect_micro_spillovers(
             .external_imports
             .len()
             .saturating_add(after_body_lines.get(cid.as_str()).copied().unwrap_or(0));
-        if lines > 0 && lines < min_lines {
+        if lines > 0 && lines < min_lines && !is_relocated_container(before, after, cid) {
             candidates.push((cid.as_str(), path, lines));
         }
     }

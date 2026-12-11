@@ -775,6 +775,7 @@ pub use validation::{
     LocalAnalysis, MovePlan, RuntimePersistenceWarning, SymbolAnalysis, SymbolRewrite,
     VALIDATION_INPUT_KIND, ValidationHints, inject_referenced_validation_inputs,
     matches_validation_auxiliary_file, materialize_validation_inputs, normalize_validation_path,
+    plan_verbatim_moves,
 };
 
 /// Language-neutral mock adapter for engine unit tests of the structured capability hooks: its

@@ -13,7 +13,7 @@ Workflow (main-first + slice_pr):
   (4) quarantined / untrusted runs.
 
 Read:
-  grep <pattern> [--prefix <p>] [--limit <n>]      Find text in symbol bodies
+  grep <pattern> [--prefix <p>] [--limit <n>]      Find text in symbol bodies and file headers
   search <query> [--prefix <p>] [--kind <k>] [--limit <n>]
   list [--prefix <p>] [--paths-only] [--limit <n>]  List files (containers)
   callers <target>                                  Who references a symbol
@@ -26,7 +26,7 @@ Write (staged in the sticky transaction on `main` by default):
   edit <target> [--old <s> --new <s> | --body <s> | --file <p> | stdin]
   write-file <path> [--file <p> | stdin] [--overwrite]
   rename <target> <new-name> [--metadata-only]      Rename a symbol and update callers/imports
-  move <from1> <to1> [<from2> <to2> ...] [--dry-run]
+  move <from1> <to1> [<from2> <to2> ...] [--dry-run] [--raw]
   replace <from> <to> [--preserve-case] [--prefix <p>] [--exclude <glob>] [--dry-run] [--limit <n>]
 Review and land:
   diff [<from>..<to> | <commit>] [--validate] [--seam-signals] [--prefix <p>]
@@ -35,7 +35,7 @@ Review and land:
   pr [--stack] [--draft] [--dry-run] [--title <t>] [--export-dir <dir>] [--commits <ids>] [--agent <a>]  Slice & export clean PRs off `main` (`slice_pr`)
   pr --export-only --out <dir> [--branch <b>] [--surgical]  Export a branch to Git
 Other:
-  run [--file <p> | --pipeline <json> | --json <pipeline> | stdin]  Raw JSON SGP pipeline
+  run [--file <p> | --pipeline <json> | --json <pipeline> | stdin]  Raw JSON SGP pipeline (incl. stage_batch)
   tx [status | list | show <id> | diff <id> | adopt <id> [--force] | export <id> [--out <dir>] | abort [<id>] | rebase]
   watch [--once] [--interval <secs>]                Live swarm progress, ETA & stall alerts
   hook-guard                                        PreToolUse guard (reads the hook on stdin)
@@ -164,7 +164,7 @@ const WRITE_FILE_OPTS: &[Opt] = &[
     Opt::flag("validate"),
 ];
 
-const MOVE_OPTS: &[Opt] = &[Opt::flag("dry-run")];
+const MOVE_OPTS: &[Opt] = &[Opt::flag("dry-run"), Opt::flag("raw")];
 const RENAME_OPTS: &[Opt] = &[Opt::flag("metadata-only"), Opt::flag("validate")];
 const DIFF_OPTS: &[Opt] = &[Opt::flag("seam-signals"), PREFIX, Opt::flag("validate")];
 

@@ -20,8 +20,8 @@ pub use adapter::{
     IndexedImport, IndexedImportBaseline, IndexedImportResult, IndexedImportSemantics,
     LanguageAdapter, LocalAnalysis, MovePlan, ParsedSymbol, PinnedSourceLookup,
     RuntimePersistenceWarning, SimClock, SoundnessMode, SplicePolicy, SymbolAnalysis,
-    SymbolRewrite, SyntaxError, ValidationHints, count_markers, reverse_dependents,
-    visibility_is_one_of,
+    SymbolRewrite, SyntaxError, ValidationHints, count_markers, plan_verbatim_moves,
+    reverse_dependents, visibility_is_one_of,
 };
 pub use bloat_guard::{
     BloatCounts, BloatPolicyOptions, BloatReport, BloatSeverity, BloatSignal, BloatSignalKind,

@@ -135,6 +135,40 @@ pub(super) fn normalize_targets<D: FnMut(&str, Value) -> ToolResponse>(
     Ok(())
 }
 
+/// Resolve the selectors inside every `stage_batch` op (`target`, `@sN` handles, `path::Name`)
+/// exactly as for the matching single-op step, so a batch addresses symbols like `sgp edit`.
+pub(super) fn normalize_batch_targets<D: FnMut(&str, Value) -> ToolResponse>(
+    pipeline: &mut Pipeline<'_, D>,
+    args: &mut Map<String, Value>,
+) -> Result<(), Failure> {
+    // @sace-calls normalize_targets
+    let Some(Value::Array(ops)) = args.get_mut("ops") else {
+        return Ok(());
+    };
+    for (index, item) in ops.iter_mut().enumerate() {
+        let Value::Object(fields) = item else {
+            return Err(Failure::input(format!(
+                "stage_batch op #{index} must be an object"
+            )));
+        };
+        let tool = fields
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if fields.contains_key("tx_id") || fields.contains_key("ref") {
+            return Err(Failure::input(format!(
+                "stage_batch op #{index}: set tx_id and ref under tx, not on an op"
+            )));
+        }
+        normalize_targets(pipeline, Op::StageBatch, &tool, fields).map_err(|failure| Failure {
+            reason: format!("stage_batch op #{index} ({tool}): {}", failure.reason),
+            ..failure
+        })?;
+    }
+    Ok(())
+}
+
 fn read_complete_outline<D: FnMut(&str, Value) -> ToolResponse>(
     pipeline: &mut Pipeline<'_, D>,
     path: &str,

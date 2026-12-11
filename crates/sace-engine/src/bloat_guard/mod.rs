@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_BLOAT_SIGNALS: usize = 64;
 
 mod detectors;
+mod relocation;
 
 #[cfg(test)]
 use detectors::is_test_path;
@@ -349,7 +350,8 @@ fn analyze_with_candidates(
 }
 
 /// Enforce opt-in `[policy]` bloat guardrails on a staged transaction when
-/// `policy.effective_enforcement() == PolicyEnforcement::Error`.
+/// `policy.effective_enforcement() == PolicyEnforcement::Error`, as `commit`, `preview_tx` and
+/// `rebase_tx` do: every guardrail, `min_spillover_lines` included.
 ///
 /// Fast-paths to `Ok(())` with zero snapshot reads whenever bloat guardrails are unset or set to
 /// advisory `warn` mode.
@@ -365,6 +367,39 @@ pub fn check_tx_bloat_policy(
     policy: &RepoPolicy,
     adapter: Option<&dyn LanguageAdapter>,
 ) -> Result<(), CommitError> {
+    // @sace-calls enforce_tx_bloat_policy
+    enforce_tx_bloat_policy(store, tx, head_snapshot_id, derived, policy, adapter, true)
+}
+
+/// [`check_tx_bloat_policy`] for one staging call. `min_spillover_lines` judges a finished file,
+/// so it waits for `commit` / `preview_tx`: a file created header-first, or filled in over
+/// several staging calls, is not refused while it is still half-populated.
+///
+/// # Errors
+/// As [`check_tx_bloat_policy`], minus the `min_spillover_lines` denial.
+pub(crate) fn check_staged_tx_bloat_policy(
+    store: &dyn ObjectStore,
+    tx: &TxHandle,
+    head_snapshot_id: &str,
+    derived: &BTreeMap<SymbolId, SymbolVersion>,
+    policy: &RepoPolicy,
+    adapter: Option<&dyn LanguageAdapter>,
+) -> Result<(), CommitError> {
+    // @sace-calls enforce_tx_bloat_policy
+    enforce_tx_bloat_policy(store, tx, head_snapshot_id, derived, policy, adapter, false)
+}
+
+/// Shared body of [`check_tx_bloat_policy`] (`at_commit`) and
+/// [`check_staged_tx_bloat_policy`] (staging: no `min_spillover_lines`).
+fn enforce_tx_bloat_policy(
+    store: &dyn ObjectStore,
+    tx: &TxHandle,
+    head_snapshot_id: &str,
+    derived: &BTreeMap<SymbolId, SymbolVersion>,
+    policy: &RepoPolicy,
+    adapter: Option<&dyn LanguageAdapter>,
+    at_commit: bool,
+) -> Result<(), CommitError> {
     if policy.effective_enforcement() != PolicyEnforcement::Error
         || !policy.has_active_bloat_checks()
     {
@@ -373,6 +408,7 @@ pub fn check_tx_bloat_policy(
     let options = BloatPolicyOptions {
         warn_container_lines: None,
         warn_symbol_lines: None,
+        min_spillover_lines: policy.min_spillover_lines.filter(|_| at_commit),
         ..BloatPolicyOptions::from_repo_policy(policy)
     };
     if !options.any_enabled() {
@@ -421,3 +457,6 @@ mod member_calls;
 
 #[cfg(test)]
 mod duplicate_scope_tests;
+
+#[cfg(test)]
+mod spillover_tests;

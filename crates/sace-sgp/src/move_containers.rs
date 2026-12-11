@@ -247,6 +247,34 @@ fn format_plan_move_error(
     )
 }
 
+/// `raw: true` plan: every container `moves` names relocates verbatim, whatever its language
+/// (same header, member bodies and symbol ids; no importer, `mod` declaration or path is
+/// rewritten), planned by [`sace_engine::plan_verbatim_moves`] over every staged container. Use
+/// it where the owning adapter cannot plan the move (e.g. a Rust file moving to another crate);
+/// fix the references in the same transaction.
+fn raw_move_plan(
+    store: &dyn ObjectStore,
+    tx: &TxHandle,
+    containers: &BTreeMap<ContainerId, Container>,
+    moves: &[ContainerMoveRequest],
+) -> Result<(Snapshot, MovePlan), String> {
+    // @sace-calls plan_verbatim_moves
+    let plan = sace_engine::plan_verbatim_moves(containers.values(), moves, &|_, _| Ok(()))
+        .map_err(|e| format!("raw move: {e}"))?;
+    let ids: BTreeMap<&str, &ContainerId> = containers
+        .values()
+        .map(|c| (c.path_meta.as_str(), &c.container_id))
+        .collect();
+    let relocated: BTreeSet<ContainerId> = plan
+        .container_renames
+        .iter()
+        .filter_map(|r| ids.get(r.from_path.as_str()).map(|id| (*id).clone()))
+        .collect();
+    let overlay =
+        CommitEngine::tx_overlay_containers(store, tx, &relocated).map_err(|e| e.to_string())?;
+    Ok((overlay, plan))
+}
+
 impl SgpServer {
     /// `tools/list` entries of the bulk-move tools.
     pub(crate) fn move_tool_schemas() -> Value {
@@ -262,13 +290,16 @@ impl SgpServer {
                 }
             }
         });
+        let raw = json!({ "type": "boolean", "default": false, "description": "Relocate the files verbatim in any language (same header, bodies and symbol ids; nothing that refers to them is rewritten), e.g. a Rust file moving to another crate. Fails if a target path exists" });
         json!([
-            { "name": "move_containers", "description": "Atomic bulk file / namespace move: the adapter plans new paths + headers and every caller's rewritten imports / bodies; unless dry_run=true, all of it is staged in tx_id all-or-nothing. Returns the plan incl. advisory external_file_edits, dynamic_string_warnings, runtime_persistence_warnings to review before commit. Checked at commit / preview_tx; validate: true also checks now", "inputSchema": { "type": "object", "required": ["tx_id", "moves"], "properties": { "tx_id": { "type": "integer" }, "moves": moves, "dry_run": { "type": "boolean", "description": "Only return the plan; stage nothing" }, "validate": { "type": "boolean", "default": false } } } },
-            { "name": "plan_move_containers", "description": "Dry run of move_containers against tx_id's base + staged edits; stages nothing", "inputSchema": { "type": "object", "required": ["tx_id", "moves"], "properties": { "tx_id": { "type": "integer" }, "moves": moves } } }
+            { "name": "move_containers", "description": "Atomic bulk file / namespace move: the adapter plans new paths + headers and every caller's rewritten imports / bodies; unless dry_run=true, all of it is staged in tx_id all-or-nothing. Returns the plan incl. advisory external_file_edits, dynamic_string_warnings, runtime_persistence_warnings to review before commit. Checked at commit / preview_tx; validate: true also checks now", "inputSchema": { "type": "object", "required": ["tx_id", "moves"], "properties": { "tx_id": { "type": "integer" }, "moves": moves, "dry_run": { "type": "boolean", "description": "Only return the plan; stage nothing" }, "raw": raw, "validate": { "type": "boolean", "default": false } } } },
+            { "name": "plan_move_containers", "description": "Dry run of move_containers against tx_id's base + staged edits; stages nothing", "inputSchema": { "type": "object", "required": ["tx_id", "moves"], "properties": { "tx_id": { "type": "integer" }, "moves": moves, "raw": raw } } }
         ])
     }
 
-    /// `move_containers {tx_id, moves, dry_run?}` (`plan_move_containers` forces `dry_run`).
+    /// `move_containers {tx_id, moves, dry_run?, raw?}` (`plan_move_containers` forces `dry_run`).
+    /// `raw: true` relocates the files verbatim in any language ([`raw_move_plan`]) instead of
+    /// asking the owning adapter to plan the move and rewrite references.
     pub(crate) fn move_containers(
         &mut self,
         store: &dyn ObjectStore,
@@ -287,6 +318,10 @@ impl SgpServer {
             None | Some(Value::Null) => false,
             Some(value) => value.as_bool().ok_or("`validate` must be a boolean")?,
         };
+        let raw = match params.get("raw") {
+            None | Some(Value::Null) => false,
+            Some(value) => value.as_bool().ok_or("`raw` must be a boolean")?,
+        };
         let moves = parse_moves(params)?;
         let tx = self
             .commit_engine
@@ -300,18 +335,24 @@ impl SgpServer {
             .collect();
         containers.extend(tx.container_writes.clone());
         containers.retain(|cid, _| !tx.deleted_containers.contains(cid));
-        let language = sace_engine::router::move_language(containers.values(), &moves)?;
-        let overlay = move_overlay(
-            store,
-            tx,
-            &containers,
-            &language,
-            &moves,
-            adapter.move_advisory_candidate(&language),
-        )?;
-        let plan = adapter
-            .plan_move_containers(&overlay, &moves)
-            .map_err(|err| format_plan_move_error(&language, err, failure_detail))?;
+        // @sace-calls raw_move_plan
+        let (overlay, plan) = if raw {
+            raw_move_plan(store, tx, &containers, &moves)?
+        } else {
+            let language = sace_engine::router::move_language(containers.values(), &moves)?;
+            let overlay = move_overlay(
+                store,
+                tx,
+                &containers,
+                &language,
+                &moves,
+                adapter.move_advisory_candidate(&language),
+            )?;
+            let plan = adapter
+                .plan_move_containers(&overlay, &moves)
+                .map_err(|err| format_plan_move_error(&language, err, failure_detail))?;
+            (overlay, plan)
+        };
         let paths: BTreeSet<&str> = containers.values().map(|c| c.path_meta.as_str()).collect();
         for rename in &plan.container_renames {
             if paths.contains(rename.to_path.as_str()) {

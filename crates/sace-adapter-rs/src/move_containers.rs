@@ -692,7 +692,7 @@ pub(crate) fn plan(
                     && parent(path) == parent(dest))
             {
                 return Err(format!(
-                    "Rust move crosses crate roots: `{path}` -> `{dest}`"
+                    "Rust move crosses crate roots: `{path}` -> `{dest}`; relocate the file verbatim with `sgp move --raw` (`move_containers` `raw: true`), then fix its `mod` declarations and cross-crate imports in the same transaction"
                 ));
             }
             if old.path.is_empty() != new.path.is_empty() {

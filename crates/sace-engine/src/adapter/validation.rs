@@ -385,3 +385,106 @@ pub fn inject_referenced_validation_inputs(
     }
     materialize_validation_inputs(view.to_mut(), source, &candidates, project)
 }
+
+/// Plan a verbatim relocation: every container `moves` names (an exact path, or each container
+/// under a directory prefix) moves to its new path with its header, member bodies and symbol ids
+/// unchanged, and nothing that refers to it is rewritten. `move_containers` uses it for
+/// `raw: true` (any language), and adapters whose files hold no path-dependent content (plain
+/// text) plan every move with it. `accept` vets each moved container and its destination, e.g.
+/// its language or whether the adapter selects the new path.
+///
+/// Fails closed on an empty `moves`, an unsafe or empty path (absolute, `..`, NUL, empty or `.`
+/// segments), a source with no container at or under it, a move onto itself, a container moved
+/// twice, duplicate destinations, a destination that already holds a container, and a final
+/// layout where one container path is a directory prefix of another.
+///
+/// # Errors
+/// A message naming the offending move.
+pub fn plan_verbatim_moves<'a>(
+    containers: impl IntoIterator<Item = &'a Container>,
+    moves: &[ContainerMoveRequest],
+    accept: &dyn Fn(&Container, &str) -> Result<(), String>,
+) -> Result<MovePlan, String> {
+    if moves.is_empty() {
+        return Err("plan_move_containers: `moves` is empty".into());
+    }
+    let normalize = |raw: &str| -> Result<String, String> {
+        let trimmed = raw.trim();
+        let path = trimmed.strip_prefix("./").unwrap_or(trimmed);
+        let path = path.strip_suffix('/').unwrap_or(path);
+        crate::validate_container_path(path)
+            .map_err(|e| format!("invalid move path `{raw}`: {e}"))?;
+        Ok(path.to_owned())
+    };
+    let by_path: BTreeMap<&str, &Container> = containers
+        .into_iter()
+        .map(|c| (c.path_meta.as_str(), c))
+        .collect();
+    let mut renames: BTreeMap<String, String> = BTreeMap::new();
+    let mut destinations: BTreeSet<String> = BTreeSet::new();
+    for request in moves {
+        let from = normalize(&request.from_path)?;
+        let to = normalize(&request.to_path)?;
+        let expanded: Vec<(&Container, String)> = if let Some(found) = by_path.get(from.as_str()) {
+            vec![(*found, to)]
+        } else {
+            let prefix = format!("{from}/");
+            by_path
+                .range(prefix.as_str()..)
+                .take_while(|(path, _)| path.starts_with(&prefix))
+                .filter_map(|(path, found)| {
+                    path.strip_prefix(&prefix)
+                        .map(|tail| (*found, format!("{to}/{tail}")))
+                })
+                .collect()
+        };
+        if expanded.is_empty() {
+            return Err(format!("no container at or under `{from}`"));
+        }
+        for (container, dest) in expanded {
+            let source = &container.path_meta;
+            if *source == dest {
+                return Err(format!("cannot move `{source}` onto itself"));
+            }
+            accept(container, &dest)?;
+            if by_path.contains_key(dest.as_str()) {
+                return Err(format!(
+                    "`{source}` -> `{dest}`: a container already exists at the target path"
+                ));
+            }
+            if !destinations.insert(dest.clone()) {
+                return Err(format!("duplicate move destination `{dest}`"));
+            }
+            if renames.insert(source.clone(), dest).is_some() {
+                return Err(format!("container `{source}` is moved twice"));
+            }
+        }
+    }
+    let mut final_paths: BTreeSet<&str> = by_path
+        .keys()
+        .copied()
+        .filter(|path| !renames.contains_key(*path))
+        .collect();
+    final_paths.extend(renames.values().map(String::as_str));
+    for &path in &final_paths {
+        let mut cursor = path;
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            if final_paths.contains(parent) {
+                return Err(format!("path `{path}` collides with container `{parent}`"));
+            }
+            cursor = parent;
+        }
+    }
+    Ok(MovePlan {
+        container_renames: renames
+            .into_iter()
+            .map(|(from_path, to_path)| ContainerRename {
+                from_path,
+                to_path,
+                external_imports: None,
+                symbol_rewrites: Vec::new(),
+            })
+            .collect(),
+        ..MovePlan::default()
+    })
+}

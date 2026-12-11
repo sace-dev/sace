@@ -569,7 +569,8 @@ impl CommitEngine {
 
     /// Admit EVERYTHING staged in `tx_id` (symbol writes with their re-extracted `refs`,
     /// container creates / edits / deletes, order changes) through this engine's repository
-    /// policy and caller scope, exactly as `commit` will, against the tx base. `adapter` supplies
+    /// policy and caller scope, exactly as `commit` will (except `min_spillover_lines`, which waits
+    /// for `commit` / `preview_tx`), against the tx base. `adapter` supplies
     /// [`LanguageAdapter::module_requests`] for `forbid_import`. Every store error is returned.
     ///
     /// # Errors
@@ -595,7 +596,8 @@ impl CommitEngine {
             self.test_classifier,
             adapter,
         )?;
-        crate::bloat_guard::check_tx_bloat_policy(
+        // @sace-calls check_staged_tx_bloat_policy
+        crate::bloat_guard::check_staged_tx_bloat_policy(
             store,
             tx,
             &tx.base_snapshot_id,

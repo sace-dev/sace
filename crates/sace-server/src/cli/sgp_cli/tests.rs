@@ -933,4 +933,35 @@ fn sgp_move_supports_multi_pair_and_rejects_odd_args() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn sgp_move_raw_flag_requests_a_verbatim_relocation() -> TestResult {
+    assert_eq!(
+        plan_of(
+            &[
+                "move",
+                "crates/a/src/c.rs",
+                "crates/b/src/c.rs",
+                "--raw",
+                "--dry-run"
+            ],
+            true
+        )?,
+        json!([{
+            "op": "move",
+            "moves": [{"from_path": "crates/a/src/c.rs", "to_path": "crates/b/src/c.rs"}],
+            "dry_run": true,
+            "raw": true
+        }])
+    );
+    assert_eq!(
+        plan_of(&["move", "notes/a.c", "rt/a.c", "--raw"], false)?,
+        json!([{
+            "op": "move",
+            "moves": [{"from_path": "notes/a.c", "to_path": "rt/a.c"}],
+            "raw": true
+        }])
+    );
+    Ok(())
+}
+
 mod ux_consolidated;

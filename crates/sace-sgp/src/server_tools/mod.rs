@@ -117,3 +117,5 @@ mod tx_search_filter_tests {
         assert_eq!(sem_ids, BTreeSet::from(["s5", "s6"]));
     }
 }
+
+mod grep_headers;

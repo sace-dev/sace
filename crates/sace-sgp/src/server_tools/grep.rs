@@ -1,6 +1,7 @@
 //! Graph grep (`grep_graph`): literal substring + `|`/`(...)` alternation matching over
 //! committed snapshots and open `tx_id` staged overlays (#321).
 
+use super::grep_headers::header_hits;
 use super::read_handlers::{HitLocation, MAX_COUNT_SCAN, MAX_RESULT_LIMIT, hit_locations_with_tx};
 use super::tx_handlers::batch_strings;
 use crate::{SgpServer, str_param, usize_param};
@@ -20,12 +21,13 @@ pub(crate) enum GrepMatcher {
     AnyOf(Vec<String>),
 }
 
-struct GrepContext<'a> {
-    store: &'a dyn ObjectStore,
-    adapter: &'a dyn LanguageAdapter,
-    snap_id: &'a str,
-    tx: Option<&'a TxHandle>,
-    path_prefix: Option<&'a str>,
+/// Where one `grep_graph` call reads: a committed snapshot, optionally overlaid with an open tx.
+pub(super) struct GrepContext<'a> {
+    pub(super) store: &'a dyn ObjectStore,
+    pub(super) adapter: &'a dyn LanguageAdapter,
+    pub(super) snap_id: &'a str,
+    pub(super) tx: Option<&'a TxHandle>,
+    pub(super) path_prefix: Option<&'a str>,
 }
 
 impl GrepMatcher {
@@ -579,6 +581,7 @@ fn grep_graph_inner(
     // @sace-calls grep_candidates_tx
     // @sace-calls grep_hits
     // @sace-calls grep_batch
+    // @sace-calls header_hits
     let batch = batch_strings(params, "patterns")?;
     if batch.is_some() && params.get("pattern").is_some() {
         return Err("`pattern` and `patterns` are mutually exclusive".into());
@@ -616,12 +619,16 @@ fn grep_graph_inner(
         if count_results {
             candidates.retain(|symbol| matcher.matches_body(&symbol.body));
         }
-        let total_capped = count_results && candidates.len() > count_cap;
-        let total = candidates.len().min(count_cap);
+        let mut headers = header_hits(&ctx, &matcher, fetch_limit)?;
+        let found = candidates.len().saturating_add(headers.len());
+        let total_capped = count_results && found > count_cap;
+        let total = found.min(count_cap);
         candidates.truncate(limit);
         let refs: Vec<&SymbolVersion> = candidates.iter().collect();
         let locs = hit_locations_with_tx(ctx.store, ctx.adapter, ctx.snap_id, ctx.tx, &refs)?;
-        let hits = grep_hits(&candidates, &locs, &matcher, ctx.path_prefix, limit);
+        let mut hits = grep_hits(&candidates, &locs, &matcher, ctx.path_prefix, limit);
+        headers.truncate(limit.saturating_sub(hits.len()));
+        hits.extend(headers);
         let mut result = json!({ "hits": hits });
         if count_results {
             result["returned"] = json!(hits.len());
@@ -697,6 +704,11 @@ fn grep_batch(
                 }
                 hits.push(hit);
             }
+            hits.extend(header_hits(
+                ctx,
+                &matcher,
+                count.saturating_sub(hits.len()),
+            )?);
         }
         remaining -= hits.len();
         groups.push(json!({ "pattern": pattern, "hits": hits }));

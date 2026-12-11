@@ -131,6 +131,9 @@ fn orphan_guard_does_not_flag_use_imported_helper() {
         .flat_map(|s| s.symbol_ids.iter())
         .filter_map(|id| after.symbols.get(id).map(|sv| sv.display_name.as_str()))
         .collect();
-    assert!(orphans.contains("truly_dead"), "detector inactive: {report:?}");
+    assert!(
+        orphans.contains("truly_dead"),
+        "detector inactive: {report:?}"
+    );
     assert!(!orphans.contains("render_view"), "{report:?}");
 }

@@ -5,7 +5,8 @@ use super::schema::{
     take_list_limit, test_status_params, update_returned_count, validate_args,
 };
 use super::targets::{
-    looks_like_container_path, normalize_targets, prepare_file_edit, resolve_outline_selector,
+    looks_like_container_path, normalize_batch_targets, normalize_targets, prepare_file_edit,
+    resolve_outline_selector,
 };
 use super::{
     Failure, Op, Step, TxOptions, check_reply, clean_base_drift, has_conflicts,
@@ -114,6 +115,7 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         op: Op,
         mut args: Map<String, Value>,
     ) -> Result<(&'static str, Value), Failure> {
+        // @sace-calls normalize_batch_targets
         if op == Op::Test {
             normalize_test_cmd(&mut args)?;
             normalize_test_args(&mut args)?;
@@ -206,6 +208,9 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
             _ => {}
         }
         normalize_targets(self, op, tool, &mut args)?;
+        if op == Op::StageBatch {
+            normalize_batch_targets(self, &mut args)?;
+        }
         let schema = canonical_schema(&self.schemas, tool)?;
         let explicit_range = ["from", "to", "commit_id"]
             .iter()
@@ -349,6 +354,7 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
                 | Op::WriteFile
                 | Op::Replace
                 | Op::Impacted
+                | Op::StageBatch
         ) {
             let mut ids = BTreeSet::new();
             let mut paths = BTreeSet::new();

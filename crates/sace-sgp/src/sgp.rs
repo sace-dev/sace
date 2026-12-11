@@ -109,6 +109,7 @@ pub(crate) enum Op {
     Replace,
     ProposeMerge,
     ApproveMerge,
+    StageBatch,
 }
 
 impl Op {
@@ -149,6 +150,7 @@ impl Op {
         "replace",
         "propose_merge",
         "approve_merge",
+        "stage_batch",
     ];
 
     /// Cleanup tools use step `id` as their selector. Their optional result binding is `step_id`.
@@ -175,6 +177,7 @@ impl Op {
                 | Self::Move
                 | Self::Replace
                 | Self::Preview
+                | Self::StageBatch
         )
     }
 
@@ -247,6 +250,7 @@ impl Op {
             Self::Replace => "replace_in_graph",
             Self::ProposeMerge => "propose_merge",
             Self::ApproveMerge => "approve_merge",
+            Self::StageBatch => "stage_batch",
         }
     }
 }
@@ -931,7 +935,8 @@ mod consolidated_alias_tests {
 
     #[test]
     fn all_35_existing_op_names_remain_intact() {
-        assert_eq!(Op::NAMES.len(), 36);
+        assert_eq!(Op::NAMES.len(), 37);
+        assert!(Op::NAMES.contains(&"stage_batch"));
         for name in Op::NAMES {
             let parsed: Result<Op, _> = serde_json::from_value(Value::String((*name).to_string()));
             assert!(parsed.is_ok(), "existing op `{name}` must still parse");

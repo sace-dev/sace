@@ -125,7 +125,10 @@ mod tests {
         outcomes.record(7, "r1", &passing_b, true);
         let refusal = outcomes.check(7, "r1").unwrap_err();
         assert_eq!(refusal["code"], "test_gate_failed");
-        assert_eq!(refusal["failing_tests"], json!(["cargo test p112_jit_redteam"]));
+        assert_eq!(
+            refusal["failing_tests"],
+            json!(["cargo test p112_jit_redteam"])
+        );
         assert!(
             refusal["error"]
                 .as_str()

@@ -685,7 +685,33 @@ impl LanguageAdapter for TextAdapter {
     fn language_for_path(&self, path: &str) -> Option<String> {
         self.matches(path).then(|| LANGUAGE.to_string())
     }
+    /// Plain text holds no path-dependent content: a move relocates the file verbatim (same symbol
+    /// id, same bytes) and rewrites nothing. The destination must be a selected text path, or the
+    /// moved file would not re-import as the same document.
+    fn plan_move_containers(
+        &self,
+        snapshot: &Snapshot,
+        moves: &[sace_engine::ContainerMoveRequest],
+    ) -> Result<sace_engine::MovePlan, String> {
+        sace_engine::plan_verbatim_moves(snapshot.containers.values(), moves, &|container, dest| {
+            if container.language != LANGUAGE {
+                return Err(format!(
+                    "cannot move non-text container `{}` (language `{}`) with the text adapter",
+                    container.path_meta, container.language
+                ));
+            }
+            if !self.matches(dest) {
+                return Err(format!(
+                    "text move destination `{dest}` is not a selected text path, so it would not re-import as the same document"
+                ));
+            }
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod move_tests;

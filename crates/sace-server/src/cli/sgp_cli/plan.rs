@@ -248,23 +248,8 @@ pub(super) fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Re
                 put("validate", json!(true));
             }
         }
-        "move" => {
-            if parsed.positional.len() < 2 || !parsed.positional.len().is_multiple_of(2) {
-                return Err(usage(
-                    "`sgp move` takes pairs of paths: <from1> <to1> [<from2> <to2> ...]",
-                ));
-            }
-            let moves: Vec<Value> = parsed
-                .positional
-                .chunks_exact(2)
-                .map(|pair| json!({"from_path": pair[0], "to_path": pair[1]}))
-                .collect();
-            put("op", json!("move"));
-            put("moves", json!(moves));
-            if parsed.flag("dry-run") {
-                put("dry_run", json!(true));
-            }
-        }
+        // @sace-calls plan_move
+        "move" => return plan_move(parsed),
         // @sace-calls plan_diff
         "diff" => return plan_diff(parsed, has_tx),
         "preview" => {
@@ -608,4 +593,29 @@ fn plan_run(parsed: &Parsed, input: &InputSource<'_>) -> Result<Plan> {
         obj.insert("validate".into(), json!(true));
     }
     Ok(Plan::Raw(payload))
+}
+
+/// `sgp move <from1> <to1> [<from2> <to2> ...] [--dry-run] [--raw]`: one bulk `move` step.
+/// `--raw` relocates the files verbatim in any language and rewrites no reference to them.
+fn plan_move(parsed: &Parsed) -> Result<Plan> {
+    if parsed.positional.len() < 2 || !parsed.positional.len().is_multiple_of(2) {
+        return Err(usage(
+            "`sgp move` takes pairs of paths: <from1> <to1> [<from2> <to2> ...]",
+        ));
+    }
+    let moves: Vec<Value> = parsed
+        .positional
+        .chunks_exact(2)
+        .map(|pair| json!({"from_path": pair[0], "to_path": pair[1]}))
+        .collect();
+    let mut step = Map::new();
+    step.insert("op".into(), json!("move"));
+    step.insert("moves".into(), json!(moves));
+    if parsed.flag("dry-run") {
+        step.insert("dry_run".into(), json!(true));
+    }
+    if parsed.flag("raw") {
+        step.insert("raw".into(), json!(true));
+    }
+    plan_step(parsed, step)
 }
