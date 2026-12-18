@@ -403,11 +403,17 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         let mut retries = 0;
         if self.tx.auto_rebase {
             for _ in 0..3 {
-                if reply.ok || !clean_base_drift(&reply.result) {
+                let write_conflict = !reply.ok && rebasable_write_conflict(&reply.result);
+                if reply.ok || !(write_conflict || clean_base_drift(&reply.result)) {
                     break;
                 }
                 let rebased = self.invoke("rebase_tx", json!({ "tx_id": self.tx.tx_id }));
                 if !rebased.ok || has_conflicts(&rebased.result) {
+                    // `rebase_tx` fails closed (the tx is unchanged): a real write conflict is
+                    // reported as the commit's own refusal, with its fresh symbols.
+                    if write_conflict {
+                        break;
+                    }
                     return Err(Failure::from_tool("rebase_tx", rebased.result));
                 }
                 retries += 1;
@@ -468,6 +474,26 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
             result,
         }
     }
+}
+
+/// A commit refused on a live tx with symbol write conflicts only (in-process `WriteConflict`,
+/// or the hosted `needs_rebase` refusal naming `conflicting_symbols`). `rebase_tx` resolves the
+/// ones this tx only re-ranked (a mid-file insert, for example a whole-file `write_file` that
+/// adds a symbol, re-ranks every later sibling) by carrying `HEAD`'s record forward (issue #63),
+/// and fails closed, leaving the tx unchanged, when both sides really changed a symbol.
+fn rebasable_write_conflict(result: &Value) -> bool {
+    let code = result.get("code").and_then(Value::as_str);
+    let non_empty = |key: &str| {
+        result
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+    };
+    (code == Some("WriteConflict") || code.is_none() && result["needs_rebase"] == true)
+        && result["tx_alive"] != false
+        && non_empty("conflicting_symbols")
+        && !non_empty("conflicting_containers")
+        && result.get("hot_symbol").is_none()
 }
 
 /// Whether a failed step leaves an open tx's staged work intact even under

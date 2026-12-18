@@ -26,7 +26,7 @@ An input object contains `steps` and optionally `tx`. Steps execute in the order
 | --- | --- |
 | `ref` | Target ref. If omitted, use the session’s active ref, initially `main`. |
 | `tx_id` | Reuse an open transaction owned by the caller. |
-| `auto_rebase` | Defaults to `true`. Lets SGP use `rebase_tx` to recover from a commit conflict when the transaction can be rebased. |
+| `auto_rebase` | Defaults to `true`. Lets SGP use `rebase_tx` to recover from a commit conflict when the transaction can be rebased: pure base drift, and symbol write conflicts on symbols this transaction only re-ranked (for example siblings shifted by a mid-file insert). A symbol both sides changed still fails as `conflict`. |
 | `auto_abort_on_error` | Defaults to `true`. Requests cleanup when the pipeline stops on an error in a step that stages, commits or rebases, or on a genuine test failure. A failed read-only step (bad selector, unknown argument, read error), a test that could not run, or a timed-out test run keeps an open transaction that already holds staged work; rerun the step against the returned `tx_id`. |
 | `keep_tx_on_error` | Defaults to `false`. Requests keeping staged work in the open transaction for recovery. |
 
