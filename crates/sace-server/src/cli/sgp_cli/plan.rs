@@ -57,7 +57,7 @@ pub(super) enum Plan {
     Steps(Vec<Value>),
     /// A raw pipeline (`sgp run`); a missing `tx` block gets the sticky one.
     Raw(Value),
-    /// Print the saved session (`sgp tx status`); no server call.
+    /// Print the saved session (`sgp status` or `sgp tx status`); no server call.
     TxStatus,
 }
 
@@ -299,7 +299,7 @@ pub(super) fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Re
         }
         // @sace-calls plan_run
         "run" => return plan_run(parsed, input),
-        "tx" => match parsed.positional.first().map_or("status", String::as_str) {
+        "status" | "tx" => match parsed.positional.first().map_or("status", String::as_str) {
             "status" => return Ok(Plan::TxStatus),
             action @ ("abort" | "rebase") => {
                 if !has_tx {

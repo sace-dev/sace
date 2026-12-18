@@ -1,6 +1,6 @@
 //! "Did you mean" hints for unknown `sgp` commands, `sgp tx` actions and options.
 //!
-//! Agents coming from Git guess `sgp status`, `sgp log`, `sgp show` or `sgp diff --stat`. A static
+//! Agents coming from Git guess `sgp log`, `sgp show` or `sgp diff --stat`. A static
 //! alias table maps those Git habits to the real `sgp` command (every target is checked against
 //! the parser's command table in tests), and a small Damerau-Levenshtein distance suggests the
 //! closest real command or option for plain typos (`sgp raed` → `sgp read`).
@@ -10,7 +10,7 @@ use super::args::{command_names, option_names};
 /// A Git-style word mapped to the real `sgp` way of doing it.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CommandAlias {
-    /// The word typed after `sgp` (e.g. `status`).
+    /// The word typed after `sgp` (e.g. `show`).
     pub(super) from: &'static str,
     /// The real `sgp` invocation to suggest; `None` when only the note applies.
     pub(super) suggest: Option<&'static str>,
@@ -33,14 +33,9 @@ const fn alias(
 /// Git habits and their real `sgp` equivalents.
 pub(super) const COMMAND_ALIASES: &[CommandAlias] = &[
     alias(
-        "status",
-        Some("sgp diff"),
-        "git-style `status`: `sgp diff` shows the staged changes, `sgp tx status` the open transaction",
-    ),
-    alias(
         "st",
-        Some("sgp diff"),
-        "git-style `status`: `sgp diff` shows the staged changes, `sgp tx status` the open transaction",
+        Some("sgp status"),
+        "`sgp diff` shows the staged changes",
     ),
     alias(
         "show",

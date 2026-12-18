@@ -52,11 +52,12 @@ async fn run(parsed: &Parsed) -> Result<bool> {
         // @sace-calls run
         return tx_admin::run(&home, &global, &target, &key, &action).await;
     }
-    if parsed.command == "tx"
-        && parsed
-            .positional
-            .first()
-            .is_none_or(|action| action == "status")
+    if parsed.command == "status"
+        || (parsed.command == "tx"
+            && parsed
+                .positional
+                .first()
+                .is_none_or(|action| action == "status"))
     {
         let path = session_path(&home, &target.origin, &target.repo, &key);
         let state = SessionState::load(&path);

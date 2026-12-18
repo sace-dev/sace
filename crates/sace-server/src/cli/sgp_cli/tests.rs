@@ -647,6 +647,26 @@ fn sgp_json_mode_prints_the_raw_reply_and_warnings_go_to_stderr() {
 }
 
 #[test]
+fn sgp_status_uses_the_read_only_tx_status_plan() -> TestResult {
+    for args in [
+        &["status"][..],
+        &["--ref", "feat", "status", "--json", "--tx", "7"],
+        &["--no-tx", "status", "--session", "s", "--repo", "demo"],
+        &["tx", "status"],
+        &["tx"],
+    ] {
+        let request = parsed(args)?;
+        Global::from_parsed(&request)?;
+        for has_tx in [false, true] {
+            assert_eq!(plan(&request, has_tx, &no_input)?, Plan::TxStatus);
+        }
+    }
+    assert!(parsed(&["status", "abort"]).is_err());
+    assert!(parsed(&["status", "--force"]).is_err());
+    Ok(())
+}
+
+#[test]
 fn sgp_tx_status_renders_saved_state() {
     assert_eq!(
         render_tx_status(None, "k"),

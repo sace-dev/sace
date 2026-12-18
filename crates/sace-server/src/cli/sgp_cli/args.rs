@@ -31,6 +31,7 @@ Write (staged in the sticky transaction on `main` by default):
   move <from1> <to1> [<from2> <to2> ...] [--dry-run] [--raw]
   replace <from> <to> [--preserve-case] [--prefix <p>] [--exclude <glob>] [--dry-run] [--limit <n>]
 Review and land:
+  status                                            Show saved ref and open transaction (same as tx status)
   diff [<from>..<to> | <commit>] [--validate] [--seam-signals] [--prefix <p>]
   test [--suite <s> | -- <cmd>...] [--impacted-only] [--plan --impacted-only] [--no-cache]
        [--wait <secs>]   Wait out a busy test lane (budget_full); default 600s or
@@ -234,6 +235,7 @@ const COMMANDS: &[Command] = &[
     command("rename", RENAME_OPTS, 2, 2),
     command("move", MOVE_OPTS, 2, usize::MAX),
     command("replace", REPLACE_OPTS, 2, 2),
+    command("status", NO_OPTS, 0, 0),
     command("diff", DIFF_OPTS, 0, 1),
     command("preview", NO_OPTS, 0, 0),
     Command {

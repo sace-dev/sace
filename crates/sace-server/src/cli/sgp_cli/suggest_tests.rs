@@ -23,13 +23,9 @@ fn parse_error(args: &[&str]) -> Result<String, Box<dyn std::error::Error + Send
 
 #[test]
 fn git_style_commands_point_at_the_real_sgp_command() -> TestResult {
-    let status = parse_error(&["status"])?;
-    assert!(
-        status.starts_with("unknown command `status`. Did you mean `sgp diff`?"),
-        "{status}"
-    );
-    assert!(status.contains("`sgp tx status`"), "{status}");
-    assert!(status.ends_with("(see `sgp --help`)"), "{status}");
+    let st = parse_error(&["st"])?;
+    assert!(st.contains("Did you mean `sgp status`?"), "{st}");
+    assert!(st.contains("`sgp diff`"), "{st}");
 
     let show = parse_error(&["show", "src/lib.rs"])?;
     assert!(show.contains("Did you mean `sgp read <target>`?"), "{show}");
@@ -95,6 +91,7 @@ fn every_alias_target_is_a_real_sgp_invocation() -> TestResult {
 #[test]
 fn typos_suggest_the_closest_command_and_tx_action() -> TestResult {
     for (typo, real) in [
+        ("stauts", "status"),
         ("raed", "read"),
         ("grpe", "grep"),
         ("comit", "commit"),
