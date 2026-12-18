@@ -920,6 +920,7 @@ fn write_file_dispatches_and_annotates_symbols() {
         active_ref: "main".into(),
         created_branch: false,
         staged_since_validation: false,
+        unstaged_own_tx: None,
         prior: BTreeMap::new(),
         schemas: json!([{
             "name": "write_file",
@@ -2283,3 +2284,5 @@ mod target_resolution_314_tests {
         assert!(err.contains("too many symbols"), "{err}");
     }
 }
+
+mod tx_retention;

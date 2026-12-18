@@ -511,6 +511,7 @@ fn run_pipeline(
         active_ref,
         created_branch: false,
         staged_since_validation: false,
+        unstaged_own_tx: None,
         prior: BTreeMap::new(),
         schemas: SgpServer::tool_schemas(),
         results: Vec::new(),
