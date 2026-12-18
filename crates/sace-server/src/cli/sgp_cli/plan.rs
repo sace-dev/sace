@@ -292,12 +292,10 @@ pub(super) fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Re
                 put("op", json!(action));
             }
             other => {
-                return Err(usage(format!(
-                    "`sgp tx` takes status, list, show, diff, adopt, export, abort or rebase, not `{other}`"
-                )));
+                return Err(usage(super::suggest::unknown_tx_action(other)));
             }
         },
-        other => return Err(usage(format!("unknown command `{other}`"))),
+        other => return Err(usage(super::suggest::unknown_command(other))),
     }
     plan_step(parsed, step)
 }

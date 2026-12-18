@@ -18,6 +18,7 @@ mod output;
 mod plan;
 mod progress;
 mod session;
+mod suggest;
 mod tx_admin;
 mod watch;
 
@@ -165,6 +166,9 @@ mod tx_admin_tests;
 
 #[cfg(test)]
 mod ux_307_tests;
+
+#[cfg(test)]
+mod suggest_tests;
 
 mod replace;
 

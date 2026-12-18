@@ -1,4 +1,5 @@
 use super::super::Result;
+use super::suggest;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const USAGE: &str = "\
@@ -295,6 +296,26 @@ pub(super) fn usage(message: impl Into<String>) -> Box<dyn std::error::Error + S
     Box::new(UsageError(message.into()))
 }
 
+/// Every real subcommand name (`hook-guard` is dispatched before parsing).
+pub(super) fn command_names() -> Vec<&'static str> {
+    COMMANDS.iter().map(|command| command.name).collect()
+}
+
+/// The long options `command` accepts (its own, then the global ones); `None` is globals only.
+pub(super) fn option_names(command: Option<&str>) -> Vec<&'static str> {
+    let own = COMMANDS
+        .iter()
+        .find(|found| Some(found.name) == command)
+        .map_or(NO_OPTS, |found| found.opts);
+    let mut names: Vec<&'static str> = Vec::new();
+    for opt in own.iter().chain(GLOBAL_OPTS) {
+        if !names.contains(&opt.long) {
+            names.push(opt.long);
+        }
+    }
+    names
+}
+
 fn find_opt<'a>(command: Option<&'a Command>, long: &str) -> Option<&'a Opt> {
     command
         .into_iter()
@@ -342,12 +363,19 @@ pub(super) fn command_index(raw: &[String]) -> Option<usize> {
 pub(super) fn parse(raw: &[String]) -> Result<Parsed> {
     let command_at = command_index(raw);
     let command = match command_at {
+        // `sgp help [<command>]` is `sgp --help`.
+        Some(at) if raw[at] == "help" => {
+            return Ok(Parsed {
+                command: "help",
+                ..Parsed::default()
+            });
+        }
         Some(at) => {
             let name = raw[at].as_str();
             let found = COMMANDS
                 .iter()
                 .find(|command| command.name == name)
-                .ok_or_else(|| usage(format!("unknown command `{name}`")))?;
+                .ok_or_else(|| usage(suggest::unknown_command(name)))?;
             Some(found)
         }
         None => None,
@@ -409,13 +437,24 @@ pub(super) fn parse(raw: &[String]) -> Result<Parsed> {
             } else {
                 find_opt(lookup_cmd, name)
             }
-            .ok_or_else(|| usage(format!("unknown option --{name} for `{context}`")))?;
+            .ok_or_else(|| {
+                usage(suggest::unknown_long_option(
+                    name,
+                    lookup_cmd.map(|c| c.name),
+                    &context,
+                ))
+            })?;
             (opt, inline, format!("--{name}"))
         } else if let Some(short) = arg.strip_prefix('-').filter(|rest| !rest.is_empty()) {
             let mut chars = short.chars();
             let letter = chars.next().unwrap_or('-');
-            let opt = find_short(lookup_cmd, letter)
-                .ok_or_else(|| usage(format!("unknown option -{letter} for `{context}`")))?;
+            let opt = find_short(lookup_cmd, letter).ok_or_else(|| {
+                usage(suggest::unknown_short_option(
+                    letter,
+                    lookup_cmd.map(|c| c.name),
+                    &context,
+                ))
+            })?;
             let attached = chars.as_str();
             let inline = (!attached.is_empty())
                 .then(|| attached.strip_prefix('=').unwrap_or(attached).to_string());

@@ -142,9 +142,7 @@ pub(super) fn parse_tx_admin_action(parsed: &Parsed) -> Result<Option<TxAdminAct
                 out_dir: out.map(str::to_owned),
             }))
         }
-        other => Err(usage(format!(
-            "`sgp tx` takes status, list, show, diff, adopt, export, abort or rebase, not `{other}`"
-        ))),
+        other => Err(usage(super::suggest::unknown_tx_action(other))),
     }
 }
 
