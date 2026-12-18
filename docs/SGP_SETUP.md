@@ -121,6 +121,29 @@ budget fits two default Cargo runs at a time. Setting `SACE_TEST_WEIGHT_CARGO_MB
 run at once. The budget, effective budget and per-lane `429` counts are exported on `GET /metrics`
 as `sace_memory_budget_*` and `sace_admission_rejected_total`.
 
+### Container image
+
+`docker build .` builds the default runtime image: `sace-server` on `debian:bookworm-slim`, with no
+language toolchains. `run_tests` children run inside the server's container. To run test commands
+that need verification toolchains, build the opt-in `sandbox` target:
+
+```bash
+docker build --target sandbox -t sace-server:sandbox .
+```
+
+It adds the following, all on `PATH` (`/usr/local/bin`, `/usr/local/cargo/bin` and the
+`CARGO_HOME` bin dir, plus the standard system dirs):
+
+- `z3` (Debian bookworm package).
+- `rustc` / `cargo` 1.96.0, matching `rust-toolchain.toml`, with `gcc` / `libc6-dev` for linking.
+- OpenJDK 17 and `kotlinc` (Kotlin 2.5.0 release zip, SHA-256 verified at build time).
+- `naga` (`naga-cli` 31.0.1, built with `cargo install --locked`).
+
+Override the pins with `--build-arg KOTLIN_VERSION=... --build-arg KOTLIN_SHA256=...` and
+`--build-arg NAGA_CLI_VERSION=...`. `CARGO_HOME` is under the `/var/lib/sace` volume, so the
+registry cache persists. `RUSTUP_HOME` (`/usr/local/rustup`) is owned by the runtime user, so a
+tested repository's own `rust-toolchain.toml` can install its toolchain.
+
 ## 3. Direct HTTP SGP Endpoint
 
 Send a pipeline JSON object to one of these endpoints:
