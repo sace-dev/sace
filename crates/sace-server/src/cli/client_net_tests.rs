@@ -3,7 +3,7 @@
 use super::client::LocalDaemonClient;
 use super::client_net::{
     CONNECT_TIMEOUT_ENV, CertProblem, FailureKind, LONG_READ_TIMEOUT_ENV, NetError, NetTimeouts,
-    READ_TIMEOUT_ENV, cert_problem, classify, retry_delay, should_retry, tx_note,
+    READ_TIMEOUT_ENV, REMOTE_RETRIES, cert_problem, classify, retry_delay, should_retry, tx_note,
     with_sgp_tx_note as with_tx_note,
 };
 use crate::http_client::HttpClientError;
@@ -16,9 +16,10 @@ type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 fn short_timeouts() -> NetTimeouts {
     NetTimeouts {
-        connect: Duration::from_secs(2),
+        // Generous: Winsock may take over two seconds to refuse a closed port.
+        connect: Duration::from_secs(10),
         read: Duration::from_millis(300),
-        long_read: Duration::from_millis(300),
+        long_read: Duration::from_millis(400),
     }
 }
 
@@ -52,7 +53,7 @@ fn net_kind(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Option<F
 async fn stalled_server_hits_the_read_timeout_and_a_pipeline_is_never_retried() -> TestResult {
     let (addr, accepted) = counting_server(true).await?;
     let url = format!("http://{addr}");
-    let client = LocalDaemonClient::remote(&format!("{url}/v1/repos/demo/sgp"), "tok", None)?
+    let mut client = LocalDaemonClient::remote(&format!("{url}/v1/repos/demo/sgp"), "tok", None)?
         .with_net_policy(short_timeouts(), 2, Duration::from_millis(10));
     let started = tokio::time::Instant::now();
     let error = tokio::time::timeout(
@@ -70,14 +71,27 @@ async fn stalled_server_hits_the_read_timeout_and_a_pipeline_is_never_retried() 
     );
     let message = error.to_string();
     assert!(message.contains("did not answer within 300ms"), "{message}");
-    assert!(message.contains(LONG_READ_TIMEOUT_ENV), "{message}");
+    assert!(message.contains(READ_TIMEOUT_ENV), "{message}");
     assert_eq!(
         accepted.load(Ordering::SeqCst),
         1,
         "a pipeline is never retried"
     );
 
-    // A read-only GET may be retried after a mid-request failure.
+    // Slow operations (`sgp test`, `commit`, ...) get the long read timeout.
+    client.set_long_reads(true);
+    let long = client
+        .post_sgp(&json!({"steps": []}), None, None, None)
+        .await
+        .err()
+        .ok_or("expected a timeout")?
+        .to_string();
+    assert!(long.contains("did not answer within 400ms"), "{long}");
+    assert!(long.contains(LONG_READ_TIMEOUT_ENV), "{long}");
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+
+    // Even a read-only GET is not retried after a response timeout: the server is slow, not
+    // gone, and each retry would cost another full timeout.
     let rest = LocalDaemonClient::remote(&url, "tok", None)?.with_net_policy(
         short_timeouts(),
         2,
@@ -92,11 +106,7 @@ async fn stalled_server_hits_the_read_timeout_and_a_pipeline_is_never_retried() 
         net_kind(error.as_ref()),
         Some(FailureKind::MaybeSent { timed_out: true })
     );
-    assert_eq!(
-        accepted.load(Ordering::SeqCst),
-        4,
-        "1 + 2 retries of the GET"
-    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 3);
     Ok(())
 }
 
@@ -169,10 +179,12 @@ async fn closed_remote_port_is_transient_and_retried_with_backoff() -> TestResul
     );
 
     // The local daemon is never retried: a refused loopback port means it is down.
-    let local = LocalDaemonClient::at(dead, "tok", None)?;
-    let started = tokio::time::Instant::now();
-    assert!(local.get("/v1/repos").await.is_err());
-    assert!(started.elapsed() < Duration::from_millis(200));
+    assert_eq!(LocalDaemonClient::at(dead, "tok", None)?.retries(), 0);
+    assert_eq!(client.retries(), 3);
+    assert_eq!(
+        LocalDaemonClient::remote(&url, "tok", None)?.retries(),
+        REMOTE_RETRIES
+    );
     Ok(())
 }
 
@@ -366,6 +378,10 @@ fn classifier_maps_representative_transport_errors() {
         FailureKind::MaybeSent { timed_out: true },
         false
     ));
+    assert!(!should_retry(
+        FailureKind::MaybeSent { timed_out: true },
+        true
+    ));
     assert!(should_retry(
         FailureKind::MaybeSent { timed_out: false },
         true
@@ -439,7 +455,7 @@ fn sgp_failures_say_what_happened_to_the_staged_transaction() {
     );
     assert!(unknown.contains("outcome is unknown"), "{unknown}");
     assert!(
-        unknown.contains("`sgp tx status` and `sgp diff`"),
+        unknown.contains("`sgp tx list` / `sgp tx show <id>` and `sgp diff`"),
         "{unknown}"
     );
     let read = tx_note(

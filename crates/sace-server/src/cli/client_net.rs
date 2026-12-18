@@ -2,17 +2,19 @@
 //!
 //! - **Timeouts.** Connecting (TCP + TLS handshake) is bounded by
 //!   `$SACE_HTTP_CONNECT_TIMEOUT_SECS` (default 10s). Sending a request and reading its whole
-//!   response is bounded by `$SACE_HTTP_READ_TIMEOUT_SECS` (default 300s), or for slow operations
-//!   (`sgp test` / `commit` / `preview` / `run` / `pr`, anything with `--validate`, and every
-//!   non-SGP REST call) by `$SACE_HTTP_LONG_READ_TIMEOUT_SECS` (default 3600s, above the test
-//!   runner's 300s per-suite ceiling). A stalled server therefore fails instead of hanging.
+//!   response is bounded by `$SACE_HTTP_READ_TIMEOUT_SECS` (default 300s: `GET`s and quick
+//!   `sgp` calls), or by `$SACE_HTTP_LONG_READ_TIMEOUT_SECS` (default 3600s, above the test
+//!   runner's 300s per-suite ceiling) for mutating REST calls and slow `sgp` calls (`test`,
+//!   `commit`, `preview`, `run`, `pr`, refactors, `--validate`). A stalled server therefore
+//!   fails instead of hanging.
 //! - **Classification.** A failure before the request was sent (refused, no route to host,
 //!   connect timeout, reset during the TLS / HTTP handshake) is [`FailureKind::NotSent`]; a
 //!   failure after it may have reached the server (reset mid-request, response timeout) is
 //!   [`FailureKind::MaybeSent`]; a rejected server certificate is [`FailureKind::TlsRejected`].
 //! - **Retries.** Only for a remote server (a refused loopback port means the local daemon is
 //!   down, which `sace`'s own start-up probing handles): `NotSent` is retried for any request,
-//!   `MaybeSent` only for read-only `GET`s, never for an SGP pipeline or other mutating call.
+//!   a dropped `MaybeSent` only for read-only `GET`s (never a response timeout, an SGP pipeline
+//!   or another mutating call).
 //!   `TlsRejected` fails fast.
 
 use crate::http_client::{CONNECT_TIMEOUT_DETAIL, HttpClientError, RESPONSE_TIMEOUT_DETAIL};
@@ -148,7 +150,9 @@ pub(crate) fn cert_problem(detail: &str) -> CertProblem {
 pub(crate) fn should_retry(kind: FailureKind, idempotent: bool) -> bool {
     match kind {
         FailureKind::NotSent { .. } => true,
-        FailureKind::MaybeSent { .. } => idempotent,
+        // A response timeout is not retried: the server is alive but slow, and another full
+        // timeout per retry would multiply the wait.
+        FailureKind::MaybeSent { timed_out } => idempotent && !timed_out,
         FailureKind::TlsRejected(_) => false,
     }
 }
@@ -218,10 +222,8 @@ pub(crate) fn with_sgp_tx_note(
             | "cleanup"
     );
     let note = tx_note(net.kind, command, mutating, tx);
-    Box::new(NetError {
-        kind: net.kind,
-        message: format!("{}; {note}", net.message),
-    })
+    // A plain message from here on, so an outer caller never appends the note twice.
+    format!("{}; {note}", net.message).into()
 }
 
 /// The note appended to an `sgp <command>` network failure about the staged transaction.
@@ -240,8 +242,8 @@ pub(crate) fn tx_note(kind: FailureKind, command: &str, mutating: bool, tx: Opti
         ),
         FailureKind::MaybeSent { .. } if mutating => format!(
             "the request may have reached the server, so its outcome is unknown; {tx} stays \
-             open on the server until its lease expires: check `sgp tx status` and `sgp diff` \
-             before rerunning `sgp {command}`"
+             open on the server until its lease expires: check `sgp tx list` / `sgp tx show \
+             <id>` and `sgp diff` before rerunning `sgp {command}`"
         ),
         FailureKind::MaybeSent { .. } => format!(
             "{tx} is unaffected (it stays open on the server until its lease expires); rerun \

@@ -159,6 +159,9 @@ pub fn sgp_entry(args: &[String]) -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {
+            // A network failure outside the sticky session (target resolution, `sgp tx` admin
+            // calls) also says what happened to the staged transaction.
+            let error = super::client_net::with_sgp_tx_note(error, parsed.command, None);
             eprintln!("sgp: {error}");
             if error.is::<UsageError>() {
                 ExitCode::from(USAGE_EXIT)

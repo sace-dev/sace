@@ -198,12 +198,15 @@ enum Target {
 /// A connection to one SACE daemon: the local one by default, or an explicit remote.
 #[derive(Debug)]
 pub(crate) struct LocalDaemonClient {
+    /// Requests bounded by the regular read timeout (`GET`s, quick SGP calls).
     http: HttpClient,
+    /// The same client bounded by the long read timeout (mutating REST calls, slow SGP calls).
+    http_long: HttpClient,
     target: Target,
     token_hint: &'static str,
     env_token: Option<EnvTokenContext>,
     timeouts: NetTimeouts,
-    /// Whether requests get the long read timeout (slow operations; the default).
+    /// Whether SGP pipelines get the long read timeout (see [`Self::set_long_reads`]).
     long_reads: bool,
     /// Retries of a transient failure (remote servers only; see [`super::client_net`]).
     retries: u32,
@@ -211,31 +214,41 @@ pub(crate) struct LocalDaemonClient {
 }
 
 impl LocalDaemonClient {
-    /// Wrap `http` with the environment's timeouts (long reads) and `target`'s retry policy.
-    fn with_policy(mut http: HttpClient, target: Target, token_hint: &'static str) -> Self {
-        let timeouts = NetTimeouts::from_process_env();
-        http.set_timeouts(Some(timeouts.connect), Some(timeouts.long_read));
+    /// Wrap `http` with the environment's timeouts and `target`'s retry policy.
+    fn with_policy(http: HttpClient, target: Target, token_hint: &'static str) -> Self {
         let retries = match target {
             Target::Local(_) => 0,
             Target::Remote(_) => REMOTE_RETRIES,
         };
-        Self {
+        let mut client = Self {
+            http_long: http.clone(),
             http,
             target,
             token_hint,
             env_token: None,
-            timeouts,
-            long_reads: true,
+            timeouts: NetTimeouts::from_process_env(),
+            long_reads: false,
             retries,
             retry_base: RETRY_BASE,
-        }
+        };
+        client.apply_timeouts();
+        client
     }
 
-    /// Use the long read timeout (slow operations) or the regular one for later requests.
+    fn apply_timeouts(&mut self) {
+        let connect = Some(self.timeouts.connect);
+        self.http.set_timeouts(connect, Some(self.timeouts.read));
+        self.http_long
+            .set_timeouts(connect, Some(self.timeouts.long_read));
+    }
+
+    /// Give later SGP pipelines the long read timeout (tests, commits, ...) or the regular one.
     pub(super) fn set_long_reads(&mut self, long: bool) {
         self.long_reads = long;
-        self.http
-            .set_timeouts(Some(self.timeouts.connect), Some(self.read_timeout()));
+    }
+
+    fn http_for(&self, long: bool) -> &HttpClient {
+        if long { &self.http_long } else { &self.http }
     }
 
     /// Override the timeouts and retry policy (tests use short ones).
@@ -249,16 +262,14 @@ impl LocalDaemonClient {
         self.timeouts = timeouts;
         self.retries = retries;
         self.retry_base = retry_base;
-        self.set_long_reads(self.long_reads);
+        self.apply_timeouts();
         self
     }
 
-    fn read_timeout(&self) -> Duration {
-        if self.long_reads {
-            self.timeouts.long_read
-        } else {
-            self.timeouts.read
-        }
+    /// Retries of a transient failure this client allows.
+    #[cfg(test)]
+    pub(super) fn retries(&self) -> u32 {
+        self.retries
     }
 
     /// Run `op`, retrying a transient failure up to `self.retries` times; `idempotent` allows
@@ -392,13 +403,15 @@ impl LocalDaemonClient {
 
     /// `DELETE path`; a non-2xx reply becomes `<status>: <error.message>`.
     pub(super) async fn delete(&self, path: &str) -> Result<Value> {
-        let deleted = self.retrying(false, || self.http.delete_json(path)).await;
+        let deleted = self
+            .retrying(false, || self.http_long.delete_json(path))
+            .await;
         let (status, reply) = match deleted {
             Ok(reply) => reply,
             Err(HttpClientError::Status { status, body, .. }) => {
                 (StatusCode::from_u16(status)?, Value::String(body))
             }
-            Err(error) => return Err(self.translate(error)),
+            Err(error) => return Err(self.translate(error, true)),
         };
         if status == StatusCode::UNAUTHORIZED {
             return Err(self.unauthorized());
@@ -472,11 +485,15 @@ impl LocalDaemonClient {
         // Never retried once the pipeline may have reached the server (it may mutate).
         let (status, headers, reply) = self
             .retrying(false, || {
-                self.http
-                    .post_sgp(pipeline, session_id, idempotency_key, client_name)
+                self.http_for(self.long_reads).post_sgp(
+                    pipeline,
+                    session_id,
+                    idempotency_key,
+                    client_name,
+                )
             })
             .await
-            .map_err(|error| self.translate(error))?;
+            .map_err(|error| self.translate(error, self.long_reads))?;
         if status == StatusCode::UNAUTHORIZED {
             return Err(self.unauthorized());
         }
@@ -486,14 +503,16 @@ impl LocalDaemonClient {
     async fn exchange(&self, path: &str, body: Option<&Value>) -> Result<(StatusCode, Value)> {
         // A `GET` (no body) is read-only and may be retried after a mid-request failure.
         let outcome = self
-            .retrying(body.is_none(), || self.http.request_json(path, body))
+            .retrying(body.is_none(), || {
+                self.http_for(body.is_some()).request_json(path, body)
+            })
             .await;
         let (status, reply) = match outcome {
             Ok(reply) => reply,
             Err(HttpClientError::Status { status, body, .. }) => {
                 (StatusCode::from_u16(status)?, Value::String(body))
             }
-            Err(error) => return Err(self.translate(error)),
+            Err(error) => return Err(self.translate(error, body.is_some())),
         };
         if status == StatusCode::UNAUTHORIZED {
             return Err(self.unauthorized());
@@ -501,26 +520,30 @@ impl LocalDaemonClient {
         Ok((status, reply))
     }
 
-    fn translate(&self, error: HttpClientError) -> Box<dyn std::error::Error + Send + Sync> {
+    /// A friendly error for `error`; `long` = the request had the long read timeout.
+    fn translate(
+        &self,
+        error: HttpClientError,
+        long: bool,
+    ) -> Box<dyn std::error::Error + Send + Sync> {
         if let HttpClientError::Status { status: 401, .. } = error {
             return self.unauthorized();
         }
         match classify(&error) {
             Some(kind) => Box::new(NetError {
                 kind,
-                message: self.describe(kind),
+                message: self.describe(kind, long),
             }),
             None => error.into(),
         }
     }
 
     /// A friendly message for a transport failure of `kind` (no raw OS error text).
-    fn describe(&self, kind: FailureKind) -> String {
-        let read = human(self.read_timeout());
-        let env = if self.long_reads {
-            LONG_READ_TIMEOUT_ENV
+    fn describe(&self, kind: FailureKind, long: bool) -> String {
+        let (read, env) = if long {
+            (human(self.timeouts.long_read), LONG_READ_TIMEOUT_ENV)
         } else {
-            READ_TIMEOUT_ENV
+            (human(self.timeouts.read), READ_TIMEOUT_ENV)
         };
         match (&self.target, kind) {
             (Target::Local(_), FailureKind::NotSent { timed_out: true }) => {
