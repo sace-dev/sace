@@ -424,7 +424,14 @@ impl SgpSession {
                     self.state.tx_id = Some(id);
                     let _ = self.state.save(&self.path);
                 }
-                return Err(format_rpc_error(error, self.state.tx_id).into());
+                let message = format_rpc_error(error, self.state.tx_id);
+                return Err(match classify_backpressure(error) {
+                    Some(backpressure) => Box::new(BackpressureError {
+                        backpressure,
+                        message,
+                    }),
+                    None => message.into(),
+                });
             }
             let (body, passed) = super::super::sgp_cmd::decode_reply(&reply)?;
             if record_tx {
@@ -469,12 +476,50 @@ pub(super) fn can_retry_after_tx_loss(parsed: &Parsed) -> bool {
     }
 }
 
-pub(super) fn format_rpc_error(error: &Value, active_tx_id: Option<u64>) -> String {
-    const DEFAULT_MS: u64 = 1_000;
-    const PRESSURE_RED_MS: u64 = 5_000;
-    let message = error["message"]
-        .as_str()
-        .unwrap_or("server returned an SGP error");
+/// A transient backpressure refusal (`budget_full`, `pressure_red`, `sqlite_busy`, HTTP 429 /
+/// 503, ...): the server will accept the same request later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Backpressure {
+    /// The reason tag (`budget_full`, ...), else `transient_backpressure`.
+    pub(super) tag: String,
+    /// The delay the server asked for, if it named one.
+    pub(super) retry_after_ms: Option<u64>,
+    /// Whether a structured field (tag, `retry_after_*`, HTTP status) said so, rather than only
+    /// the free-text message.
+    pub(super) structured: bool,
+}
+
+const BACKPRESSURE_TAGS: &[&str] = &[
+    "budget_full",
+    "pressure_red",
+    "no_free_compile_slot",
+    "test_shed_under_pressure",
+    "sqlite_busy",
+    "sqlite_locked",
+    "overloaded",
+    "rate_limited",
+    "unavailable",
+    "transient_backpressure",
+];
+
+const BACKPRESSURE_TEXT: &[&str] = &[
+    "sqlite_busy",
+    "sqlite_locked",
+    "database is locked",
+    "database table is locked",
+    "database is busy",
+    "budget_full",
+    "pressure_red",
+    "http 429",
+    "http 503",
+    "too many requests",
+    "service unavailable",
+    "compiler pool overloaded",
+];
+
+/// Classify an SGP error object: a JSON-RPC `error` (`message`, `code`, `data.*`) or a failed
+/// step's `result.error` (`code`, `reason`, `retry_after_ms`). `None` = not transient.
+pub(super) fn classify_backpressure(error: &Value) -> Option<Backpressure> {
     let retry_after_ms = ["/retry_after_ms", "/data/retry_after_ms"]
         .into_iter()
         .find_map(|ptr| error.pointer(ptr).and_then(Value::as_u64))
@@ -489,41 +534,69 @@ pub(super) fn format_rpc_error(error: &Value, active_tx_id: Option<u64>) -> Stri
         .and_then(Value::as_str)
         .or_else(|| error["code"].as_str());
     let http_status = error.pointer("/data/http_status").and_then(Value::as_u64);
-    let lower = message.to_ascii_lowercase();
-    let is_transient = retry_after_ms.is_some()
-        || matches!(http_status, Some(429 | 503))
-        || reason.is_some_and(|tag| {
-            tag.eq_ignore_ascii_case("budget_full")
-                || tag.eq_ignore_ascii_case("pressure_red")
-                || tag.eq_ignore_ascii_case("no_free_compile_slot")
-                || tag.eq_ignore_ascii_case("test_shed_under_pressure")
-                || tag.eq_ignore_ascii_case("sqlite_busy")
-                || tag.eq_ignore_ascii_case("sqlite_locked")
-                || tag.eq_ignore_ascii_case("overloaded")
-                || tag.eq_ignore_ascii_case("rate_limited")
-                || tag.eq_ignore_ascii_case("unavailable")
-                || tag.eq_ignore_ascii_case("transient_backpressure")
-        })
-        || lower.contains("sqlite_busy")
-        || lower.contains("sqlite_locked")
-        || lower.contains("database is locked")
-        || lower.contains("database table is locked")
-        || lower.contains("database is busy")
-        || lower.contains("budget_full")
-        || lower.contains("pressure_red")
-        || lower.contains("http 429")
-        || lower.contains("http 503")
-        || lower.contains("too many requests")
-        || lower.contains("service unavailable")
-        || lower.contains("compiler pool overloaded");
-    if is_transient {
-        let retry_ms = retry_after_ms.unwrap_or_else(|| {
-            if reason.is_some_and(|tag| tag.eq_ignore_ascii_case("pressure_red")) {
-                PRESSURE_RED_MS
-            } else {
-                DEFAULT_MS
-            }
-        });
+    let tagged = reason.filter(|tag| {
+        BACKPRESSURE_TAGS
+            .iter()
+            .any(|known| tag.eq_ignore_ascii_case(known))
+    });
+    let structured =
+        retry_after_ms.is_some() || matches!(http_status, Some(429 | 503)) || tagged.is_some();
+    let text = error["message"]
+        .as_str()
+        .or_else(|| error["reason"].as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !structured && !BACKPRESSURE_TEXT.iter().any(|needle| text.contains(needle)) {
+        return None;
+    }
+    let tag = tagged.map_or_else(
+        || {
+            BACKPRESSURE_TAGS
+                .iter()
+                .find(|known| text.contains(**known))
+                .map_or("transient_backpressure", |known| *known)
+                .to_owned()
+        },
+        str::to_ascii_lowercase,
+    );
+    Some(Backpressure {
+        tag,
+        retry_after_ms,
+        structured,
+    })
+}
+
+/// A JSON-RPC error the server called transient backpressure, rendered by [`format_rpc_error`].
+/// `sgp test` downcasts to it to wait and retry.
+#[derive(Debug)]
+pub(super) struct BackpressureError {
+    pub(super) backpressure: Backpressure,
+    pub(super) message: String,
+}
+
+impl std::fmt::Display for BackpressureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BackpressureError {}
+
+pub(super) fn format_rpc_error(error: &Value, active_tx_id: Option<u64>) -> String {
+    const DEFAULT_MS: u64 = 1_000;
+    const PRESSURE_RED_MS: u64 = 5_000;
+    let message = error["message"]
+        .as_str()
+        .unwrap_or("server returned an SGP error");
+    if let Some(backpressure) = classify_backpressure(error) {
+        let retry_ms =
+            backpressure
+                .retry_after_ms
+                .unwrap_or(if backpressure.tag == "pressure_red" {
+                    PRESSURE_RED_MS
+                } else {
+                    DEFAULT_MS
+                });
         let tx_id = error
             .pointer("/data/tx_id")
             .and_then(Value::as_u64)

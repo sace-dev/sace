@@ -32,6 +32,8 @@ Write (staged in the sticky transaction on `main` by default):
 Review and land:
   diff [<from>..<to> | <commit>] [--validate] [--seam-signals] [--prefix <p>]
   test [--suite <s> | -- <cmd>...] [--impacted-only] [--plan --impacted-only] [--no-cache]
+       [--wait <secs>]   Wait out a busy test lane (budget_full); default 600s or
+                         $SACE_SGP_TEST_WAIT_SECS, 0 fails fast
   commit [-m <msg>]
   pr [--stack] [--draft] [--dry-run] [--title <t>] [--export-dir <dir>] [--commits <ids>] [--agent <a>]  Slice & export clean PRs off `main` (`slice_pr`)
   pr --export-only --out <dir> [--branch <b>] [--surgical]  Export a branch to Git
@@ -175,6 +177,7 @@ const TEST_OPTS: &[Opt] = &[
     Opt::flag("plan"),
     Opt::flag("no-cache"),
     Opt::value("target").repeatable(),
+    Opt::value("wait"),
 ];
 
 const COMMIT_OPTS: &[Opt] = &[Opt::value("message").short('m')];

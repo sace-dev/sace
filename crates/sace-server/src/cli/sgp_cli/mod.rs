@@ -19,6 +19,7 @@ mod plan;
 mod progress;
 mod session;
 mod suggest;
+mod test_wait;
 mod tx_admin;
 mod watch;
 
@@ -38,6 +39,7 @@ const USAGE_EXIT: u8 = 2;
 
 async fn run(parsed: &Parsed) -> Result<bool> {
     let global = Global::from_parsed(parsed)?;
+    let wait = test_wait::wait_budget(parsed, |name| std::env::var(name).ok())?;
     let home = super::home()?;
     if parsed.command == "watch" {
         // @sace-calls run
@@ -93,15 +95,27 @@ async fn run(parsed: &Parsed) -> Result<bool> {
                 .first()
                 .is_some_and(|mode| mode == "split"));
     let record_ref = export_branch.is_none();
-    let (body, pipeline_ok) = session
-        .call(
-            &build,
-            !global.no_tx,
-            record_ref,
-            allow_retry_without_tx,
-            parsed.command,
-        )
-        .await?;
+    let started = tokio::time::Instant::now();
+    let (body, pipeline_ok) = test_wait::call_with_wait(
+        async || {
+            session
+                .call(
+                    &build,
+                    !global.no_tx,
+                    record_ref,
+                    allow_retry_without_tx,
+                    parsed.command,
+                )
+                .await
+        },
+        test_wait::Waiter {
+            budget: wait,
+            sleep: async |delay| tokio::time::sleep(delay).await,
+            elapsed: || started.elapsed(),
+            emit: |line| eprintln!("{line}"),
+        },
+    )
+    .await?;
     let rendered = render(parsed.command, &body, pipeline_ok, global.json);
     print!("{}", rendered.stdout);
     eprint!("{}", rendered.stderr);
@@ -169,6 +183,9 @@ mod ux_307_tests;
 
 #[cfg(test)]
 mod suggest_tests;
+
+#[cfg(test)]
+mod test_wait_tests;
 
 mod replace;
 
