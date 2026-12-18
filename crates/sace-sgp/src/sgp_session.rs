@@ -3,24 +3,54 @@
 use std::collections::VecDeque;
 
 /// Maximum number of symbol handles retained by one session.
-pub const MAX_SESSION_HANDLES: usize = 256;
+pub const MAX_SESSION_HANDLES: usize = 1024;
+
+/// Maximum number of evicted handles whose symbol a session still remembers.
+pub const MAX_HANDLE_TOMBSTONES: usize = 4096;
+
+/// What a session still knows about a handle it no longer retains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvictedHandle {
+    /// The symbol the handle named when it was retired.
+    pub symbol_id: String,
+    /// A `path::Name` selector for the symbol, when one was known.
+    pub selector: Option<String>,
+}
 
 /// Result of resolving a symbol handle within its session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HandleLookup {
     /// The handle still names this symbol.
     Found(String),
-    /// The session issued this handle but no longer retains it.
-    Evicted,
+    /// The session issued this handle but no longer retains it. Carries the symbol it
+    /// named while its tombstone is still remembered.
+    Evicted(Option<EvictedHandle>),
     /// The handle was malformed or never issued in this session.
     Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HandleEntry {
+    index: usize,
+    symbol_id: String,
+    selector: Option<String>,
+}
+
+impl HandleEntry {
+    fn evicted(&self) -> EvictedHandle {
+        EvictedHandle {
+            symbol_id: self.symbol_id.clone(),
+            selector: self.selector.clone(),
+        }
+    }
 }
 
 /// Session-scoped handles and the active ref used by SGP.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SgpSessionState {
     next_index: usize,
-    handles: VecDeque<(usize, String)>,
+    handles: VecDeque<HandleEntry>,
+    tombstones: VecDeque<HandleEntry>,
     capacity: Option<usize>,
     active_ref: Option<String>,
 }
@@ -37,10 +67,26 @@ impl SgpSessionState {
 
     /// Assign or refresh a handle for a symbol.
     pub fn insert_handle(&mut self, symbol_id: &str) -> String {
-        if let Some(position) = self.handles.iter().position(|(_, id)| id == symbol_id)
-            && let Some(entry) = self.handles.remove(position)
+        self.insert_handle_with_selector(symbol_id, None)
+    }
+
+    /// Assign or refresh a handle for a symbol, remembering a `path::Name` selector for it so
+    /// a later `stale_handle` error can name the symbol.
+    pub fn insert_handle_with_selector(
+        &mut self,
+        symbol_id: &str,
+        selector: Option<&str>,
+    ) -> String {
+        if let Some(position) = self
+            .handles
+            .iter()
+            .position(|entry| entry.symbol_id == symbol_id)
+            && let Some(mut entry) = self.handles.remove(position)
         {
-            let index = entry.0;
+            if let Some(selector) = selector {
+                entry.selector = Some(selector.to_owned());
+            }
+            let index = entry.index;
             self.handles.push_back(entry);
             return format!("@s{index}");
         }
@@ -49,14 +95,30 @@ impl SgpSessionState {
             return symbol_id.to_owned();
         };
         self.next_index = index;
-        if self.handles.len() == self.capacity.unwrap_or(MAX_SESSION_HANDLES) {
-            self.handles.pop_front();
+        if self.handles.len() >= self.capacity.unwrap_or(MAX_SESSION_HANDLES)
+            && let Some(evicted) = self.handles.pop_front()
+        {
+            self.retire(evicted);
         }
-        self.handles.push_back((index, symbol_id.to_owned()));
+        self.handles.push_back(HandleEntry {
+            index,
+            symbol_id: symbol_id.to_owned(),
+            selector: selector.map(ToOwned::to_owned),
+        });
         format!("@s{index}")
     }
 
+    fn retire(&mut self, entry: HandleEntry) {
+        if self.tombstones.len() >= MAX_HANDLE_TOMBSTONES {
+            self.tombstones.pop_front();
+        }
+        self.tombstones.push_back(entry);
+    }
+
     /// Resolve a handle and refresh it if still retained.
+    ///
+    /// An evicted handle is never resolved transparently, even while its tombstone still
+    /// names the symbol: the caller gets `Evicted` with that symbol so it can re-read it.
     pub fn get_handle(&mut self, handle: &str) -> HandleLookup {
         let Some(index) = handle
             .strip_prefix("@s")
@@ -64,15 +126,21 @@ impl SgpSessionState {
         else {
             return HandleLookup::Unknown;
         };
-        if let Some(position) = self.handles.iter().position(|(issued, _)| *issued == index)
+        if let Some(position) = self.handles.iter().position(|entry| entry.index == index)
             && let Some(entry) = self.handles.remove(position)
         {
-            let symbol_id = entry.1.clone();
+            let symbol_id = entry.symbol_id.clone();
             self.handles.push_back(entry);
             return HandleLookup::Found(symbol_id);
         }
         if (1..=self.next_index).contains(&index) {
-            HandleLookup::Evicted
+            HandleLookup::Evicted(
+                self.tombstones
+                    .iter()
+                    .rev()
+                    .find(|entry| entry.index == index)
+                    .map(HandleEntry::evicted),
+            )
         } else {
             HandleLookup::Unknown
         }
@@ -89,52 +157,19 @@ impl SgpSessionState {
         self.active_ref = Some(ref_name.into());
     }
 
-    /// Forget cached handles and the ref while keeping old handle numbers retired.
+    /// Forget cached handles and the ref while keeping old handle numbers retired. Retired
+    /// handles keep a tombstone so a later `stale_handle` error still names their symbol.
     pub fn clear(&mut self) {
-        self.handles.clear();
+        while let Some(entry) = self.handles.pop_front() {
+            self.retire(entry);
+        }
         self.active_ref = None;
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{HandleLookup, SgpSessionState};
-
-    #[test]
-    fn reused_handles_refresh_lru_order() {
-        let mut session = SgpSessionState::with_capacity(2);
-        assert_eq!(session.insert_handle("first"), "@s1");
-        assert_eq!(session.insert_handle("second"), "@s2");
-        assert_eq!(session.insert_handle("first"), "@s1");
-        assert_eq!(session.insert_handle("third"), "@s3");
-        assert_eq!(session.get_handle("@s2"), HandleLookup::Evicted);
-        assert_eq!(
-            session.get_handle("@s1"),
-            HandleLookup::Found("first".into())
-        );
-        assert_eq!(session.insert_handle("fourth"), "@s4");
-        assert_eq!(session.get_handle("@s3"), HandleLookup::Evicted);
-        assert_eq!(session.insert_handle("second"), "@s5");
-        assert_eq!(session.get_handle("@s2"), HandleLookup::Evicted);
-        for unknown in ["@s0", "@s6", "@sfoo", "first"] {
-            assert_eq!(session.get_handle(unknown), HandleLookup::Unknown);
-        }
-    }
-
-    #[test]
-    fn clear_forgets_the_active_ref_and_retires_handles() {
-        let mut session = SgpSessionState::default();
-        assert_eq!(session.active_ref(), None);
-        session.set_active_ref("feature");
-        assert_eq!(session.active_ref(), Some("feature"));
-        assert_eq!(session.insert_handle("first"), "@s1");
-
-        session.clear();
-        assert_eq!(session.active_ref(), None);
-        assert_eq!(session.get_handle("@s1"), HandleLookup::Evicted);
-        assert_eq!(session.insert_handle("first"), "@s2");
-    }
-}
+#[path = "sgp_session_tests.rs"]
+mod tests;
 
 /// Fresh values for symbols that hit a write conflict at the commit boundary.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

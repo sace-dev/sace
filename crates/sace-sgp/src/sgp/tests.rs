@@ -605,11 +605,13 @@ fn session_reuses_handles_and_branch_selection_across_calls() {
     );
     let reply = request(json!({"steps": [{"op": "read", "target": "@s1"}]}));
     assert_eq!(reply.result["error"]["code"], "stale_handle");
+    let hint = reply.result["error"]["fix_hint"].as_str().expect("hint");
+    assert!(hint.contains("re-read"), "{hint}");
+    assert!(hint.contains("sym_target"), "{hint}");
+    let reason = reply.result["error"]["reason"].to_string();
     assert!(
-        reply.result["error"]["fix_hint"]
-            .as_str()
-            .expect("hint")
-            .contains("re-read")
+        reason.contains("@s1") && reason.contains("sym_target"),
+        "{reason}"
     );
     let result = successful(request(json!({"steps": [{"op": "head"}]})));
     assert_eq!(result["steps"][0]["result"]["ref"], "main");

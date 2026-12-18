@@ -455,7 +455,8 @@ fn candidate_detail(
                 )
             },
         );
-    detail["handle"] = json!(session.insert_handle(id));
+    let named = (selector != id).then_some(selector.as_str());
+    detail["handle"] = json!(session.insert_handle_with_selector(id, named));
     detail["selector"] = json!(selector);
     detail
 }

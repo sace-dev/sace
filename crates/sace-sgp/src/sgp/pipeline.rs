@@ -12,7 +12,7 @@ use super::{
     Failure, Op, Step, TxOptions, check_reply, clean_base_drift, has_conflicts,
     is_deferred_stage_tool,
 };
-use crate::sgp_session::{HandleLookup, SgpSessionState};
+use crate::sgp_session::{EvictedHandle, HandleLookup, SgpSessionState};
 use crate::{ToolResponse, stage_batch::merge_warnings};
 use sace_engine::WarningDelivery;
 use serde_json::{Map, Value, json};
@@ -92,11 +92,7 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         if selector.starts_with("@s") {
             return match self.session.get_handle(selector) {
                 HandleLookup::Found(id) => Ok(id),
-                HandleLookup::Evicted => Err(Failure::new(
-                    "stale_handle",
-                    format!("evicted symbol handle: {selector}"),
-                    "This handle was evicted from the session cache; re-read the symbol or use path::Name.",
-                )),
+                HandleLookup::Evicted(evicted) => Err(stale_handle_failure(selector, evicted)),
                 HandleLookup::Unknown => Err(Failure::new(
                     "unknown_handle",
                     format!("unknown symbol handle: {selector}"),
@@ -468,6 +464,41 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
     }
 }
 
+/// Name the symbol an evicted handle pointed at, so the agent can re-address it directly.
+fn stale_handle_failure(handle: &str, evicted: Option<EvictedHandle>) -> Failure {
+    let Some(EvictedHandle {
+        symbol_id,
+        selector,
+    }) = evicted
+    else {
+        return Failure::new(
+            "stale_handle",
+            format!("evicted symbol handle: {handle}"),
+            "This handle was evicted from the session cache long ago and its symbol is no \
+             longer remembered; re-read or re-search the symbol to get a fresh handle, or \
+             address it as path::Name.",
+        );
+    };
+    let (was, address) = selector.map_or_else(
+        || (format!("symbol `{symbol_id}`"), format!("`{symbol_id}`")),
+        |selector| {
+            (
+                format!("`{selector}`, symbol `{symbol_id}`"),
+                format!("`{selector}` (or symbol id `{symbol_id}`)"),
+            )
+        },
+    );
+    Failure::new(
+        "stale_handle",
+        format!("evicted symbol handle: {handle} (was {was})"),
+        format!(
+            "Handle {handle} was evicted from the session cache; handle numbers are not \
+             reissued, so re-read or re-search the symbol to get a fresh handle, or address \
+             it as {address}."
+        ),
+    )
+}
+
 fn annotate_result(
     session: &mut SgpSessionState,
     result: &mut Value,
@@ -478,7 +509,17 @@ fn annotate_result(
         Value::Object(fields) => {
             if let Some(id) = fields.get("symbol_id").and_then(Value::as_str) {
                 ids.insert(id.to_owned());
-                fields.insert("handle".into(), json!(session.insert_handle(id)));
+                let selector = match (
+                    fields.get("path").and_then(Value::as_str),
+                    fields.get("name").and_then(Value::as_str),
+                ) {
+                    (Some(path), Some(name)) if !path.is_empty() && !name.is_empty() => {
+                        Some(format!("{path}::{name}"))
+                    }
+                    _ => None,
+                };
+                let handle = session.insert_handle_with_selector(id, selector.as_deref());
+                fields.insert("handle".into(), json!(handle));
             }
             if let Some(path) = fields.get("path").and_then(Value::as_str) {
                 paths.insert(path.to_owned());
