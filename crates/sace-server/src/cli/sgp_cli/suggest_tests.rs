@@ -31,16 +31,29 @@ fn git_style_commands_point_at_the_real_sgp_command() -> TestResult {
     assert!(status.contains("`sgp tx status`"), "{status}");
     assert!(status.ends_with("(see `sgp --help`)"), "{status}");
 
-    let show = parse_error(&["show", "HEAD"])?;
-    assert!(show.contains("Did you mean `sgp diff <commit>`?"), "{show}");
-    assert!(show.contains("`sgp read <target>`"), "{show}");
+    let show = parse_error(&["show", "src/lib.rs"])?;
+    assert!(show.contains("Did you mean `sgp read <target>`?"), "{show}");
+    assert!(show.contains("`sgp diff <commit>`"), "{show}");
 
     let cat = parse_error(&["cat", "src/lib.rs"])?;
     assert!(cat.contains("Did you mean `sgp read <target>`?"), "{cat}");
 
     let log = parse_error(&["log", "--oneline"])?;
-    assert!(log.contains("sgp has no commit log"), "{log}");
-    assert!(log.contains("Did you mean `sgp tx list`?"), "{log}");
+    assert!(
+        log.starts_with("unknown command `log`: sgp has no commit log"),
+        "{log}"
+    );
+    assert!(!log.contains("Did you mean"), "{log}");
+
+    // Git commands that keep work never point at the destructive `sgp tx abort`.
+    let stash = parse_error(&["stash"])?;
+    assert!(!stash.contains("Did you mean"), "{stash}");
+    assert!(stash.contains("persists on the server"), "{stash}");
+    for word in ["reset", "restore"] {
+        let message = parse_error(&[word])?;
+        assert!(!message.contains("Did you mean"), "{message}");
+        assert!(message.contains("WHOLE staged transaction"), "{message}");
+    }
 
     let checkout = parse_error(&["checkout", "feat"])?;
     assert!(

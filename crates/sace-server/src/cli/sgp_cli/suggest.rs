@@ -44,20 +44,20 @@ pub(super) const COMMAND_ALIASES: &[CommandAlias] = &[
     ),
     alias(
         "show",
-        Some("sgp diff <commit>"),
-        "git-style `show`: `sgp diff <commit>` shows a landed commit, `sgp read <target>` prints a file or symbol",
+        Some("sgp read <target>"),
+        "prints a file or symbol; `sgp diff <commit>` shows a landed commit",
     ),
     alias("cat", Some("sgp read <target>"), "prints a file or symbol"),
     alias("view", Some("sgp read <target>"), "prints a file or symbol"),
     alias(
         "log",
-        Some("sgp tx list"),
-        "sgp has no commit log; `sgp diff <from>..<to>` shows landed changes and `sgp tx list` lists transactions",
+        None,
+        "sgp has no commit log; `sgp diff <from>..<to>` or `sgp diff <commit>` shows landed changes",
     ),
     alias(
         "history",
-        Some("sgp tx list"),
-        "sgp has no commit log; `sgp diff <from>..<to>` shows landed changes and `sgp tx list` lists transactions",
+        None,
+        "sgp has no commit log; `sgp diff <from>..<to>` or `sgp diff <commit>` shows landed changes",
     ),
     alias(
         "add",
@@ -120,18 +120,18 @@ pub(super) const COMMAND_ALIASES: &[CommandAlias] = &[
     ),
     alias(
         "reset",
-        Some("sgp tx abort"),
-        "discards the staged transaction",
+        None,
+        "there is no unstage; `sgp tx abort` discards the WHOLE staged transaction (irreversible)",
     ),
     alias(
         "restore",
-        Some("sgp tx abort"),
-        "discards the staged transaction",
+        None,
+        "there is no per-file restore; re-`sgp edit` the content, or `sgp tx abort` discards the WHOLE staged transaction",
     ),
     alias(
         "stash",
-        Some("sgp tx abort"),
-        "discards the staged transaction",
+        None,
+        "no stash needed: the staged transaction persists on the server; `sgp tx export <id> --out <dir>` saves a copy",
     ),
     alias(
         "abort",
