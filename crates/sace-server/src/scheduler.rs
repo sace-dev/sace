@@ -861,8 +861,13 @@ pub fn tool_lane(tool: &str, has_tx: bool) -> JobLane {
 
 /// Memory class of `run_tests` arguments (`command` + `args`): Cargo exactly when the caller's
 /// Cargo detection says so (`is_cargo`, the same test that hands out a Cargo slot), else by
-/// program ([`classify_test_command`]).
+/// program ([`classify_test_command`]). A `commands` batch takes its heaviest class under the
+/// built-in weights ([`LaneScheduler::run_tests_class`] ranks by the configured ones).
 pub fn run_tests_class(args: &Value, is_cargo: bool) -> TestClass {
+    run_tests_class_with(args, is_cargo, &TestWeights::default())
+}
+
+fn run_tests_class_with(args: &Value, is_cargo: bool, weights: &TestWeights) -> TestClass {
     if let Some(commands) = args.get("commands").and_then(Value::as_array) {
         let floor = if is_cargo {
             TestClass::Cargo
@@ -883,7 +888,7 @@ pub fn run_tests_class(args: &Value, is_cargo: bool) -> TestClass {
                 Some(classify_test_command(program, &words))
             })
             .chain(std::iter::once(floor))
-            .max_by_key(|class| class.weight_mb())
+            .max_by_key(|class| weights.weight_mb(*class))
             .unwrap_or(floor);
     }
     if is_cargo {

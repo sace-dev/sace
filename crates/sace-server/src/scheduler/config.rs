@@ -5,7 +5,11 @@
 //! These only change the PARAMETERS of Model 27 (`MAX_MEM_BUDGET` and the test weights); the
 //! admission rule (`used + weight <= limit`, refused at once otherwise) is unchanged.
 
-use super::{CARGO_TEST_WEIGHT_MB, JVM_TEST_WEIGHT_MB, LIGHT_TEST_WEIGHT_MB, TestClass};
+use super::{
+    CARGO_TEST_WEIGHT_MB, JVM_TEST_WEIGHT_MB, LIGHT_TEST_WEIGHT_MB, LaneScheduler, TestClass,
+    run_tests_class_with,
+};
+use serde_json::Value;
 
 /// Env form of `serve --memory-budget-mb` (the flag wins when both are set).
 pub const MEMORY_BUDGET_ENV: &str = "SACE_MEMORY_BUDGET_MB";
@@ -68,6 +72,14 @@ impl TestWeights {
             jvm_mb: weight(JVM_TEST_WEIGHT_ENV, defaults.jvm_mb)?,
             light_mb: weight(LIGHT_TEST_WEIGHT_ENV, defaults.light_mb)?,
         })
+    }
+}
+
+impl LaneScheduler {
+    /// [`super::run_tests_class`] ranked by THIS scheduler's weights: a `commands` batch
+    /// reserves its heaviest configured class, whatever the built-in order.
+    pub fn run_tests_class(&self, args: &Value, is_cargo: bool) -> TestClass {
+        run_tests_class_with(args, is_cargo, &self.test_weights)
     }
 }
 
@@ -182,6 +194,30 @@ mod tests {
         let _a = builtin.try_admit_test(TestClass::Cargo).unwrap();
         let _b = builtin.try_admit_test(TestClass::Cargo).unwrap();
         assert!(builtin.try_admit_test(TestClass::Cargo).is_err());
+    }
+
+    /// A `commands` batch reserves its heaviest CONFIGURED class: with Cargo configured above
+    /// JVM, `cargo test` + `gradle test` is Cargo (the built-in order would pick Jvm).
+    #[test]
+    fn scheduler_config_batch_class_follows_configured_weights() {
+        let batch = serde_json::json!({"commands": [["cargo", "test"], ["gradle", "test"]]});
+        assert_eq!(
+            crate::scheduler::run_tests_class(&batch, false),
+            TestClass::Jvm
+        );
+        let weights = TestWeights {
+            cargo_mb: 4096,
+            jvm_mb: 512,
+            light_mb: 256,
+        };
+        let s = Arc::new(LaneScheduler::new(8192, 1).with_test_weights(weights));
+        assert_eq!(s.run_tests_class(&batch, false), TestClass::Cargo);
+        let permit = s.try_admit_test(s.run_tests_class(&batch, false)).unwrap();
+        assert_eq!(permit.weight_mb(), 4096);
+        let default = Arc::new(LaneScheduler::new(8192, 1));
+        assert_eq!(default.run_tests_class(&batch, false), TestClass::Jvm);
+        let light = serde_json::json!({"commands": [["pytest"]]});
+        assert_eq!(s.run_tests_class(&light, false), TestClass::Light);
     }
 
     /// A weight above the static budget is clamped to it, so one job can still run alone.

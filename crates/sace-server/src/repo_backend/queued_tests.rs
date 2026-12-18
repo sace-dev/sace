@@ -764,7 +764,7 @@ pub(super) fn schedule(
                 );
                 let cache_hit = pending.is_cache_hit();
                 let is_cargo = super::planned_run_is_cargo(&pending);
-                let class = crate::scheduler::run_tests_class(call.args, is_cargo);
+                let class = runtime.scheduler().run_tests_class(call.args, is_cargo);
                 let immediate = (!cache_hit)
                     .then(|| crate::scheduler::try_admit_queued_test(runtime.scheduler(), class))
                     .flatten()

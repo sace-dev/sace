@@ -99,11 +99,12 @@ to sweep abandoned scratch directories on demand and see the report under `scrat
 ### Compile / test admission budget
 
 `commit` / `preview_tx` validation and `run_tests` share one process-wide memory budget. Each job
-reserves a fixed weight. When the budget can't cover a job, the server refuses it at once with
-HTTP `429`, a `Retry-After` header and `error.data.reason` set to `budget_full` (or
-`pressure_red` / `test_shed_under_pressure`). Nothing is queued server-side, except
-`run_tests { queue_on_busy: true }` on a transaction. `error.data` carries `retry_after_secs`,
-`retry_after_ms`, `used_mb` and `limit_mb`.
+reserves a fixed weight. When the budget can't cover a job, `POST /v1/sgp` refuses it at once
+with HTTP `429` and a `Retry-After` header (in seconds). The body has `result.error.code` set to
+`budget_full` (or `pressure_red`) and `result.error.retry_after_ms`. The scheduler's own fields
+(`reason`, `used_mb`, `limit_mb`, `retry_after_secs`, `retry_after_ms`) stay under
+`result.error.detail`. Nothing is queued server-side, except `run_tests { queue_on_busy: true }`
+on a transaction.
 
 | Knob | Default | Meaning |
 | --- | --- | --- |
@@ -116,8 +117,9 @@ HTTP `429`, a `Retry-After` header and `error.data.reason` set to `budget_full` 
 
 The budget and weight variables must be positive integers of MiB (`_` separators are allowed).
 An invalid value stops `serve` at startup. Weights are capped at 1 TiB, and at admission each is
-also capped at the static budget, so a single job can always run alone. Example: a 5120 MiB
-budget fits two default Cargo runs at a time. Setting `SACE_TEST_WEIGHT_CARGO_MB=1024` lets four
+also capped at the static budget, so a single job can always run alone. A `commands` batch
+reserves the heaviest configured weight among its commands. Example: a 5120 MiB
+budget fits two default Cargo runs at a time. Setting `SACE_TEST_WEIGHT_CARGO_MB=1024` lets five
 run at once. The budget, effective budget and per-lane `429` counts are exported on `GET /metrics`
 as `sace_memory_budget_*` and `sace_admission_rejected_total`.
 

@@ -342,7 +342,10 @@ impl RepoHandle {
         {
             return Some(refusal);
         }
-        let class = crate::scheduler::run_tests_class(call.args, is_cargo_run(call.args));
+        let class = self
+            .sgp()
+            .scheduler()
+            .run_tests_class(call.args, is_cargo_run(call.args));
         // Freeze `commit` / snapshot `preview_tx` ONCE before routing & admission so a concurrent
         // stage call cannot mutate a doc-only tx into code/manifest after `FastAst` routing.
         let mut commit_guard = None;

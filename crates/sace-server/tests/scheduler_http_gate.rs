@@ -181,7 +181,24 @@ async fn server_scheduler_lanes_http_gate_refuses_heavy_and_serves_fast() {
         &json!({ "steps": [{ "op": "test", "command": ["true"] }] }),
     )
     .await;
-    assert_429(&test);
+    let test_body = assert_429(&test);
+    // The real 429 body clients back off on: `result.error.code` / `retry_after_ms` (the
+    // `Retry-After` header is its ceiling in seconds), the scheduler's own hint kept in `detail`.
+    let err = &test_body["result"]["error"];
+    assert_eq!(err["code"], "budget_full", "{test_body}");
+    let retry_ms = err["retry_after_ms"].as_u64().expect("retry_after_ms");
+    let header_secs: u64 = test.retry_after.as_deref().unwrap().parse().unwrap();
+    assert_eq!(retry_ms.div_ceil(1_000), header_secs, "{test_body}");
+    let data = err
+        .pointer("/detail/error/data")
+        .or_else(|| err.pointer("/detail/data"))
+        .unwrap_or_else(|| panic!("scheduler data missing: {test_body}"));
+    assert_eq!(data["reason"], "budget_full", "{test_body}");
+    assert_eq!(
+        data["retry_after_ms"].as_u64(),
+        Some(retry_ms),
+        "{test_body}"
+    );
 
     let preview = gate_post(
         &router,
