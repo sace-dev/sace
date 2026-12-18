@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
+mod exact_bytes;
 mod shared_container;
 
 /// `fix_hint` of a `container_exists` refusal.
@@ -365,15 +366,37 @@ impl SgpServer {
                     .iter()
                     .map(|sv| (sv.symbol_id.clone(), sv.display_name.clone()))
                     .collect();
+                // An overwrite whose old and new bytes are both exact projections stages
+                // symbols only, so it composes with sibling commits to the same file.
+                let projection_exact = current.is_some()
+                    && self.base_is_projection_exact(
+                        store,
+                        adapter,
+                        tx_id,
+                        &container_id,
+                        &request.path,
+                    )?;
                 let mut report = self.stage_write_file(store, adapter, tx_id, plan)?;
-                let exact_bytes = self.commit_engine.stage_source_write(
-                    store,
-                    adapter,
-                    tx_id,
-                    &request.path,
-                    &container_id,
-                    request.content,
-                )?;
+                let exact_bytes = if projection_exact
+                    && self.staged_projects_exactly(
+                        store,
+                        adapter,
+                        tx_id,
+                        &container_id,
+                        &request.path,
+                        &request.content,
+                    )? {
+                    false
+                } else {
+                    self.commit_engine.stage_source_write(
+                        store,
+                        adapter,
+                        tx_id,
+                        &request.path,
+                        &container_id,
+                        request.content,
+                    )?
+                };
                 if exact_bytes {
                     report["staged"] = json!(true);
                     report["no_op"] = json!(false);
