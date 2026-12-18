@@ -5,6 +5,8 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod path_env;
+
 #[derive(Clone, Copy, Debug)]
 enum Action {
     Install,
@@ -42,6 +44,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
     };
 
     let (home, sace) = service_home()?;
+    let service_path = path_env::service_path(std::env::var_os("PATH").as_deref(), &home, &sace);
     let data = sace.join("data");
     let logs = sace.join("logs");
     let executable = std::env::current_exe()?;
@@ -56,8 +59,8 @@ pub fn run(args: &[String]) -> io::Result<()> {
     ];
 
     match std::env::consts::OS {
-        "linux" => linux::run(action, &home, &command_argv),
-        "macos" => macos::run(action, &home, &logs, &command_argv),
+        "linux" => linux::run(action, &home, &command_argv, &service_path),
+        "macos" => macos::run(action, &home, &logs, &command_argv, &service_path),
         "windows" => windows::run(action, &sace, &logs, &command_argv),
         _ => Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -303,11 +306,11 @@ mod linux {
         config_home.join("systemd/user").join(NAME)
     }
 
-    pub(super) fn run(action: Action, home: &Path, argv: &[&str]) -> io::Result<()> {
+    pub(super) fn run(action: Action, home: &Path, argv: &[&str], path: &str) -> io::Result<()> {
         let unit = unit_path(home);
         match action {
             Action::Install => {
-                install_file(&unit, &render(argv))?;
+                install_file(&unit, &render(argv, path))?;
                 systemctl(&["daemon-reload"])?;
                 systemctl(&["enable", "--now", NAME])?;
             }
@@ -352,16 +355,32 @@ mod linux {
         Ok(())
     }
 
+    /// Append `value` for a double-quoted systemd value: `\\` and `"` escaped, `%` doubled.
+    fn push_escaped(unit: &mut String, value: &str) {
+        for ch in value.chars() {
+            match ch {
+                '\\' | '"' => {
+                    unit.push('\\');
+                    unit.push(ch);
+                }
+                '%' => unit.push_str("%%"),
+                _ => unit.push(ch),
+            }
+        }
+    }
+
     fn systemctl(args: &[&str]) -> io::Result<()> {
         checked(sace_host::command("systemctl").arg("--user").args(args))?;
         Ok(())
     }
 
-    pub(super) fn render(argv: &[&str]) -> String {
+    pub(super) fn render(argv: &[&str], path: &str) -> String {
         let mut unit = String::from(
             "# Managed by sace service.\n[Unit]\nDescription=SACE server\n\n\
-             [Service]\nType=exec\nExecStart=",
+             [Service]\nType=exec\nEnvironment=\"PATH=",
         );
+        push_escaped(&mut unit, path);
+        unit.push_str("\"\nExecStart=");
         for (index, arg) in argv.iter().enumerate() {
             if index > 0 {
                 unit.push(' ');
@@ -370,16 +389,7 @@ mod linux {
             if index == 0 {
                 unit.push(':');
             }
-            for ch in arg.chars() {
-                match ch {
-                    '\\' | '"' => {
-                        unit.push('\\');
-                        unit.push(ch);
-                    }
-                    '%' => unit.push_str("%%"),
-                    _ => unit.push(ch),
-                }
-            }
+            push_escaped(&mut unit, arg);
             unit.push('"');
         }
         unit.push_str("\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n");
@@ -418,7 +428,13 @@ mod macos {
             .join(format!("{LABEL}.plist"))
     }
 
-    pub(super) fn run(action: Action, home: &Path, logs: &Path, argv: &[&str]) -> io::Result<()> {
+    pub(super) fn run(
+        action: Action,
+        home: &Path,
+        logs: &Path,
+        argv: &[&str],
+        path: &str,
+    ) -> io::Result<()> {
         let stdout = logs.join("server.out.log");
         let stderr = logs.join("server.err.log");
         if matches!(action, Action::Logs) {
@@ -439,7 +455,7 @@ mod macos {
                 fs::create_dir_all(logs)?;
                 install_file(
                     &plist,
-                    &render(argv, path_text(&stdout)?, path_text(&stderr)?),
+                    &render(argv, path_text(&stdout)?, path_text(&stderr)?, path),
                 )?;
                 start(&domains, &plist)?;
             }
@@ -562,7 +578,7 @@ mod macos {
             || stderr.contains("could not find domain")
     }
 
-    pub(super) fn render(argv: &[&str], stdout: &str, stderr: &str) -> String {
+    pub(super) fn render(argv: &[&str], stdout: &str, stderr: &str, path: &str) -> String {
         let mut plist = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
@@ -572,7 +588,11 @@ mod macos {
              <key>Label</key><string>{LABEL}</string>\n\
              <key>RunAtLoad</key><true/>\n\
              <key>KeepAlive</key><true/>\n\
-             <key>ProgramArguments</key><array>\n"
+             <key>EnvironmentVariables</key><dict>\n\
+             <key>PATH</key><string>{}</string>\n\
+             </dict>\n\
+             <key>ProgramArguments</key><array>\n",
+            escape_xml(path)
         );
         for arg in argv {
             let _ = writeln!(plist, "<string>{}</string>", escape_xml(arg));
@@ -816,13 +836,19 @@ mod tests {
     fn systemd_unit_escapes_each_argument_and_disables_environment_expansion() {
         let binary = "/home/Names & Spaces/sace";
         let data = "/home/Names & Spaces/\"quoted\"\\$HOME%h";
-        let unit = linux::render(&[binary, "server", "serve", "--data-dir", data]);
+        let unit = linux::render(
+            &[binary, "server", "serve", "--data-dir", data],
+            "/home/u/.cargo/bin:/odd \"dir\"%p:/usr/bin",
+        );
 
         assert!(unit.contains(concat!(
             "ExecStart=\":/home/Names & Spaces/sace\" \"server\" \"serve\" \"--data-dir\" ",
             "\"/home/Names & Spaces/\\\"quoted\\\"\\\\$HOME%%h\"\n"
         )));
         assert!(unit.contains("WantedBy=default.target\n"));
+        assert!(
+            unit.contains("Environment=\"PATH=/home/u/.cargo/bin:/odd \\\"dir\\\"%%p:/usr/bin\"\n")
+        );
     }
 
     #[test]
@@ -831,6 +857,7 @@ mod tests {
             &["/Users/A & B/sace", "serve", "<\"it's a path\">"],
             "/a & b/stdout",
             "/a & b/stderr",
+            "/Users/A & B/.cargo/bin:/usr/bin",
         );
         assert!(plist.contains("<key>Label</key><string>com.sace.server</string>"));
         assert!(plist.contains(concat!(
@@ -840,6 +867,10 @@ mod tests {
         )));
         assert!(plist.contains("<string>/a &amp; b/stdout</string>"));
         assert!(plist.contains("<string>/a &amp; b/stderr</string>"));
+        assert!(plist.contains(concat!(
+            "<key>EnvironmentVariables</key><dict>\n",
+            "<key>PATH</key><string>/Users/A &amp; B/.cargo/bin:/usr/bin</string>\n"
+        )));
     }
 
     #[test]
