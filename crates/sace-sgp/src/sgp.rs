@@ -385,7 +385,7 @@ impl Failure {
             }
             _ if reason.contains("whole-file projection changed") => (
                 "stale_whole_file_write",
-                "A sibling commit changed this file after your full-file write_file was staged, so its exact bytes can no longer publish. Abort the tx (or restage the file), re-read it, and apply only your change with symbol-targeted edits (sgp `edit` with target path::Name, `replace_in_symbol`, `write_symbol`, or `create` for new symbols): those compose with sibling commits.",
+                "A sibling commit changed this file after your full-file write_file was staged, so its exact bytes can no longer publish. If the tx is still alive (tx_alive: true), abort it or restage the file; then re-read the file and apply only your change with symbol-targeted edits (sgp `edit` with target path::Name, `replace_in_symbol`, `write_symbol`, or `create` for new symbols): those compose with sibling commits.",
                 None,
                 None,
             ),
@@ -518,6 +518,7 @@ fn run_pipeline(
         created_branch: false,
         staged_since_validation: false,
         unstaged_own_tx: None,
+        unknown_op_step: None,
         prior: BTreeMap::new(),
         schemas: SgpServer::tool_schemas(),
         results: Vec::new(),
@@ -582,7 +583,13 @@ fn run_pipeline(
                     break;
                 }
             }
-            Err(failure) => return pipeline.finish(Some((index, &op, failure))),
+            Err(failure) => {
+                // A step whose op names no operation was refused before it dispatched anything.
+                if serde_json::from_value::<Op>(json!(op)).is_err() {
+                    pipeline.unknown_op_step = Some(index);
+                }
+                return pipeline.finish(Some((index, &op, failure)));
+            }
         }
     }
     if !pipeline.created_branch

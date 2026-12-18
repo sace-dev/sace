@@ -78,6 +78,10 @@ pub(super) struct Pipeline<'session, D> {
     pub(super) staged_since_validation: bool,
     /// The tx this pipeline opened itself, while no step has staged into it yet.
     pub(super) unstaged_own_tx: Option<u64>,
+    /// Index of the step the step loop refused because its `op` named no known operation (so it
+    /// dispatched nothing). Synthetic failure labels (`"validate"`, `"pipeline"`) never set it,
+    /// so an unparsed label alone never spares the tx.
+    pub(super) unknown_op_step: Option<usize>,
     pub(super) prior: BTreeMap<String, usize>,
     pub(super) schemas: Value,
     pub(super) results: Vec<Value>,
@@ -433,7 +437,8 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         let mut result = json!({ "steps": std::mem::take(&mut self.results) });
         if let Some((index, op, failure)) = error {
             let keeps_tx = keeps_tx_alive(failure.code, failure.retry_after_ms)
-                || (self.unstaged_own_tx.is_none() && failure_spares_staged_tx(op, &failure));
+                || (self.unstaged_own_tx.is_none()
+                    && failure_spares_staged_tx(op, &failure, self.unknown_op_step == Some(index)));
             let mut err_obj = json!({
                 "code": failure.code, "step_index": index, "op": op,
                 "reason": failure.reason, "fix_hint": failure.fix_hint,
@@ -499,12 +504,14 @@ fn rebasable_write_conflict(result: &Value) -> bool {
 /// Whether a failed step leaves an open tx's staged work intact even under
 /// `auto_abort_on_error`: the step never wrote to the tx, so aborting would only force the agent
 /// to restage. Covers read-only probes (bad selector, unknown argument, read error), steps whose
-/// op never parsed, a test step that could not run (unknown suite, bad arguments) and a test
-/// run that TIMED OUT (transient; rerun it). A test run that genuinely failed, and every failure
-/// of a step that stages, commits or rebases, still aborts as requested.
-fn failure_spares_staged_tx(op: &str, failure: &Failure) -> bool {
+/// op never parsed (`step_op_unknown`, set only by the step loop), a test step that could not
+/// run (unknown suite, bad arguments) and a test run that TIMED OUT (transient; rerun it). A test
+/// run that genuinely failed, every failure of a step that stages, commits or rebases, and every
+/// pipeline-level failure (`"validate"`, `"pipeline"`, or any other label that is not a step's
+/// own unknown op) still aborts as requested: an unrecognized op label fails closed.
+fn failure_spares_staged_tx(op: &str, failure: &Failure, step_op_unknown: bool) -> bool {
     let Ok(op) = serde_json::from_value::<Op>(json!(op)) else {
-        return true;
+        return step_op_unknown;
     };
     if op == Op::Test {
         let timed_out = failure

@@ -199,3 +199,66 @@ fn a_genuine_test_failure_still_blocks_and_aborts_by_default() {
     assert!(!committed);
     assert_eq!(response.result["tx_alive"], false);
 }
+
+/// Run `params` where every staging call succeeds but the pipeline-level `preview_tx`
+/// validation fails; returns the response, whether `abort` ran and the tx `begin_tx` opened.
+fn failing_deferred_validation(params: &Value) -> (ToolResponse, bool) {
+    let mut aborted = false;
+    let response = run_hosted(
+        params,
+        &mut SgpSessionState::default(),
+        |tool, _| match tool {
+            "begin_tx" => reply(true, json!({"tx_id": 43})),
+            "preview_tx" => reply(
+                false,
+                json!({"code": "validation_error", "error": "invalid symbol body"}),
+            ),
+            "abort" => {
+                aborted = true;
+                reply(true, json!({"aborted": true}))
+            }
+            _ => reply(true, json!({"staged": true})),
+        },
+    );
+    (response, aborted)
+}
+
+#[test]
+fn a_failed_pipeline_validation_still_aborts_a_caller_supplied_tx() {
+    let (response, aborted) = failing_deferred_validation(&json!({
+        "tx": {"tx_id": 42, "auto_abort_on_error": true},
+        "validate": true,
+        "steps": [{"op": "edit", "target": "sym_target", "body": "broken\n"}],
+    }));
+    assert!(!response.ok);
+    assert_eq!(
+        response.result["error"]["op"], "validate",
+        "{}",
+        response.result
+    );
+    assert!(
+        aborted,
+        "a real validation failure keeps auto_abort_on_error"
+    );
+    assert_eq!(response.result["tx_alive"], false, "{}", response.result);
+}
+
+#[test]
+fn a_failed_pipeline_validation_still_aborts_a_pipeline_opened_tx() {
+    let (response, aborted) = failing_deferred_validation(&json!({
+        "tx": {"auto_abort_on_error": true},
+        "validate": true,
+        "steps": [{"op": "edit", "target": "sym_target", "body": "broken\n"}],
+    }));
+    assert!(!response.ok);
+    assert_eq!(
+        response.result["error"]["op"], "validate",
+        "{}",
+        response.result
+    );
+    assert!(
+        aborted,
+        "a real validation failure keeps auto_abort_on_error"
+    );
+    assert_eq!(response.result["tx_alive"], false, "{}", response.result);
+}
