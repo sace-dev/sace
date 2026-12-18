@@ -64,9 +64,12 @@ pub struct ServerConfig {
     pub tx_warn_threshold: usize,
     /// See [`registry::RegistryConfig::test_slots_per_repo`] (`serve --test-slots`).
     pub test_slots_per_repo: usize,
-    /// `serve --memory-budget-mb`: static `MemoryBudget` of the `Compile` / `Test` lanes in MiB
-    /// (`None` = auto-detect, [`pressure::detect_static_budget_mb`]).
+    /// `serve --memory-budget-mb` (else `$SACE_MEMORY_BUDGET_MB`): static `MemoryBudget` of the
+    /// `Compile` / `Test` lanes in MiB (`None` = auto-detect,
+    /// [`pressure::detect_static_budget_mb`]).
     pub memory_budget_mb: Option<u64>,
+    /// Per-class `run_tests` reservations (`$SACE_TEST_WEIGHT_{CARGO,JVM,LIGHT}_MB`).
+    pub test_weights: scheduler::TestWeights,
     /// See [`registry::RegistryConfig::group_commit_window_ms`] (`serve --group-commit-window-ms`).
     pub group_commit_window_ms: u64,
     /// See [`registry::RegistryConfig::group_commit_max_batch`] (`serve --group-commit-max-batch`).
@@ -92,6 +95,7 @@ impl Default for ServerConfig {
             tx_warn_threshold: sace_sgp::stage_batch::DEFAULT_TX_WARN_THRESHOLD,
             test_slots_per_repo: default_test_slots(),
             memory_budget_mb: None,
+            test_weights: scheduler::TestWeights::default(),
             group_commit_window_ms: group_commit::DEFAULT_GROUP_COMMIT_WINDOW_MS,
             group_commit_max_batch: group_commit::DEFAULT_GROUP_COMMIT_MAX_BATCH,
             remote_workers: None,

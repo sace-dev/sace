@@ -207,6 +207,11 @@ fn scheduler_rejection_data_and_prometheus() {
     assert_eq!(data["lane"], "test");
     assert_eq!(data["reason"], "budget_full");
     assert!(data["retry_after_secs"].as_u64().unwrap() >= 1);
+    // Clients (`sgp test` backoff, `extract_retry_after_ms`) read the millisecond hint first.
+    assert_eq!(
+        data["retry_after_ms"].as_u64(),
+        Some(err.retry_after_secs * 1_000)
+    );
     assert!(err.to_string().contains("test lane"));
     let mut out = String::new();
     s.render_prometheus(&mut out);

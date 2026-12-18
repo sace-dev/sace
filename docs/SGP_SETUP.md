@@ -96,6 +96,31 @@ positive number of seconds to change the interval. Set `SACE_KEEP_TEST_TARGET_ON
 keep this process's test targets on graceful shutdown. Admins can also run `gc_sweep`
 to sweep abandoned scratch directories on demand and see the report under `scratch`.
 
+### Compile / test admission budget
+
+`commit` / `preview_tx` validation and `run_tests` share one process-wide memory budget. Each job
+reserves a fixed weight. When the budget can't cover a job, the server refuses it at once with
+HTTP `429`, a `Retry-After` header and `error.data.reason` set to `budget_full` (or
+`pressure_red` / `test_shed_under_pressure`). Nothing is queued server-side, except
+`run_tests { queue_on_busy: true }` on a transaction. `error.data` carries `retry_after_secs`,
+`retry_after_ms`, `used_mb` and `limit_mb`.
+
+| Knob | Default | Meaning |
+| --- | --- | --- |
+| `--memory-budget-mb` / `SACE_MEMORY_BUDGET_MB` | `min(70% of host RAM, 80% of the cgroup memory limit)`, 4096 when neither can be read | Static budget in MiB; the flag wins over the variable. Memory pressure lowers the effective budget below it at runtime. |
+| `SACE_TEST_WEIGHT_CARGO_MB` | `2048` | Reservation of a `cargo` / `cargo-*` test run. |
+| `SACE_TEST_WEIGHT_JVM_MB` | `3072` | Reservation of a JVM build tool, Quint or Lean / `lake` test run. |
+| `SACE_TEST_WEIGHT_LIGHT_MB` | `256` | Reservation of any other test run. |
+| `SACE_RUN_TESTS_DEFAULT_TIMEOUT_MS` | `60000` | `run_tests` timeout when the caller passes no `timeout_ms`. |
+| `SACE_RUN_TESTS_MAX_TIMEOUT_MS` | `300000` | Ceiling for any requested `timeout_ms`. |
+
+The budget and weight variables must be positive integers of MiB (`_` separators are allowed).
+An invalid value stops `serve` at startup. Weights are capped at 1 TiB, and at admission each is
+also capped at the static budget, so a single job can always run alone. Example: a 5120 MiB
+budget fits two default Cargo runs at a time. Setting `SACE_TEST_WEIGHT_CARGO_MB=1024` lets four
+run at once. The budget, effective budget and per-lane `429` counts are exported on `GET /metrics`
+as `sace_memory_budget_*` and `sace_admission_rejected_total`.
+
 ## 3. Direct HTTP SGP Endpoint
 
 Send a pipeline JSON object to one of these endpoints:

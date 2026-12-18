@@ -8,7 +8,8 @@
 //! * [`JobLane::Compile`]: validation and source sync. Validation reserves [`COMPILE_WEIGHT_MB`].
 //!   Source sync reserves an adaptive share of the budget. Both take an exclusive worker slot
 //!   `0..compile_slots` as part of admission.
-//! * [`JobLane::Test`]: `run_tests`. Reserves its [`TestClass`] weight (no slot).
+//! * [`JobLane::Test`]: `run_tests`. Reserves its [`TestClass`] weight ([`TestWeights`],
+//!   `SACE_TEST_WEIGHT_*_MB`; no slot).
 //!
 //! A heavy request the budget (or, for `Compile`, the slot table) cannot cover is refused AT ONCE
 //! with [`AdmissionRejected`] (`OVERLOADED` / HTTP `429` + jittered `Retry-After`): nothing is
@@ -23,6 +24,10 @@
 //! shrinks below what running jobs already hold, `used_mb` may exceed it until they end; no NEW
 //! heavy job is admitted until `used_mb + weight <= effective_budget_mb` again.
 
+pub use self::config::{
+    CARGO_TEST_WEIGHT_ENV, JVM_TEST_WEIGHT_ENV, LIGHT_TEST_WEIGHT_ENV, MAX_TEST_WEIGHT_MB,
+    MEMORY_BUDGET_ENV, TestWeights, memory_budget_from_lookup,
+};
 use self::sync::MemoryRequest;
 pub(crate) use self::sync::git_tool_may_sync_sources;
 use crate::pressure::PressureLevel;
@@ -281,6 +286,7 @@ impl AdmissionRejected {
     pub fn data(&self) -> Value {
         json!({
             "retry_after_secs": self.retry_after_secs,
+            "retry_after_ms": self.retry_after_secs.saturating_mul(1_000),
             "lane": self.lane.name(),
             "reason": self.reason.name(),
             "used_mb": self.used_mb,
@@ -318,6 +324,8 @@ struct LaneState {
 pub struct LaneScheduler {
     static_budget_mb: u64,
     compile_slots: usize,
+    /// Per-class `run_tests` reservations ([`Self::with_test_weights`]).
+    test_weights: TestWeights,
     state: Mutex<LaneState>,
     admitted: [AtomicU64; 3],
     rejected: [AtomicU64; 3],
@@ -406,6 +414,7 @@ impl LaneScheduler {
         Self {
             static_budget_mb,
             compile_slots,
+            test_weights: TestWeights::default(),
             state: Mutex::new(LaneState {
                 used_mb: 0,
                 effective_budget_mb: static_budget_mb,
@@ -439,6 +448,17 @@ impl LaneScheduler {
     pub fn with_retry_seed(self, seed: u64) -> Self {
         self.retry_seq.store(seed, Ordering::Relaxed);
         self
+    }
+
+    /// Override the per-class `run_tests` reservations (`SACE_TEST_WEIGHT_*_MB`); each is still
+    /// clamped to `1..=static_budget_mb` at admission.
+    pub fn with_test_weights(mut self, weights: TestWeights) -> Self {
+        self.test_weights = weights;
+        self
+    }
+
+    pub fn test_weights(&self) -> TestWeights {
+        self.test_weights
     }
 
     pub fn static_budget_mb(&self) -> u64 {
@@ -498,7 +518,8 @@ impl LaneScheduler {
         self: &Arc<Self>,
         class: TestClass,
     ) -> Result<BudgetPermit, AdmissionRejected> {
-        self.try_admit_heavy(JobLane::Test, None, class.weight_mb().into(), true)
+        let weight_mb = self.test_weights.weight_mb(class);
+        self.try_admit_heavy(JobLane::Test, None, weight_mb.into(), true)
     }
 
     /// Admit `lane` with an explicit weight (`FastAst` ignores it and is never refused).
@@ -951,7 +972,12 @@ pub(crate) fn try_admit_queued_test(
     class: TestClass,
 ) -> Option<BudgetPermit> {
     scheduler
-        .try_admit_heavy(JobLane::Test, None, class.weight_mb().into(), false)
+        .try_admit_heavy(
+            JobLane::Test,
+            None,
+            scheduler.test_weights.weight_mb(class).into(),
+            false,
+        )
         .ok()
 }
 
@@ -962,4 +988,5 @@ mod admission_tests;
 mod tests;
 
 mod classify;
+mod config;
 mod sync;

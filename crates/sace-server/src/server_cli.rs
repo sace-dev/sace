@@ -65,9 +65,10 @@ Commands:
                    Reap unused stdio language adapters after this many seconds
                  [--two-phase-max-symbols <n> (unlimited, 0=off)]
                  [--tx-warn-threshold <n> (20, 0=off): soft advisory once a tx stages >= n items]
-                 [--memory-budget-mb <MiB> (min(70% RAM, 80% cgroup memory.max))]: Compile /
-                 Test admission budget, auto-throttled by memory pressure; 429 + Retry-After
-                 beyond it (reads and edits are never throttled)
+                 [--memory-budget-mb <MiB> ($SACE_MEMORY_BUDGET_MB, default min(70% RAM, 80%
+                   cgroup memory.max))]: Compile / Test admission budget, auto-throttled by memory
+                   pressure; 429 + Retry-After beyond it (reads and edits are never throttled);
+                   run_tests weights: $SACE_TEST_WEIGHT_{CARGO,JVM,LIGHT}_MB (2048/3072/256)
                  [--test-slots <n> (cores/4 clamped to 2..=4)]: concurrent Cargo run_tests per
                    repo, each in its own CARGO_TARGET_DIR (non-Cargo runs never wait on them)
                  [--scratch-root <abs dir> ($SACE_SCRATCH_ROOT; Windows: <drive>:\\.sace\\t, else temp)]:
@@ -367,8 +368,10 @@ fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
             Err(error) => return err(format!("cannot read SACE_ADAPTER_IDLE_SECS: {error}")),
         }
     };
+    let env = |key: &str| std::env::var(key).ok();
+    let test_weights = crate::scheduler::TestWeights::from_lookup(env).map_err(CliError)?;
     let memory_budget_mb = match args.opt("memory-budget-mb") {
-        None => None,
+        None => crate::scheduler::memory_budget_from_lookup(env).map_err(CliError)?,
         Some(raw) => match raw.trim().parse::<u64>() {
             Ok(mb) if mb > 0 => Some(mb),
             _ => {
@@ -436,6 +439,7 @@ fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
         tx_warn_threshold: args.parsed("tx-warn-threshold", defaults.tx_warn_threshold)?,
         test_slots_per_repo: test_slots,
         memory_budget_mb,
+        test_weights,
         remote_workers,
         blob_store: Some(blob_store),
         ..defaults
@@ -906,15 +910,16 @@ fn open_serve_registry(config: &ServerConfig) -> Result<RepoRegistry, CliError> 
     registry_config.two_phase_max_symbols = config.two_phase_max_symbols;
     registry_config.tx_warn_threshold = config.tx_warn_threshold;
     registry_config.test_slots_per_repo = config.test_slots_per_repo;
-    // ONE lane scheduler (issue #101) shared by every repo: `--memory-budget-mb` or the
-    // auto-detected budget, one exclusive `Compile` slot per compiler worker.
+    // ONE lane scheduler (issue #101) shared by every repo: `--memory-budget-mb` /
+    // `$SACE_MEMORY_BUDGET_MB` or the auto-detected budget, one exclusive `Compile` slot per
+    // compiler worker, and the configured `run_tests` weights.
     let budget_mb = config
         .memory_budget_mb
         .unwrap_or_else(crate::pressure::detect_static_budget_mb);
-    registry_config.scheduler = Arc::new(crate::scheduler::LaneScheduler::new(
-        budget_mb,
-        config.compiler_workers_per_repo,
-    ));
+    registry_config.scheduler = Arc::new(
+        crate::scheduler::LaneScheduler::new(budget_mb, config.compiler_workers_per_repo)
+            .with_test_weights(config.test_weights),
+    );
     registry_config.group_commit_window_ms = config.group_commit_window_ms;
     registry_config.group_commit_max_batch = config.group_commit_max_batch;
     registry_config
