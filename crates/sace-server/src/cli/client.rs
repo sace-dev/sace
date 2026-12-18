@@ -6,6 +6,10 @@
 //! transport, timeout and authentication failures into one friendly message.
 
 use super::Result;
+use super::client_net::{
+    FailureKind, LONG_READ_TIMEOUT_ENV, NetError, NetTimeouts, READ_TIMEOUT_ENV, REMOTE_RETRIES,
+    RETRY_BASE, cert_advice, classify, retry_delay, should_retry,
+};
 use super::options::Options;
 use crate::http_client::{HttpClient, HttpClientConfig, HttpClientError};
 use http::{HeaderMap, StatusCode};
@@ -198,9 +202,91 @@ pub(crate) struct LocalDaemonClient {
     target: Target,
     token_hint: &'static str,
     env_token: Option<EnvTokenContext>,
+    timeouts: NetTimeouts,
+    /// Whether requests get the long read timeout (slow operations; the default).
+    long_reads: bool,
+    /// Retries of a transient failure (remote servers only; see [`super::client_net`]).
+    retries: u32,
+    retry_base: Duration,
 }
 
 impl LocalDaemonClient {
+    /// Wrap `http` with the environment's timeouts (long reads) and `target`'s retry policy.
+    fn with_policy(mut http: HttpClient, target: Target, token_hint: &'static str) -> Self {
+        let timeouts = NetTimeouts::from_process_env();
+        http.set_timeouts(Some(timeouts.connect), Some(timeouts.long_read));
+        let retries = match target {
+            Target::Local(_) => 0,
+            Target::Remote(_) => REMOTE_RETRIES,
+        };
+        Self {
+            http,
+            target,
+            token_hint,
+            env_token: None,
+            timeouts,
+            long_reads: true,
+            retries,
+            retry_base: RETRY_BASE,
+        }
+    }
+
+    /// Use the long read timeout (slow operations) or the regular one for later requests.
+    pub(super) fn set_long_reads(&mut self, long: bool) {
+        self.long_reads = long;
+        self.http
+            .set_timeouts(Some(self.timeouts.connect), Some(self.read_timeout()));
+    }
+
+    /// Override the timeouts and retry policy (tests use short ones).
+    #[cfg(test)]
+    pub(super) fn with_net_policy(
+        mut self,
+        timeouts: NetTimeouts,
+        retries: u32,
+        retry_base: Duration,
+    ) -> Self {
+        self.timeouts = timeouts;
+        self.retries = retries;
+        self.retry_base = retry_base;
+        self.set_long_reads(self.long_reads);
+        self
+    }
+
+    fn read_timeout(&self) -> Duration {
+        if self.long_reads {
+            self.timeouts.long_read
+        } else {
+            self.timeouts.read
+        }
+    }
+
+    /// Run `op`, retrying a transient failure up to `self.retries` times; `idempotent` allows
+    /// retrying a request that may already have reached the server.
+    async fn retrying<T, F>(
+        &self,
+        idempotent: bool,
+        mut op: impl FnMut() -> F,
+    ) -> std::result::Result<T, HttpClientError>
+    where
+        F: Future<Output = std::result::Result<T, HttpClientError>>,
+    {
+        let mut attempt = 0;
+        loop {
+            let outcome = op().await;
+            match &outcome {
+                Err(error)
+                    if attempt < self.retries
+                        && classify(error).is_some_and(|kind| should_retry(kind, idempotent)) =>
+                {
+                    tokio::time::sleep(retry_delay(self.retry_base, attempt)).await;
+                    attempt += 1;
+                }
+                _ => return outcome,
+            }
+        }
+    }
+
     /// The local daemon with its admin token, for the REST API under `/v1/repos`.
     pub(super) fn local(home: &Path) -> Result<Self> {
         Self::local_with_token(&read_admin_token(home)?, None)
@@ -222,12 +308,11 @@ impl LocalDaemonClient {
             ca_pem: None,
             max_retries: 0,
         })?;
-        Ok(Self {
+        Ok(Self::with_policy(
             http,
-            target: Target::Local(addr),
-            token_hint: "run `sace up` in this repository to refresh local-admin.token",
-            env_token: None,
-        })
+            Target::Local(addr),
+            "run `sace up` in this repository to refresh local-admin.token",
+        ))
     }
 
     /// `--url` (else the local daemon) with `--token`, `$SACE_TOKEN` or the local admin token.
@@ -256,22 +341,20 @@ impl LocalDaemonClient {
             ca_pem: ca,
             max_retries: 0,
         })?;
-        Ok(Self {
+        Ok(Self::with_policy(
             http,
-            target: Target::Remote(url.to_string()),
-            token_hint: "check --token or SACE_TOKEN",
-            env_token: None,
-        })
+            Target::Remote(url.to_string()),
+            "check --token or SACE_TOKEN",
+        ))
     }
 
     /// The HTTPS server at `url` whose leaf certificate has SHA-256 `fingerprint`.
     pub(super) fn pinned(url: &str, token: &str, fingerprint: [u8; 32]) -> Result<Self> {
-        Ok(Self {
-            http: HttpClient::new_pinned(url, token.into(), fingerprint)?,
-            target: Target::Remote(url.to_string()),
-            token_hint: "ask for a new `sace share` invitation",
-            env_token: None,
-        })
+        Ok(Self::with_policy(
+            HttpClient::new_pinned(url, token.into(), fingerprint)?,
+            Target::Remote(url.to_string()),
+            "ask for a new `sace share` invitation",
+        ))
     }
 
     /// Use `--token-file` as the remedy in a `401` message.
@@ -309,7 +392,8 @@ impl LocalDaemonClient {
 
     /// `DELETE path`; a non-2xx reply becomes `<status>: <error.message>`.
     pub(super) async fn delete(&self, path: &str) -> Result<Value> {
-        let (status, reply) = match self.http.delete_json(path).await {
+        let deleted = self.retrying(false, || self.http.delete_json(path)).await;
+        let (status, reply) = match deleted {
             Ok(reply) => reply,
             Err(HttpClientError::Status { status, body, .. }) => {
                 (StatusCode::from_u16(status)?, Value::String(body))
@@ -385,9 +469,12 @@ impl LocalDaemonClient {
         idempotency_key: Option<&str>,
         client_name: Option<&str>,
     ) -> Result<(StatusCode, HeaderMap, Value)> {
+        // Never retried once the pipeline may have reached the server (it may mutate).
         let (status, headers, reply) = self
-            .http
-            .post_sgp(pipeline, session_id, idempotency_key, client_name)
+            .retrying(false, || {
+                self.http
+                    .post_sgp(pipeline, session_id, idempotency_key, client_name)
+            })
             .await
             .map_err(|error| self.translate(error))?;
         if status == StatusCode::UNAUTHORIZED {
@@ -397,7 +484,11 @@ impl LocalDaemonClient {
     }
 
     async fn exchange(&self, path: &str, body: Option<&Value>) -> Result<(StatusCode, Value)> {
-        let (status, reply) = match self.http.request_json(path, body).await {
+        // A `GET` (no body) is read-only and may be retried after a mid-request failure.
+        let outcome = self
+            .retrying(body.is_none(), || self.http.request_json(path, body))
+            .await;
+        let (status, reply) = match outcome {
             Ok(reply) => reply,
             Err(HttpClientError::Status { status, body, .. }) => {
                 (StatusCode::from_u16(status)?, Value::String(body))
@@ -411,36 +502,62 @@ impl LocalDaemonClient {
     }
 
     fn translate(&self, error: HttpClientError) -> Box<dyn std::error::Error + Send + Sync> {
-        match error {
-            HttpClientError::Transport(detail) => self.unreachable(&detail),
-            HttpClientError::Status { status: 401, .. } => self.unauthorized(),
-            error => error.into(),
+        if let HttpClientError::Status { status: 401, .. } = error {
+            return self.unauthorized();
+        }
+        match classify(&error) {
+            Some(kind) => Box::new(NetError {
+                kind,
+                message: self.describe(kind),
+            }),
+            None => error.into(),
         }
     }
 
-    fn unreachable(&self, detail: &str) -> Box<dyn std::error::Error + Send + Sync> {
-        let connecting = detail.starts_with("connect ");
-        let handshake = detail.starts_with("tls handshake");
-        match (&self.target, connecting) {
-            (Target::Local(addr), true) => {
+    /// A friendly message for a transport failure of `kind` (no raw OS error text).
+    fn describe(&self, kind: FailureKind) -> String {
+        let read = human(self.read_timeout());
+        let env = if self.long_reads {
+            LONG_READ_TIMEOUT_ENV
+        } else {
+            READ_TIMEOUT_ENV
+        };
+        match (&self.target, kind) {
+            (Target::Local(_), FailureKind::NotSent { timed_out: true }) => {
+                self.unresponsive().to_string()
+            }
+            (Target::Local(addr), FailureKind::NotSent { timed_out: false }) => {
                 format!("{NOT_CONNECTED} — local daemon is not running at {addr}; {RUN_UP}")
             }
-            (Target::Local(addr), false) => {
+            (Target::Local(addr), FailureKind::MaybeSent { timed_out: true }) => format!(
+                "the local daemon at {addr} did not answer within {read} (raise ${env} \
+                 for slower operations)"
+            ),
+            (Target::Local(addr), _) => {
                 format!("{NOT_CONNECTED} — local daemon at {addr} dropped the connection; {RUN_UP}")
             }
-            (Target::Remote(url), _) if handshake => format!(
-                "cannot verify the SACE server at {url}: its TLS certificate does not match; \
-                 check --ca or ask for a new invitation"
+            (Target::Remote(url), FailureKind::TlsRejected(problem)) => format!(
+                "cannot verify the SACE server at {url}: {}; or run `sace connect` / ask for a \
+                 new invitation (not retried)",
+                cert_advice(problem)
             ),
-            (Target::Remote(url), true) => format!(
+            (Target::Remote(url), FailureKind::NotSent { timed_out: true }) => format!(
+                "cannot reach the SACE server at {url}: connecting timed out after {}; check \
+                 the address, network and that the server is running",
+                human(self.timeouts.connect)
+            ),
+            (Target::Remote(url), FailureKind::NotSent { timed_out: false }) => format!(
                 "cannot reach the SACE server at {url}; check the address and that the server is \
                  running"
             ),
-            (Target::Remote(url), false) => format!(
+            (Target::Remote(url), FailureKind::MaybeSent { timed_out: true }) => format!(
+                "the SACE server at {url} did not answer within {read} (raise ${env} for \
+                 slower operations)"
+            ),
+            (Target::Remote(url), FailureKind::MaybeSent { timed_out: false }) => format!(
                 "the SACE server at {url} dropped the connection; check the server log and retry"
             ),
         }
-        .into()
     }
 
     fn unresponsive(&self) -> Box<dyn std::error::Error + Send + Sync> {
@@ -477,6 +594,15 @@ impl LocalDaemonClient {
             }
         }
         .into()
+    }
+}
+
+/// `12s`, or `250ms` under a second.
+fn human(duration: Duration) -> String {
+    if duration < Duration::from_secs(1) {
+        format!("{}ms", duration.as_millis())
+    } else {
+        format!("{}s", duration.as_secs())
     }
 }
 

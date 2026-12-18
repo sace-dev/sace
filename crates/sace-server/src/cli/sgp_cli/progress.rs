@@ -7,6 +7,32 @@ pub(super) fn should_emit_heartbeat(command: &str) -> bool {
     matches!(command, "test" | "preview" | "commit" | "run")
 }
 
+/// Whether the pipeline asks for `validate` (at the top level, in `tx` or in any step).
+pub(super) fn explicit_validate(payload: &Value) -> bool {
+    payload.get("validate") == Some(&json!(true))
+        || payload.pointer("/tx/validate") == Some(&json!(true))
+        || payload
+            .get("steps")
+            .and_then(Value::as_array)
+            .is_some_and(|steps| {
+                steps
+                    .iter()
+                    .any(|s| s.get("validate") == Some(&json!(true)))
+            })
+}
+
+/// Whether `sgp <command>` may legitimately take minutes, so it gets the long read timeout:
+/// tests, commits, previews, raw pipelines, PR slicing / export, repo-wide refactors and any
+/// `--validate` run. Plain reads and single edits get the regular one.
+pub(super) fn is_long_running(command: &str, payload: &Value) -> bool {
+    should_emit_heartbeat(command)
+        || matches!(
+            command,
+            "pr" | "export-git" | "analyze" | "split" | "replace" | "move" | "rename"
+        )
+        || explicit_validate(payload)
+}
+
 pub(super) fn progress_notification_detail(notification: &Value) -> Option<String> {
     if notification["method"].as_str() != Some("notifications/progress") {
         return None;
@@ -87,16 +113,7 @@ pub(super) async fn send_with_progress(
 ) -> Result<(http::StatusCode, http::HeaderMap, Value)> {
     const HEARTBEAT_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(4);
     const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(8);
-    let explicit_validate = payload.get("validate") == Some(&json!(true))
-        || payload.pointer("/tx/validate") == Some(&json!(true))
-        || payload
-            .get("steps")
-            .and_then(Value::as_array)
-            .is_some_and(|steps| {
-                steps
-                    .iter()
-                    .any(|s| s.get("validate") == Some(&json!(true)))
-            });
+    let explicit_validate = explicit_validate(payload);
     let fut = client.post_sgp(
         payload,
         Some(session_id),

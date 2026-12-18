@@ -237,7 +237,19 @@ pub struct HttpClient {
     tls: Option<Arc<rustls::ClientConfig>>,
     max_retries: u32,
     client_host: Option<&'static str>,
+    /// Bound on TCP connect plus the TLS handshake; `None` waits as long as the OS does.
+    connect_timeout: Option<Duration>,
+    /// Bound on sending the request and receiving the whole response; `None` never times out.
+    io_timeout: Option<Duration>,
 }
+
+/// Prefix of the [`HttpClientError::Transport`] detail when the connect phase (TCP connect and
+/// TLS handshake) exceeds the connect timeout: nothing was sent.
+pub const CONNECT_TIMEOUT_DETAIL: &str = "connect timed out";
+
+/// Prefix of the [`HttpClientError::Transport`] detail when no full response arrived within
+/// the I/O timeout: the request may have reached the server.
+pub const RESPONSE_TIMEOUT_DETAIL: &str = "response timed out";
 
 /// This machine's sanitized short host name, resolved once per process.
 fn client_host() -> Option<&'static str> {
@@ -254,6 +266,8 @@ impl fmt::Debug for HttpClient {
             .field("tls", &self.tls.is_some())
             .field("max_retries", &self.max_retries)
             .field("client_host", &self.client_host)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("io_timeout", &self.io_timeout)
             .finish()
     }
 }
@@ -284,6 +298,8 @@ impl TryFrom<HttpClientConfig> for HttpClient {
             tls,
             max_retries: cfg.max_retries,
             client_host: client_host(),
+            connect_timeout: None,
+            io_timeout: None,
         })
     }
 }
@@ -317,7 +333,17 @@ impl HttpClient {
             tls: Some(tls),
             max_retries: 0,
             client_host: client_host(),
+            connect_timeout: None,
+            io_timeout: None,
         })
+    }
+
+    /// Bound the connect phase (TCP connect + TLS handshake) and the request/response exchange.
+    /// A timeout surfaces as [`HttpClientError::Transport`] whose detail starts with
+    /// [`CONNECT_TIMEOUT_DETAIL`] or [`RESPONSE_TIMEOUT_DETAIL`]. `None` keeps waiting.
+    pub fn set_timeouts(&mut self, connect: Option<Duration>, io: Option<Duration>) {
+        self.connect_timeout = connect;
+        self.io_timeout = io;
     }
 
     /// The configured endpoint URL.
@@ -405,7 +431,15 @@ impl HttpClient {
                 idempotency_key,
                 client_name,
             )?;
-            let outcome = round_trip(target, self.tls.as_ref(), request).await;
+            // Boxed: the connect + TLS + exchange state machine is large, and every caller
+            // (and its callers) would otherwise carry it inline.
+            let outcome = Box::pin(round_trip(
+                target,
+                self.tls.as_ref(),
+                request,
+                (self.connect_timeout, self.io_timeout),
+            ))
+            .await;
             let delay = match &outcome {
                 Ok(response) if is_retryable_status(response.status, idempotency_key.is_some()) => {
                     Some(retry_after(&response.headers).unwrap_or_else(|| backoff(attempt)))
@@ -608,16 +642,61 @@ fn tls_client_config(ca_pem: &Path) -> Result<Arc<rustls::ClientConfig>, HttpCli
     tls_config_with_ca_pem(ca_pem, true).map_err(HttpClientError::Tls)
 }
 
+/// Run `fut`, failing with `Transport("<detail> <authority> after <n>ms")` past `limit`.
+async fn bounded<T>(
+    limit: Option<Duration>,
+    detail: &str,
+    target: &Endpoint,
+    fut: impl Future<Output = Result<T, HttpClientError>>,
+) -> Result<T, HttpClientError> {
+    let Some(limit) = limit else {
+        return fut.await;
+    };
+    tokio::time::timeout(limit, fut).await.unwrap_or_else(|_| {
+        Err(HttpClientError::Transport(format!(
+            "{detail} {} after {}ms",
+            target.authority,
+            limit.as_millis()
+        )))
+    })
+}
+
 async fn round_trip(
     target: &Endpoint,
     tls: Option<&Arc<rustls::ClientConfig>>,
     request: Request<Full<Bytes>>,
+    (connect_timeout, io_timeout): (Option<Duration>, Option<Duration>),
 ) -> Result<HttpResponse, HttpClientError> {
+    let connect = connect_stream(target, tls);
+    match bounded(connect_timeout, CONNECT_TIMEOUT_DETAIL, target, connect).await? {
+        (Stream::Plain(tcp), _) => {
+            let io = exchange(TokioIo::new(tcp), request);
+            bounded(io_timeout, RESPONSE_TIMEOUT_DETAIL, target, io).await
+        }
+        (Stream::Tls(stream), negotiated) => {
+            let io = exchange(TokioIo::new(*stream), request);
+            let mut response = bounded(io_timeout, RESPONSE_TIMEOUT_DETAIL, target, io).await?;
+            response.tls = negotiated;
+            Ok(response)
+        }
+    }
+}
+
+/// A connected (and, for HTTPS, handshaken) stream.
+enum Stream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+async fn connect_stream(
+    target: &Endpoint,
+    tls: Option<&Arc<rustls::ClientConfig>>,
+) -> Result<(Stream, Option<NegotiatedTls>), HttpClientError> {
     let tcp = TcpStream::connect((target.host.as_str(), target.port))
         .await
         .map_err(|e| HttpClientError::Transport(format!("connect {}: {e}", target.authority)))?;
     let Some(config) = tls else {
-        return exchange(TokioIo::new(tcp), request).await;
+        return Ok((Stream::Plain(tcp), None));
     };
     let server_name = ServerName::try_from(target.host.clone())
         .map_err(|e| HttpClientError::Tls(format!("invalid server name `{}`: {e}", target.host)))?;
@@ -635,9 +714,7 @@ async fn round_trip(
             }
         })?;
     let negotiated = NegotiatedTls::from_connection(stream.get_ref().1);
-    let mut response = exchange(TokioIo::new(stream), request).await?;
-    response.tls = Some(negotiated);
-    Ok(response)
+    Ok((Stream::Tls(Box::new(stream)), Some(negotiated)))
 }
 
 async fn exchange<T>(

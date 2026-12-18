@@ -1,7 +1,7 @@
 use super::super::client::LocalDaemonClient;
-use super::super::{Result, client};
+use super::super::{Result, client, client_net};
 use super::args::{Global, Parsed, usage};
-use super::progress::send_with_progress;
+use super::progress::{is_long_running, send_with_progress};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
@@ -389,9 +389,13 @@ impl SgpSession {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&self.state.session_key)
                 .to_owned();
+            self.client
+                .set_long_reads(is_long_running(command, &payload));
+            let sent_tx = payload.pointer("/tx/tx_id").and_then(Value::as_u64);
             let (status, _headers, reply) =
                 send_with_progress(&self.client, &payload, &session_header, &idem_key, command)
-                    .await?;
+                    .await
+                    .map_err(|error| client_net::with_sgp_tx_note(error, command, sent_tx))?;
             if reply.get("error").is_some_and(Value::is_object) && reply.get("result").is_none() {
                 let error = &reply["error"];
                 let code = error.get("code").and_then(Value::as_str).unwrap_or("");

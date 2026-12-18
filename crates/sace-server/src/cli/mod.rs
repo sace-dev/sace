@@ -5,6 +5,9 @@ mod detection;
 use std::path::PathBuf;
 
 mod client;
+mod client_net;
+#[cfg(test)]
+mod client_net_tests;
 mod daemon;
 mod deps_cmd;
 mod files;
