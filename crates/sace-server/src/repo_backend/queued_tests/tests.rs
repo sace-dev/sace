@@ -257,3 +257,49 @@ fn a_failing_check_blocks_the_commit_until_that_same_check_passes()
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn a_check_that_never_ran_does_not_poison_the_commit_gate() -> Result<(), Box<dyn std::error::Error>>
+{
+    let root = std::env::temp_dir().join(format!(
+        "sace-queued-never-ran-{}-{}",
+        std::process::id(),
+        sace_sgp::SystemClock.now_ms()
+    ));
+    fs::create_dir_all(&root)?;
+    let queue = Queue::new(Arc::new(SqliteStore::open(root.join("repo.sqlite"), 4)?));
+    let response = |ok: bool, result: Value| sace_sgp::ToolResponse {
+        ok,
+        warnings: sace_engine::WarningDelivery::default(),
+        result,
+    };
+    // A mistyped suite never runs: no report, so no verdict on the staged revision.
+    let typo = json!({"suite":"tyop"});
+    queue.record_response(
+        7,
+        "r1",
+        &typo,
+        &response(false, json!({"error":"unknown suite"})),
+    );
+    assert_eq!(queue.commit_gate(7, "r1", "base"), Ok(None));
+    // A timed-out run is a real (failing) verdict until the same check passes again.
+    let suite = json!({"suite":"unit"});
+    queue.record_response(
+        7,
+        "r1",
+        &suite,
+        &response(true, json!({"passed":false, "timed_out":true})),
+    );
+    assert_eq!(
+        queue.commit_gate(7, "r1", "base").unwrap_err()["failing_tests"],
+        json!(["--suite unit"])
+    );
+    queue.record_response(7, "r1", &suite, &response(true, json!({"passed":true})));
+    assert_eq!(queue.commit_gate(7, "r1", "base"), Ok(None));
+    // A genuine failure still blocks.
+    queue.record_response(7, "r1", &suite, &response(true, json!({"passed":false})));
+    assert!(queue.commit_gate(7, "r1", "base").is_err());
+    drop(queue);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

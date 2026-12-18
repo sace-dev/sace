@@ -668,8 +668,8 @@ fn run(
     } else {
         Status::Failed
     };
-    // @sace-calls record_outcome
-    queue.record_outcome(key.tx_id, &key.revision, args, status == Status::Passed);
+    // @sace-calls record_response
+    queue.record_response(key.tx_id, &key.revision, args, &response);
     queue.update(key, status, Some(response.result.clone()));
     response
 }
@@ -690,12 +690,9 @@ fn finish_and_cache_immediate(
         Some(slot) if !pending.is_cache_hit() => super::finish_warm_test(handle, pending, slot),
         _ => pending.finish(handle.adapter().as_ref()),
     };
-    handle.test_queue().record_outcome(
-        tx_id,
-        revision,
-        call.args,
-        response.ok && response.result["passed"] == true,
-    );
+    handle
+        .test_queue()
+        .record_response(tx_id, revision, call.args, &response);
     if response.ok
         && let Some(key) = cache_key
     {

@@ -69,6 +69,24 @@ impl super::Queue {
         // @sace-calls record
         self.lock().outcomes.record(tx_id, revision, args, passed);
     }
+
+    /// Record a finished `run_tests` `response` as `args`'s outcome, but only when the check
+    /// actually ran (`ok`, carrying a report). A call that never produced a report (unknown
+    /// suite, bad arguments, spawn failure) is not a verdict on the staged revision: recording
+    /// it as a failure would block the commit under a check key that can never pass.
+    pub(super) fn record_response(
+        &self,
+        tx_id: u64,
+        revision: &str,
+        args: &Value,
+        response: &sace_sgp::ToolResponse,
+    ) {
+        if !response.ok {
+            return;
+        }
+        // @sace-calls record_outcome
+        self.record_outcome(tx_id, revision, args, response.result["passed"] == true);
+    }
 }
 
 /// A `run_tests` call's check key: `--suite <name>` for a suite, else the normalized command
