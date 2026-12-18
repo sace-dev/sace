@@ -383,6 +383,12 @@ impl Failure {
                     )),
                 )
             }
+            _ if reason.contains("whole-file projection changed") => (
+                "stale_whole_file_write",
+                "A sibling commit changed this file after your full-file write_file was staged, so its exact bytes can no longer publish. Abort the tx (or restage the file), re-read it, and apply only your change with symbol-targeted edits (sgp `edit` with target path::Name, `replace_in_symbol`, `write_symbol`, or `create` for new symbols): those compose with sibling commits.",
+                None,
+                None,
+            ),
             _ if tool == "begin_tx" || reason.contains("ref not found") => (
                 "invalid_ref",
                 "Check tx.ref and use an existing branch for a new transaction.",

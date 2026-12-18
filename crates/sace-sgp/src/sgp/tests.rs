@@ -2286,4 +2286,5 @@ mod target_resolution_314_tests {
 }
 
 mod auto_rebase;
+mod stale_whole_file;
 mod tx_retention;
