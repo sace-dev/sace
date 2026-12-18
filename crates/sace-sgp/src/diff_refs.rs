@@ -1,5 +1,5 @@
 use crate::{SgpServer, tx_diff::unified_diff};
-use sace_engine::{LanguageAdapter, ObjectStore};
+use sace_engine::{LanguageAdapter, ObjectStore, StoreError};
 use sace_model::{Commit, Container, Snapshot, SymbolVersion};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,6 +16,25 @@ struct DiffOptions {
     seam_signals: bool,
     #[serde(default)]
     bloat_signals: Option<bool>,
+}
+
+/// Git tracking ref a ref-range diff compares against when the caller omits `from`.
+pub(crate) const DEFAULT_BASE_REF: &str = "origin-main";
+
+/// Base of a ref-range diff (`diff_refs`, `audit_bloat`) whose caller omitted `from`.
+///
+/// Git-synced repos keep comparing against [`DEFAULT_BASE_REF`]. A SACE-native repo with no
+/// such tracking ref compares against `target`'s first parent instead, or `target` itself
+/// when it is a root commit (an empty diff). An explicit `from` never reaches this fallback.
+pub(crate) fn default_base(store: &dyn ObjectStore, target: &Commit) -> Result<Commit, String> {
+    match store.get_ref(DEFAULT_BASE_REF) {
+        Ok(base) => store.get_commit(&base).map_err(|err| err.to_string()),
+        Err(StoreError::RefNotFound(_)) => target.parents.first().map_or_else(
+            || Ok(target.clone()),
+            |parent| store.get_commit(parent).map_err(|err| err.to_string()),
+        ),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 /// Use the delta candidate set when the store can bound it. Historical or unrelated
@@ -197,7 +216,7 @@ impl SgpServer {
             "description": "Diff symbols/imports between refs or commits; omits rank-only changes.",
             "inputSchema": { "type": "object", "properties": {
                 "commit_id": { "type": "string", "description": "Diff vs first parent" },
-                "from": { "type": "string", "description": "Base (default origin-main)" },
+                "from": { "type": "string", "description": "Base (default origin-main, else to's first parent)" },
                 "to": { "type": "string", "description": "Target (default main)" },
                 "path_prefix": { "type": "string", "description": "Path prefix" },
                 "seam_signals": { "type": "boolean" },
@@ -227,12 +246,12 @@ impl SgpServer {
                 .map_err(|err| err.to_string())?;
             (base, target)
         } else {
-            let from = options.from.as_deref().unwrap_or("origin-main");
-            let to = options.to.as_deref().unwrap_or("main");
-            (
-                Some(Self::resolve_commit(store, from)?),
-                Self::resolve_commit(store, to)?,
-            )
+            let target = Self::resolve_commit(store, options.to.as_deref().unwrap_or("main"))?;
+            let base = match options.from.as_deref() {
+                Some(from) => Self::resolve_commit(store, from)?,
+                None => default_base(store, &target)?,
+            };
+            (Some(base), target)
         };
         let (before, after) = diff_snapshots(store, base.as_ref(), &target)?;
         let prefix = options
@@ -336,3 +355,7 @@ impl SgpServer {
         Ok(response)
     }
 }
+
+#[cfg(test)]
+#[path = "diff_refs_default_base_tests.rs"]
+mod default_base_tests;

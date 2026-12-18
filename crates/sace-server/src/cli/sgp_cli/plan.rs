@@ -239,6 +239,22 @@ pub(super) fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Re
                 put("validate", json!(true));
             }
         }
+        "delete-file" => {
+            let path = pos(0);
+            if !is_file_target(path) {
+                return Err(usage(
+                    "`sgp delete-file` takes a file path; delete a symbol with a `delete` step via `sgp run`",
+                ));
+            }
+            // The canonical `delete` + `path` + `cascade_symbols` step (the `delete_file`
+            // wire alias's expansion), so older daemons accept it too.
+            put("op", json!("delete"));
+            put("path", json!(path));
+            put("cascade_symbols", json!(true));
+            if parsed.flag("validate") {
+                put("validate", json!(true));
+            }
+        }
         "rename" => {
             put("op", json!("rename"));
             put("target", json!(pos(0)));

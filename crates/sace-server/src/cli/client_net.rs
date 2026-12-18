@@ -211,6 +211,7 @@ pub(crate) fn with_sgp_tx_note(
         command,
         "edit"
             | "write-file"
+            | "delete-file"
             | "rename"
             | "move"
             | "replace"

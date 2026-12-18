@@ -312,6 +312,8 @@ fn hook_guard_bash_steers_worktrees_searches_and_shell_writes() {
             .to_string(),
         "sgp edit src/lib.rs::demo <<-\"END\" && git status\n\tlet a = b >> c;\n\tEND".to_string(),
         "sgp write-file src/new.rs <<< 'fn x() {}'".to_string(),
+        "sgp delete-file src/old.rs".to_string(),
+        "sgp delete-file src/old.rs && sgp commit -m 'drop old'".to_string(),
         "sace sgp --json '{\"steps\":[]}'".to_string(),
         "git status".to_string(),
         "git diff && git log --oneline -5".to_string(),

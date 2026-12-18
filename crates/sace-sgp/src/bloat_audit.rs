@@ -108,10 +108,11 @@ pub(crate) fn audit_bloat_tool(
             target.snapshot_id,
         )
     } else if from.is_some() || to.is_some() {
-        let from_ref = from.unwrap_or("origin-main");
-        let to_ref = to.unwrap_or(ref_name);
-        let base = SgpServer::resolve_commit(store, from_ref)?;
-        let target = SgpServer::resolve_commit(store, to_ref)?;
+        let target = SgpServer::resolve_commit(store, to.unwrap_or(ref_name))?;
+        let base = match from {
+            Some(from) => SgpServer::resolve_commit(store, from)?,
+            None => crate::diff_refs::default_base(store, &target)?,
+        };
         let (before, after) = crate::diff_refs::diff_snapshots(store, Some(&base), &target)?;
         (
             Some(base.commit_id),

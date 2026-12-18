@@ -856,8 +856,8 @@ fn known_tool_error(code: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// Rewrite consolidated wire op aliases (`diff` + `validate`, `test` + `plan` +
-/// `impacted_only`, `analyze`, `pr` + `export_only`) onto their canonical `Op` names while
-/// preserving all 35 existing `Op` wire names unchanged.
+/// `impacted_only`, `analyze`, `pr` + `export_only`, `delete_file`) onto their canonical `Op`
+/// names while preserving all 35 existing `Op` wire names unchanged.
 fn normalize_consolidated_steps(steps: &mut [Value]) -> Result<(), (usize, &'static str, Failure)> {
     // @sace-calls normalize_consolidated_steps
     for (index, step) in steps.iter_mut().enumerate() {
@@ -935,6 +935,22 @@ fn normalize_consolidated_steps(steps: &mut [Value]) -> Result<(), (usize, &'sta
                         ));
                     }
                 }
+            }
+            "delete_file" => {
+                // Whole-file delete: tombstone every symbol, then the (possibly empty) container.
+                if !obj.contains_key("path") && !obj.contains_key("container_id") {
+                    let Some(target) = obj.remove("target") else {
+                        return Err((
+                            index,
+                            "delete_file",
+                            Failure::input("delete_file requires path (the file to delete)"),
+                        ));
+                    };
+                    obj.insert("path".into(), target);
+                }
+                obj.insert("scope".into(), json!("file"));
+                obj.entry("cascade_symbols").or_insert(json!(true));
+                obj.insert("op".into(), json!("delete"));
             }
             _ => {}
         }

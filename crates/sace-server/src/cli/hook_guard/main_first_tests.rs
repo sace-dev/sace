@@ -220,6 +220,7 @@ fn sgp_run_json_guards_branch_create_and_non_main_mutations() {
         r#"sgp run --json '{"steps":[{"op":"edit","ref":"feat/x","target":"src/lib.rs::demo"}]}'"#,
         r#"sgp run --json '{"ref":"feat/x","steps":[{"op":"commit"}]}'"#,
         r#"sgp --ref feat/x run --json '{"steps":[{"op":"write_file","path":"src/a.rs"}]}'"#,
+        r#"sgp --ref feat/x run --json '{"steps":[{"op":"delete_file","path":"src/a.rs"}]}'"#,
     ];
     for cmd in denied_non_main {
         assert_eq!(
@@ -275,6 +276,7 @@ fn sgp_ref_blocks_non_main_mutations_but_allows_reads_and_main() {
         "sgp --ref feat/x edit src/lib.rs::demo",
         "sgp -r feat/x commit -m wip",
         "sgp --ref=feat/x write-file src/new.rs",
+        "sgp --ref feat/x delete-file src/old.rs",
         "sgp -r=feat/x rename src/lib.rs::demo demo2",
         "sgp edit --ref feat/x src/lib.rs::demo",
         "sgp --ref feat/x create src/lib.rs",
@@ -309,6 +311,9 @@ fn sgp_ref_blocks_non_main_mutations_but_allows_reads_and_main() {
         "sgp --ref origin-main export-git --out /tmp/out",
         "sgp --ref origin-main branch list",
         "sgp --ref main edit src/lib.rs::demo",
+        "sgp --ref main delete-file src/old.rs",
+        "sgp delete-file src/old.rs",
+        r#"sgp run --json '{"steps":[{"op":"delete_file","path":"src/old.rs"}]}'"#,
         "sgp -r main commit -m ok",
         r#"sgp commit -m "--ref feat/x""#,
     ] {

@@ -26,6 +26,7 @@ Read:
 Write (staged in the sticky transaction on `main` by default):
   edit <target> [--old <s> --new <s> | --body <s> | --file <p> | stdin]
   write-file <path> [--file <p> | stdin] [--overwrite]
+  delete-file <path>                                Delete a whole file (and all its symbols)
   rename <target> <new-name> [--metadata-only]      Rename a symbol and update callers/imports
   move <from1> <to1> [<from2> <to2> ...] [--dry-run] [--raw]
   replace <from> <to> [--preserve-case] [--prefix <p>] [--exclude <glob>] [--dry-run] [--limit <n>]
@@ -168,6 +169,7 @@ const WRITE_FILE_OPTS: &[Opt] = &[
 ];
 
 const MOVE_OPTS: &[Opt] = &[Opt::flag("dry-run"), Opt::flag("raw")];
+const DELETE_FILE_OPTS: &[Opt] = &[Opt::flag("validate")];
 const RENAME_OPTS: &[Opt] = &[Opt::flag("metadata-only"), Opt::flag("validate")];
 const DIFF_OPTS: &[Opt] = &[Opt::flag("seam-signals"), PREFIX, Opt::flag("validate")];
 
@@ -228,6 +230,7 @@ const COMMANDS: &[Command] = &[
     ),
     command("edit", EDIT_OPTS, 1, 1),
     command("write-file", WRITE_FILE_OPTS, 1, 1),
+    command("delete-file", DELETE_FILE_OPTS, 1, 1),
     command("rename", RENAME_OPTS, 2, 2),
     command("move", MOVE_OPTS, 2, usize::MAX),
     command("replace", REPLACE_OPTS, 2, 2),

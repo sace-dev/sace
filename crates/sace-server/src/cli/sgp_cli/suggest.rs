@@ -72,8 +72,8 @@ pub(super) const COMMAND_ALIASES: &[CommandAlias] = &[
     alias("mv", Some("sgp move <from> <to>"), "moves symbols or files"),
     alias(
         "rm",
-        Some("sgp run"),
-        "there is no `sgp rm`; send a `delete` step through `sgp run`",
+        Some("sgp delete-file <path>"),
+        "deletes a whole file; delete one symbol with a `delete` step through `sgp run`",
     ),
     alias("ls", Some("sgp list"), "lists files"),
     alias(

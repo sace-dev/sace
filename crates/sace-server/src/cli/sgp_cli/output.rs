@@ -672,7 +672,7 @@ pub(super) fn render(command: &str, body: &Value, passed: bool, json_output: boo
         "commit" => {
             let _ = writeln!(out, "{}", commit_id(last).unwrap_or("committed"));
         }
-        "edit" | "write-file" | "move" | "tx" => {
+        "edit" | "write-file" | "delete-file" | "move" | "tx" => {
             if command == "move" {
                 // The move plan (new paths, rewritten callers, advisory warnings) is the review.
                 let plan = serde_json::to_string_pretty(last).unwrap_or_default();

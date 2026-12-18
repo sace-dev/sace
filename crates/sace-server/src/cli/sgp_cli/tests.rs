@@ -849,6 +849,7 @@ fn validate_flag_plans_for_edit_write_file_and_run() {
     );
 }
 
+mod delete_file;
 mod graph_commands;
 mod progress;
 
