@@ -11,6 +11,8 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
+mod shared_container;
+
 /// `fix_hint` of a `container_exists` refusal.
 const EXISTS_HINT: &str =
     "File already exists; use edit(path, old, new) for targeted changes or set overwrite: true.";
@@ -358,17 +360,28 @@ impl SgpServer {
             .plan_write_file(store, tx_id, current.as_ref(), imported, &symbols)
             .and_then(|plan| {
                 let container_id = plan.container_id.clone();
+                let deleted_names: BTreeMap<SymbolId, String> = plan
+                    .deletes
+                    .iter()
+                    .map(|sv| (sv.symbol_id.clone(), sv.display_name.clone()))
+                    .collect();
                 let mut report = self.stage_write_file(store, adapter, tx_id, plan)?;
-                if self.commit_engine.stage_source_write(
+                let exact_bytes = self.commit_engine.stage_source_write(
                     store,
                     adapter,
                     tx_id,
                     &request.path,
                     &container_id,
                     request.content,
-                )? {
+                )?;
+                if exact_bytes {
                     report["staged"] = json!(true);
                     report["no_op"] = json!(false);
+                }
+                if let Some(advisory) =
+                    shared_container::advisory(&report, &deleted_names, exact_bytes)
+                {
+                    report["advisories"] = json!([advisory]);
                 }
                 Ok(report)
             });
@@ -600,7 +613,7 @@ impl SgpServer {
 pub(crate) fn write_file_tool_schema() -> Value {
     json!({
         "name": "write_file",
-        "description": "Stage a whole file, adapter-imported, all-or-nothing. Existing path: container_exists unless overwrite (stages only changed symbols). Checked at commit / preview_tx; validate: true also checks now",
+        "description": "Stage a whole file, adapter-imported, all-or-nothing. Existing path: container_exists unless overwrite (stages only changed symbols; a multi-symbol file adds advisory full_file_write_on_shared_container: prefer symbol edits). Checked at commit / preview_tx; validate: true also checks now",
         "inputSchema": {
             "type": "object",
             "required": ["tx_id", "path", "content"],
