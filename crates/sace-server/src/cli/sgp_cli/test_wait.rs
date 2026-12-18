@@ -8,7 +8,9 @@
 //! out. `--wait 0` keeps the old fail-fast behaviour. Each retry is a fresh request (new
 //! JSON-RPC id and `Idempotency-Key`), so the server never replays the cached refusal.
 //!
-//! The default budget stays below the server's default 15-minute transaction lease.
+//! The transaction stays alive while waiting: the server checks (and past half-life renews) the
+//! tx lease before test-lane admission (`dispatch_jsonrpc`), so every refused attempt, at most
+//! [`MAX_BACKOFF`] apart, heartbeats a lease that is 15 minutes by default.
 
 use super::super::Result;
 use super::args::{Parsed, usage};
