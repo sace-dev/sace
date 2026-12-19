@@ -14,20 +14,32 @@ fn number(value: &Value) -> Option<u64> {
     value.as_str()?.strip_prefix("@s")?.parse().ok()
 }
 
-fn collect(value: &Value, handles: &mut Handles) {
+fn collect(value: &Value, parent_path: Option<&str>, handles: &mut Handles) {
     match value {
         Value::Object(fields) => {
+            let path = value["path"].as_str().or(parent_path);
             if let (Some(index), Some(id)) = (number(&value["handle"]), value["symbol_id"].as_str())
             {
-                handles.insert(index, id.to_owned());
+                // SGP parses any string containing :: as path::Name, even when
+                // it is an adapter's native ID. Use the actual path and full name.
+                if id.contains("::") {
+                    let name = value["name"]
+                        .as_str()
+                        .or_else(|| value["display_name"].as_str());
+                    if let (Some(path), Some(name)) = (path, name) {
+                        handles.insert(index, format!("{path}::{name}"));
+                    }
+                } else {
+                    handles.insert(index, id.to_owned());
+                }
             }
             for child in fields.values() {
-                collect(child, handles);
+                collect(child, path, handles);
             }
         }
         Value::Array(items) => {
             for child in items {
-                collect(child, handles);
+                collect(child, parent_path, handles);
             }
         }
         _ => {}
@@ -44,7 +56,7 @@ fn load(path: &Path) -> Result<Handles> {
 
 pub(super) fn remember(path: &Path, body: &Value) -> Result<()> {
     let mut updates = Handles::new();
-    collect(&body["result"]["steps"], &mut updates);
+    collect(&body["result"]["steps"], None, &mut updates);
     if updates.is_empty() {
         return Ok(());
     }
@@ -158,6 +170,18 @@ mod tests {
         assert_eq!(std::fs::read(&session)?, br#"{"tx_id":42}"#);
         std::fs::remove_dir_all(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn qualified_adapter_ids_use_real_paths_in_hits_and_nested_symbols() {
+        let mut handles = super::Handles::new();
+        let results = json!([
+            {"hits":[{"symbol_id":"sal:value:a::f","handle":"@s2","path":"a.sal","name":"a::f"}]},
+            {"path":"b.sal","symbol":{"symbol_id":"sal:value:b::g","handle":"@s3","display_name":"b::g"}}
+        ]);
+        super::collect(&results, None, &mut handles);
+        assert_eq!(handles[&2], "a.sal::a::f");
+        assert_eq!(handles[&3], "b.sal::b::g");
     }
 
     #[test]
