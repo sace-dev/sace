@@ -379,13 +379,17 @@ impl SgpSession {
     ) -> Result<(Value, bool)> {
         let _ = &self.endpoint;
         for attempt in 0..2 {
-            let payload = build(&self.state)?;
+            let mut payload = build(&self.state)?;
+            let handles = (!record_tx)
+                .then(|| super::handles::prepare(&self.path, &mut payload))
+                .transpose()?;
             let req_id = self.next_id();
             let idem_key = format!("sgp-{command}-{req_id}");
-            let session_header = self
-                .state
-                .session_id
+            let session_header = handles
                 .as_deref()
+                .and_then(Path::file_stem)
+                .and_then(|stem| stem.to_str())
+                .or(self.state.session_id.as_deref())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&self.state.session_key)
                 .to_owned();
@@ -438,10 +442,12 @@ impl SgpSession {
                 });
             }
             let (body, passed) = super::super::sgp_cmd::decode_reply(&reply)?;
-            if record_tx {
+            if let Some(path) = handles {
+                super::handles::remember(&path, &body)?;
+            } else {
                 self.state.absorb(&payload, &body, record_ref);
+                self.state.save(&self.path)?;
             }
-            self.state.save(&self.path)?;
             return Ok((body, passed));
         }
         Err("SGP request failed after retrying".into())

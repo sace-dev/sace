@@ -34,12 +34,10 @@ fn git_style_commands_point_at_the_real_sgp_command() -> TestResult {
     let cat = parse_error(&["cat", "src/lib.rs"])?;
     assert!(cat.contains("Did you mean `sgp read <target>`?"), "{cat}");
 
-    let log = parse_error(&["log", "--oneline"])?;
-    assert!(
-        log.starts_with("unknown command `log`: sgp has no commit log"),
-        "{log}"
-    );
-    assert!(!log.contains("Did you mean"), "{log}");
+    let history = parse_error(&["history"])?;
+    assert!(history.contains("Did you mean `sgp log`?"), "{history}");
+    assert_eq!(parse(&argv(&["log"]))?.command, "log");
+    assert_eq!(parse(&argv(&["ls"]))?.command, "list");
 
     // Git commands that keep work never point at the destructive `sgp tx abort`.
     let stash = parse_error(&["stash"])?;
