@@ -146,7 +146,7 @@ pub(super) fn parse_tx_admin_action(parsed: &Parsed) -> Result<Option<TxAdminAct
     }
 }
 
-fn percent_encode_query(raw: &str) -> String {
+pub(super) fn percent_encode_query(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {

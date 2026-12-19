@@ -14,6 +14,8 @@
 //!   pass/fail with an output tail); `--json` prints the raw tool reply instead.
 
 mod args;
+mod handles;
+mod log;
 mod output;
 mod plan;
 mod progress;
@@ -48,7 +50,18 @@ async fn run(parsed: &Parsed) -> Result<bool> {
     let tx_admin_action = tx_admin::parse_tx_admin_action(parsed)?;
     let key = session_key(global.session.as_deref(), |name| std::env::var(name).ok());
     let target = resolve_target(&home, &global).await?;
+    if parsed.command == "log" {
+        return log::run(&home, &global, &target, &key, parsed).await;
+    }
     if let Some(action) = tx_admin_action {
+        if global.no_tx
+            && matches!(
+                action,
+                tx_admin::TxAdminAction::Adopt { .. } | tx_admin::TxAdminAction::Abort { .. }
+            )
+        {
+            return Err(usage("--no-tx cannot adopt or abort a transaction"));
+        }
         // @sace-calls run
         return tx_admin::run(&home, &global, &target, &key, &action).await;
     }

@@ -1,6 +1,6 @@
 //! "Did you mean" hints for unknown `sgp` commands, `sgp tx` actions and options.
 //!
-//! Agents coming from Git guess `sgp log`, `sgp show` or `sgp diff --stat`. A static
+//! Agents coming from Git guess `sgp history`, `sgp show` or `sgp diff --stat`. A static
 //! alias table maps those Git habits to the real `sgp` command (every target is checked against
 //! the parser's command table in tests), and a small Damerau-Levenshtein distance suggests the
 //! closest real command or option for plain typos (`sgp raed` → `sgp read`).
@@ -44,16 +44,7 @@ pub(super) const COMMAND_ALIASES: &[CommandAlias] = &[
     ),
     alias("cat", Some("sgp read <target>"), "prints a file or symbol"),
     alias("view", Some("sgp read <target>"), "prints a file or symbol"),
-    alias(
-        "log",
-        None,
-        "sgp has no commit log; `sgp diff <from>..<to>` or `sgp diff <commit>` shows landed changes",
-    ),
-    alias(
-        "history",
-        None,
-        "sgp has no commit log; `sgp diff <from>..<to>` or `sgp diff <commit>` shows landed changes",
-    ),
+    alias("history", Some("sgp log"), "shows recent commits"),
     alias(
         "add",
         Some("sgp diff"),
@@ -70,7 +61,6 @@ pub(super) const COMMAND_ALIASES: &[CommandAlias] = &[
         Some("sgp delete-file <path>"),
         "deletes a whole file; delete one symbol with a `delete` step through `sgp run`",
     ),
-    alias("ls", Some("sgp list"), "lists files"),
     alias(
         "ls-files",
         Some("sgp list --paths-only"),

@@ -83,6 +83,15 @@ fn sgp_parser_reads_short_and_inline_values() -> TestResult {
     assert_eq!(args.value("prefix"), Some("crates/"));
     assert_eq!(args.value("limit"), Some("5"));
     assert!(args.flag("paths-only"));
+    assert_eq!(parsed(&["ls"])?, parsed(&["list"])?);
+    for name in ["ls", "list"] {
+        assert_eq!(parsed(&[name, "crates/", "-n5", "--paths-only"])?, args);
+        assert_eq!(
+            parsed(&[name, "--prefix=crates/", "-n5", "--paths-only"])?,
+            args
+        );
+        assert!(parsed(&[name, "src", "--prefix", "other"]).is_err());
+    }
     Ok(())
 }
 

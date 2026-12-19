@@ -16,7 +16,7 @@ Workflow (main-first + slice_pr):
 Read:
   grep <pattern> [--prefix <p>] [--limit <n>]      Find text in symbol bodies and file headers
   search <query> [--prefix <p>] [--kind <k>] [--limit <n>]
-  list [--prefix <p>] [--paths-only] [--limit <n>]  List files (containers)
+  list|ls [<prefix> | --prefix <p>] [--paths-only] [--limit <n>]  List files
   callers <target>                                  Who references a symbol
   read <target>... [--no-bodies] [--scope file|symbol]
   dep read <package>[::<symbol>] [--language <name>]   Browse installed dependency declarations
@@ -31,6 +31,7 @@ Write (staged in the sticky transaction on `main` by default):
   move <from1> <to1> [<from2> <to2> ...] [--dry-run] [--raw]
   replace <from> <to> [--preserve-case] [--prefix <p>] [--exclude <glob>] [--dry-run] [--limit <n>]
 Review and land:
+  log [--limit <n>]                                 Show recent commits (default 10)
   status                                            Show saved ref and open transaction (same as tx status)
   diff [<from>..<to> | <commit>] [--validate] [--seam-signals] [--prefix <p>]
   test [--suite <s> | -- <cmd>...] [--impacted-only] [--plan --impacted-only] [--no-cache]
@@ -50,7 +51,7 @@ Global options:
   --json              Print the raw JSON reply (hoists top-level `seam_signals` on `diff`)
   --ref <branch>      Target SACE ref (default: `main`; sticky; use only for the 4 rare branch cases)
   --tx <id>           Use this transaction instead of the sticky one
-  --no-tx             Ignore (and do not record) the sticky transaction
+  --no-tx             Read without a transaction; retain handles per session and ref
   --repo <id>         Repository (default: the one containing the current directory)
   --server <url>      Remote SACE server (origin or repository SGP URL)
   --token <t> | --token-file <p>   Bearer token (else $SACE_TOKEN, else the local admin token)
@@ -217,7 +218,8 @@ const TX_OPTS: &[Opt] = &[Opt::flag("force"), Opt::value("out").short('o'), PREF
 const COMMANDS: &[Command] = &[
     command("grep", GREP_OPTS, 1, 1),
     command("search", SEARCH_OPTS, 1, 1),
-    command("list", LIST_OPTS, 0, 0),
+    command("list", LIST_OPTS, 0, 1),
+    command("log", &[Opt::value("limit").short('n')], 0, 0),
     command("callers", NO_OPTS, 1, 1),
     command("read", READ_OPTS, 0, usize::MAX),
     command("dep", &[Opt::value("language")], 2, 2),
@@ -379,7 +381,10 @@ pub(super) fn parse(raw: &[String]) -> Result<Parsed> {
             });
         }
         Some(at) => {
-            let name = raw[at].as_str();
+            let name = match raw[at].as_str() {
+                "ls" => "list",
+                name => name,
+            };
             let found = COMMANDS
                 .iter()
                 .find(|command| command.name == name)
@@ -502,6 +507,14 @@ pub(super) fn parse(raw: &[String]) -> Result<Parsed> {
                 "unexpected argument `{extra}` for `{context}`"
             )));
         }
+    }
+    if parsed.command == "list"
+        && let Some(prefix) = parsed.positional.pop()
+    {
+        if parsed.value("prefix").is_some() {
+            return Err(usage("use a positional prefix or --prefix, not both"));
+        }
+        parsed.values.insert("prefix", vec![prefix]);
     }
     Ok(parsed)
 }
