@@ -292,7 +292,7 @@ impl Projection<'_> {
         }
         let before = projected_text(before, old_path)?;
         let after = projected_text(after, new_path)?;
-        if before == text {
+        if before == text || after == text {
             return Ok(after.to_owned());
         }
         if match_line_endings(before, text) == text {
