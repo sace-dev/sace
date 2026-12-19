@@ -136,9 +136,23 @@ pub fn reconcile_members<'a>(
     prev: &BTreeMap<SymbolId, SymbolVersion>,
     changed: impl IntoIterator<Item = &'a SymbolVersion>,
 ) -> BTreeSet<ContainerId> {
+    reconcile_members_in_order(ctrs, prev, changed, &BTreeSet::new())
+}
+
+/// Like [`reconcile_members`], plus explicit `order_touched` containers whose surviving written
+/// members also reconcile their stored `members` order to `(order_rank, symbol_id)` even when
+/// their numeric `order_rank` stayed the same (e.g. a mid-file replacement on `write_file
+/// --overwrite` where followers keep their original rank).
+pub(super) fn reconcile_members_in_order<'a>(
+    ctrs: &mut BTreeMap<ContainerId, Container>,
+    prev: &BTreeMap<SymbolId, SymbolVersion>,
+    changed: impl IntoIterator<Item = &'a SymbolVersion>,
+    order_touched: &BTreeSet<ContainerId>,
+) -> BTreeSet<ContainerId> {
     let mut removals: BTreeMap<ContainerId, BTreeSet<SymbolId>> = BTreeMap::new();
     let mut additions: BTreeMap<ContainerId, BTreeSet<(u64, SymbolId)>> = BTreeMap::new();
     let mut reranked: BTreeMap<ContainerId, BTreeMap<SymbolId, u64>> = BTreeMap::new();
+    let mut known_ranks: BTreeMap<ContainerId, BTreeMap<SymbolId, u64>> = BTreeMap::new();
     for sv in changed {
         let was = prev
             .get(&sv.symbol_id)
@@ -146,14 +160,20 @@ pub fn reconcile_members<'a>(
             .map(|p| &p.container_id);
         let now = sv.alive.then_some(&sv.container_id);
         if was == now {
-            let rank_changed = prev
-                .get(&sv.symbol_id)
-                .is_some_and(|p| p.order_rank != sv.order_rank);
-            if sv.alive && rank_changed {
-                reranked
+            if sv.alive {
+                known_ranks
                     .entry(sv.container_id.clone())
                     .or_default()
                     .insert(sv.symbol_id.clone(), sv.order_rank);
+                let rank_changed = prev
+                    .get(&sv.symbol_id)
+                    .is_some_and(|p| p.order_rank != sv.order_rank);
+                if rank_changed {
+                    reranked
+                        .entry(sv.container_id.clone())
+                        .or_default()
+                        .insert(sv.symbol_id.clone(), sv.order_rank);
+                }
             }
             continue;
         }
@@ -170,7 +190,17 @@ pub fn reconcile_members<'a>(
                 .insert((sv.order_rank, sv.symbol_id.clone()));
         }
     }
-    let ids: BTreeSet<ContainerId> = removals.keys().chain(additions.keys()).cloned().collect();
+    let ids: BTreeSet<ContainerId> = removals
+        .keys()
+        .chain(additions.keys())
+        .chain(reranked.keys())
+        .chain(
+            known_ranks
+                .keys()
+                .filter(|cid| order_touched.contains(*cid)),
+        )
+        .cloned()
+        .collect();
     let mut touched = BTreeSet::new();
     for cid in ids {
         let Some(ctr) = ctrs.get_mut(&cid) else {
@@ -180,9 +210,33 @@ pub fn reconcile_members<'a>(
         if let Some(rm) = removals.get(&cid) {
             ctr.members.retain(|m| !rm.contains(m));
         }
+        if (order_touched.contains(&cid) || reranked.contains_key(&cid))
+            && let Some(ranks) = known_ranks.get(&cid)
+            && ranks.len() >= 2
+        {
+            let slots: Vec<usize> = ctr
+                .members
+                .iter()
+                .enumerate()
+                .filter_map(|(i, m)| ranks.contains_key(m).then_some(i))
+                .collect();
+            if slots.len() >= 2 {
+                let mut ordered: Vec<(u64, SymbolId)> = slots
+                    .iter()
+                    .filter_map(|&i| {
+                        let m = &ctr.members[i];
+                        ranks.get(m).map(|&r| (r, m.clone()))
+                    })
+                    .collect();
+                ordered.sort();
+                for (slot, (_, sid)) in slots.into_iter().zip(ordered) {
+                    ctr.members[slot] = sid;
+                }
+            }
+        }
         if let Some(add) = additions.get(&cid) {
             let present: BTreeSet<SymbolId> = ctr.members.iter().cloned().collect();
-            let ranks = reranked.get(&cid);
+            let ranks = known_ranks.get(&cid);
             for (rank, sid) in add {
                 if present.contains(sid) {
                     continue;

@@ -272,7 +272,12 @@ pub(super) fn mutate_overlay_in_place(
     let changed: Vec<&SymbolVersion> = changed_ids
         .filter_map(|sid| snap.symbols.get(&sid))
         .collect();
-    super::overlay::reconcile_members(&mut snap.containers, prev_syms, changed);
+    super::overlay::reconcile_members_in_order(
+        &mut snap.containers,
+        prev_syms,
+        changed,
+        order_touched,
+    );
 }
 
 #[expect(

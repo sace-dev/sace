@@ -701,17 +701,41 @@ pub(super) fn render(command: &str, body: &Value, passed: bool, json_output: boo
     }
     if matches!(command, "list" | "search" | "grep")
         && last["truncated"] == true
-        && let (Some(returned), Some(total)) = (last["returned"].as_u64(), last["total"].as_u64())
+        && let Some(total) = last["total"].as_u64()
     {
-        let capped = last["total_capped"] == true;
-        let plus = if capped { "+" } else { "" };
-        let _ = write!(out, "... showing {returned} of {total}{plus} total");
-        if last.get("continuation_hint").is_some() {
-            let _ = writeln!(out, " (response budget; narrow with --prefix <dir>)");
-        } else if capped {
-            let _ = writeln!(out, " (narrow with --prefix <dir>)");
-        } else {
-            let _ = writeln!(out, " (pass --limit {total} or narrow with --prefix <dir>)");
+        let returned = last["returned"].as_u64().or_else(|| {
+            let key = match command {
+                "list" => "containers",
+                "search" => "matches",
+                _ => "hits",
+            };
+            last[key]
+                .as_array()
+                .and_then(|items| u64::try_from(items.len()).ok())
+        });
+        if let Some(returned) = returned {
+            let capped = last["total_capped"] == true;
+            let plus = if capped { "+" } else { "" };
+            let notice = if last.get("continuation_hint").is_some() {
+                format!(
+                    "... showing {returned} of {total}{plus} total (response budget; narrow with --prefix <dir>)
+"
+                )
+            } else if capped {
+                format!(
+                    "... showing {returned} of {total}{plus} total (narrow with --prefix <dir>)
+"
+                )
+            } else {
+                format!(
+                    "... showing {returned} of {total}{plus} total (pass --limit {total} or narrow with --prefix <dir>)
+"
+                )
+            };
+            out.push_str(&notice);
+            if command == "list" {
+                rendered.stderr.push_str(&notice);
+            }
         }
     }
     rendered

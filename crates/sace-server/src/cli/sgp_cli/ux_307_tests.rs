@@ -84,6 +84,26 @@ fn inventory_and_truncation_are_visible_in_plain_output() {
             .stdout
             .contains("showing 1 of 3 total (pass --limit 3")
     );
+    assert!(
+        rendered
+            .stderr
+            .contains("showing 1 of 3 total (pass --limit 3"),
+        "truncated list must also warn on stderr so piped commands see it: {}",
+        rendered.stderr
+    );
+
+    let full_reply = json!({"result": {"steps": [{"result": {
+        "containers": [{"path": "src/lib.rs", "language": "rust", "entries": 4,
+            "declarations": 3, "synthetic": 1, "physical_lines": 22}],
+        "returned": 1, "total": 1, "truncated": false
+    }}]}});
+    let rendered_full = render("list", &full_reply, true, false);
+    assert!(rendered_full.stderr.is_empty(), "{}", rendered_full.stderr);
+    assert!(
+        !rendered_full.stdout.contains("showing "),
+        "{}",
+        rendered_full.stdout
+    );
 
     let capped = json!({"result": {"steps": [{"result": {
         "matches": [{"name": "a", "kind": "fn", "path": "src/lib.rs"}],

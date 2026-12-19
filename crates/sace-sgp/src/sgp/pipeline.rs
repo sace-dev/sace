@@ -272,9 +272,17 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
             self.prepare(op, step.args)?
         };
         if op == Op::List {
+            const DEFAULT_LIST_LIMIT: usize = 500;
             params["inventory"] = json!(true);
             if params["paths_only"] != true && params["compact"] != true {
-                params["limit"] = json!(list_limit.unwrap_or(50));
+                let has_prefix = params["prefix"]
+                    .as_str()
+                    .is_some_and(|prefix| !prefix.is_empty());
+                if let Some(limit) = list_limit {
+                    params["limit"] = json!(limit);
+                } else if !has_prefix {
+                    params["limit"] = json!(DEFAULT_LIST_LIMIT);
+                }
             }
         }
         if matches!(op, Op::Search | Op::Grep) {

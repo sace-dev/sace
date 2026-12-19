@@ -234,6 +234,46 @@ fn content_changed(current: &SymbolVersion, next: &SymbolVersion) -> bool {
         || current.container_id != next.container_id
 }
 
+/// Surviving symbols that must be staged with `order_touched` so `reconcile_members` places
+/// overwritten symbols in the caller's exact `target_order`:
+/// 1. Any surviving symbol whose position in `current_members` disagrees with `target_order`.
+/// 2. The first surviving symbol following each newly created or revived symbol in `target_order`
+///    (so `reconcile_members` inserts the added symbol before it rather than at EOF).
+fn order_anchor_ids(
+    current_members: &[SymbolId],
+    target_order: &[(SymbolId, bool)],
+) -> BTreeSet<SymbolId> {
+    let mut anchors = BTreeSet::new();
+    let surviving_target: Vec<&SymbolId> = target_order
+        .iter()
+        .filter_map(|(sid, surviving)| surviving.then_some(sid))
+        .collect();
+    let surviving_set: BTreeSet<&SymbolId> = surviving_target.iter().copied().collect();
+    let surviving_current: Vec<&SymbolId> = current_members
+        .iter()
+        .filter(|sid| surviving_set.contains(sid))
+        .collect();
+    if surviving_current.len() == surviving_target.len() {
+        for (cur, tgt) in surviving_current.iter().zip(&surviving_target) {
+            if cur != tgt {
+                anchors.insert((*tgt).clone());
+            }
+        }
+    } else {
+        anchors.extend(surviving_target.into_iter().cloned());
+    }
+    let mut saw_added = false;
+    for (sid, surviving) in target_order {
+        if !surviving {
+            saw_added = true;
+        } else if saw_added {
+            anchors.insert(sid.clone());
+            saw_added = false;
+        }
+    }
+    anchors
+}
+
 /// `base` carrying the imported content and position. Provenance and `sym_ver` are kept;
 /// `stage_write` re-extracts refs and contract when the body changed.
 fn rewrite_record(
@@ -435,6 +475,9 @@ impl SgpServer {
             ..Plan::default()
         };
         let mut existing = BTreeMap::new();
+        let current_members = current
+            .map(|container| container.members.clone())
+            .unwrap_or_default();
         if let Some(current) = current {
             if current.language != imported.language {
                 return Err(Failure::Refused(
@@ -463,6 +506,8 @@ impl SgpServer {
         }
         let ids = match_ids(&existing, symbols);
         let cid = plan.container_id.clone();
+        let mut target_order: Vec<(SymbolId, bool)> = Vec::with_capacity(symbols.len());
+        let mut unchanged_records: BTreeMap<SymbolId, SymbolVersion> = BTreeMap::new();
         for sv in symbols {
             let sid = ids.get(&sv.symbol_id).unwrap_or(&sv.symbol_id).clone();
             let parent = sv
@@ -476,6 +521,7 @@ impl SgpServer {
                 "namespace": sv.namespace,
             }));
             if let Some(old) = existing.remove(&sid) {
+                target_order.push((sid.clone(), true));
                 let next = rewrite_record(&old, sv, &cid, parent);
                 let content = content_changed(&old, &next);
                 let rank = old.order_rank != next.order_rank;
@@ -487,12 +533,14 @@ impl SgpServer {
                         revived: false,
                     });
                 } else {
+                    unchanged_records.insert(sid.clone(), next);
                     plan.unchanged.push(sid);
                 }
                 continue;
             }
             match stored_record(store, tx, &sid)? {
                 None => {
+                    target_order.push((sid.clone(), false));
                     let mut fresh = sv.clone();
                     fresh.symbol_id = sid;
                     fresh.container_id.clone_from(&cid);
@@ -501,12 +549,15 @@ impl SgpServer {
                     fresh.rehash();
                     plan.creates.push(fresh);
                 }
-                Some(old) if !old.alive => plan.rewrites.push(Rewrite {
-                    next: rewrite_record(&old, sv, &cid, parent),
-                    content: true,
-                    rank: true,
-                    revived: true,
-                }),
+                Some(old) if !old.alive => {
+                    target_order.push((sid.clone(), false));
+                    plan.rewrites.push(Rewrite {
+                        next: rewrite_record(&old, sv, &cid, parent),
+                        content: true,
+                        rank: true,
+                        revived: true,
+                    });
+                }
                 Some(old) => {
                     return Err(Failure::Refused(
                         "symbol_exists",
@@ -515,6 +566,29 @@ impl SgpServer {
                             old.container_id
                         ),
                     ));
+                }
+            }
+        }
+        if current.is_some() {
+            let anchor_ids = order_anchor_ids(&current_members, &target_order);
+            if !anchor_ids.is_empty() {
+                for rewrite in &mut plan.rewrites {
+                    if anchor_ids.contains(&rewrite.next.symbol_id) {
+                        rewrite.rank = true;
+                    }
+                }
+                plan.unchanged.retain(|sid| !anchor_ids.contains(sid));
+                for (sid, _) in &target_order {
+                    if anchor_ids.contains(sid)
+                        && let Some(next) = unchanged_records.remove(sid)
+                    {
+                        plan.rewrites.push(Rewrite {
+                            next,
+                            content: false,
+                            rank: true,
+                            revived: false,
+                        });
+                    }
                 }
             }
         }

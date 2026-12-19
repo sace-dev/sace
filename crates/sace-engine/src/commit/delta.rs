@@ -1,7 +1,9 @@
 use super::analysis::{
     contract_peer_seeds, load_slice_with_drift, peer_patterns, reanalyze_tx, store_peer_versions,
 };
-use super::overlay::{StoreView, apply_container_writes, container_guards, reconcile_members};
+use super::overlay::{
+    StoreView, apply_container_writes, container_guards, reconcile_members_in_order,
+};
 use super::{CheckedTx, CommitEngine, CommitError, CommitMeta, TxHandle};
 use crate::adapter::LanguageAdapter;
 use crate::store::{CommitPins, DeltaCommit, ObjectStore};
@@ -663,7 +665,12 @@ pub fn build_authored_delta_step(
             ctr.rehash();
         }
     }
-    reconcile_members(&mut next_ctrs, prev_written, delta_syms.values());
+    reconcile_members_in_order(
+        &mut next_ctrs,
+        prev_written,
+        delta_syms.values(),
+        &tx.order_touched,
+    );
     let delta_ctrs: BTreeMap<ContainerId, Container> = next_ctrs
         .into_iter()
         .filter(|(cid, c)| {

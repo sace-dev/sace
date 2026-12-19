@@ -757,7 +757,12 @@ impl CommitEngine {
             .chain(derived_writes.keys())
             .filter_map(|sid| snap.symbols.get(sid))
             .collect();
-        let touched = reconcile_members(&mut snap.containers, &base.symbols, changed);
+        let touched = overlay::reconcile_members_in_order(
+            &mut snap.containers,
+            &base.symbols,
+            changed,
+            order_touched,
+        );
         dirty |= !touched.is_empty();
         if dirty {
             snap.compute_id();
@@ -792,10 +797,11 @@ impl CommitEngine {
             }
         }
         overlay::apply_container_writes(&mut snap.containers, ops, order_touched, 0);
-        reconcile_members(
+        overlay::reconcile_members_in_order(
             &mut snap.containers,
             &prev,
             changed.iter().filter_map(|sid| snap.symbols.get(sid)),
+            order_touched,
         );
         snap.compute_id();
         snap

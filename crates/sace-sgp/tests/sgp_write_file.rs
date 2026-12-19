@@ -664,3 +664,98 @@ fn unparseable_or_skipped_content_fails_closed() {
     }
     assert_eq!(h.staged(tx), (BTreeSet::from([notes]), 0));
 }
+
+#[test]
+fn overwrite_with_renamed_middle_symbol_preserves_caller_member_order() {
+    let mut h = Harness::new(512);
+    let guide = h.symbol("docs/guide.md", "# Guide");
+    let alpha = h.symbol("docs/guide.md", "## Alpha");
+    let beta = h.symbol("docs/guide.md", "## Beta");
+    let gamma = h.symbol("docs/guide.md", "## Gamma");
+    let content = "# Guide\n\nIntro.\n\n## Alpha\n\nText alpha.\n\n## BetaRenamed\n\nText beta.\n\n## Gamma\n\nText gamma.\n";
+    let tx = h.begin();
+    let r = h.ok(
+        "write_file",
+        json!({ "tx_id": tx, "path": "docs/guide.md", "content": content, "overwrite": true }),
+    );
+    let created = ids(&r["created_symbols"]);
+    assert_eq!(created.len(), 1, "{r}");
+    assert_eq!(ids(&r["deleted_symbols"]), [beta.symbol_id.as_str()], "{r}");
+    assert_eq!(
+        ids(&r["unchanged_symbols"]),
+        [guide.symbol_id.clone(), alpha.symbol_id.clone()],
+        "{r}"
+    );
+    assert_eq!(
+        ids(&r["reordered_symbols"]),
+        [gamma.symbol_id.as_str()],
+        "{r}"
+    );
+
+    h.ok("commit", json!({ "tx_id": tx }));
+    let head = h.head();
+    let members = &container_at(&head, "docs/guide.md").members;
+    assert_eq!(
+        members,
+        &vec![
+            guide.symbol_id.clone(),
+            alpha.symbol_id.clone(),
+            created[0].clone(),
+            gamma.symbol_id.clone(),
+        ],
+        "renamed middle symbol must stay in its exact written slot instead of moving to EOF"
+    );
+    assert_eq!(h.projected("docs/guide.md"), content);
+    let fresh = reimport(&h.adapter, &[("docs/guide.md", content)]);
+    assert_eq!(
+        live_ids(&head, "docs/guide.md"),
+        live_ids(&fresh, "docs/guide.md")
+    );
+}
+
+#[test]
+fn overwrite_reordering_existing_symbols_updates_container_members() {
+    let mut h = Harness::new(512);
+    let guide = h.symbol("docs/guide.md", "# Guide");
+    let alpha = h.symbol("docs/guide.md", "## Alpha");
+    let beta = h.symbol("docs/guide.md", "## Beta");
+    let gamma = h.symbol("docs/guide.md", "## Gamma");
+
+    // 1. Pure swap of Alpha and Beta (zero additions/deletions).
+    let swapped = "# Guide\n\nIntro.\n\n## Beta\n\nText beta.\n\n## Alpha\n\nText alpha.\n\n## Gamma\n\nText gamma.\n";
+    let tx = h.begin();
+    h.ok(
+        "write_file",
+        json!({ "tx_id": tx, "path": "docs/guide.md", "content": swapped, "overwrite": true }),
+    );
+    h.ok("commit", json!({ "tx_id": tx }));
+    assert_eq!(
+        container_at(&h.head(), "docs/guide.md").members,
+        vec![
+            guide.symbol_id.clone(),
+            beta.symbol_id.clone(),
+            alpha.symbol_id.clone(),
+            gamma.symbol_id.clone(),
+        ]
+    );
+
+    // 2. Delete Beta and move Gamma before Alpha (Alpha keeps numeric rank 2, Gamma moves 3 -> 1).
+    let deleted_and_reordered =
+        "# Guide\n\nIntro.\n\n## Gamma\n\nText gamma.\n\n## Alpha\n\nText alpha.\n";
+    let tx2 = h.begin();
+    h.ok(
+        "write_file",
+        json!({
+            "tx_id": tx2,
+            "path": "docs/guide.md",
+            "content": deleted_and_reordered,
+            "overwrite": true,
+        }),
+    );
+    h.ok("commit", json!({ "tx_id": tx2 }));
+    assert_eq!(
+        container_at(&h.head(), "docs/guide.md").members,
+        vec![guide.symbol_id, gamma.symbol_id, alpha.symbol_id,]
+    );
+    assert_eq!(h.projected("docs/guide.md"), deleted_and_reordered);
+}
