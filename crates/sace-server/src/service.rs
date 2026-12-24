@@ -44,7 +44,8 @@ pub fn run(args: &[String]) -> io::Result<()> {
     };
 
     let (home, sace) = service_home()?;
-    let service_path = path_env::service_path(std::env::var_os("PATH").as_deref(), &home, &sace);
+    // Only the Unix unit files carry a `PATH`; the Windows task inherits the user's own.
+    let unix_path = || path_env::service_path(std::env::var_os("PATH").as_deref(), &home, &sace);
     let data = sace.join("data");
     let logs = sace.join("logs");
     let executable = std::env::current_exe()?;
@@ -59,8 +60,8 @@ pub fn run(args: &[String]) -> io::Result<()> {
     ];
 
     match std::env::consts::OS {
-        "linux" => linux::run(action, &home, &command_argv, &service_path),
-        "macos" => macos::run(action, &home, &logs, &command_argv, &service_path),
+        "linux" => linux::run(action, &home, &command_argv, &unix_path()),
+        "macos" => macos::run(action, &home, &logs, &command_argv, &unix_path()),
         "windows" => windows::run(action, &sace, &logs, &command_argv),
         _ => Err(io::Error::new(
             io::ErrorKind::Unsupported,
