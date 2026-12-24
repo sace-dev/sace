@@ -833,6 +833,11 @@ impl ObjectStore for SqliteStore {
         self.os_resolve_git_sha(sha_or_prefix)
     }
 
+    fn commits_with_prefix(&self, prefix: &str, limit: usize) -> Result<Vec<CommitId>, StoreError> {
+        // @sace-calls os_commits_with_prefix
+        self.os_commits_with_prefix(prefix, limit)
+    }
+
     fn git_shas_for_commit(&self, commit_id: &str) -> Result<Vec<String>, StoreError> {
         self.os_git_shas_for_commit(commit_id)
     }

@@ -400,27 +400,31 @@ impl SgpSession {
                 send_with_progress(&self.client, &payload, &session_header, &idem_key, command)
                     .await
                     .map_err(|error| client_net::with_sgp_tx_note(error, command, sent_tx))?;
+            // @sace-calls lost_tx
+            let lost = payload
+                .pointer("/tx/tx_id")
+                .and_then(Value::as_u64)
+                .filter(|_| attempt == 0 && lost_tx(status, &reply));
+            if lost.is_some() && self.state.tx_id == lost {
+                self.state.tx_id = None;
+                let _ = self.state.save(&self.path);
+            }
+            // A transaction named by the command (`--tx`) would only be sent again: the
+            // server's refusal, reported below, is the answer.
+            if let Some(sent_tx) = lost
+                && build(&self.state)?.pointer("/tx/tx_id").is_none()
+            {
+                if !allow_retry_without_tx {
+                    return Err(format!(
+                        "tx {sent_tx} was discarded (expired or unknown); re-stage your edits before running `sgp {command}`"
+                    )
+                    .into());
+                }
+                eprintln!("sgp: tx {sent_tx} expired; retrying without transaction");
+                continue;
+            }
             if reply.get("error").is_some_and(Value::is_object) && reply.get("result").is_none() {
                 let error = &reply["error"];
-                let code = error.get("code").and_then(Value::as_str).unwrap_or("");
-                let sent_tx = payload.pointer("/tx/tx_id").and_then(Value::as_u64);
-                let stale_tx = sent_tx.is_some()
-                    && matches!(status, http::StatusCode::GONE | http::StatusCode::FORBIDDEN)
-                    && matches!(code, "lease_expired" | "forbidden");
-                if stale_tx && attempt == 0 {
-                    let old_tx = self.state.tx_id.take().or(sent_tx);
-                    let _ = self.state.save(&self.path);
-                    if let Some(old_tx) = old_tx {
-                        if !allow_retry_without_tx {
-                            return Err(format!(
-                                "tx {old_tx} was discarded (expired or unknown); re-stage your edits before running `sgp {command}`"
-                            )
-                            .into());
-                        }
-                        eprintln!("sgp: tx {old_tx} expired; retrying without transaction");
-                        continue;
-                    }
-                }
                 if record_tx
                     && (error.pointer("/data/tx_alive") == Some(&json!(true))
                         || error.get("tx_alive") == Some(&json!(true)))
@@ -451,6 +455,24 @@ impl SgpSession {
             return Ok((body, passed));
         }
         Err("SGP request failed after retrying".into())
+    }
+}
+
+/// Whether the server refused a pipeline because its transaction is unknown, another session's or
+/// expired. The first two are refused before any step runs; an expired lease can also be found by
+/// a step, whose error is then inside the pipeline's result.
+fn lost_tx(status: http::StatusCode, reply: &Value) -> bool {
+    let is =
+        |pointer: &str, code: &str| reply.pointer(pointer).and_then(Value::as_str) == Some(code);
+    match status {
+        http::StatusCode::GONE => {
+            is("/error/code", "lease_expired") || is("/result/error/code", "lease_expired")
+        }
+        http::StatusCode::FORBIDDEN => {
+            reply.get("result").is_none()
+                && (is("/error/code", "forbidden") || is("/error/code", "lease_expired"))
+        }
+        _ => false,
     }
 }
 

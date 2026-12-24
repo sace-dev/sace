@@ -603,16 +603,27 @@ pub(super) fn prepare_file_edit<D: FnMut(&str, Value) -> ToolResponse>(
         return Err(incomplete_outline(path));
     }
     copy_parent_ids(&mut outline, &symbols);
-    let matches: Vec<_> = outline
-        .iter()
-        .filter(|entry| {
-            entry["symbol_id"]
-                .as_str()
-                .and_then(|id| symbols.get(id))
-                .and_then(|symbol| symbol["body"].as_str())
-                .is_some_and(|body| crate::line_endings::contains_normalized(body, old))
-        })
-        .collect();
+    let having = |fits: fn(&str, &str) -> bool| -> Vec<&Value> {
+        outline
+            .iter()
+            .filter(|entry| {
+                entry["symbol_id"]
+                    .as_str()
+                    .and_then(|id| symbols.get(id))
+                    .and_then(|symbol| symbol["body"].as_str())
+                    .is_some_and(|body| fits(body, old))
+            })
+            .collect()
+    };
+    let mut matches = having(crate::line_endings::contains_normalized);
+    if matches.is_empty() {
+        if let Some(mut params) = import_replacement(&container, path, tx_id, old, new) {
+            params["validate"] = validate.cloned().unwrap_or(Value::Bool(false));
+            return Ok(("update_container_imports", params));
+        }
+        // @sace-calls may_show
+        matches = having(crate::edit_match::may_show);
+    }
     match matches.as_slice() {
         [entry] => {
             let mut params = json!({
@@ -620,6 +631,7 @@ pub(super) fn prepare_file_edit<D: FnMut(&str, Value) -> ToolResponse>(
                 "symbol_id": entry["symbol_id"],
                 "old": old,
                 "new": new,
+                "whole_file": true,
                 "validate": validate.cloned().unwrap_or(Value::Bool(false)),
             });
             if let Some(include_refs) = include_refs {
@@ -628,17 +640,13 @@ pub(super) fn prepare_file_edit<D: FnMut(&str, Value) -> ToolResponse>(
             Ok(("replace_in_symbol", params))
         }
         [] => {
-            if let Some(mut params) = import_replacement(&container, path, tx_id, old, new) {
-                params["validate"] = validate.cloned().unwrap_or(Value::Bool(false));
-                return Ok(("update_container_imports", params));
-            }
             let symbols: Vec<_> = outline
                 .iter()
                 .take(MAX_ERROR_CANDIDATES)
                 .map(|entry| candidate_detail(pipeline.session, path, entry, &outline))
                 .collect();
             let hint = format_candidate_hint(
-                "Check whitespace and split edits that span more than one symbol.",
+                "Check whitespace against `read` output and split edits that span more than one symbol or mix imports with code.",
                 &symbols,
             );
             let mut failure = Failure::new(
@@ -681,8 +689,10 @@ pub(super) fn import_replacement(
         .iter()
         .map(Value::as_str)
         .collect::<Option<_>>()?;
-    let remove: Vec<_> = old.lines().collect();
-    let add: Vec<_> = new.lines().collect();
+    // @sace-calls import_items
+    let (old, new) = (old.replace("\r\n", "\n"), new.replace("\r\n", "\n"));
+    let remove = crate::edit_match::import_items(&old);
+    let add = crate::edit_match::import_items(&new);
     let norm_imports: Vec<String> = imports
         .iter()
         .map(|line| line.replace("\r\n", "\n"))

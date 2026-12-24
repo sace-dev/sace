@@ -12,10 +12,13 @@
 
 use crate::{SgpServer, tx_param};
 use sace_engine::{
-    CommitError, LanguageAdapter, ObjectStore, TxHandle, phase1_check_delta, reanalyze_tx_delta,
-    same_container_meta,
+    CheckedTx, CommitError, LanguageAdapter, ObjectStore, TxHandle, commit_policy_violations,
+    phase1_check_delta, reanalyze_tx_delta, same_container_meta,
 };
-use sace_model::{CallerPolicyScope, Diagnostic, SymbolId, SymbolVersion};
+use sace_model::{
+    AdapterAdvisory, CallerPolicyScope, Commit, Diagnostic, PolicyViolation, SymbolId,
+    SymbolVersion,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -219,7 +222,7 @@ pub fn preview_tx_with_context(
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut head_diagnostics: Option<Vec<Diagnostic>> = None;
     let mut adapter_advisory_warnings = Vec::new();
-    let mut policy_violation = None;
+    let mut policy_violations = Vec::new();
     if !empty {
         match reanalyze_tx_delta(store, adapter, tx) {
             Ok(rt) => {
@@ -255,30 +258,14 @@ pub fn preview_tx_with_context(
                     } else {
                         base_checked.filter(|_| !base_stale)
                     };
-                if let (Some(head), Some(checked)) = (&head, checked) {
-                    let result = SgpServer::load_repo_policy_at_snapshot(
-                        store,
-                        &head.snapshot_id,
-                        repo_root,
-                    )
-                    .map_err(CommitError::PolicyUnavailable)
-                    .and_then(|policy| {
-                        sace_engine::CommitEngine::check_commit_policy_with_adapter(
-                            store,
-                            &rt,
-                            &head.snapshot_id,
-                            &checked.checked.derived_writes,
-                            &policy,
-                            caller,
-                            crate::runner_impact::is_test,
-                            Some(adapter),
-                        )?;
-                        checked.checked.check_adapter_advisories(&policy, adapter)
-                    });
-                    match result {
-                        Ok(warnings) => adapter_advisory_warnings = warnings,
-                        Err(CommitError::PolicyDenied(violation)) => {
-                            policy_violation = Some(violation);
+                // Judged even when Phase 1 refused the tx, so one report names both.
+                if let Some(head) = &head {
+                    let checked = checked.as_ref().map(|checked| &checked.checked);
+                    // @sace-calls judge_policy
+                    match judge_policy(store, adapter, &rt, head, checked, caller, repo_root) {
+                        Ok((violations, warnings)) => {
+                            policy_violations = violations;
+                            adapter_advisory_warnings = warnings;
                         }
                         Err(e) => fail("checking policy at HEAD failed", &e),
                     }
@@ -302,14 +289,18 @@ pub fn preview_tx_with_context(
             ),
             Err(e) => (None, true, Some(format!("impact selection failed: {e}"))),
         };
+    let config_issues = crate::repo_config::snapshot::check_commit(store, tx)
+        .err()
+        .unwrap_or_default();
     let needs_rebase = !write_conflicts.is_empty() || !container_conflicts.is_empty();
     let would_commit = blockers.is_empty()
-        && policy_violation.is_none()
+        && policy_violations.is_empty()
+        && config_issues.is_empty()
         && diagnostics.is_empty()
         && head_diagnostics.as_ref().is_none_or(Vec::is_empty)
         && !needs_rebase
         && collisions.is_empty();
-    json!({
+    let mut report = json!({
         "tx_id": tx.tx_id,
         "would_commit": would_commit,
         "base_stale": base_stale,
@@ -320,7 +311,9 @@ pub fn preview_tx_with_context(
         "diagnostics": diagnostics,
         "head_diagnostics": head_diagnostics,
         "adapter_advisory_warnings": adapter_advisory_warnings,
-        "policy_violation": policy_violation,
+        "policy_violation": policy_violations.first(),
+        "policy_violations": policy_violations,
+        "config_issues": config_issues,
         "scope_collisions": collisions,
         "write_conflicts": write_conflicts,
         "container_conflicts": container_conflicts,
@@ -342,7 +335,10 @@ pub fn preview_tx_with_context(
         "tx_alive": true,
         "note": "dry run: nothing was committed, the tx and every ref are unchanged; fix the \
                  diagnostics (or rebase_tx on needs_rebase), then commit this same tx",
-    })
+    });
+    // @sace-calls commit_problems
+    report["problems"] = json!(commit_problems(&report));
+    report
 }
 
 impl SgpServer {
@@ -377,4 +373,98 @@ impl SgpServer {
             self.commit_engine.caller_policy_scope(),
         ))
     }
+}
+
+/// Every policy violation of `rt` over `head`, plus the adapter's advisory warnings when Phase 1
+/// passed (`checked`).
+fn judge_policy(
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    rt: &TxHandle,
+    head: &Commit,
+    checked: Option<&CheckedTx>,
+    caller: &CallerPolicyScope,
+    repo_root: Option<&std::path::Path>,
+) -> Result<(Vec<PolicyViolation>, Vec<AdapterAdvisory>), CommitError> {
+    let policy = SgpServer::load_repo_policy_at_snapshot(store, &head.snapshot_id, repo_root)
+        .map_err(CommitError::PolicyUnavailable)?;
+    let no_derived = BTreeMap::new();
+    let mut violations = commit_policy_violations(
+        store,
+        rt,
+        &head.snapshot_id,
+        checked.map_or(&no_derived, |checked| &checked.derived_writes),
+        &policy,
+        caller,
+        crate::runner_impact::is_test,
+        Some(adapter),
+    )?;
+    let warnings = match checked.map(|checked| checked.check_adapter_advisories(&policy, adapter)) {
+        None => Vec::new(),
+        Some(Ok(warnings)) => warnings,
+        Some(Err(CommitError::PolicyDenied(violation))) => {
+            violations.push(*violation);
+            Vec::new()
+        }
+        Some(Err(error)) => return Err(error),
+    };
+    Ok((violations, warnings))
+}
+
+/// Every reason `commit` would refuse the tx of a [`preview_tx_report`] `report`, one line each and
+/// each once: diagnostics, policy violations, `sace.toml` issues, collisions and conflicts.
+fn commit_problems(report: &Value) -> Vec<String> {
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned)
+    };
+    let items = |key: &str| report[key].as_array().into_iter().flatten();
+    let mut lines = Vec::new();
+    for diagnostic in items("diagnostics").chain(items("head_diagnostics")) {
+        let hint = diagnostic["suggestion"]
+            .as_str()
+            .map_or_else(String::new, |hint| format!(" Hint: {hint}"));
+        lines.push(format!(
+            "[validation] {}:{}: {}{hint}",
+            text(&diagnostic["symbol_id"]),
+            diagnostic["line"],
+            text(&diagnostic["message"]),
+        ));
+    }
+    for violation in items("policy_violations") {
+        lines.push(format!(
+            "[{}] {}: {}. {}",
+            text(&violation["code"]),
+            text(&violation["path"]),
+            text(&violation["reason"]),
+            text(&violation["fix_hint"]),
+        ));
+    }
+    for issue in items("config_issues") {
+        lines.push(format!(
+            "[sace_toml] {}: {}",
+            text(&issue["key"]),
+            text(&issue["message"]),
+        ));
+    }
+    for collision in items("scope_collisions") {
+        lines.push(format!(
+            "[scope_collision] {} has the same name and scope as {}",
+            text(&collision["symbol_id"]),
+            text(&collision["existing"]),
+        ));
+    }
+    for id in items("write_conflicts").chain(items("container_conflicts")) {
+        lines.push(format!(
+            "[conflict] {} changed on the branch since this transaction began; rebase it",
+            text(id),
+        ));
+    }
+    for blocker in items("blockers") {
+        lines.push(format!("[blocked] {}", text(blocker)));
+    }
+    let mut seen = BTreeSet::new();
+    lines.retain(|line| seen.insert(line.clone()));
+    lines
 }

@@ -802,3 +802,24 @@ fn check_term_policy_change(
 
 #[cfg(test)]
 mod tests;
+
+/// One denial that names every violation: the first keeps its rule, path and symbol, and its
+/// reason lists the others with their fix hints. `Ok` when there is none.
+pub(crate) fn deny_all(violations: Vec<PolicyViolation>) -> Result<(), crate::CommitError> {
+    let mut violations = violations.into_iter();
+    let Some(mut first) = violations.next() else {
+        return Ok(());
+    };
+    let others: Vec<String> = violations
+        .map(|v| format!("[{}] {}: {}. {}", v.rule_id, v.path, v.reason, v.fix_hint))
+        .collect();
+    if !others.is_empty() {
+        first.reason = format!(
+            "{} (+{} more policy violation(s): {})",
+            first.reason,
+            others.len(),
+            others.join("; ")
+        );
+    }
+    Err(crate::CommitError::PolicyDenied(Box::new(first)))
+}

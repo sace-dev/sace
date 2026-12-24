@@ -392,8 +392,9 @@ impl SgpServer {
                 .any(|e| e.to == target && e.kind.is_resolved())
     }
 
-    /// Resolve a SACE commit id, a ref name, or a Git commit SHA (full or an unambiguous prefix
-    /// of >= 7 hex chars, recorded by `--import` / `sync_from_git`) to its commit.
+    /// Resolve a SACE commit id (full, or a unique prefix of >= 4 hex chars), a ref name, or a
+    /// Git commit SHA (full or a unique prefix of >= 7 hex chars, recorded by `--import` /
+    /// `sync_from_git`) to its commit. An ambiguous prefix is an error listing its candidates.
     pub(crate) fn resolve_commit(
         store: &dyn ObjectStore,
         commit_or_ref: &str,
@@ -405,14 +406,37 @@ impl SgpServer {
             Ok(cid) => return store.get_commit(&cid).map_err(|e| e.to_string()),
             Err(e) => e.to_string(),
         };
-        let sha = commit_or_ref.trim();
-        if (7..=64).contains(&sha.len())
-            && sha.bytes().all(|b| b.is_ascii_hexdigit())
-            && let Some(cid) = store.resolve_git_sha(sha).map_err(|e| e.to_string())?
-        {
-            return store.get_commit(&cid).map_err(|e| e.to_string());
+        let prefix = commit_or_ref.trim().to_ascii_lowercase();
+        if !(4..=64).contains(&prefix.len()) || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ref_err);
         }
-        Err(ref_err)
+        let mut ids = store
+            .commits_with_prefix(&prefix, 6)
+            .map_err(|e| e.to_string())?;
+        if prefix.len() >= 7
+            && let Some(id) = store.resolve_git_sha(&prefix).map_err(|e| e.to_string())?
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+        match ids.as_slice() {
+            [] => Err(ref_err),
+            [id] => store.get_commit(id).map_err(|e| e.to_string()),
+            many => {
+                let candidates: Vec<String> = many
+                    .iter()
+                    .map(|id| {
+                        let message = store.get_commit(id).ok().and_then(|commit| commit.message);
+                        let subject = message.as_deref().and_then(|text| text.lines().next());
+                        format!("{id} {}", subject.unwrap_or("(no message)"))
+                    })
+                    .collect();
+                Err(format!(
+                    "ambiguous commit prefix `{prefix}`; use more characters of one of: {}",
+                    candidates.join("; ")
+                ))
+            }
+        }
     }
 
     /// Resolve every `merge_branches` / `preview_merge` `commits` entry (a SACE commit id, a ref

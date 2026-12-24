@@ -962,7 +962,7 @@ fn adapters_take_a_table_per_language_and_typescript_takes_a_checker() {
     assert_issue(
         "[adapters.python]\nchecker = \"tsc\"\n",
         "adapters.python.checker",
-        "only the `typescript` adapter",
+        "only the `typescript` and `sal` adapters",
     );
     assert_issue(
         "[adapters.typescript]\nlang = \"typescript\"\n",

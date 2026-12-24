@@ -93,6 +93,17 @@ impl<'a> ScratchStore<'a> {
         Ok(seen)
     }
 
+    fn prefix_in_view(&self, prefix: &str, limit: usize) -> Result<Vec<CommitId>, StoreError> {
+        let mut ids: BTreeSet<CommitId> = self
+            .base
+            .commits_with_prefix(prefix, limit)?
+            .into_iter()
+            .collect();
+        let landed = self.scratch.commits.keys();
+        ids.extend(landed.filter(|id| id.starts_with(prefix)).cloned());
+        Ok(ids.into_iter().take(limit).collect())
+    }
+
     fn shas_in_view(&self, commit_id: &str) -> Result<Vec<String>, StoreError> {
         let mut shas = self.base.git_shas_for_commit(commit_id)?;
         shas.extend(self.scratch.objects.git_shas_for_commit(commit_id)?);
@@ -308,9 +319,9 @@ crate::delegate_object_store! {
     fn resolve_git_sha(&self, sha_or_prefix: &str) -> Result<Option<CommitId>, StoreError> {
         self.scratch.objects.resolve_git_sha(sha_or_prefix)?.map_or_else(|| self.base.resolve_git_sha(sha_or_prefix), |commit| Ok(Some(commit)))
     }
-    fn git_shas_for_commit(&self, commit_id: &str) -> Result<Vec<String>, StoreError> {
-        self.shas_in_view(commit_id)
-    }
+    // @sace-calls prefix_in_view
+    fn git_shas_for_commit(&self, commit_id: &str) -> Result<Vec<String>, StoreError> { self.shas_in_view(commit_id) }
+    fn commits_with_prefix(&self, prefix: &str, limit: usize) -> Result<Vec<CommitId>, StoreError> { self.prefix_in_view(prefix, limit) }
     fn get_git_ref_cursor(&self, ref_name: &str) -> Result<Option<(String, CommitId)>, StoreError> {
         self.scratch.objects.get_git_ref_cursor(ref_name)?.map_or_else(|| self.base.get_git_ref_cursor(ref_name), |cursor| Ok(Some(cursor)))
     }

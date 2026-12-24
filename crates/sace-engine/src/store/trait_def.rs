@@ -579,9 +579,9 @@ macro_rules! __object_store_methods {
                     /// The SACE commit recorded for a Git SHA or an unambiguous hex prefix of one (callers pass
                     /// at least 7 hex chars). `Ok(None)` when nothing matches; `Err(StoreError::Backend)` naming
                     /// the candidates when the prefix is ambiguous. Default: nothing recorded.
-                    fn resolve_git_sha(&self, _sha_or_prefix: &str) -> Result<Option<CommitId>, StoreError> {
-                        Ok(None)
-                    }
+                    fn resolve_git_sha(&self, _sha_or_prefix: &str) -> Result<Option<CommitId>, StoreError> { Ok(None) }
+                    /// Ids of the commits starting with `prefix`, sorted, at most `limit`. Default: those a ref reaches.
+                    fn commits_with_prefix(&self, prefix: &str, limit: usize) -> Result<Vec<CommitId>, StoreError> { $crate::store::reachable_with_prefix(self.list_refs().values(), |id| self.ancestors(id), prefix, limit) }
 
                     /// All Git commit SHAs recorded for `commit_id` in `git_commits` (sorted).
                     /// Used by fail-closed surgical export (#307) to verify `HEAD` matches `base_ref`.

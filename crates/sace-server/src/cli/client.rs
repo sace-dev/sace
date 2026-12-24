@@ -437,6 +437,15 @@ impl LocalDaemonClient {
         }
     }
 
+    /// Like [`Self::get`], but `None` when `path` is gone or not the caller's (404, 410, 403).
+    pub(super) async fn get_if_available(&self, path: &str) -> Result<Option<Value>> {
+        match self.exchange(path, None).await? {
+            (StatusCode::NOT_FOUND | StatusCode::GONE | StatusCode::FORBIDDEN, _) => Ok(None),
+            (status, reply) if status.is_success() => Ok(Some(reply)),
+            (status, reply) => Err(refusal(status, &reply)),
+        }
+    }
+
     async fn request(&self, path: &str, body: Option<&Value>) -> Result<Value> {
         match self.exchange(path, body).await? {
             (status, reply) if status.is_success() => Ok(reply),

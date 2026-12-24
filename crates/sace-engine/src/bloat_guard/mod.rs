@@ -367,31 +367,27 @@ pub fn check_tx_bloat_policy(
     policy: &RepoPolicy,
     adapter: Option<&dyn LanguageAdapter>,
 ) -> Result<(), CommitError> {
-    // @sace-calls enforce_tx_bloat_policy
-    enforce_tx_bloat_policy(store, tx, head_snapshot_id, derived, policy, adapter, true)
+    // @sace-calls deny_all
+    crate::policy::deny_all(tx_bloat_violations(
+        store,
+        tx,
+        head_snapshot_id,
+        derived,
+        policy,
+        adapter,
+        true,
+    )?)
 }
 
-/// [`check_tx_bloat_policy`] for one staging call. `min_spillover_lines` judges a finished file,
-/// so it waits for `commit` / `preview_tx`: a file created header-first, or filled in over
-/// several staging calls, is not refused while it is still half-populated.
+/// Every violation behind [`check_tx_bloat_policy`] (`at_commit`), in report order.
+///
+/// One staging call (`at_commit` false) is not judged by the rules about a finished transaction:
+/// `min_spillover_lines` (a file created header-first or filled in over several calls) and
+/// `orphan_symbols` (a helper staged before its caller). `commit` / `preview_tx` apply both.
 ///
 /// # Errors
-/// As [`check_tx_bloat_policy`], minus the `min_spillover_lines` denial.
-pub(crate) fn check_staged_tx_bloat_policy(
-    store: &dyn ObjectStore,
-    tx: &TxHandle,
-    head_snapshot_id: &str,
-    derived: &BTreeMap<SymbolId, SymbolVersion>,
-    policy: &RepoPolicy,
-    adapter: Option<&dyn LanguageAdapter>,
-) -> Result<(), CommitError> {
-    // @sace-calls enforce_tx_bloat_policy
-    enforce_tx_bloat_policy(store, tx, head_snapshot_id, derived, policy, adapter, false)
-}
-
-/// Shared body of [`check_tx_bloat_policy`] (`at_commit`) and
-/// [`check_staged_tx_bloat_policy`] (staging: no `min_spillover_lines`).
-fn enforce_tx_bloat_policy(
+/// [`CommitError::Store`] if the base snapshot cannot be read.
+pub(crate) fn tx_bloat_violations(
     store: &dyn ObjectStore,
     tx: &TxHandle,
     head_snapshot_id: &str,
@@ -399,20 +395,21 @@ fn enforce_tx_bloat_policy(
     policy: &RepoPolicy,
     adapter: Option<&dyn LanguageAdapter>,
     at_commit: bool,
-) -> Result<(), CommitError> {
+) -> Result<Vec<PolicyViolation>, CommitError> {
     if policy.effective_enforcement() != PolicyEnforcement::Error
         || !policy.has_active_bloat_checks()
     {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let options = BloatPolicyOptions {
         warn_container_lines: None,
         warn_symbol_lines: None,
         min_spillover_lines: policy.min_spillover_lines.filter(|_| at_commit),
+        orphan_symbols: at_commit && policy.orphan_symbols_enabled(),
         ..BloatPolicyOptions::from_repo_policy(policy)
     };
     if !options.any_enabled() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let before = store.get_snapshot(head_snapshot_id)?;
     let after = apply_overlay_full(
@@ -426,28 +423,31 @@ fn enforce_tx_bloat_policy(
     );
     let report = analyze_snapshots_with_store(Some(store), &before, &after, adapter, &options);
     if !report.blocked {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let Some(first) = report.signals.first() else {
-        return Ok(());
-    };
-    let reason = if report.total_signals == 1 {
-        first.summary.clone()
-    } else {
-        format!(
-            "{} (+{} more bloat policy violation(s))",
-            first.summary,
-            report.total_signals - 1
-        )
-    };
-    Err(CommitError::PolicyDenied(Box::new(PolicyViolation {
-        rule_id: format!("policy.{}", first.kind.code()),
-        code: first.kind.code().into(),
-        path: first.container_paths.first().cloned().unwrap_or_default(),
-        symbol_id: first.symbol_ids.first().cloned(),
-        reason,
-        fix_hint: first.fix_hint.clone(),
-    })))
+    let unlisted = report.total_signals.saturating_sub(report.signals.len());
+    let mut violations: Vec<PolicyViolation> = report
+        .signals
+        .into_iter()
+        .map(|signal| PolicyViolation {
+            rule_id: format!("policy.{}", signal.kind.code()),
+            code: signal.kind.code().into(),
+            path: signal
+                .container_paths
+                .into_iter()
+                .next()
+                .unwrap_or_default(),
+            symbol_id: signal.symbol_ids.into_iter().next(),
+            reason: signal.summary,
+            fix_hint: signal.fix_hint,
+        })
+        .collect();
+    if unlisted > 0
+        && let Some(last) = violations.last_mut()
+    {
+        last.reason = format!("{} ({unlisted} more not listed)", last.reason);
+    }
+    Ok(violations)
 }
 
 #[cfg(test)]

@@ -131,6 +131,11 @@ pub struct RepoSection {
 /// `Checker`): `auto` prefers `tsgo` and falls back to `tsc`; `tsgo` / `tsc` allow only that one.
 pub const TYPESCRIPT_CHECKERS: [&str; 3] = ["auto", "tsgo", "tsc"];
 
+/// The values `[adapters.sal] checker` accepts: `embedded` (the default) is the checker inside the
+/// SAL adapter; `project` has its refusals checked again by the compiler the server's operator
+/// configured.
+pub const SAL_CHECKERS: [&str; 2] = ["embedded", "project"];
+
 /// One adapter entry, written either as an `[[adapters]]` array entry with a `lang` key or as
 /// an `[adapters.<lang>]` table: layout facts for an adapter registered for the repo. The
 /// command that runs the adapter stays in the server's registry (it is machine-specific).
@@ -147,8 +152,8 @@ pub struct AdapterSection {
     pub include: Vec<String>,
     /// Paths the adapter never imports.
     pub exclude: Vec<String>,
-    /// `typescript` only: which compiler validates staged sources (one of
-    /// [`TYPESCRIPT_CHECKERS`]; unset means `auto`).
+    /// `typescript` and `sal` only: what validates staged sources (one of
+    /// [`TYPESCRIPT_CHECKERS`] or [`SAL_CHECKERS`]; unset means the first).
     pub checker: Option<String>,
 }
 
