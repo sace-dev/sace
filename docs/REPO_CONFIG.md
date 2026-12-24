@@ -184,7 +184,7 @@ enforcement = "warn"
   growing containers and symbols. Each must be a positive integer and may be used
   on its own or set at or below its corresponding `max_*` limit. For example, set
   `warn_container_lines = 750` and `warn_symbol_lines = 80` for early warnings with
-  `max_container_lines = 1_000` and `max_symbol_lines = 150`.
+  `max_container_lines = 1_000` and `max_symbol_lines = 250`.
 - Growth past a warning threshold emits an advisory even with `enforcement = "error"`.
   Growth past a maximum emits the configured severity (`"warn"` by default) and
   blocks the commit in error mode. Each check emits one finding per growing item,

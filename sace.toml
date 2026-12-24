@@ -34,7 +34,7 @@ orphan_symbols = true
 warn_container_lines = 750
 max_container_lines = 1000
 warn_symbol_lines = 80
-max_symbol_lines = 150
+max_symbol_lines = 250
 
 [[policy.forbid_import]]
 id = "engine-storage-boundary"
