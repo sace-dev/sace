@@ -14,7 +14,7 @@
 use sace_adapter_ts::TsAdapter;
 use sace_engine::{
     CommitEngine, CommitError, CompatClass, InMemoryParseError, LanguageAdapter, MemoryStore,
-    ParsedSymbol, SoundnessMode, SymbolAnalysis, TxId,
+    ObjectStore, ParsedSymbol, SoundnessMode, SymbolAnalysis, TxId,
 };
 use sace_model::{
     ContainerId, Contract, DependencyEdge, Diagnostic, ForbidImportRule, ProjectedContainer,
@@ -405,6 +405,20 @@ impl WriteFileFixture {
         )
     }
 
+    /// The committed `members` of `src/encode.ts` at `main`.
+    fn committed_members(&self) -> Vec<SymbolId> {
+        let head = self.store.get_ref("main").unwrap();
+        let commit = self.store.get_commit(&head).unwrap();
+        let snapshot = self.store.get_snapshot(&commit.snapshot_id).unwrap();
+        snapshot
+            .containers
+            .values()
+            .find(|container| container.path_meta == "src/encode.ts")
+            .unwrap()
+            .members
+            .clone()
+    }
+
     fn staged_writes(&self, tx: u64) -> usize {
         self.server
             .commit_engine()
@@ -413,6 +427,51 @@ impl WriteFileFixture {
             .writes
             .len()
     }
+}
+
+/// Every id in `result["symbols"]`, in the written file's order.
+fn written_order(result: &Value) -> Vec<SymbolId> {
+    result["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|symbol| symbol["symbol_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A header import swaps each declaration with the trivia that used to follow it. The four
+/// declarations get a new rank; the three untouched trivia keep their rank but change places
+/// with a declaration, so they are staged (and reported) as reordered too. The trivia around the
+/// last declaration change content instead: one is updated, one created.
+fn assert_header_moves_every_follower(result: &Value) {
+    let name_of = |id: &Value| {
+        result["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|symbol| &symbol["symbol_id"] == id)
+            .unwrap()["name"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let reordered = result["reordered_symbols"].as_array().unwrap();
+    assert_eq!(reordered.len(), 7, "each symbol is listed once: {result}");
+    assert_eq!(
+        reordered.iter().map(name_of).collect::<BTreeSet<_>>(),
+        [
+            "encodeBase64",
+            "decodeBase64",
+            "encodeBase64Url",
+            "decodeBase64Url",
+            "__trivia_1",
+            "__trivia_3",
+            "__trivia_5",
+        ]
+        .map(str::to_owned)
+        .into(),
+        "every declaration and every unchanged trivia moved: {result}"
+    );
 }
 
 #[test]
@@ -445,18 +504,20 @@ fn write_file_defers_an_allowed_import_check_to_commit_by_default() {
     assert!(ok, "an allowed import stages: {result}");
     assert_eq!(result["validated"], json!(false), "{result}");
     assert_eq!(result["advisory_diagnostics"], json!([]), "{result}");
-    assert_eq!(
-        result["reordered_symbols"].as_array().unwrap().len(),
-        4,
-        "every declaration shifted: {result}"
-    );
+    assert_header_moves_every_follower(&result);
     assert_eq!(
         fixture.adapter.validations(),
         0,
         "default write_file stages without any checker run: {result}"
     );
+    let written = written_order(&result);
     let (ok, result) = fixture.tool("commit", json!({ "tx_id": tx }));
     assert!(ok, "commit: {result}");
+    assert_eq!(
+        fixture.committed_members(),
+        written,
+        "the commit keeps the written order, trivia included"
+    );
     assert!(
         fixture.adapter.validations() >= 1,
         "commit still validates the deferred write"
@@ -484,17 +545,19 @@ fn write_file_validates_an_allowed_import_once() {
             .contains(&import),
         "{result}"
     );
-    assert_eq!(
-        result["reordered_symbols"].as_array().unwrap().len(),
-        4,
-        "every declaration shifted: {result}"
-    );
+    assert_header_moves_every_follower(&result);
     assert_eq!(result["advisory_diagnostics"], json!([]), "{result}");
     assert_eq!(
         fixture.adapter.validations(),
         1,
         "the finished file is validated once, not once per staged symbol: {result}"
     );
+    let written = written_order(&result);
     let (ok, result) = fixture.tool("commit", json!({ "tx_id": tx }));
     assert!(ok, "commit: {result}");
+    assert_eq!(
+        fixture.committed_members(),
+        written,
+        "the commit keeps the written order, trivia included"
+    );
 }
