@@ -5,98 +5,27 @@
 //! does not occur in the stored text, the edit is made in the symbol as the file view shows it,
 //! and the indentation the view added is taken off again.
 
-use crate::line_endings::{LineEnding, detect_line_ending, normalize_to_style};
-use sace_engine::{CommitEngine, LanguageAdapter, ObjectStore, TxHandle};
-use sace_model::{ProjectedContainer, Snapshot, SymbolVersion};
-use std::collections::BTreeSet;
+use std::ops::Range;
 
-/// `stored.body` with `old` replaced by `new`, both as the file view shows the symbol.
+/// Replace `place` of `shown`, the lines of a symbol in the file view, by `new`: the new form of
+/// `body`, its stored text, and the lines it must give. All have `\n` line ends.
 ///
 /// # Errors
-/// Why there is no such edit: `old` does not occur exactly once in the view, or the edited view
-/// is not one the adapter would show for any stored text.
-// @sace-calls shown_symbol
-// @sace-calls edit_shown
-pub(crate) fn replace_in_file_view(
-    store: &dyn ObjectStore,
-    adapter: &dyn LanguageAdapter,
-    tx: &TxHandle,
-    stored: &SymbolVersion,
-    (old, new): (&str, &str),
-    fallback_style: Option<LineEnding>,
-) -> Result<String, &'static str> {
-    const NO_VIEW: &str = "the file view of the symbol is not available";
-    let container = &stored.container_id;
-    let mut overlay =
-        CommitEngine::tx_overlay_containers(store, tx, &BTreeSet::from([container.clone()]))
-            .map_err(|_| NO_VIEW)?;
-    let shown = |snapshot: &Snapshot| {
-        let view = adapter.project_container(snapshot, container).ok()?;
-        shown_symbol(&view, &stored.symbol_id)
-    };
-    let before = shown(&overlay).ok_or(NO_VIEW)?;
-    let body = stored.body.replace("\r\n", "\n");
-    let style = detect_line_ending(&stored.body).or(fallback_style);
-    if normalize_to_style(&body, style) != stored.body {
-        return Err("the symbol mixes line endings");
-    }
-    let (body, after) = edit_shown(&body, &before, old, new)?;
-    let mut edited = stored.clone();
-    edited.body = normalize_to_style(&body, style);
-    edited.rehash();
-    let body = edited.body.clone();
-    overlay.symbols.insert(edited.symbol_id.clone(), edited);
-    if shown(&overlay).as_ref() == Some(&after) {
-        Ok(body)
-    } else {
-        Err("the edited text would not read back as written")
-    }
-}
-
-/// The lines of `symbol` in the file view, with `\n` line ends and the indentation before it.
-fn shown_symbol(view: &ProjectedContainer, symbol: &str) -> Option<String> {
-    let (path, entry) = view.maps.iter().find_map(|(path, entries)| {
-        let entry = entries
-            .iter()
-            .find(|entry| entry.symbol_id.as_deref() == Some(symbol))?;
-        Some((path, entry))
-    })?;
-    let text = view.files.get(path)?;
-    let before = text.get(..entry.start_byte)?;
-    let indent = before.len() - before.trim_end_matches([' ', '\t']).len();
-    let start = if before[..before.len() - indent].is_empty()
-        || before[..before.len() - indent].ends_with('\n')
-    {
-        entry.start_byte - indent
-    } else {
-        entry.start_byte
-    };
-    Some(text.get(start..entry.end_byte)?.replace("\r\n", "\n"))
-}
-
-/// Replace `old` in `shown`, the file view of `body`: the new body, and the view it must give.
+/// Why no stored text would be shown that way.
 // @sace-calls stored_form
-fn edit_shown(
+pub(crate) fn edit_shown(
     body: &str,
     shown: &str,
-    old: &str,
+    place: Range<usize>,
     new: &str,
 ) -> Result<(String, String), &'static str> {
-    let (old, new) = (old.replace("\r\n", "\n"), new.replace("\r\n", "\n"));
     let indent = &shown[..shown.len() - shown.trim_start_matches([' ', '\t']).len()];
     let form = [Form::FirstLine, Form::EveryLine, Form::Wrapped]
         .into_iter()
         .find(|form| stored_form(*form, body, shown, indent).as_deref() == Some(body))
         .filter(|_| !indent.is_empty())
         .ok_or("the file view shows the symbol as it is stored")?;
-    let start = shown
-        .find(&old)
-        .ok_or("`old` is not in the file view of it either")?;
-    let next = start + old.chars().next().map_or(1, char::len_utf8);
-    if shown.get(next..).is_some_and(|rest| rest.contains(&old)) {
-        return Err("`old` occurs more than once in the file view of it");
-    }
-    let after = [&shown[..start], &new, &shown[start + old.len()..]].concat();
+    let after = [&shown[..place.start], new, &shown[place.end..]].concat();
     let body = stored_form(form, body, &after, indent)
         .ok_or("`new` lacks the indentation that the file view gives every line there")?;
     Ok((body, after))
@@ -137,7 +66,7 @@ fn stored_form(form: Form, body: &str, shown: &str, indent: &str) -> Option<Stri
 }
 
 /// Whether `old` occurs in `body` when the indentation of every line is ignored. Only a hint: the
-/// edit itself goes by [`replace_in_file_view`].
+/// edit itself goes by [`crate::edit_places`].
 // @sace-calls unindented
 pub(crate) fn may_show(body: &str, old: &str) -> bool {
     let old = unindented(old);
@@ -197,6 +126,7 @@ pub(crate) fn import_items(text: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::line_endings::occurrences;
 
     const NAMESPACED: &str =
         "namespace app\nfunction f()\ndo\n  let a = 1\n\n  let b = 2\nend\nend";
@@ -205,7 +135,10 @@ mod tests {
         "def run(self):\n        text = \"\"\"\n        keep\n    \"\"\"\n        return text";
 
     fn edit(body: &str, shown: &str, old: &str, new: &str) -> Result<String, &'static str> {
-        edit_shown(body, shown, old, new).map(|(body, _)| body)
+        let [place] = &occurrences(shown, old)[..] else {
+            return Err("not one place");
+        };
+        edit_shown(body, shown, place.clone(), new).map(|(body, _)| body)
     }
 
     #[test]
@@ -254,7 +187,7 @@ mod tests {
         assert!(view("    let ", "    var "));
         assert!(view("    let a = 1\n\n    let b = 2\n", "let c = 3\n"));
         // A symbol the view shows as it is stored has no second reading.
-        assert!(edit("a\nb", "a\nb", "  a\n  b", "x").is_err());
+        assert!(edit("a\nb", "a\nb", "a\nb", "x").is_err());
     }
 
     #[test]

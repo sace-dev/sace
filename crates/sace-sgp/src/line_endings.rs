@@ -4,6 +4,7 @@
 //! preserving the target symbol or container's canonical line-ending style transparently.
 
 use sace_model::SymbolVersion;
+use std::ops::Range;
 
 /// Canonical line-ending style of a symbol body or container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,81 +74,51 @@ pub(crate) fn normalize_to_style(text: &str, style: Option<LineEnding>) -> Strin
     }
 }
 
-/// Whether `haystack` contains `needle` verbatim or after CRLF/LF normalization.
+/// The most places [`occurrences`] tells apart. An edit needs exactly one.
+pub(crate) const MAX_OCCURRENCES: usize = 6;
+
+/// Where `old` occurs in `text`: the byte ranges of the first [`MAX_OCCURRENCES`] places, each of
+/// which may overlap the one before it. `\r\n` and `\n` match each other.
+///
+/// Every check of an edit and the edit itself go by this one search, so they cannot disagree
+/// about how often `old` occurs or where.
 #[must_use]
-pub(crate) fn contains_normalized(haystack: &str, needle: &str) -> bool {
-    if haystack.contains(needle) {
-        return true;
+pub(crate) fn occurrences(text: &str, old: &str) -> Vec<Range<usize>> {
+    // @sace-calls normalize_lf_with_map
+    let old = old.replace("\r\n", "\n");
+    let normalized = text.contains("\r\n").then(|| normalize_lf_with_map(text));
+    let (lf, map) = match &normalized {
+        Some((lf, map)) => (lf.as_str(), Some(map)),
+        None => (text, None),
+    };
+    let byte = |at: usize| map.map_or(at, |map| map[at]);
+    let mut found = Vec::new();
+    let mut from = 0;
+    while found.len() < MAX_OCCURRENCES
+        && let Some(at) = lf[from..].find(&old).map(|at| from + at)
+    {
+        found.push(byte(at)..byte(at + old.len()));
+        let Some(next) = lf[at..].chars().next() else {
+            break;
+        };
+        from = at + next.len_utf8();
     }
-    if !haystack.contains("\r\n") && !needle.contains("\r\n") {
-        return false;
-    }
-    let norm_hay = haystack.replace("\r\n", "\n");
-    let norm_needle = needle.replace("\r\n", "\n");
-    norm_hay.contains(&norm_needle)
+    found
 }
 
-/// Replace the single unique occurrence of `old` in `body` with `new`, matching across `\r\n`
-/// and `\n` differences and normalizing `new` to the target symbol/container's canonical line
-/// endings. Returns `Err(match_count)` when `old` does not match exactly once.
-pub(crate) fn replace_unique_preserving_eol(
+/// `body` with `new` in the `place` that [`occurrences`] found, in the line endings of `body`, or
+/// in `fallback_style` if it has none.
+#[must_use]
+pub(crate) fn replace_at(
     body: &str,
-    old: &str,
+    place: Range<usize>,
     new: &str,
     fallback_style: Option<LineEnding>,
-) -> Result<String, usize> {
+) -> String {
     // @sace-calls detect_line_ending
     // @sace-calls normalize_to_style
-    // @sace-calls normalize_lf_with_map
-    let target_style = detect_line_ending(body).or(fallback_style);
-    if old.is_empty() {
-        let count = body.matches(old).count();
-        return if count == 1 {
-            Ok(normalize_to_style(new, target_style))
-        } else {
-            Err(count)
-        };
-    }
-
-    let exact_count = body.matches(old).count();
-    if exact_count > 1 {
-        return Err(exact_count);
-    }
-    if exact_count == 1
-        && let Some(start) = body.find(old)
-    {
-        let end = start + old.len();
-        let replacement = normalize_to_style(new, target_style);
-        let mut out = String::with_capacity(body.len() - old.len() + replacement.len());
-        out.push_str(&body[..start]);
-        out.push_str(&replacement);
-        out.push_str(&body[end..]);
-        return Ok(out);
-    }
-
-    if !body.contains("\r\n") && !old.contains("\r\n") {
-        return Err(0);
-    }
-
-    let (norm_body, byte_map) = normalize_lf_with_map(body);
-    let norm_old = old.replace("\r\n", "\n");
-    let mut iter = norm_body.match_indices(&norm_old);
-    let Some((norm_start, _)) = iter.next() else {
-        return Err(0);
-    };
-    let extra = iter.count();
-    if extra > 0 {
-        return Err(1 + extra);
-    }
-    let norm_end = norm_start + norm_old.len();
-    let start = byte_map[norm_start];
-    let end = byte_map[norm_end];
-    let replacement = normalize_to_style(new, target_style);
-    let mut out = String::with_capacity(body.len() - (end - start) + replacement.len());
-    out.push_str(&body[..start]);
-    out.push_str(&replacement);
-    out.push_str(&body[end..]);
-    Ok(out)
+    let new = normalize_to_style(new, detect_line_ending(body).or(fallback_style));
+    [&body[..place.start], &new, &body[place.end..]].concat()
 }
 
 /// Normalize `\r\n` to `\n` while tracking each normalized byte offset back to `body`.
@@ -176,21 +147,25 @@ fn normalize_lf_with_map(body: &str) -> (String, Vec<usize>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        LineEnding, contains_normalized, detect_container_line_ending, detect_line_ending,
-        normalize_to_style, replace_unique_preserving_eol,
+        LineEnding, MAX_OCCURRENCES, detect_container_line_ending, detect_line_ending,
+        normalize_to_style, occurrences, replace_at,
     };
+
+    fn replace(body: &str, old: &str, new: &str, style: Option<LineEnding>) -> String {
+        let places = occurrences(body, old);
+        assert_eq!(places.len(), 1, "{places:?}");
+        replace_at(body, places[0].clone(), new, style)
+    }
 
     #[test]
     fn crlf_body_edited_with_lf_old_and_new_preserves_crlf() {
         let body = "fn f() {\r\n    let a = 1;\r\n    let b = 2;\r\n    a + b\r\n}";
-        assert!(contains_normalized(body, "let a = 1;\n    let b = 2;"));
-        let updated = replace_unique_preserving_eol(
+        let updated = replace(
             body,
             "let a = 1;\n    let b = 2;",
             "let a = 10;\n    let b = 20;",
             None,
-        )
-        .expect("unique match");
+        );
         assert_eq!(
             updated,
             "fn f() {\r\n    let a = 10;\r\n    let b = 20;\r\n    a + b\r\n}"
@@ -204,13 +179,12 @@ mod tests {
 
     #[test]
     fn single_line_symbol_inherits_container_crlf_style() {
-        let updated = replace_unique_preserving_eol(
+        let updated = replace(
             "fn f() { 1 }",
             "{ 1 }",
             "{\n    2\n}",
             Some(LineEnding::Crlf),
-        )
-        .expect("unique match");
+        );
         assert_eq!(updated, "fn f() {\r\n    2\r\n}");
         assert_eq!(normalize_to_style("a\nb", Some(LineEnding::Crlf)), "a\r\nb");
         assert_eq!(normalize_to_style("a\r\nb", Some(LineEnding::Lf)), "a\nb");
@@ -218,15 +192,21 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_normalized_matches_report_exact_count() {
+    fn every_place_is_found_in_either_line_ending() {
         let body = "a\r\nb\r\na\r\nb";
-        assert_eq!(
-            replace_unique_preserving_eol(body, "a\nb", "x\ny", None),
-            Err(2)
-        );
-        assert_eq!(
-            replace_unique_preserving_eol(body, "missing\nline", "x", None),
-            Err(0)
-        );
+        assert_eq!(occurrences(body, "a\nb"), [0..4, 6..10]);
+        assert_eq!(occurrences("a\r\nb\na\nb", "a\nb"), [0..4, 5..8]);
+        assert_eq!(occurrences(body, "\nb\r\n").as_slice(), &[1..6; 1]);
+        assert!(occurrences(body, "missing\nline").is_empty());
+    }
+
+    #[test]
+    fn overlapping_places_are_told_apart() {
+        assert_eq!(occurrences("x\nx\nx\n", "x\nx\n"), [0..4, 2..6]);
+        assert_eq!(occurrences("éééa", "éé"), [0..4, 2..6]);
+        assert_eq!(occurrences(&"x".repeat(50), "xx").len(), MAX_OCCURRENCES);
+        // An empty text has one place for an empty one; any other has several.
+        assert_eq!(occurrences("", "").as_slice(), &[0..0; 1]);
+        assert_eq!(occurrences("ab", "").len(), 3);
     }
 }
