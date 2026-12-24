@@ -685,6 +685,18 @@ pub(super) fn import_replacement(
     old: &str,
     new: &str,
 ) -> Option<Value> {
+    fn strip_gap(entry: &str, is_rust: bool) -> (&str, &str) {
+        if !is_rust {
+            return ("", entry);
+        }
+        let trimmed = entry.trim_start_matches('\n');
+        let gap = &entry[..entry.len() - trimmed.len()];
+        if gap.len() >= 2 {
+            (gap, trimmed)
+        } else {
+            ("", entry)
+        }
+    }
     let imports: Vec<_> = container
         .get("imports")
         .or_else(|| container.get("external_imports"))?
@@ -713,18 +725,6 @@ pub(super) fn import_replacement(
         .iter()
         .map(|line| line.replace("\r\n", "\n"))
         .collect();
-    fn strip_gap(entry: &str, is_rust: bool) -> (&str, &str) {
-        if !is_rust {
-            return ("", entry);
-        }
-        let trimmed = entry.trim_start_matches('\n');
-        let gap = &entry[..entry.len() - trimmed.len()];
-        if gap.len() >= 2 {
-            (gap, trimmed)
-        } else {
-            ("", entry)
-        }
-    }
     let mut matches = norm_imports
         .windows(remove.len())
         .enumerate()
