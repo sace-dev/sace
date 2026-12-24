@@ -189,9 +189,11 @@ async fn closed_remote_port_is_transient_and_retried_with_backoff() -> TestResul
 }
 
 /// A CA, and an HTTPS server whose leaf certificate (signed by it) names only `leaf_host`.
+/// `port` is a relay in front of the server that counts every accepted connection.
 struct TlsFixture {
     ca_pem: std::path::PathBuf,
     port: u16,
+    accepted: Arc<AtomicUsize>,
     _scratch: sace_host::ScratchDir,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -236,7 +238,21 @@ async fn tls_server(
     })?;
     let app = axum::Router::new().route("/v1/repos", axum::routing::get(|| async { "{}" }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
+    let backend = listener.local_addr()?;
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = relay.local_addr()?.port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = relay.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                if let Ok(mut outbound) = tokio::net::TcpStream::connect(backend).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
     let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(crate::tls::serve_https(listener, server_tls, app, async {
         let _ = stop.await;
@@ -244,6 +260,7 @@ async fn tls_server(
     Ok(TlsFixture {
         ca_pem,
         port,
+        accepted,
         _scratch: scratch,
         shutdown: Some(shutdown),
     })
@@ -253,17 +270,19 @@ async fn tls_server(
 async fn tls_name_mismatch_and_unknown_ca_fail_fast_with_advice() -> TestResult {
     let mut fixture = tls_server("elsewhere.invalid").await?;
     let url = format!("https://localhost:{}", fixture.port);
-    let slow_retry = Duration::from_secs(2);
+    let retry_base = Duration::from_millis(10);
     let client = LocalDaemonClient::remote(&url, "tok", Some(fixture.ca_pem.clone()))?
-        .with_net_policy(short_timeouts(), 3, slow_retry);
-    let started = tokio::time::Instant::now();
+        .with_net_policy(short_timeouts(), 3, retry_base);
     let error = client
         .get("/v1/repos")
         .await
         .err()
         .ok_or("expected a TLS rejection")?;
-    assert!(
-        started.elapsed() < slow_retry,
+    // Counted, not timed: Windows may take over two seconds to refuse `localhost` on `::1`
+    // before the client reaches the server on 127.0.0.1.
+    assert_eq!(
+        fixture.accepted.load(Ordering::SeqCst),
+        1,
         "a TLS rejection must not be retried"
     );
     assert_eq!(
@@ -287,7 +306,7 @@ async fn tls_name_mismatch_and_unknown_ca_fail_fast_with_advice() -> TestResult 
     let client = LocalDaemonClient::remote(&url, "tok", Some(other_ca))?.with_net_policy(
         short_timeouts(),
         3,
-        slow_retry,
+        retry_base,
     );
     let error = client
         .get("/v1/repos")
@@ -297,6 +316,11 @@ async fn tls_name_mismatch_and_unknown_ca_fail_fast_with_advice() -> TestResult 
     assert_eq!(
         net_kind(error.as_ref()),
         Some(FailureKind::TlsRejected(CertProblem::UnknownIssuer))
+    );
+    assert_eq!(
+        fixture.accepted.load(Ordering::SeqCst),
+        2,
+        "an unknown issuer must not be retried"
     );
     assert!(
         error.to_string().contains("--ca or $SACE_CA_PEM"),
