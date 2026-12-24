@@ -9,97 +9,11 @@ use super::targets::import_replacement;
 use super::{Op, TxOptions, run, run_hosted, run_with_session};
 use crate::sgp_session::SgpSessionState;
 use crate::{SgpServer, ToolRequest, ToolResponse};
+use fixtures::{fixture, fixture_with_inventory};
 use sace_adapter_text::TextAdapter;
 use sace_engine::{MemoryStore, WarningDelivery};
-use sace_model::{Container, Contract, DependencyEdge, EdgeKind, Snapshot, SymbolVersion};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
-
-fn fixture(ambiguous: bool) -> (SgpServer, MemoryStore) {
-    fixture_with_inventory(ambiguous, false)
-}
-
-fn fixture_with_inventory(ambiguous: bool, synthetic: bool) -> (SgpServer, MemoryStore) {
-    let fixture_symbol = |id: &str, ctr: &str, name: &str, namespace: &str, refs| {
-        let mut symbol = SymbolVersion {
-            symbol_id: id.into(),
-            alive: true,
-            language: "text".into(),
-            kind: "document".into(),
-            display_name: name.into(),
-            namespace: namespace.into(),
-            container_id: ctr.into(),
-            parent_id: None,
-            visibility: "public".into(),
-            body: format!("initial {name}\n"),
-            doc: String::new(),
-            contract: Contract::new("text", "text: document"),
-            refs,
-            order_rank: 0,
-            body_hash: String::new(),
-            version_hash: String::new(),
-            body_commit: String::new(),
-            meta_commit: String::new(),
-            last_commit: String::new(),
-            sym_ver: 0,
-            source_line: None,
-        };
-        symbol.rehash();
-        symbol
-    };
-    let mut target = Container::new("ctr_target", "text", "file", "target.txt", false);
-    target.members.push("sym_target".into());
-    let mut other = Container::new("ctr_caller", "text", "file", "caller.txt", false);
-    other.members.push("sym_caller".into());
-    other.rehash();
-    let mut symbols = BTreeMap::from([
-        (
-            "sym_target".into(),
-            fixture_symbol("sym_target", "ctr_target", "down", "value", BTreeSet::new()),
-        ),
-        (
-            "sym_caller".into(),
-            fixture_symbol(
-                "sym_caller",
-                "ctr_caller",
-                "up",
-                "value",
-                BTreeSet::from([DependencyEdge {
-                    to: "sym_target".into(),
-                    kind: EdgeKind::Calls,
-                }]),
-            ),
-        ),
-    ]);
-    if ambiguous {
-        target.members.push("sym_type".into());
-        symbols.insert(
-            "sym_type".into(),
-            fixture_symbol("sym_type", "ctr_target", "down", "type", BTreeSet::new()),
-        );
-    }
-    if synthetic {
-        target.members.push("sym_trivia".into());
-        let mut trivia = fixture_symbol(
-            "sym_trivia",
-            "ctr_target",
-            "trivia",
-            "value",
-            BTreeSet::new(),
-        );
-        trivia.kind = "trivia".into();
-        trivia.body = "\n".into();
-        trivia.rehash();
-        symbols.insert(trivia.symbol_id.clone(), trivia);
-    }
-    target.rehash();
-    let snapshot = Snapshot::from_maps(
-        symbols,
-        BTreeMap::from([("ctr_target".into(), target), ("ctr_caller".into(), other)]),
-    );
-    let (store, _) = MemoryStore::init_with_root(snapshot, "main");
-    (SgpServer::new(2, 10), store)
-}
+use std::collections::BTreeMap;
 
 fn call(
     server: &mut SgpServer,
@@ -1424,54 +1338,6 @@ mod hosted_queue_tests {
     }
 
     #[test]
-    fn list_defaults_to_500_without_prefix_unlimited_with_prefix_and_honors_explicit_limit() {
-        let default_reply = run(&json!({"steps": [{"op": "list"}]}), |tool, params| {
-            assert_eq!(tool, "list_containers");
-            assert_eq!(params["inventory"], json!(true));
-            assert_eq!(params["limit"], json!(500));
-            reply(
-                true,
-                json!({"containers": [{"path": "a.rs"}], "returned": 1, "total": 1, "truncated": false}),
-            )
-        });
-        assert!(default_reply.ok, "{:?}", default_reply.result);
-
-        let prefixed_reply = run(
-            &json!({"steps": [{"op": "list", "prefix": "frontend/"}]}),
-            |tool, params| {
-                assert_eq!(tool, "list_containers");
-                assert_eq!(params["inventory"], json!(true));
-                assert!(
-                    params.get("limit").is_none(),
-                    "prefixed list should not cap at 500: {params}"
-                );
-                reply(
-                    true,
-                    json!({"containers": [{"path": "frontend/a.sal"}], "returned": 1, "total": 1, "truncated": false}),
-                )
-            },
-        );
-        assert!(prefixed_reply.ok, "{:?}", prefixed_reply.result);
-
-        let explicit_reply = run(
-            &json!({"steps": [{"op": "list", "prefix": "frontend/", "limit": 1}]}),
-            |tool, params| {
-                assert_eq!(tool, "list_containers");
-                assert_eq!(params["limit"], json!(1));
-                reply(
-                    true,
-                    json!({"containers": [{"path": "frontend/a.sal"}], "returned": 1, "total": 5, "truncated": true}),
-                )
-            },
-        );
-        assert!(explicit_reply.ok, "{:?}", explicit_reply.result);
-        let step = &explicit_reply.result["steps"][0]["result"];
-        assert_eq!(step["returned"], 1);
-        assert_eq!(step["total"], 5);
-        assert_eq!(step["truncated"], true);
-    }
-
-    #[test]
     fn only_shell_free_cargo_tests_are_suite_fallbacks() {
         assert_eq!(
             cargo_suite_fallback("cargo test -p sace-sgp"),
@@ -2335,5 +2201,7 @@ mod target_resolution_314_tests {
 
 mod auto_rebase;
 mod delete_file;
+mod fixtures;
+mod list_defaults;
 mod stale_whole_file;
 mod tx_retention;
