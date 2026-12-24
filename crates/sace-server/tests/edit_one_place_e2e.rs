@@ -62,28 +62,52 @@ async fn an_edit_with_one_place_is_made_there() {
     let server = Server::boot(APP);
     let in_a = APP.replacen("      let y = x + 2", "      let y = x + 9", 1);
     let in_b = APP.replace(LINES, EDITED);
-    let named =
-        |target: &str| json!({ "op": "edit", "target": target, "old": LINES, "new": EDITED });
+    let named = |target: &str, old: &str, new: &str| {
+        json!({
+            "op": "edit",
+            "target": target,
+            "old": old,
+            "new": new,
+        })
+    };
     let first = |text: &str| format!("  function b(n)\n{text}");
+    let view_branch = (
+        "    if n > 0\n      let x = n + 1\n      let y = x + 2\n",
+        "    if n > 0\n      let x = n + 1\n      let y = x + 9\n",
+    );
+    let stored_leaf = ("n + 1\n  let y = x + 2", "n + 1\n  let y = x + 9");
+    let stored_branch = (
+        format!("  if n > 0\n{LINES}"),
+        format!("  if n > 0\n{EDITED}"),
+    );
     for (step, wanted) in [
-        // The file view and more of it, the stored text, and the symbol by name.
+        // Whole-file edits match text as shown in the file view.
         (in_file(&first(LINES), &first(EDITED)), &in_b),
+        (in_file(view_branch.0, view_branch.1), &in_a),
+        // Named-symbol edits match either the symbol's stored text or its file view.
+        (named("app.sal::b", stored_leaf.0, stored_leaf.1), &in_b),
         (
-            in_file("n + 1\n  let y = x + 2", "n + 1\n  let y = x + 9"),
-            &in_b,
-        ),
-        (
-            in_file(
-                &format!("  if n > 0\n{LINES}"),
-                &format!("  if n > 0\n{EDITED}"),
-            ),
+            named("app.sal::a", &stored_branch.0, &stored_branch.1),
             &in_a,
         ),
-        (named("app.sal::a"), &in_a),
-        (named("app.sal::b"), &in_b),
+        (named("app.sal::a", LINES, EDITED), &in_a),
+        (named("app.sal::b", LINES, EDITED), &in_b),
     ] {
         let shown = step.to_string();
         assert_eq!(server.edit(step).await.as_ref(), Ok(wanted), "{shown}");
+    }
+    // Whole-file edits whose `old` only appears in stored text (absent from the file view)
+    // are refused rather than silently matching another indentation.
+    for step in [
+        in_file(stored_leaf.0, stored_leaf.1),
+        in_file(&stored_branch.0, &stored_branch.1),
+    ] {
+        let shown = step.to_string();
+        let refused = server.edit(step).await.expect_err(&shown);
+        assert!(
+            refused.contains("not in the file view"),
+            "{shown}: {refused}"
+        );
     }
 }
 

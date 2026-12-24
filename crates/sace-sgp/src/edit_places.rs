@@ -15,11 +15,12 @@ use sace_model::{ContainerId, Snapshot, SymbolId, SymbolMapEntry, SymbolVersion}
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-/// The stored text of `stored` with `old` replaced by `new` in its one place. That is where the
-/// stored text has `old`, and it must also be the only place where the file view has it, if the
-/// view has it at all. If the stored text does not have `old`, it is the only place in the view,
-/// and the indentation the view adds is taken off again. The view is the whole file for
-/// `whole_file`, an edit that names only the file, and otherwise the symbol.
+/// The stored text of `stored` with `old` replaced by `new` in its one place. For `whole_file`,
+/// an edit that names only the file, `old` must appear in the file view as written (if stored text
+/// also has it, both must agree on that one place). For a named symbol, if the file view does not
+/// have `old`, a single match in the stored text is accepted when the edit changes only that
+/// symbol's lines and changes the file view. If the stored text does not have `old`, it is the
+/// only place in the view, and the indentation the view adds is taken off again.
 ///
 /// # Errors
 /// The places, with their lines, when there are several; and why there is none.
