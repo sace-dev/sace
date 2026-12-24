@@ -6,9 +6,10 @@ use serde_json::json;
 const FILES: usize = 40;
 const EDITS: usize = 15;
 
-/// An accepted edit changes the one place where the file view has `old`, or the one place in the
-/// stored text if the view does not have it. Any other edit is refused and changes nothing (which
-/// `edit_in` checks), and an edit whose two readings agree is accepted.
+/// An accepted edit changes the one place where the file view has `old`, or (for a named
+/// symbol) the one place in the stored text if the view does not have it. Any other edit is
+/// refused and changes nothing (which `edit_in` checks), and an edit whose two readings agree
+/// is accepted.
 #[tokio::test]
 async fn random_edits_change_only_the_place_that_was_named() {
     let server = Server::boot(&random_app(&mut Random(1)));
@@ -25,7 +26,7 @@ async fn random_edits_change_only_the_place_that_was_named() {
             let new = format!("{}9{}", &old[..end], &old[end..]);
             let functions = stored_functions(&app);
             let name = &functions[random.below(functions.len())].0;
-            let name = (random.below(4) == 0).then_some(name.as_str());
+            let name = (random.below(2) == 0).then_some(name.as_str());
             let place = Place::of(&app, name, &old, &new);
             let step = match name {
                 None => json!({ "op": "edit", "path": "app.sal", "old": old, "new": new }),
@@ -74,7 +75,7 @@ async fn random_edits_change_only_the_place_that_was_named() {
 enum Place {
     /// The file view has `old` once. `sure` if the stored text has it there as well.
     Shown { edited: String, sure: bool },
-    /// Only the stored text has it, once.
+    /// Only the stored text has it, once (for a named-symbol edit).
     Stored { edited: String },
     /// Nothing or several places.
     None,
@@ -107,7 +108,7 @@ impl Place {
             _ => None,
         };
         match (&in_view[..], by_store) {
-            ([], Some(edited)) => Self::Stored { edited },
+            ([], Some(edited)) if name.is_some() => Self::Stored { edited },
             ([at], by_store) => {
                 let edited = [&app[..*at], new, &app[at + old.len()..]].concat();
                 let sure = by_store.as_ref() == Some(&edited);

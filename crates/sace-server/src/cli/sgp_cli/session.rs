@@ -1,6 +1,7 @@
 use super::super::client::LocalDaemonClient;
 use super::super::{Result, client, client_net};
 use super::args::{Global, Parsed, usage};
+use super::followed_ref;
 use super::progress::{is_long_running, send_with_progress};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -60,6 +61,10 @@ pub(super) struct SessionState {
     pub(super) protocol_version: Option<String>,
     pub(super) tx_id: Option<u64>,
     pub(super) ref_name: Option<String>,
+    /// The followed branch that was deleted, until a command names another: no write goes to
+    /// `main` meanwhile ([`followed_ref::refuse_write`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) lost_ref: Option<String>,
     pub(super) repo_id: String,
     pub(super) origin: String,
     pub(super) session_key: String,
@@ -92,9 +97,33 @@ impl SessionState {
         super::super::write_private(path, &serde_json::to_vec_pretty(self)?)
     }
 
+    /// Whether `payload` runs outside the saved transaction: in one that it names itself
+    /// (`--tx`), or, when a pipeline names only its branch, in a new one. Nothing about such a
+    /// one-off is remembered; `sgp tx adopt` switches transactions.
+    fn is_one_off(&self, payload: &Value) -> bool {
+        let sent = payload.pointer("/tx/tx_id").and_then(Value::as_u64);
+        (sent.is_some() || self.tx_id.is_some()) && sent != self.tx_id
+    }
+
+    /// What to say when `payload` opened the transaction `opened` next to the saved one.
+    // @sace-calls is_one_off
+    fn opened_beside(&self, payload: &Value, opened: u64) -> Option<String> {
+        let sent = payload.pointer("/tx/tx_id").and_then(Value::as_u64);
+        let own = self.tx_id?;
+        (sent.is_none() && own != opened && self.is_one_off(payload)).then(|| {
+            format!(
+                "sgp: the pipeline names its own branch, so it ran in the new tx {opened} and not in tx {own}, which stays this session's; use `--tx {opened}` or `sgp tx adopt {opened}` to go on with the new one"
+            )
+        })
+    }
+
     /// Record what a pipeline reply says about the transaction and branch. A reply only clears
     /// the saved `tx_id` when the request ran in that transaction.
     pub(super) fn absorb(&mut self, payload: &Value, body: &Value, record_ref: bool) {
+        // @sace-calls is_one_off
+        if self.is_one_off(payload) {
+            return;
+        }
         let result = &body["result"];
         match result["tx_alive"].as_bool() {
             Some(true) => {
@@ -337,6 +366,8 @@ pub(super) struct SgpSession {
     pub(super) state: SessionState,
     path: PathBuf,
     next_id: u64,
+    /// Whether the command names its branch itself.
+    pub(super) names_ref: bool,
 }
 
 impl SgpSession {
@@ -357,6 +388,7 @@ impl SgpSession {
             endpoint: target.endpoint,
             state,
             path,
+            names_ref: false,
             next_id: fresh_request_id(),
         })
     }
@@ -378,7 +410,8 @@ impl SgpSession {
         command: &str,
     ) -> Result<(Value, bool)> {
         let _ = &self.endpoint;
-        for attempt in 0..2 {
+        // One attempt each to lose a transaction and a followed branch, and one to succeed.
+        for attempt in 0..3 {
             let mut payload = build(&self.state)?;
             let handles = (!record_tx)
                 .then(|| super::handles::prepare(&self.path, &mut payload))
@@ -426,6 +459,7 @@ impl SgpSession {
             if reply.get("error").is_some_and(Value::is_object) && reply.get("result").is_none() {
                 let error = &reply["error"];
                 if record_tx
+                    && !self.state.is_one_off(&payload)
                     && (error.pointer("/data/tx_alive") == Some(&json!(true))
                         || error.get("tx_alive") == Some(&json!(true)))
                     && let Some(id) = error
@@ -436,7 +470,16 @@ impl SgpSession {
                     self.state.tx_id = Some(id);
                     let _ = self.state.save(&self.path);
                 }
-                let message = format_rpc_error(error, self.state.tx_id);
+                let alive = error.pointer("/data/tx_id").or_else(|| error.get("tx_id"));
+                // @sace-calls opened_beside
+                if record_tx
+                    && let Some(note) = alive
+                        .and_then(Value::as_u64)
+                        .and_then(|opened| self.state.opened_beside(&payload, opened))
+                {
+                    eprintln!("{note}");
+                }
+                let message = format_rpc_error(error, sent_tx.or(self.state.tx_id));
                 return Err(match classify_backpressure(error) {
                     Some(backpressure) => Box::new(BackpressureError {
                         backpressure,
@@ -449,8 +492,38 @@ impl SgpSession {
             if let Some(path) = handles {
                 super::handles::remember(&path, &body)?;
             } else {
-                self.state.absorb(&payload, &body, record_ref);
+                // A branch that does not exist is not followed.
+                let missing = payload
+                    .pointer("/tx/ref")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| followed_ref::is_missing(&body, name));
+                let result = &body["result"];
+                let opened = result["tx_id"]
+                    .as_u64()
+                    .filter(|_| result["tx_alive"] == true);
+                if let Some(note) =
+                    opened.and_then(|opened| self.state.opened_beside(&payload, opened))
+                {
+                    eprintln!("{note}");
+                }
+                if self.names_ref && record_ref && !missing && !self.state.is_one_off(&payload) {
+                    self.state.lost_ref = None;
+                }
+                self.state.absorb(&payload, &body, record_ref && !missing);
                 self.state.save(&self.path)?;
+            }
+            if let Some(notice) = followed_ref::leave_after_reply(&mut self.state, &body) {
+                self.state.save(&self.path)?;
+                // An export would write `main` in place of the branch it was asked for.
+                let retry = !passed
+                    && allow_retry_without_tx
+                    && !matches!(command, "pr" | "export-git")
+                    && build(&self.state)?.pointer("/tx/ref") != payload.pointer("/tx/ref");
+                if retry {
+                    eprintln!("sgp: {notice}; answering from there");
+                    continue;
+                }
+                eprintln!("sgp: {notice}");
             }
             return Ok((body, passed));
         }

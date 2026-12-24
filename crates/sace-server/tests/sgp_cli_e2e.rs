@@ -474,3 +474,334 @@ fn creating_a_branch_does_not_switch_to_it() -> TestResult {
     assert!(read("main")?.contains("1st line"), "{}", read("main")?);
     Ok(())
 }
+
+/// Open a second transaction of this session on `branch`; the saved session is left as it was.
+fn second_tx(server: &Server, branch: &str) -> TestResult<String> {
+    let saved = server.session()?;
+    let other = second_tx_id(server, branch)?;
+    assert!(other != saved["tx_id"], "{other}");
+    std::fs::write(server.session_file()?, serde_json::to_vec(&saved)?)?;
+    Ok(other.to_string())
+}
+
+/// Open a transaction on `branch` with a pipeline that names it, and edit `TODO` there.
+fn second_tx_id(server: &Server, branch: &str) -> TestResult<Value> {
+    let pipeline = serde_json::json!({
+        "tx": {"ref": branch, "auto_abort_on_error": false},
+        "steps": [{"op": "edit", "path": TODO, "old": "first", "new": "other"}],
+    });
+    let reply: Value = serde_json::from_str(&server.ok(Some(&pipeline.to_string()), &["run"])?)?;
+    let other = reply["result"]["tx_id"].clone();
+    assert!(other.is_u64(), "{reply}");
+    Ok(other)
+}
+
+/// The saved transaction and branch.
+fn saved(server: &Server) -> TestResult<(Value, Value)> {
+    let session = server.session()?;
+    Ok((session["tx_id"].clone(), session["ref_name"].clone()))
+}
+
+/// `--tx` naming another live transaction applies to that command only, whether it succeeds or
+/// fails.
+#[test]
+fn a_live_named_tx_does_not_become_the_sessions_own() -> TestResult {
+    let server = Server::start("live-named-tx")?;
+    server.ok(None, &["branch", "create", "exp", "--reason", "experiment"])?;
+    server.ok(None, &["edit", TODO, "--old", "first", "--new", "1st"])?;
+    let before = saved(&server)?;
+    assert!(before.0.is_u64(), "{before:?}");
+    let other = second_tx(&server, "exp")?;
+
+    let read = ["--tx", &other, "read", TODO, "--scope", "file"];
+    let text = server.ok(None, &read)?;
+    assert!(text.contains("other line"), "{text}");
+    assert_eq!(saved(&server)?, before, "read");
+    for (args, succeeds) in [
+        (&["edit", TODO, "--old", "line", "--new", "row"][..], true),
+        (&["edit", TODO, "--old", "absent", "--new", "x"], false),
+        (&["diff"], true),
+        (&["--ref", "exp", "read", TODO, "--scope", "file"], true),
+        (&["commit", "-m", "the other one"], true),
+    ] {
+        let args = [&["--tx", other.as_str()][..], args].concat();
+        let output = server.sgp(None, &args)?;
+        assert_eq!(output.status.success(), succeeds, "{args:?}: {output:?}");
+        assert_eq!(saved(&server)?, before, "{args:?}");
+    }
+
+    let text = server.ok(None, &["read", TODO, "--scope", "file"])?;
+    assert!(text.contains("1st line"), "the session's own edit: {text}");
+    server.ok(None, &["commit", "-m", "own"])?;
+    let show = |branch: &str| {
+        let args = [
+            "--session",
+            branch,
+            "--ref",
+            branch,
+            "read",
+            TODO,
+            "--scope",
+            "file",
+        ];
+        server.ok(None, &args)
+    };
+    assert!(show("main")?.contains("1st line"), "{}", show("main")?);
+    assert!(show("exp")?.contains("other row"), "{}", show("exp")?);
+    Ok(())
+}
+
+/// A pipeline that names only a branch does not run in the open transaction: the one it opens is
+/// not saved over it, and is named so that it can be found. Failing before the fix: the first
+/// transaction was forgotten with its edits in it.
+#[test]
+fn a_pipeline_with_its_own_ref_leaves_the_open_tx() -> TestResult {
+    let server = Server::start("pipeline-own-ref")?;
+    server.ok(None, &["branch", "create", "exp", "--reason", "experiment"])?;
+    server.ok(None, &["edit", TODO, "--old", "first", "--new", "1st"])?;
+    let before = saved(&server)?;
+    assert!(before.0.is_u64(), "{before:?}");
+    for (branch, old, succeeds) in [
+        ("exp", "first", true),
+        ("main", "first", true),
+        ("exp", "absent", false),
+    ] {
+        let pipeline = serde_json::json!({
+            "tx": {"ref": branch, "auto_abort_on_error": false},
+            "steps": [{"op": "edit", "path": TODO, "old": old, "new": "other"}],
+        });
+        let output = server.sgp(Some(&pipeline.to_string()), &["run"])?;
+        assert_eq!(output.status.success(), succeeds, "{output:?}");
+        assert_eq!(saved(&server)?, before, "{branch} {old}");
+        let reply: Value = serde_json::from_slice(&output.stdout)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if reply["result"]["tx_alive"] == true {
+            let other = &reply["result"]["tx_id"];
+            assert!(
+                stderr.contains(&format!("tx {other} ")) && stderr.contains("sgp tx adopt"),
+                "{stderr}"
+            );
+            assert!(stderr.contains(&format!("tx {}", before.0)), "{stderr}");
+        }
+    }
+    let text = server.ok(None, &["read", TODO, "--scope", "file"])?;
+    assert!(text.contains("1st line"), "the session's own edit: {text}");
+    server.ok(None, &["commit", "-m", "own"])?;
+    // Without an open transaction, the one that the pipeline opens is the session's own.
+    let own = second_tx_id(&server, "exp")?;
+    assert_eq!(saved(&server)?, (own, Value::from("exp")));
+    Ok(())
+}
+
+/// Without a saved transaction, `--tx` does not save one; `tx adopt` does.
+#[test]
+fn only_adopting_a_tx_saves_it() -> TestResult {
+    let server = Server::start("adopt-saves-tx")?;
+    server.ok(None, &["list"])?;
+    let before = saved(&server)?;
+    let other = second_tx(&server, "main")?;
+    server.ok(None, &["--tx", &other, "diff"])?;
+    assert_eq!(saved(&server)?, before);
+    server.ok(None, &["tx", "adopt", &other, "--force"])?;
+    assert_eq!(saved(&server)?.0.to_string(), other);
+    let diff = server.ok(None, &["diff"])?;
+    assert!(diff.contains("+other line"), "{diff}");
+    Ok(())
+}
+
+/// Delete `name` from another session.
+fn delete_elsewhere(server: &Server, name: &str) -> TestResult {
+    server.ok(None, &["--session", "elsewhere", "branch", "delete", name])?;
+    Ok(())
+}
+
+/// The default session's file, once other sessions exist too.
+fn default_session(server: &Server) -> TestResult<(PathBuf, Value)> {
+    for entry in std::fs::read_dir(server.home().join("sgp-sessions"))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            let state: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            if state["session_key"] == "default" {
+                return Ok((path, state));
+            }
+        }
+    }
+    Err("no default session".into())
+}
+
+fn follow(server: &Server, name: &str) -> TestResult {
+    server.ok(None, &["branch", "create", name, "--reason", "experiment"])?;
+    server.ok(None, &["--ref", name, "read", TODO, "--scope", "file"])?;
+    assert_eq!(default_session(server)?.1["ref_name"], name);
+    Ok(())
+}
+
+/// The session's own transaction and edits stay unwritten: nothing is on `main` or staged for it.
+fn refuses_writes(server: &Server, gone: &str) -> TestResult {
+    let pipeline = serde_json::json!({
+        "steps": [{"op": "edit", "path": TODO, "old": "first", "new": "1st"}],
+    });
+    for (input, args) in [
+        (None, &["edit", TODO, "--old", "first", "--new", "1st"][..]),
+        (Some("new\n"), &["write-file", "new.txt"]),
+        (None, &["delete-file", TODO]),
+        (None, &["pr", "--export-only", "--out", "unused"]),
+        (Some(pipeline.to_string().as_str()), &["run"]),
+    ] {
+        for _ in 0..2 {
+            let output = server.sgp(input, args)?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{args:?}: {output:?}");
+            assert!(
+                stderr.contains(&format!("`{gone}`")) && stderr.contains("--ref main"),
+                "{args:?}: {stderr}"
+            );
+            assert!(default_session(server)?.1["tx_id"].is_null(), "{args:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A session whose branch another one deleted says so and goes back to `main`: a read is
+/// answered from `main`. Every write is refused until the session names a branch. Failing before
+/// the fix: the second write went to `main`.
+#[test]
+fn a_session_leaves_a_deleted_branch() -> TestResult {
+    let server = Server::start("deleted-branch")?;
+    let edit = ["edit", TODO, "--old", "first", "--new", "1st"];
+    let commands = [
+        (&["read", TODO, "--scope", "file"][..], true),
+        (&["list"], true),
+        (&["grep", "first"], true),
+        (&["search", "todo"], true),
+        (&["log"], true),
+        (&edit, false),
+        (&["pr", "--export-only", "--out", "unused"], false),
+    ];
+    for (at, (args, answered)) in commands.into_iter().enumerate() {
+        let name = format!("gone{at}");
+        follow(&server, &name)?;
+        delete_elsewhere(&server, &name)?;
+        let output = server.sgp(None, args)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), answered, "{args:?}: {output:?}");
+        assert!(
+            stderr.contains(&format!("branch `{name}` no longer exists"))
+                && stderr.contains("back on `main`"),
+            "{args:?}: {stderr}"
+        );
+        let state = default_session(&server)?.1;
+        assert_eq!(state["ref_name"], "main", "{args:?}");
+        assert!(state["tx_id"].is_null(), "{args:?}: {state}");
+        let again = server.sgp(None, &["read", TODO, "--scope", "file"])?;
+        assert!(again.status.success(), "{again:?}");
+        assert!(!String::from_utf8_lossy(&again.stderr).contains("no longer"));
+        refuses_writes(&server, &name)?;
+    }
+    // A command for another transaction or a refused branch chooses none.
+    assert!(
+        !server
+            .sgp(None, &["--ref", "typo", "list"])?
+            .status
+            .success()
+    );
+    refuses_writes(&server, "gone6")?;
+    let edit = [&["--ref", "main"][..], &edit].concat();
+    server.ok(None, &edit)?;
+    server.ok(None, &["commit", "-m", "on main"])?;
+    server.ok(None, &["edit", TODO, "--old", "1st", "--new", "2nd"])?;
+    Ok(())
+}
+
+/// Any branch can be chosen, by a read as well.
+#[test]
+fn a_session_that_lost_its_branch_can_choose_another() -> TestResult {
+    let server = Server::start("deleted-branch-choice")?;
+    server.ok(None, &["branch", "create", "exp", "--reason", "experiment"])?;
+    follow(&server, "gone")?;
+    delete_elsewhere(&server, "gone")?;
+    server.ok(None, &["list"])?;
+    refuses_writes(&server, "gone")?;
+    server.ok(None, &["--ref", "exp", "list"])?;
+    server.ok(None, &["edit", TODO, "--old", "first", "--new", "1st"])?;
+    server.ok(None, &["commit", "-m", "on exp"])?;
+    let main = ["--session", "main", "read", TODO, "--scope", "file"];
+    assert!(server.ok(None, &main)?.contains("first line"));
+    Ok(())
+}
+
+/// Leaving a deleted branch keeps the open transaction and what is staged in it.
+#[test]
+fn leaving_a_deleted_branch_keeps_the_open_tx() -> TestResult {
+    let server = Server::start("deleted-branch-tx")?;
+    follow(&server, "gone")?;
+    delete_elsewhere(&server, "gone")?;
+    server.ok(
+        None,
+        &[
+            "--ref", "main", "edit", TODO, "--old", "first", "--new", "1st",
+        ],
+    )?;
+    let (path, mut state) = default_session(&server)?;
+    let own = state["tx_id"].clone();
+    assert!(own.is_u64(), "{state}");
+    state["ref_name"] = Value::from("gone");
+    std::fs::write(path, serde_json::to_vec(&state)?)?;
+
+    let output = server.sgp(None, &["diff", "main..gone"])?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("branch `gone` no longer exists"),
+        "{output:?}"
+    );
+    assert!(
+        stderr.contains(&format!("tx {own} is still open")),
+        "{stderr}"
+    );
+    let state = default_session(&server)?.1;
+    assert_eq!(state["ref_name"], "main");
+    assert_eq!(state["tx_id"], own);
+    let text = server.ok(None, &["read", TODO, "--scope", "file"])?;
+    assert!(text.contains("1st line"), "{text}");
+    let refused = server.sgp(None, &["commit", "-m", "kept"])?;
+    assert!(!refused.status.success(), "{refused:?}");
+    assert_eq!(default_session(&server)?.1["tx_id"], own);
+    server.ok(None, &["--ref", "main", "commit", "-m", "kept"])?;
+    Ok(())
+}
+
+/// Deleting the followed branch from its own session leaves it at once.
+#[test]
+fn deleting_the_followed_branch_goes_back_to_main() -> TestResult {
+    let server = Server::start("delete-followed")?;
+    follow(&server, "mine")?;
+    let output = server.sgp(None, &["branch", "delete", "mine"])?;
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("back on `main`"), "{stderr}");
+    assert_eq!(server.session()?["ref_name"], "main");
+    refuses_writes(&server, "mine")?;
+    server.ok(None, &["--ref", "main", "list"])?;
+    server.ok(None, &["edit", TODO, "--old", "first", "--new", "1st"])?;
+    Ok(())
+}
+
+/// A mistyped `--ref` is refused and not followed, and an explicit `--ref` is never answered
+/// from `main`.
+#[test]
+fn a_missing_named_ref_is_refused_and_not_followed() -> TestResult {
+    let server = Server::start("missing-ref")?;
+    server.ok(None, &["list"])?;
+    let before = saved(&server)?;
+    let read = ["--ref", "typo", "read", TODO, "--scope", "file"];
+    let output = server.sgp(None, &read)?;
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(saved(&server)?, before);
+
+    follow(&server, "gone")?;
+    delete_elsewhere(&server, "gone")?;
+    let output = server.sgp(None, &["--ref", "gone", "list"])?;
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(default_session(&server)?.1["ref_name"], "main");
+    Ok(())
+}

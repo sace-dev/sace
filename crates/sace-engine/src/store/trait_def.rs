@@ -1,6 +1,6 @@
 use super::{
     CachedTestResult, DeltaCommit, ExportProvenance, GitSyncLanding, SnapshotDelta, StoreError,
-    check_cacheable_test_result, needs_checkout_binding, normalized_git_sha,
+    check_cacheable_test_result, land_git_sync, needs_checkout_binding, normalized_git_sha,
 };
 use crate::graph_audit::{ContainerTally, UnresolvedEdge};
 use crate::{LanguageAdapter, TxHandle};
@@ -54,6 +54,13 @@ macro_rules! __object_store_methods {
                         &self, _commit_id: &str, _path: &str, _text: &str,
                     ) -> Result<bool, StoreError> {
                         Ok(false)
+                    }
+
+                    /// Refuse what [`Self::commit_projected_delta`] would, without landing `delta`.
+                    fn check_projected_delta(
+                        &self, _delta: DeltaCommit<'_>, _adapter: &dyn LanguageAdapter, _tx: &TxHandle,
+                    ) -> Result<(), StoreError> {
+                        Ok(())
                     }
 
                     /// Read an immutable snapshot, sharing its backing allocation when the store caches it.
@@ -806,21 +813,7 @@ macro_rules! __object_store_methods {
                         landing: GitSyncLanding<'_>,
                         git_sha: &str,
                     ) -> Result<CommitId, StoreError> {
-                        let sha = normalized_git_sha(git_sha)?;
-                        let commit_id = match landing {
-                            GitSyncLanding::Delta(delta) => self.commit_delta_full(delta)?,
-                            GitSyncLanding::Ref {
-                                ref_name,
-                                expected,
-                                commit_id,
-                            } => {
-                                self.cas_ref(ref_name, expected, commit_id.to_owned())?;
-                                commit_id.to_owned()
-                            }
-                        };
-                        self.record_git_sha(&sha, &commit_id)?;
-                        self.record_git_ref_cursor(landing.ref_name(), &sha, &commit_id)?;
-                        Ok(commit_id)
+                        land_git_sync(self, landing, git_sha)
                     }
 
                     /// Land a Git sync and optionally bind its commit to the exact checkout prefix.

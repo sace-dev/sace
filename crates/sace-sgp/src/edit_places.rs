@@ -9,16 +9,18 @@ use crate::edit_match::{edit_shown, stored_excerpt};
 use crate::line_endings::{
     LineEnding, detect_line_ending, normalize_to_style, occurrences, replace_at,
 };
+use crate::member_places::Parted;
 use sace_engine::{CommitEngine, LanguageAdapter, ObjectStore, TxHandle};
-use sace_model::{Snapshot, SymbolId, SymbolMapEntry, SymbolVersion};
+use sace_model::{ContainerId, Snapshot, SymbolId, SymbolMapEntry, SymbolVersion};
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-/// The stored text of `stored` with `old` replaced by `new` in its one place. That is where the
-/// stored text has `old`, and it must also be the only place where the file view has it, if the
-/// view has it at all. If the stored text does not have `old`, it is the only place in the view,
-/// and the indentation the view adds is taken off again. The view is the whole file for
-/// `whole_file`, an edit that names only the file, and otherwise the symbol.
+/// The stored text of `stored` with `old` replaced by `new` in its one place. For `whole_file`,
+/// an edit that names only the file, `old` must appear in the file view as written (if stored text
+/// also has it, both must agree on that one place). For a named symbol, if the file view does not
+/// have `old`, a single match in the stored text is accepted when the edit changes only that
+/// symbol's lines and changes the file view. If the stored text does not have `old`, it is the
+/// only place in the view, and the indentation the view adds is taken off again.
 ///
 /// # Errors
 /// The places, with their lines, when there are several; and why there is none.
@@ -27,10 +29,14 @@ use std::ops::Range;
 // @sace-calls several
 // @sace-calls of
 // @sace-calls shown_places
-// @sace-calls same_place
+// @sace-calls same_line
+// @sace-calls reads_as
+// @sace-calls keeps_the_rest
+// @sace-calls drops_the_end
 // @sace-calls edited_in_view
 // @sace-calls refusal
 // @sace-calls unmatched
+// @sace-calls check_one_place
 pub(crate) fn edited_body(
     store: &dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
@@ -41,8 +47,8 @@ pub(crate) fn edited_body(
     fallback_style: Option<LineEnding>,
 ) -> Result<String, String> {
     let hits = occurrences(&stored.body, old);
-    // The view only adds indentation, so text without any reads the same in both.
-    let indented = old.split('\n').any(|line| line.starts_with([' ', '\t']));
+    // The view only adds indentation, so a part of a line reads the same in both.
+    let indented = old.starts_with([' ', '\t']) || old.contains('\n') || new.contains('\n');
     if let ([hit], false) = (&hits[..], whole_file || indented) {
         return Ok(replace_at(&stored.body, hit.clone(), new, fallback_style));
     }
@@ -55,17 +61,61 @@ pub(crate) fn edited_body(
     let Some((overlay, view)) = view else {
         return match &hits[..] {
             [] => Err(unmatched(stored, old, NO_VIEW)),
-            [hit] => Ok(replace_at(&stored.body, hit.clone(), new, fallback_style)),
+            [hit] => {
+                if whole_file {
+                    check_one_place(store, adapter, tx, container, old)?;
+                }
+                Ok(replace_at(&stored.body, hit.clone(), new, fallback_style))
+            }
             _ => Err(several(stored, hits.len())),
         };
     };
     let shown = view.shown_places(old, whole_file);
     let edited = match (&hits[..], &shown[..]) {
-        ([hit], []) => Some(replace_at(&stored.body, hit.clone(), new, fallback_style)),
+        ([hit], []) => {
+            if whole_file {
+                return Err(unmatched(
+                    stored,
+                    old,
+                    "`old` is not in the file view as written",
+                ));
+            }
+            let edited = replace_at(&stored.body, hit.clone(), new, fallback_style);
+            let Some(after) = FileView::after(adapter, overlay, stored, &edited) else {
+                return Err(unmatched(stored, old, NO_VIEW));
+            };
+            if after.text[..after.own.start] != view.text[..view.own.start]
+                || after.text[after.own.end..] != view.text[view.own.end..]
+            {
+                return Err(unmatched(stored, old, NOT_ONLY_ITS_OWN));
+            }
+            if edited != stored.body && after.text == view.text {
+                return Err(unmatched(
+                    stored,
+                    old,
+                    "the edit would not change the file view",
+                ));
+            }
+            Some(edited)
+        }
         ([hit], [at]) => {
             let edited = replace_at(&stored.body, hit.clone(), new, fallback_style);
-            view.same_place(adapter, overlay, stored, (hit, at), &edited)
+            // @sace-calls shown_at
+            if let Some(parted) = Parted::of(adapter, overlay, stored) {
+                (parted.shown_at(hit.start) == Some(at.start)).then_some(edited)
+            } else if view.reads_as(adapter, overlay, stored, &edited, (at, new)) {
+                Some(edited)
+            } else if whole_file {
+                // The stored text of the lines that `new` adds can have other indentation.
+                view.edited_in_view(adapter, overlay, stored, at, new, fallback_style)
+                    .ok()
+            } else {
+                // The text of a named symbol can be written as it is stored.
+                (view.same_line(stored, hit, at)
+                    && view.keeps_the_rest(adapter, overlay, stored, &edited)
+                    && !view.drops_the_end(adapter, overlay, stored, &edited, (at, new)))
                 .then_some(edited)
+            }
         }
         ([], []) => {
             return Err(unmatched(
@@ -88,6 +138,129 @@ pub(crate) fn edited_body(
         message
     })
 }
+
+/// Refuse an edit that names only the file when the view of `container` has `old` in several
+/// places, whatever they belong to.
+///
+/// # Errors
+/// The places, with their lines.
+// @sace-calls lines_around
+pub(crate) fn check_one_place(
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    tx: &TxHandle,
+    container: &ContainerId,
+    old: &str,
+) -> Result<(), String> {
+    let ids = BTreeSet::from([container.clone()]);
+    let overlay =
+        CommitEngine::tx_overlay_containers(store, tx, &ids).map_err(|e| e.to_string())?;
+    let view = adapter.project_container(&overlay, container)?;
+    let places: Vec<(&String, String, Range<usize>)> = view
+        .files
+        .iter()
+        .flat_map(|(path, text)| {
+            let text = lf(text);
+            let places = occurrences(&text, old);
+            places.into_iter().map(move |at| (path, text.clone(), at))
+        })
+        .collect();
+    let [(path, ..), _, ..] = &places[..] else {
+        return Ok(());
+    };
+    let mut message = format!("`old` fits more than one place in {path}, so nothing was changed:");
+    for (path, text, at) in places.iter().take(MAX_LISTED) {
+        let line = text[..at.start].matches('\n').count() + 1;
+        message.extend([format!("\n{path}:{line}:\n"), lines_around(text, at)]);
+    }
+    message.push_str("\nAdd surrounding lines to `old` until it fits one place");
+    Err(message)
+}
+
+/// Verify that replacing `old` with `new` via updated `imports` produces the exact requested
+/// file projection when the adapter projects `external_imports`, and refuses ambiguous or
+/// mismatched header edits instead of silently reordering or moving attributes/comments.
+///
+/// # Errors
+/// Multi-place refusal if `old` fits several places, or exact-edit refusal if the projected
+/// file would differ from replacing `old` with `new` in place.
+// @sace-calls lines_around
+pub(crate) fn check_import_edit(
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    tx: &TxHandle,
+    container: &ContainerId,
+    imports: &[String],
+    old: &str,
+    new: &str,
+) -> Result<(), String> {
+    let ids = BTreeSet::from([container.clone()]);
+    let overlay =
+        CommitEngine::tx_overlay_containers(store, tx, &ids).map_err(|e| e.to_string())?;
+    let before = adapter.project_container(&overlay, container)?;
+    let places: Vec<(&String, String, Range<usize>)> = before
+        .files
+        .iter()
+        .flat_map(|(path, text)| {
+            let text = lf(text);
+            let places = occurrences(&text, old);
+            places.into_iter().map(move |at| (path, text.clone(), at))
+        })
+        .collect();
+    if places.len() > 1 {
+        let path = places[0].0;
+        let mut message =
+            format!("`old` fits more than one place in {path}, so nothing was changed:");
+        for (path, text, at) in places.iter().take(MAX_LISTED) {
+            let line = text[..at.start].matches('\n').count() + 1;
+            message.extend([format!("\n{path}:{line}:\n"), lines_around(text, at)]);
+        }
+        message.push_str("\nAdd surrounding lines to `old` until it fits one place");
+        return Err(message);
+    }
+    let mut after_overlay = overlay.clone();
+    if let Some(ctr) = after_overlay.containers.get_mut(container) {
+        ctr.external_imports = imports.to_vec();
+        ctr.rehash();
+    }
+    let after = adapter.project_container(&after_overlay, container)?;
+    match places.as_slice() {
+        [(path, before_lf, at)] => {
+            let wanted = [&before_lf[..at.start], &lf(new), &before_lf[at.end..]].concat();
+            let shown = after.files.get(*path).map(|text| lf(text));
+            if shown.as_deref() != Some(wanted.as_str()) {
+                return Err(format!(
+                    "cannot apply exact header edit in `{path}`: the projected file would not match the requested text; use `write_file` instead"
+                ));
+            }
+            Ok(())
+        }
+        [] => {
+            let path = overlay
+                .containers
+                .get(container)
+                .map_or(container.as_str(), |ctr| ctr.path_meta.as_str());
+            let imports_projected = after.files != before.files
+                || overlay.containers.get(container).is_some_and(|ctr| {
+                    ctr.external_imports.iter().any(|line| {
+                        let trimmed = line.trim();
+                        !trimmed.is_empty()
+                            && before.files.values().any(|text| lf(text).contains(trimmed))
+                    })
+                });
+            if imports_projected {
+                return Err(format!(
+                    "cannot apply exact header edit in `{path}`: `old` does not appear in the projected file; use `write_file` instead"
+                ));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+const NOT_ONLY_ITS_OWN: &str =
+    "the stored text has it where the file view shows lines of other symbols too";
 
 const NO_VIEW: &str = "the file view of the symbol is not available";
 
@@ -170,36 +343,75 @@ impl FileView {
             .collect()
     }
 
-    /// Whether `hit` in the stored text is `at` in the view. If the lines do not tell, the view
-    /// of `edited`, the stored text after the edit, must differ from this one only at `at`.
+    /// Whether `hit` in the stored text is on the line of `at` in the view.
     // @sace-calls place_of
+    fn same_line(&self, stored: &SymbolVersion, hit: &Range<usize>, at: &Range<usize>) -> bool {
+        let before = lf(&stored.body[..hit.start]).len();
+        self.place_of(&lf(&stored.body), before) == Some(at.start)
+    }
+
+    /// The view of the file after its symbol is stored as `body`.
+    // @sace-calls with_body
     // @sace-calls of
-    fn same_place(
+    fn after(
+        adapter: &dyn LanguageAdapter,
+        overlay: &Snapshot,
+        stored: &SymbolVersion,
+        body: &str,
+    ) -> Option<Self> {
+        let (overlay, edited) = with_body(overlay, stored, body.to_owned());
+        Self::of(adapter, &overlay, &edited)
+    }
+
+    /// Whether the file with the stored text `body` reads exactly as this one with `new` at `at`.
+    // @sace-calls after
+    fn reads_as(
         &self,
         adapter: &dyn LanguageAdapter,
         overlay: &Snapshot,
         stored: &SymbolVersion,
-        (hit, at): (&Range<usize>, &Range<usize>),
-        edited: &str,
+        body: &str,
+        (at, new): (&Range<usize>, &str),
     ) -> bool {
-        let before = lf(&stored.body[..hit.start]).len();
-        if let Some(place) = self.place_of(&lf(&stored.body), before) {
-            return place == at.start;
-        }
-        let (head, tail) = (&self.text[..at.start], &self.text[at.end..]);
-        // @sace-calls with_body
-        let (overlay, edited) = with_body(overlay, stored, edited.to_owned());
-        Self::of(adapter, &overlay, &edited).is_some_and(|after| {
-            after.text.len() >= head.len() + tail.len()
-                && after.text.starts_with(head)
-                && after.text.ends_with(tail)
+        let wanted = [&self.text[..at.start], &lf(new), &self.text[at.end..]].concat();
+        Self::after(adapter, overlay, stored, body).is_some_and(|after| after.text == wanted)
+    }
+
+    /// Whether the view does not show blank lines that `new` at `at` puts at the end of the file.
+    // @sace-calls after
+    fn drops_the_end(
+        &self,
+        adapter: &dyn LanguageAdapter,
+        overlay: &Snapshot,
+        stored: &SymbolVersion,
+        body: &str,
+        (at, new): (&Range<usize>, &str),
+    ) -> bool {
+        let wanted = [&self.text[..at.start], &lf(new), &self.text[at.end..]].concat();
+        Self::after(adapter, overlay, stored, body)
+            .is_some_and(|after| after.text != wanted && after.text.trim_end() == wanted.trim_end())
+    }
+
+    /// Whether the file with the stored text `body` differs from this one only in the lines of
+    /// the symbol: the headers above it, for instance, belong to other symbols too.
+    // @sace-calls after
+    fn keeps_the_rest(
+        &self,
+        adapter: &dyn LanguageAdapter,
+        overlay: &Snapshot,
+        stored: &SymbolVersion,
+        body: &str,
+    ) -> bool {
+        Self::after(adapter, overlay, stored, body).is_some_and(|after| {
+            after.text[..after.own.start] == self.text[..self.own.start]
+                && after.text[after.own.end..] == self.text[self.own.end..]
         })
     }
 
     /// The stored text that the view shows with `new` at `at`.
     // @sace-calls edit_shown
-    // @sace-calls with_body
-    // @sace-calls of
+    // @sace-calls after
+    // @sace-calls reads_as
     fn edited_in_view(
         &self,
         adapter: &dyn LanguageAdapter,
@@ -219,11 +431,13 @@ impl FileView {
         }
         let place = at.start - self.own.start..at.end - self.own.start;
         let (body, wanted) = edit_shown(&body, &self.text[self.own.clone()], place, &lf(new))?;
-        let (overlay, edited) = with_body(overlay, stored, normalize_to_style(&body, style));
-        match Self::of(adapter, &overlay, &edited) {
-            Some(after) if after.text[after.own.clone()] == wanted => Ok(edited.body),
-            _ => Err("the edited text would not read back as written"),
-        }
+        let body = normalize_to_style(&body, style);
+        let after = Self::after(adapter, overlay, stored, &body);
+        let reads = after.is_some_and(|after| after.text[after.own.clone()] == wanted)
+            && self.reads_as(adapter, overlay, stored, &body, (at, new));
+        reads
+            .then_some(body)
+            .ok_or("the edited text would not read back as written")
     }
 
     /// Where the view shows byte `at` of `body`, the stored text of its own symbol: every line

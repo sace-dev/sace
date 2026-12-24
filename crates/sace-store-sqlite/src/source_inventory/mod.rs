@@ -1,6 +1,7 @@
 //! Commit-keyed filesystem inventories and deduplicated raw source bytes.
 
 mod census;
+mod layout;
 mod projected_chain;
 mod projection;
 mod queries;

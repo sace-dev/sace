@@ -110,15 +110,18 @@ impl CommitEngine {
                         Some(staged),
                     ) =>
                 {
-                    let merged = merge_imports(
+                    if let Some(merged) = merge_imports(
                         &exp.external_imports,
                         &staged.external_imports,
                         &head.external_imports,
-                    );
-                    let next = with_imports(head, &merged);
-                    tx.container_bases.insert(cid.clone(), Some(head.clone()));
-                    tx.container_writes.insert(cid.clone(), next);
-                    merged_containers.push(cid);
+                    ) {
+                        let next = with_imports(head, &merged);
+                        tx.container_bases.insert(cid.clone(), Some(head.clone()));
+                        tx.container_writes.insert(cid.clone(), next);
+                        merged_containers.push(cid);
+                    } else {
+                        conflicting_containers.push(cid);
+                    }
                 }
                 _ => conflicting_containers.push(cid),
             }

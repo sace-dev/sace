@@ -620,6 +620,8 @@ pub(super) fn prepare_file_edit<D: FnMut(&str, Value) -> ToolResponse>(
     if matches.is_empty() {
         if let Some(mut params) = import_replacement(&container, path, tx_id, old, new) {
             params["validate"] = validate.cloned().unwrap_or(Value::Bool(false));
+            params["only_place_of"] = json!(old);
+            params["replaced_with"] = json!(new);
             return Ok(("update_container_imports", params));
         }
         // @sace-calls may_show
@@ -683,6 +685,18 @@ pub(super) fn import_replacement(
     old: &str,
     new: &str,
 ) -> Option<Value> {
+    fn strip_gap(entry: &str, is_rust: bool) -> (&str, &str) {
+        if !is_rust {
+            return ("", entry);
+        }
+        let trimmed = entry.trim_start_matches('\n');
+        let gap = &entry[..entry.len() - trimmed.len()];
+        if gap.len() >= 2 {
+            (gap, trimmed)
+        } else {
+            ("", entry)
+        }
+    }
     let imports: Vec<_> = container
         .get("imports")
         .or_else(|| container.get("external_imports"))?
@@ -691,9 +705,22 @@ pub(super) fn import_replacement(
         .map(Value::as_str)
         .collect::<Option<_>>()?;
     // @sace-calls import_items
+    // @sace-calls rust_import_items
+    let is_rust = container.get("language").and_then(Value::as_str) == Some("rust");
     let (old, new) = (old.replace("\r\n", "\n"), new.replace("\r\n", "\n"));
-    let remove = crate::edit_match::import_items(&old);
-    let add = crate::edit_match::import_items(&new);
+    let remove = if is_rust {
+        crate::edit_match::rust_import_items(&old)
+    } else {
+        crate::edit_match::import_items(&old)
+    };
+    if remove.is_empty() {
+        return None;
+    }
+    let add = if is_rust {
+        crate::edit_match::rust_import_items(&new)
+    } else {
+        crate::edit_match::import_items(&new)
+    };
     let norm_imports: Vec<String> = imports
         .iter()
         .map(|line| line.replace("\r\n", "\n"))
@@ -701,37 +728,79 @@ pub(super) fn import_replacement(
     let mut matches = norm_imports
         .windows(remove.len())
         .enumerate()
-        .filter(|(_, lines)| {
-            lines
+        .filter_map(|(idx, lines)| {
+            let (gap, first) = if remove[0].starts_with('\n') {
+                ("", lines[0].as_str())
+            } else {
+                strip_gap(lines[0].as_str(), is_rust)
+            };
+            if first != remove[0] {
+                return None;
+            }
+            let rest_ok = lines[1..]
                 .iter()
-                .zip(remove.iter())
-                .all(|(existing, target)| existing.as_str() == *target)
+                .zip(&remove[1..])
+                .all(|(existing, target)| existing.as_str() == *target);
+            rest_ok.then(|| (idx, gap.to_owned()))
         });
-    let start = matches.next()?.0;
-    if matches.next().is_some() {
-        return None;
-    }
-
-    let mut replaced = imports.clone();
-    replaced.splice(start..start + remove.len(), add.iter().copied());
-
-    // The canonical delta removes every trim-equivalent line and appends additions.
-    // Use its full header form when the delta would change ordering or duplicates.
-    let mut delta = imports;
-    delta.retain(|line| !remove.iter().any(|removed| line.trim() == removed.trim()));
-    for &line in &add {
-        if !delta.iter().any(|current| current.trim() == line.trim()) {
-            delta.push(line);
+    let replaced: Vec<String> = if let Some((start, gap)) = matches.next() {
+        if matches.next().is_some() {
+            return None;
         }
-    }
-    if delta == replaced {
-        Some(json!({ "tx_id": tx_id, "path": path, "remove": remove, "add": add }))
+        let mut replacement: Vec<String> = add.iter().map(|s| (*s).to_owned()).collect();
+        if !gap.is_empty()
+            && let Some(first) = replacement.first_mut()
+            && !first.starts_with('\n')
+        {
+            *first = format!("{gap}{first}");
+        }
+        let mut out: Vec<String> = imports.iter().map(|s| (*s).to_owned()).collect();
+        out.splice(start..start + remove.len(), replacement);
+        if !gap.is_empty()
+            && add.is_empty()
+            && let Some(next) = out.get_mut(start)
+            && !next.starts_with('\n')
+        {
+            *next = format!("{gap}{next}");
+        }
+        out
+    } else if is_rust {
+        let needle = old.trim_end_matches('\n');
+        let repl = new.trim_end_matches('\n');
+        let mut hits = norm_imports.iter().enumerate().filter_map(|(idx, entry)| {
+            let places = crate::line_endings::occurrences(entry, needle);
+            match places.as_slice() {
+                [at] => Some((idx, Some(at.clone()))),
+                [] => None,
+                _ => Some((idx, None)),
+            }
+        });
+        let (idx, Some(at)) = hits.next()? else {
+            return None;
+        };
+        if hits.next().is_some() {
+            return None;
+        }
+        let mut out: Vec<String> = imports.iter().map(|s| (*s).to_owned()).collect();
+        let updated = format!(
+            "{}{repl}{}",
+            &norm_imports[idx][..at.start],
+            &norm_imports[idx][at.end..]
+        );
+        out[idx] = updated;
+        out
     } else {
-        Some(json!({
-            "tx_id": tx_id, "path": path, "external_imports": replaced,
-            "confirm_clear": replaced.is_empty(),
-        }))
-    }
+        return None;
+    };
+
+    // File edits (`edit(path, old, new)`) always send the exact header list so language-specific
+    // delta mergers (like Rust import sorting) never reorder lines or move attributes/comments.
+    Some(json!({
+        "tx_id": tx_id,
+        "path": path,
+        "external_imports": replaced,
+        "confirm_clear": replaced.is_empty(),
+    }))
 }
 
 /// Maximum number of closest/ambiguous symbol handles minted in error details and hints.

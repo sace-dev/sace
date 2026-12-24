@@ -839,10 +839,10 @@ pub fn text_import_candidates(root: &str) -> Result<Option<Vec<String>>, String>
 }
 
 pub mod bloat_audit;
+mod edit_match;
+mod edit_places;
 pub(crate) mod line_endings;
+mod member_places;
 pub mod replace;
 pub mod review_merge;
 mod split_suggest;
-
-mod edit_match;
-mod edit_places;

@@ -14,10 +14,14 @@
 
 pub use baseline::PREEXISTING_BASE_DIAGNOSTIC_CODE;
 pub use delta::{OwnedDeltaStep, build_authored_delta_step, build_delta_step};
+use thiserror::Error;
 
 mod analysis;
 mod baseline;
 mod delta;
+
+mod layout_imports;
+
 mod overlay;
 mod placement;
 mod rebase;
@@ -28,9 +32,13 @@ mod tx_overlay;
 
 pub use analysis::reanalyze_tx;
 pub use delta::{
-    CheckedDeltaTx, DeltaCheckSlice, Phase2DeltaOutcome, load_check_slice_delta,
-    load_reanalysis_slice_delta, phase1_check_delta, phase1_check_delta_on_slice, phase2_cas_delta,
-    phase2_cas_delta_with_advisories, phase2_cas_delta_with_policy, reanalyze_tx_delta,
+    CheckedDeltaTx, DeltaCheckSlice, Phase2DeltaOutcome, check_projected_files,
+    load_check_slice_delta, load_reanalysis_slice_delta, phase1_check_delta,
+    phase1_check_delta_on_slice, phase2_cas_delta, phase2_cas_delta_with_advisories,
+    phase2_cas_delta_with_policy, reanalyze_tx_delta,
+};
+pub(crate) use layout_imports::{
+    is_sal_layout_line, single_sal_layout, validate_sal_layout_imports,
 };
 pub use overlay::{
     apply_overlay, apply_overlay_full, merge_imports, reconcile_members, same_container_meta,
@@ -45,11 +53,10 @@ use crate::graph_audit::UnresolvedRatchet;
 use crate::store::{ObjectStore, StoreError};
 use sace_model::{
     AdapterAdvisory, AgentId, Commit, CommitId, Container, ContainerId, Contract, Diagnostic,
-    RefName, ScopeKey, Snapshot, SymbolId, SymbolVersion,
+    ProjectedContainer, RefName, ScopeKey, Snapshot, SymbolId, SymbolVersion,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use thiserror::Error;
 
 pub type TxId = u64;
 
@@ -162,6 +169,18 @@ pub struct StagedSourceWrite {
     pub base_commit: CommitId,
     pub content: String,
     pub projection_hash: String,
+    /// That projection. Later edits of the same transaction are spliced into `content` along it.
+    /// `None` in a transaction persisted before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<ProjectedContainer>,
+}
+
+impl StagedSourceWrite {
+    /// Whether the projection is `content`, so that no byte is lost when only it is kept.
+    #[must_use]
+    pub fn is_projection(&self) -> bool {
+        sace_model::sha256_hex(self.content.as_bytes()) == self.projection_hash
+    }
 }
 
 /// Handle-only open transaction (`proofs/SACE/Memory.lean` `ram_strictly_bounded`):

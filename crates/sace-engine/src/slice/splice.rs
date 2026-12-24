@@ -1,8 +1,9 @@
 // Surgical splice (pure) — `proofs/SACE/Slice.lean::surgical_splice_preserves_untouched`
 
 use super::is_banner_line;
+use super::line_merge;
 use sace_model::{ProjectedContainer, SymbolId, SymbolMapEntry};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// One contiguous chunk of a projected file, in byte order: a `SymbolMap` entry (`symbol_id` is
 /// the symbol owning those bytes: a whole declaration, a child, or a fragment of a parent's own
@@ -365,104 +366,6 @@ fn rename_in_place(human: &str, before: &str, after: &str) -> Option<String> {
     Some(out)
 }
 
-/// A drifted, container-owned region (imports / header statements the human file orders or
-/// formats differently from the projection, e.g. an adapter that sorts imports) whose projection
-/// went `before` → `after` by whole added / removed lines, merged into the human bytes: a removed
-/// line is dropped where the human file has it, an added line goes right after the human copy of
-/// the line it follows in `after` (or before the one it precedes), every other human byte stays.
-/// Blank lines are layout and never added or removed, except that a region left with only blank
-/// lines is emptied (its content is gone, so is its separator). `None` unless every removed line and every
-/// anchor occurs exactly once (the caller then fails closed).
-pub(super) fn merge_lines(human: &str, before: &str, after: &str) -> Option<String> {
-    fn key(line: &str) -> &str {
-        line.trim_end_matches(['\n', '\r'])
-    }
-    fn counts(text: &str) -> BTreeMap<&str, usize> {
-        let mut out = BTreeMap::new();
-        for line in text.split_inclusive('\n').map(key) {
-            if !line.trim().is_empty() {
-                *out.entry(line).or_default() += 1;
-            }
-        }
-        out
-    }
-    let (in_human, in_before, in_after) = (counts(human), counts(before), counts(after));
-    let count = |map: &BTreeMap<&str, usize>, line: &str| map.get(line).copied().unwrap_or(0);
-    let unique = |line: &str| count(&in_human, line) == 1 && count(&in_after, line) == 1;
-    let mut removed = BTreeSet::new();
-    for (&line, &n) in &in_before {
-        if n > count(&in_after, line) {
-            if n != 1 || count(&in_after, line) != 0 || count(&in_human, line) != 1 {
-                return None;
-            }
-            removed.insert(line);
-        }
-    }
-    let after_lines: Vec<&str> = after.split_inclusive('\n').map(key).collect();
-    let is_added = |line: &str| !line.trim().is_empty() && count(&in_before, line) == 0;
-    // Added lines grouped by the human line they follow (`true`) or precede (`false`).
-    let mut placed: BTreeMap<(&str, bool), Vec<&str>> = BTreeMap::new();
-    for (index, &line) in after_lines.iter().enumerate() {
-        if !is_added(line) {
-            continue;
-        }
-        if count(&in_after, line) != 1 || count(&in_human, line) != 0 {
-            return None;
-        }
-        let kept = |other: &&&str| !other.trim().is_empty() && !is_added(other);
-        let anchor = after_lines[..index]
-            .iter()
-            .rev()
-            .find(kept)
-            .map(|&prev| (prev, true))
-            .or_else(|| {
-                after_lines[index + 1..]
-                    .iter()
-                    .find(kept)
-                    .map(|&next| (next, false))
-            })?;
-        if !unique(anchor.0) {
-            return None;
-        }
-        placed.entry(anchor).or_default().push(line);
-    }
-    let mut out = String::with_capacity(human.len() + after.len());
-    let mut emitted = 0;
-    for line in human.split_inclusive('\n') {
-        let k = key(line);
-        if let Some(lines) = placed.get(&(k, false)) {
-            for added in lines {
-                out.push_str(added);
-                out.push('\n');
-                emitted += 1;
-            }
-        }
-        if removed.contains(k) {
-            continue;
-        }
-        out.push_str(line);
-        if let Some(lines) = placed.get(&(k, true)) {
-            if !line.ends_with('\n') {
-                return None;
-            }
-            for added in lines {
-                out.push_str(added);
-                out.push('\n');
-                emitted += 1;
-            }
-        }
-    }
-    if emitted != placed.values().map(Vec::len).sum::<usize>() {
-        return None;
-    }
-    // Blank lines only separate content: a region whose every line was removed (an import block
-    // emptied) takes its separator with it.
-    if out.trim().is_empty() {
-        out.clear();
-    }
-    Some(out)
-}
-
 /// Splice a container's TARGET projection into its human-authored base file, structurally.
 ///
 /// `base` / `target` are the [`projected_segments`] of the base and target snapshots. The base
@@ -568,7 +471,7 @@ pub fn splice_projection(
                         })
                         .or_else(|| {
                             container_owned
-                                .then(|| merge_lines(human, &before, &after))
+                                .then(|| line_merge::merge_lines(human, &before, &after))
                                 .flatten()
                         });
                     let Some(text) = merged else {
@@ -699,6 +602,8 @@ impl<'a> SplicePlan<'a> {
         self.emit_inserts(&mut block, None);
         let content = block.trim_end();
         if content.is_empty() {
+            // Blank lines alone are no header, but were added too.
+            out.push_str(&block);
             return;
         }
         let trailing = &block[content.len()..];

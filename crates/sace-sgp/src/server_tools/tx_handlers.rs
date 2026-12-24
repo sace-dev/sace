@@ -526,6 +526,7 @@ fn handle_write_symbol(
     failure_detail: &mut Option<Value>,
 ) -> Result<Value, String> {
     // @sace-calls container_line_ending
+    // @sace-calls with_ends_of
     let tx_id = req.params.get("tx_id").and_then(Value::as_u64).unwrap_or(0);
     let sid = req
         .params
@@ -539,7 +540,7 @@ fn handle_write_symbol(
         .unwrap_or_default();
     let new_contract = req.params.get("contract_surface").and_then(Value::as_str);
 
-    let (sv, contract_override) = server
+    let (stored, sv, contract_override) = server
         .commit_engine
         .active_tx(tx_id)
         .ok_or_else(|| format!("tx not found: {tx_id}"))
@@ -551,28 +552,33 @@ fn handle_write_symbol(
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("symbol not found: {sid}"))?,
             };
+            let stored = sv.clone();
             let target_style = crate::line_endings::detect_line_ending(&sv.body)
                 .or_else(|| container_line_ending(store, tx, &sv.container_id));
-            sv.body = crate::line_endings::normalize_to_style(new_body, target_style);
+            let new_body = crate::line_endings::normalize_to_style(new_body, target_style);
+            sv.body = crate::line_endings::with_ends_of(&stored.body, new_body);
             let contract_override =
                 new_contract.map(|surface| Contract::new(sv.language.clone(), surface));
             sv.rehash();
-            Ok((sv, contract_override))
+            Ok((stored, sv, contract_override))
         })?;
-    server
-        .commit_engine
-        .stage_write_with_contract(
-            store,
-            adapter,
-            tx_id,
-            sv,
-            BTreeSet::new(),
-            contract_override,
-        )
-        .map(|diags| {
-            SgpServer::staged_result(&server.commit_engine, tx_id, sid, &diags, include_refs)
-        })
-        .map_err(|e| SgpServer::policy_tool_error(failure_detail, &e))
+    // @sace-calls stage_edited
+    let diags = server.stage_edited(
+        store,
+        adapter,
+        tx_id,
+        (&stored, sv),
+        None,
+        contract_override,
+        failure_detail,
+    )?;
+    Ok(SgpServer::staged_result(
+        &server.commit_engine,
+        tx_id,
+        sid,
+        &diags,
+        include_refs,
+    ))
 }
 
 fn handle_replace_in_symbol(
@@ -601,7 +607,7 @@ fn handle_replace_in_symbol(
         .and_then(Value::as_str)
         .unwrap_or_default();
 
-    let sv = server
+    let (stored, sv) = server
         .commit_engine
         .active_tx(tx_id)
         .ok_or_else(|| format!("tx not found: {tx_id}"))
@@ -613,6 +619,7 @@ fn handle_replace_in_symbol(
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("symbol not found: {sid}"))?,
             };
+            let stored = sv.clone();
             // Set by an edit that names only the file.
             let whole_file = req.params.get("whole_file") == Some(&Value::Bool(true));
             let fallback_style = if crate::line_endings::detect_line_ending(&sv.body).is_some() {
@@ -631,15 +638,36 @@ fn handle_replace_in_symbol(
                 fallback_style,
             )?;
             sv.rehash();
-            Ok(sv)
+            Ok((stored, sv))
         })?;
-    server
-        .commit_engine
-        .stage_write(store, adapter, tx_id, sv, BTreeSet::new())
-        .map(|diags| {
-            SgpServer::staged_result(&server.commit_engine, tx_id, sid, &diags, include_refs)
-        })
-        .map_err(|e| SgpServer::policy_tool_error(failure_detail, &e))
+    // The edit is made at the one place the stored text has, if it has any.
+    let hit = match &crate::line_endings::occurrences(&stored.body, old)[..] {
+        [hit] => (hit.len() + sv.body.len())
+            .checked_sub(stored.body.len())
+            .map(|new| crate::member_places::Hit {
+                at: hit.start,
+                old: hit.len(),
+                new,
+            }),
+        _ => None,
+    };
+    // @sace-calls stage_edited
+    let diags = server.stage_edited(
+        store,
+        adapter,
+        tx_id,
+        (&stored, sv),
+        hit,
+        None,
+        failure_detail,
+    )?;
+    Ok(SgpServer::staged_result(
+        &server.commit_engine,
+        tx_id,
+        sid,
+        &diags,
+        include_refs,
+    ))
 }
 
 fn container_line_ending(

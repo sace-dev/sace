@@ -1,6 +1,7 @@
 //! Read committed SACE history, independently of any staged transaction.
 
 use super::args::{Global, Parsed, usage};
+use super::followed_ref;
 use super::session::{SessionState, Target, session_path};
 use super::tx_admin::percent_encode_query;
 use super::{Result, Value};
@@ -45,15 +46,33 @@ pub(super) async fn run(
     parsed: &Parsed,
 ) -> Result<bool> {
     let path = session_path(home, &target.origin, &target.repo, key);
-    let saved = SessionState::load(&path).and_then(|state| state.ref_name);
-    let branch = global
-        .ref_name
-        .as_deref()
-        .or(saved.as_deref())
-        .unwrap_or("main");
-    let params = query(parsed, branch)?;
-    let url = format!("/v1/repos/{}/commits?{params}", target.repo);
-    let body = target.api_client()?.get(&url).await?;
+    let mut state = SessionState::load(&path).unwrap_or_default();
+    let client = target.api_client()?;
+    let url = |state: &SessionState| -> Result<String> {
+        let branch = global
+            .ref_name
+            .as_deref()
+            .or(state.ref_name.as_deref())
+            .unwrap_or("main");
+        let params = query(parsed, branch)?;
+        Ok(format!("/v1/repos/{}/commits?{params}", target.repo))
+    };
+    let body = match client.get(&url(&state)?).await {
+        Ok(body) => body,
+        Err(error) => {
+            // @sace-calls leave_after_refusal
+            let Some(notice) = followed_ref::leave_after_refusal(&mut state, &error.to_string())
+            else {
+                return Err(error);
+            };
+            state.save(&path)?;
+            eprintln!("sgp: {notice}");
+            if global.ref_name.is_some() {
+                return Err(error);
+            }
+            client.get(&url(&state)?).await?
+        }
+    };
     if global.json {
         println!("{body}");
     } else {

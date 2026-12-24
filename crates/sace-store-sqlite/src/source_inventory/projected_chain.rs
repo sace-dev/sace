@@ -8,7 +8,44 @@ use sace_engine::{CommitPins, DeltaCommit, LanguageAdapter, StoreError, TxHandle
 use sace_model::{CommitId, Container, ContainerId, SymbolId, SymbolVersion};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Whole files can only be written on a parent that has bytes.
+fn no_staged_files(tx: &TxHandle) -> Result<(), StoreError> {
+    tx.staged_source_writes
+        .keys()
+        .next()
+        .map_or(Ok(()), |path| {
+            Err(cannot_publish(
+                path,
+                "the landing parent has no source revision",
+            ))
+        })
+}
+
 impl SqliteStore {
+    /// Put the edits of `delta` into the bytes at its parent, as a commit would, and drop them.
+    // @sace-calls no_staged_files
+    pub(crate) fn os_check_projected_delta(
+        &self,
+        delta: DeltaCommit<'_>,
+        adapter: &dyn LanguageAdapter,
+        staged: &TxHandle,
+    ) -> Result<(), StoreError> {
+        let parent = delta.expected_parent_commit;
+        if !self.has_source_revision(parent)? {
+            return no_staged_files(staged);
+        }
+        let conn = self.read_conn();
+        let projection = Projection {
+            conn: &conn,
+            commit: parent,
+            adapter,
+            encodings: &read_encodings(&conn, parent)?,
+        };
+        projection
+            .plan(delta, staged, delta.parent_snapshot_id, &BTreeMap::new())
+            .map(drop)
+    }
+
     pub(crate) fn os_commit_projected_delta_chain(
         &mut self,
         steps: &[(DeltaCommit<'_>, &TxHandle)],
@@ -18,14 +55,8 @@ impl SqliteStore {
             return Err(backend("empty delta commit chain"));
         };
         if !self.has_source_revision(first.expected_parent_commit)? {
-            if let Some(path) = steps
-                .iter()
-                .find_map(|(_, tx)| tx.staged_source_writes.keys().next())
-            {
-                return Err(cannot_publish(
-                    path,
-                    "the landing parent has no source revision",
-                ));
+            for (_, tx) in steps {
+                no_staged_files(tx)?;
             }
             if rest.is_empty() {
                 return self.os_commit_delta_full(first);

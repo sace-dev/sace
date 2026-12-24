@@ -686,15 +686,17 @@ impl SgpServer {
             let mut next = edit.symbol.clone();
             next.body.clone_from(&edit.new_body);
             next.rehash();
-            self.commit_engine
-                .stage_write(store, adapter, tx_id, next, BTreeSet::new())
-                .map_err(|e| {
-                    format!(
-                        "replace `{}`: {}",
-                        edit.symbol.symbol_id,
-                        Self::policy_tool_error(failure_detail, &e)
-                    )
-                })?;
+            // @sace-calls stage_edited
+            self.stage_edited(
+                store,
+                adapter,
+                tx_id,
+                (&edit.symbol, next),
+                None,
+                None,
+                failure_detail,
+            )
+            .map_err(|error| format!("replace `{}`: {error}", edit.symbol.symbol_id))?;
         }
         Ok(())
     }

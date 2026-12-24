@@ -507,6 +507,54 @@ fn grouped_native_source_only_write_is_published_with_graph_change() {
     }
 }
 
+/// A whole-file write edited again in its own transaction keeps its bytes around the edit. If
+/// another commit changed the file since, the write is refused and the other commit stays.
+#[test]
+fn native_whole_file_write_takes_its_own_later_edit_but_no_concurrent_one() {
+    for concurrent in [false, true] {
+        let scratch = sace_host::ScratchDir::new("native-write-then-edit").unwrap();
+        let database = scratch.path().join("write-then-edit.sace.db");
+        let adapter = NativeFixtureAdapter(sace_adapter_ts::TsAdapter::default());
+        let initial = native_bytes([11, 22]);
+        let (mut store, root, symbols) = native_fixture(&database, &adapter, &initial);
+        let mut engine = CommitEngine::new(2);
+        let (tx, spaced) = stage_native_spacing(&mut store, &mut engine, &adapter, &root, &initial);
+        let mut write = store
+            .get_symbol_in_snapshot(&root.snapshot_id, &symbols[1])
+            .unwrap()
+            .unwrap();
+        write.body = write.body.replace("return 22", "return 202");
+        engine
+            .stage_write(&store, &adapter, tx, write, BTreeSet::new())
+            .unwrap();
+        // As after a restart of the host.
+        let saved = serde_json::to_string(engine.active_tx(tx).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<sace_engine::TxHandle>(&saved)
+                .unwrap()
+                .staged_source_writes[NATIVE_PATH]
+                .projection,
+            engine.active_tx(tx).unwrap().staged_source_writes[NATIVE_PATH].projection,
+        );
+        let mut want = spaced.replace("return 22", "return 202");
+        if concurrent {
+            let (old, new) = ("return 11", "return 101");
+            let other =
+                stage_native_replace(&mut store, &mut engine, &adapter, &symbols[0], old, new);
+            engine.commit(&mut store, &adapter, other).unwrap();
+            want = initial.replace(old, new);
+        }
+        assert_eq!(engine.commit(&mut store, &adapter, tx).is_err(), concurrent);
+        let head = store.get_ref("main").unwrap();
+        assert_eq!(
+            store
+                .read_source(&head, NATIVE_PATH.as_bytes(), 512)
+                .unwrap(),
+            want.as_bytes()
+        );
+    }
+}
+
 #[test]
 fn native_group_rolls_back_first_revision_when_second_source_is_stale() {
     use sace_engine::CommitMeta;

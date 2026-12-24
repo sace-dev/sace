@@ -910,6 +910,15 @@ impl ObjectStore for SqliteStore {
         self.os_source_text_matches(commit_id, path, text)
     }
 
+    fn check_projected_delta(
+        &self,
+        delta: DeltaCommit<'_>,
+        adapter: &dyn sace_engine::LanguageAdapter,
+        tx: &sace_engine::TxHandle,
+    ) -> Result<(), StoreError> {
+        self.os_check_projected_delta(delta, adapter, tx)
+    }
+
     fn commit_projected_delta(
         &mut self,
         delta: DeltaCommit<'_>,

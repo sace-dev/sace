@@ -29,8 +29,9 @@ pub use bloat_guard::{
 pub use commit::DeferredStageGuard;
 pub use commit::PREEXISTING_BASE_DIAGNOSTIC_CODE;
 pub use commit::{
-    CheckedDeltaTx, DeltaCheckSlice, Phase2DeltaOutcome, load_check_slice_delta,
-    load_reanalysis_slice_delta, phase1_check_delta, phase1_check_delta_on_slice, phase2_cas_delta,
+    CheckedDeltaTx, DeltaCheckSlice, Phase2DeltaOutcome, check_projected_files,
+    load_check_slice_delta, load_reanalysis_slice_delta, phase1_check_delta,
+    phase1_check_delta_on_slice, phase2_cas_delta,
 };
 pub use commit::{
     CheckedTx, CommitEngine, CommitError, CommitMeta, ContainerOps, DeferredStage, PROTECTED_REF,
