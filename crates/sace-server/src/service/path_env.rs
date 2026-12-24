@@ -4,7 +4,8 @@
 //! on macOS), so a service-managed server could not find `cargo`, `rustc`, `z3`, `kotlinc` or
 //! anything under `~/.cargo/bin`, `~/.sace/bin`, `/usr/local/bin` or `/opt/homebrew/bin`.
 //! Install time records the installing shell's `PATH` and appends the standard user and system
-//! directories it lacks, so nothing on either list is ever dropped.
+//! directories it lacks, so nothing on either list is ever dropped. Windows services do not use
+//! this module: its `:` separator and `/`-rooted directories are Unix-only.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -50,7 +51,7 @@ pub(super) fn service_path(current: Option<&OsStr>, home: &Path, sace: &Path) ->
     entries.join(":")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::service_path;
     use std::ffi::OsStr;
