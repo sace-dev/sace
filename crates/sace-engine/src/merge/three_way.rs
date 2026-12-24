@@ -1,4 +1,7 @@
-use crate::commit::{same_container_meta, same_record_but_rank};
+use crate::commit::{
+    is_sal_layout_line, same_container_meta, same_record_but_rank, single_sal_layout,
+    validate_sal_layout_imports,
+};
 use crate::merge3::{merge_text, merge3, unordered_chunk_merge};
 use sace_model::{
     CommitId, Container, ContainerId, DepOrderEntry, Diagnostic, Snapshot, SymbolId, SymbolVersion,
@@ -388,6 +391,36 @@ fn merge_list<'a, T: Clone + PartialEq + 'a, K: Ord>(
     Some(acc)
 }
 
+/// 3-way merge of container `external_imports`: `# sal-layout ` lines merge as a singleton
+/// scalar field (identical layouts deduplicate; distinct layouts or modify-vs-delete conflict),
+/// while every other import line uses [`merge_list`].
+fn merge_external_imports<'a>(
+    base: &[String],
+    versions: impl Iterator<Item = &'a Vec<String>>,
+) -> Option<Vec<String>> {
+    let base_layout = single_sal_layout(base).ok()?;
+    let versions: Vec<&Vec<String>> = versions.collect();
+    let mut layouts = Vec::with_capacity(versions.len());
+    for v in &versions {
+        layouts.push(single_sal_layout(v).ok()?);
+    }
+    let winner = *pick_ctr_field(&base_layout, layouts.iter())?;
+    let strip = |lines: &[String]| -> Vec<String> {
+        lines
+            .iter()
+            .filter(|l| !is_sal_layout_line(l))
+            .cloned()
+            .collect()
+    };
+    let base_rest = strip(base);
+    let vs_rest: Vec<Vec<String>> = versions.iter().map(|v| strip(v)).collect();
+    let mut merged = merge_list(&base_rest, vs_rest.iter(), |l: &String| l.clone())?;
+    if let Some(layout) = winner {
+        merged.push(layout.clone());
+    }
+    Some(merged)
+}
+
 /// The single value of a container field that changed from the base among `values` (the base
 /// value when none did); `None` when two versions changed it differently.
 fn pick_ctr_field<'a, V: PartialEq + ?Sized>(
@@ -433,7 +466,25 @@ fn merge_container_against(
     }
     let many = match changed.as_slice() {
         [] => return Ok((base_c.cloned(), false)),
-        [only] => return Ok((only.cloned(), false)),
+        [only] => {
+            if let Some(c) = only
+                && validate_sal_layout_imports(&c.container_id, &c.path_meta, &c.external_imports)
+                    .is_err()
+            {
+                return match fix.and_then(|f| f.external_imports) {
+                    Some(x)
+                        if validate_sal_layout_imports(&c.container_id, &c.path_meta, x)
+                            .is_ok() =>
+                    {
+                        let mut fixed = (*c).clone();
+                        fixed.external_imports = x.to_vec();
+                        Ok((Some(fixed), true))
+                    }
+                    _ => Err(vec!["external_imports"]),
+                };
+            }
+            return Ok((only.cloned(), false));
+        }
         many => many,
     };
     let (Some(b), Some(vs)) = (
@@ -467,18 +518,14 @@ fn merge_container_against(
         Some(x) => acc.ordering_sensitive = *x,
         None => bad.push("ordering_sensitive"),
     }
-    match merge_list(
-        &b.external_imports,
-        vs.iter().map(|v| &v.external_imports),
-        |l: &String| l.clone(),
-    ) {
+    match merge_external_imports(&b.external_imports, vs.iter().map(|v| &v.external_imports)) {
         Some(x) => acc.external_imports = x,
         None => match fix.and_then(|f| f.external_imports) {
-            Some(x) => {
+            Some(x) if validate_sal_layout_imports(&b.container_id, &b.path_meta, x).is_ok() => {
                 acc.external_imports = x.to_vec();
                 used = true;
             }
-            None => bad.push("external_imports"),
+            _ => bad.push("external_imports"),
         },
     }
     match merge_list(&b.dep_order, vs.iter().map(|v| &v.dep_order), |e| {

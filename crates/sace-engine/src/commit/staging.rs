@@ -1,4 +1,5 @@
 use super::analysis::{analyze_one, load_slice_with_drift, needs_analysis};
+use super::layout_imports::validate_sal_layout_imports;
 use super::overlay::{
     SnapView, StoreView, identifier_tokens, import_line_names, import_target_seeds,
     validate_container_path,
@@ -424,6 +425,13 @@ impl CommitEngine {
         let tx = self.tx(tx_id)?;
         validate_container_path(&container.path_meta)?;
         self.check_path_policy(&container.path_meta)?;
+        if let Err(diag) = validate_sal_layout_imports(
+            &container.container_id,
+            &container.path_meta,
+            &container.external_imports,
+        ) {
+            return Err(CommitError::ValidationFailed(vec![diag]));
+        }
         let cid = container.container_id.clone();
         if cid.trim().is_empty() || cid.contains('\0') {
             return Err(CommitError::InvalidPath(format!(
@@ -647,6 +655,11 @@ impl CommitEngine {
             return Err(CommitError::ContainerNotFound(container_id));
         };
         self.check_path_policy(&next.path_meta)?;
+        if let Err(diag) =
+            validate_sal_layout_imports(&container_id, &next.path_meta, &external_imports)
+        {
+            return Err(CommitError::ValidationFailed(vec![diag]));
+        }
         if !tx.container_writes.contains_key(&container_id) {
             self.check_stage_limit(tx, 1)?;
         }

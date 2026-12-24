@@ -204,6 +204,15 @@ pub fn preview_tx_with_context(
             }
             Err(e) => fail("reading HEAD failed", &e),
         }
+        // @sace-calls changed_dependencies
+        match changed_dependencies(store, tx, &head.snapshot_id) {
+            Ok(changed) => stale_contracts = changed,
+            Err(e) => fail("reading dependency versions failed", &e),
+        }
+    }
+    if let Some(head) = head.as_ref()
+        && !tx.container_bases.is_empty()
+    {
         let cids: BTreeSet<String> = tx.container_bases.keys().cloned().collect();
         match store.get_containers_in_snapshot(&head.snapshot_id, &cids) {
             Ok(at_head) => {
@@ -214,11 +223,6 @@ pub fn preview_tx_with_context(
                 }
             }
             Err(e) => fail("reading HEAD containers failed", &e),
-        }
-        // @sace-calls changed_dependencies
-        match changed_dependencies(store, tx, &head.snapshot_id) {
-            Ok(changed) => stale_contracts = changed,
-            Err(e) => fail("reading dependency versions failed", &e),
         }
     }
     let mut collisions = scope_collisions(store, tx, check_snap).unwrap_or_else(|e| {

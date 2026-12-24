@@ -3,6 +3,7 @@ use super::baseline::{BaselineCheckContext, validate_with_baseline_subtraction};
 use super::delta::{
     Phase2DeltaOutcome, phase1_check_delta, phase2_cas_delta_with_advisories, reanalyze_tx_delta,
 };
+use super::layout_imports::validate_sal_layout_imports;
 use super::overlay::{FullView, container_guards};
 use super::{
     CheckedTx, CommitEngine, CommitError, CommitMeta, ContainerOps, Phase2Outcome, TxHandle, TxId,
@@ -136,8 +137,16 @@ impl CommitEngine {
             }
         }
 
-        // Check container existence for writes, then references and scope for checked symbols.
+        // Check container existence and layout directives, then references and scope.
+        // @sace-calls validate_sal_layout_imports
         let mut core_diags = Vec::new();
+        for (cid, ctr) in ops.writes {
+            if let Err(diag) =
+                validate_sal_layout_imports(cid, &ctr.path_meta, &ctr.external_imports)
+            {
+                core_diags.push(diag);
+            }
+        }
         for (sym_id, sv) in writes {
             if sv.alive && !overlay.containers.contains_key(&sv.container_id) {
                 core_diags.push(Diagnostic {

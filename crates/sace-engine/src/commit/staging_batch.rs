@@ -2,6 +2,7 @@ use super::analysis::{
     analysis_probe, analyze_batch, analyze_one, apply_analysis, load_slice_with_drift,
     needs_analysis,
 };
+use super::layout_imports::validate_sal_layout_imports;
 use super::overlay::{SnapView, StoreView, import_line_names, import_target_seeds};
 use super::staging::record_db_closure_load;
 use super::{CommitEngine, CommitError, TxHandle, TxId};
@@ -49,6 +50,9 @@ pub(super) fn prepare_import_updates(
             return Err(CommitError::ContainerNotFound(cid));
         };
         engine.check_path_policy(&next.path_meta)?;
+        if let Err(diag) = validate_sal_layout_imports(&cid, &next.path_meta, &external_imports) {
+            return Err(CommitError::ValidationFailed(vec![diag]));
+        }
         let changed_lines: Vec<String> = next
             .external_imports
             .iter()

@@ -123,6 +123,85 @@ pub(crate) fn import_items(text: &str) -> Vec<&str> {
     items
 }
 
+/// The Rust import entries of `text`, matching `sace-adapter-rs`'s `external_imports` layout:
+/// leading outer attributes (`#[...]`) and plain/outer comments (`//`, `/*`) attach to the
+/// following statement, indented or closing-bracket lines continue the item above, and a
+/// blank-line gap between items stays as leading newlines on the next entry.
+pub(crate) fn rust_import_items(text: &str) -> Vec<&str> {
+    let mut items: Vec<&str> = Vec::new();
+    let mut start = 0;
+    let mut end = 0;
+    let mut has_stmt = false;
+    let mut in_block_comment = false;
+    let mut attr_brackets = 0usize;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        let is_blank = trimmed.is_empty();
+        let continues =
+            in_block_comment || attr_brackets > 0 || line.starts_with([' ', '\t', '}', ')', ']']);
+        if has_stmt && !continues {
+            if is_blank {
+                let item_end = text[start..end].trim_end_matches('\n').len() + start;
+                if item_end > start {
+                    items.push(&text[start..item_end]);
+                }
+                start = item_end;
+                end += line.len();
+                has_stmt = false;
+                continue;
+            }
+            items.push(text[start..end].trim_end_matches('\n'));
+            start = end;
+            has_stmt = false;
+        }
+        end += line.len();
+        if in_block_comment {
+            if trimmed.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if attr_brackets > 0 {
+            for ch in trimmed.chars() {
+                match ch {
+                    '[' => attr_brackets += 1,
+                    ']' => attr_brackets = attr_brackets.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if is_blank {
+            continue;
+        }
+        let is_outer_attr = trimmed.starts_with("#[");
+        let is_plain_comment = trimmed.starts_with("//") && !trimmed.starts_with("//!");
+        let is_plain_block = trimmed.starts_with("/*") && !trimmed.starts_with("/*!");
+        if is_outer_attr {
+            for ch in trimmed.chars() {
+                match ch {
+                    '[' => attr_brackets += 1,
+                    ']' => attr_brackets = attr_brackets.saturating_sub(1),
+                    _ => {}
+                }
+            }
+        } else if is_plain_block {
+            if !trimmed.contains("*/") {
+                in_block_comment = true;
+            }
+        } else if !is_plain_comment {
+            has_stmt = true;
+        }
+    }
+    if end > start {
+        let tail = text[start..end].trim_end_matches('\n');
+        if !tail.trim().is_empty() {
+            items.push(tail);
+        }
+    }
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,5 +286,21 @@ mod tests {
             ["use a::{\n    b, c,\n};", "use d;", "import e"]
         );
         assert!(import_items("").is_empty());
+    }
+
+    #[test]
+    fn rust_import_items_attaches_outer_attrs_comments_and_gaps() {
+        assert_eq!(
+            rust_import_items("#[cfg(test)]\nuse std::io;\n// note\nuse std::fmt;\n"),
+            ["#[cfg(test)]\nuse std::io;", "// note\nuse std::fmt;"]
+        );
+        assert_eq!(
+            rust_import_items("use std::fmt;\n\n#[allow(unused)]\nuse crate::a;\n"),
+            ["use std::fmt;", "\n\n#[allow(unused)]\nuse crate::a;"]
+        );
+        assert_eq!(
+            rust_import_items("#![allow(dead_code)]\nuse std::io;\n"),
+            ["#![allow(dead_code)]", "use std::io;"]
+        );
     }
 }

@@ -1,3 +1,4 @@
+use super::layout_imports::{is_sal_layout_line, single_sal_layout};
 use super::{CommitEngine, CommitError, ContainerOps, TxHandle};
 use crate::adapter::LanguageAdapter;
 use crate::store::ObjectStore;
@@ -380,19 +381,49 @@ pub(super) fn with_imports(c: &Container, imports: &[String]) -> Container {
 /// Deterministic 3-way merge of two concurrent edits of one `external_imports` list: `theirs`
 /// (HEAD) order is kept, lines `ours` removed relative to `base` are dropped, and lines `ours`
 /// added are appended in `ours` order. Commutes with the symmetric merge on set contents.
-pub fn merge_imports(base: &[String], ours: &[String], theirs: &[String]) -> Vec<String> {
-    let removed: BTreeSet<&String> = base.iter().filter(|l| !ours.contains(l)).collect();
-    let mut out: Vec<String> = theirs
+///
+/// `# sal-layout ` lines are merged as a singleton slot: identical layouts deduplicate to one,
+/// while two distinct layouts (or modifying vs removing a layout) return `None` as a conflict.
+pub fn merge_imports(base: &[String], ours: &[String], theirs: &[String]) -> Option<Vec<String>> {
+    let base_layout = single_sal_layout(base).ok()?;
+    let ours_layout = single_sal_layout(ours).ok()?;
+    let theirs_layout = single_sal_layout(theirs).ok()?;
+    let winner = if ours_layout == theirs_layout {
+        ours_layout
+    } else if ours_layout == base_layout {
+        theirs_layout
+    } else if theirs_layout == base_layout {
+        ours_layout
+    } else {
+        return None;
+    };
+    let removed: BTreeSet<&String> = base
         .iter()
-        .filter(|l| !removed.contains(l))
-        .cloned()
+        .filter(|l| !is_sal_layout_line(l) && !ours.contains(l))
         .collect();
-    for line in ours {
-        if !base.contains(line) && !out.contains(line) {
+    let mut out: Vec<String> = Vec::with_capacity(theirs.len().max(ours.len()));
+    let mut placed_layout = false;
+    for line in theirs {
+        if is_sal_layout_line(line) {
+            if winner == Some(line) && !placed_layout {
+                out.push(line.clone());
+                placed_layout = true;
+            }
+        } else if !removed.contains(line) {
             out.push(line.clone());
         }
     }
-    out
+    for line in ours {
+        if !is_sal_layout_line(line) && !base.contains(line) && !out.contains(line) {
+            out.push(line.clone());
+        }
+    }
+    if let Some(layout) = winner
+        && !placed_layout
+    {
+        out.push(layout.clone());
+    }
+    Some(out)
 }
 
 /// Read-only view of one snapshot used by the Phase 2 container guards, so the full-snapshot

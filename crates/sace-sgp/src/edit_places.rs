@@ -72,9 +72,28 @@ pub(crate) fn edited_body(
     let shown = view.shown_places(old, whole_file);
     let edited = match (&hits[..], &shown[..]) {
         ([hit], []) => {
+            if whole_file {
+                return Err(unmatched(
+                    stored,
+                    old,
+                    "`old` is not in the file view as written",
+                ));
+            }
             let edited = replace_at(&stored.body, hit.clone(), new, fallback_style);
-            if !view.keeps_the_rest(adapter, overlay, stored, &edited) {
+            let Some(after) = FileView::after(adapter, overlay, stored, &edited) else {
+                return Err(unmatched(stored, old, NO_VIEW));
+            };
+            if after.text[..after.own.start] != view.text[..view.own.start]
+                || after.text[after.own.end..] != view.text[view.own.end..]
+            {
                 return Err(unmatched(stored, old, NOT_ONLY_ITS_OWN));
+            }
+            if edited != stored.body && after.text == view.text {
+                return Err(unmatched(
+                    stored,
+                    old,
+                    "the edit would not change the file view",
+                ));
             }
             Some(edited)
         }
@@ -155,6 +174,88 @@ pub(crate) fn check_one_place(
     }
     message.push_str("\nAdd surrounding lines to `old` until it fits one place");
     Err(message)
+}
+
+/// Verify that replacing `old` with `new` via updated `imports` produces the exact requested
+/// file projection when the adapter projects `external_imports`, and refuses ambiguous or
+/// mismatched header edits instead of silently reordering or moving attributes/comments.
+///
+/// # Errors
+/// Multi-place refusal if `old` fits several places, or exact-edit refusal if the projected
+/// file would differ from replacing `old` with `new` in place.
+// @sace-calls lines_around
+pub(crate) fn check_import_edit(
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    tx: &TxHandle,
+    container: &ContainerId,
+    imports: &[String],
+    old: &str,
+    new: &str,
+) -> Result<(), String> {
+    let ids = BTreeSet::from([container.clone()]);
+    let overlay =
+        CommitEngine::tx_overlay_containers(store, tx, &ids).map_err(|e| e.to_string())?;
+    let before = adapter.project_container(&overlay, container)?;
+    let places: Vec<(&String, String, Range<usize>)> = before
+        .files
+        .iter()
+        .flat_map(|(path, text)| {
+            let text = lf(text);
+            let places = occurrences(&text, old);
+            places.into_iter().map(move |at| (path, text.clone(), at))
+        })
+        .collect();
+    if places.len() > 1 {
+        let path = places[0].0;
+        let mut message =
+            format!("`old` fits more than one place in {path}, so nothing was changed:");
+        for (path, text, at) in places.iter().take(MAX_LISTED) {
+            let line = text[..at.start].matches('\n').count() + 1;
+            message.extend([format!("\n{path}:{line}:\n"), lines_around(text, at)]);
+        }
+        message.push_str("\nAdd surrounding lines to `old` until it fits one place");
+        return Err(message);
+    }
+    let mut after_overlay = overlay.clone();
+    if let Some(ctr) = after_overlay.containers.get_mut(container) {
+        ctr.external_imports = imports.to_vec();
+        ctr.rehash();
+    }
+    let after = adapter.project_container(&after_overlay, container)?;
+    match places.as_slice() {
+        [(path, before_lf, at)] => {
+            let wanted = [&before_lf[..at.start], &lf(new), &before_lf[at.end..]].concat();
+            let shown = after.files.get(*path).map(|text| lf(text));
+            if shown.as_deref() != Some(wanted.as_str()) {
+                return Err(format!(
+                    "cannot apply exact header edit in `{path}`: the projected file would not match the requested text; use `write_file` instead"
+                ));
+            }
+            Ok(())
+        }
+        [] => {
+            let path = overlay
+                .containers
+                .get(container)
+                .map_or(container.as_str(), |ctr| ctr.path_meta.as_str());
+            let imports_projected = after.files != before.files
+                || overlay.containers.get(container).is_some_and(|ctr| {
+                    ctr.external_imports.iter().any(|line| {
+                        let trimmed = line.trim();
+                        !trimmed.is_empty()
+                            && before.files.values().any(|text| lf(text).contains(trimmed))
+                    })
+                });
+            if imports_projected {
+                return Err(format!(
+                    "cannot apply exact header edit in `{path}`: `old` does not appear in the projected file; use `write_file` instead"
+                ));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 const NOT_ONLY_ITS_OWN: &str =

@@ -717,7 +717,9 @@ fn handle_update_container_imports(
             .ok_or_else(|| format!("tx not found: {tx_id}"))?;
         let cid = SgpServer::resolve_container_param(store, tx, &req.params)?;
         // Set by an edit that names only the file.
-        if let Some(old) = req.params.get("only_place_of").and_then(Value::as_str) {
+        if req.params.get("replaced_with").is_none()
+            && let Some(old) = req.params.get("only_place_of").and_then(Value::as_str)
+        {
             // @sace-calls check_one_place
             crate::edit_places::check_one_place(store, adapter, tx, &cid, old)?;
         }
@@ -780,6 +782,17 @@ fn handle_update_container_imports(
         }
         out
     };
+    if let (Some(old), Some(new)) = (
+        req.params.get("only_place_of").and_then(Value::as_str),
+        req.params.get("replaced_with").and_then(Value::as_str),
+    ) {
+        let tx = server
+            .commit_engine
+            .active_tx(tx_id)
+            .ok_or_else(|| format!("tx not found: {tx_id}"))?;
+        // @sace-calls check_import_edit
+        crate::edit_places::check_import_edit(store, adapter, tx, &cid, &imports, old, new)?;
+    }
     let before: BTreeSet<SymbolId> = server
         .commit_engine
         .active_tx(tx_id)
