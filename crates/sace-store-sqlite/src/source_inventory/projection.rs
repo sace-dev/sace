@@ -1,15 +1,17 @@
 //! Materialize an authored graph delta against the immutable source at its CAS parent.
 
+use super::layout::{patch_lines, reads_alike};
 use super::{
     SourceChange, SourceInput, SourceKind, SourceStatus,
     queries::{read_source_in, record_at},
 };
 use crate::SqliteStore;
 use rusqlite::Connection;
+use sace_engine::commit::StagedSourceWrite;
 use sace_engine::slice::{MemberIndex, native_projected_segments, splice_projection};
 use sace_engine::{DeltaCommit, LanguageAdapter, SplicePolicy, StoreError, TxHandle};
 use sace_host::{SOURCE_ENCODINGS_MAX_BYTES, SOURCE_ENCODINGS_PATH, SourceEncodings};
-use sace_model::{ContainerId, ProjectedContainer, Snapshot, SymbolId, SymbolVersion};
+use sace_model::{Container, ContainerId, ProjectedContainer, Snapshot, SymbolId, SymbolVersion};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 
@@ -114,7 +116,7 @@ impl Projection<'_> {
                     ));
                 }
                 explicit_seen.insert(after.path_meta.as_str());
-                self.explicit_file(&after.path_meta, target, before.is_some(), exact)?
+                self.explicit_file(after, &after_proj, before.is_some(), exact)?
             } else if let Some(before) = before {
                 let base_proj = base_index
                     .project(self.adapter, cid)
@@ -184,41 +186,75 @@ impl Projection<'_> {
         Ok(result)
     }
 
+    /// The bytes of a staged whole-file write, with the later edits of its transaction in them.
     fn explicit_file(
         &self,
-        path: &str,
-        target: &str,
+        container: &Container,
+        after: &ProjectedContainer,
         previously_indexed: bool,
-        write: &sace_engine::commit::StagedSourceWrite,
+        write: &StagedSourceWrite,
     ) -> Result<SourceInput, StoreError> {
-        if sace_model::sha256_hex(target.as_bytes()) != write.projection_hash {
-            return Err(cannot_publish(
-                path,
-                "the staged whole-file projection changed; stage the accepted bytes again",
-            ));
-        }
+        // @sace-calls edited_content
+        let path = container.path_meta.as_str();
+        let target = projected_text(after, path)?;
+        let as_staged = sace_model::sha256_hex(target.as_bytes()) == write.projection_hash;
+        let base_is_current = self.same_record(path, &write.base_commit)?;
+        // Without a concurrent change of the file, only this transaction can have changed its
+        // projection.
+        let own_edits = write.projection.as_ref().filter(|_| base_is_current);
+        let content = match own_edits {
+            _ if as_staged => write.content.clone(),
+            Some(before) => self.edited_content(container, (before, after), write)?,
+            None => {
+                return Err(cannot_publish(
+                    path,
+                    "the staged whole-file projection changed; stage the accepted bytes again",
+                ));
+            }
+        };
         let executable = if previously_indexed {
             self.existing_file(path)?
         } else {
             false
         };
-        if write.base_commit != self.commit {
-            super::require_revision(self.conn, &write.base_commit)?;
-            let prior = record_at(self.conn, &write.base_commit, path.as_bytes())?;
-            let current = record_at(self.conn, self.commit, path.as_bytes())?;
-            if prior != current {
-                return Err(cannot_publish(
-                    path,
-                    "the exact base file changed concurrently",
-                ));
-            }
+        if !base_is_current {
+            return Err(cannot_publish(
+                path,
+                "the exact base file changed concurrently",
+            ));
         }
         let bytes = self
             .encodings
             .for_path(path)
-            .encode(write.content.clone())
+            .encode(content)
             .map_err(|err| cannot_publish(path, err))?;
         file_input(path, executable, bytes)
+    }
+
+    /// Whether the file at `path` is the one that `base_commit` has.
+    fn same_record(&self, path: &str, base_commit: &str) -> Result<bool, StoreError> {
+        if base_commit == self.commit {
+            return Ok(true);
+        }
+        super::require_revision(self.conn, base_commit)?;
+        let prior = record_at(self.conn, base_commit, path.as_bytes())?;
+        Ok(prior == record_at(self.conn, self.commit, path.as_bytes())?)
+    }
+
+    /// The staged content of `write` with the change from `before`, the projection it was
+    /// staged with, to `after`.
+    fn edited_content(
+        &self,
+        container: &Container,
+        (before, after): (&ProjectedContainer, &ProjectedContainer),
+        write: &StagedSourceWrite,
+    ) -> Result<String, StoreError> {
+        let path = container.path_meta.as_str();
+        if write.is_projection() {
+            return projected_text(after, path).map(str::to_owned);
+        }
+        let language = &container.language;
+        self.splice(path, path, before, after, language, &write.content)
     }
 
     fn existing_file(&self, path: &str) -> Result<bool, StoreError> {
@@ -283,6 +319,20 @@ impl Projection<'_> {
         language: &str,
         text: &str,
     ) -> Result<String, StoreError> {
+        // A file that is its own projection becomes the next one, whatever changed.
+        if projected_text(before, old_path)? == text {
+            return projected_text(after, new_path).map(str::to_owned);
+        }
+        // The stored symbols can have another layout than the file. An edit of some lines leaves
+        // the others as they are, if the file then reads as the edited symbols do.
+        // @sace-calls patch_lines
+        // @sace-calls reads_alike
+        let wanted = projected_text(after, new_path)?;
+        if let Some(next) = patch_lines(text, projected_text(before, old_path)?, wanted)
+            && reads_alike(self.adapter, new_path, &next, wanted)
+        {
+            return Ok(next);
+        }
         if self.adapter.splice_policy(language) != SplicePolicy::WholeProjection
             && let Some((base, target)) = native_projected_segments(before, old_path)
                 .zip(native_projected_segments(after, new_path))

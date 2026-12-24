@@ -14,6 +14,7 @@
 //!   pass/fail with an output tail); `--json` prints the raw tool reply instead.
 
 mod args;
+mod followed_ref;
 mod handles;
 mod log;
 mod output;
@@ -104,10 +105,18 @@ async fn run(parsed: &Parsed) -> Result<bool> {
     }
     let has_tx = open_tx.is_some();
     let plan = plan(parsed, has_tx, &read_stdin_input)?;
+    // What a raw pipeline names itself counts like the options.
+    let names = |field: &str| matches!(&plan, Plan::Raw(raw) if !raw["tx"][field].is_null());
+    let names_ref = global.ref_name.is_some() || export_branch.is_some() || names("ref");
+    let names_tx = global.tx.is_some() || names("tx_id");
     let build = |state: &SessionState| -> Result<Value> {
         // @sace-calls build_pipeline_payload
-        Ok(build_pipeline_payload(&plan, &global, state, export_branch))
+        let payload = build_pipeline_payload(&plan, &global, state, export_branch);
+        // @sace-calls refuse_write
+        followed_ref::refuse_write(state, &payload, names_ref || names_tx)?;
+        Ok(payload)
     };
+    session.names_ref = names_ref;
     let allow_retry_without_tx = can_retry_after_tx_loss(parsed)
         || (parsed.command == "pr" && parsed.flag("export-only"))
         || (parsed.command == "analyze"

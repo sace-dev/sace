@@ -716,6 +716,11 @@ fn handle_update_container_imports(
             .active_tx(tx_id)
             .ok_or_else(|| format!("tx not found: {tx_id}"))?;
         let cid = SgpServer::resolve_container_param(store, tx, &req.params)?;
+        // Set by an edit that names only the file.
+        if let Some(old) = req.params.get("only_place_of").and_then(Value::as_str) {
+            // @sace-calls check_one_place
+            crate::edit_places::check_one_place(store, adapter, tx, &cid, old)?;
+        }
         let ctr = SgpServer::staged_container(store, tx, &cid)?;
         let language = ctr
             .as_ref()

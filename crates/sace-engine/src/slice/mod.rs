@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 mod graph;
+mod line_merge;
 mod plan;
 mod single;
 mod splice;

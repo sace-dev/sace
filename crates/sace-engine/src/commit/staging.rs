@@ -102,6 +102,7 @@ impl CommitEngine {
             base_commit: tx.base_commit.clone(),
             content,
             projection_hash: sace_model::sha256_hex(text.as_bytes()),
+            projection: Some(projected),
         };
         self.txs
             .get_mut(&tx_id)
@@ -316,6 +317,28 @@ impl CommitEngine {
         mut symbol: SymbolVersion,
         contract_override: Option<Contract>,
     ) -> Result<Vec<Diagnostic>, CommitError> {
+        // @sace-calls check_create
+        let staged = self.tx(tx_id)?.writes.iter().collect();
+        self.check_create(store, tx_id, &staged, &mut symbol)?;
+        self.stage_write_with_contract(
+            store,
+            adapter,
+            tx_id,
+            symbol,
+            BTreeSet::new(),
+            contract_override,
+        )
+    }
+
+    /// Mark `symbol` alive and check that it can be created next to `staged`, the symbol writes
+    /// that shadow the base: a live container, an unused id and an unused scope key.
+    fn check_create(
+        &self,
+        store: &dyn ObjectStore,
+        tx_id: TxId,
+        staged: &BTreeMap<&SymbolId, &SymbolVersion>,
+        symbol: &mut SymbolVersion,
+    ) -> Result<(), CommitError> {
         let tx = self.tx(tx_id)?;
         let sid = symbol.symbol_id.clone();
         if sid.trim().is_empty() {
@@ -326,26 +349,23 @@ impl CommitEngine {
         }
         symbol.alive = true;
         let key = symbol.scope_key();
-        if let Some((existing, _)) = tx
-            .writes
+        let in_tx = staged
             .iter()
             .find(|(_, sv)| sv.alive && sv.scope_key() == key)
-        {
-            return Err(CommitError::ScopeCollision {
-                key: Box::new(key),
-                existing: existing.clone(),
-            });
-        }
-        let exclude: BTreeSet<SymbolId> = tx.writes.keys().cloned().collect();
-        if let Some(existing) =
+            .map(|(existing, _)| (*existing).clone());
+        let existing = if in_tx.is_some() {
+            in_tx
+        } else {
+            let exclude: BTreeSet<SymbolId> = staged.keys().map(|id| (*id).clone()).collect();
             store.find_scope_collision_in_snapshot(&tx.base_snapshot_id, &key, &exclude)?
-        {
+        };
+        if let Some(existing) = existing {
             return Err(CommitError::ScopeCollision {
                 key: Box::new(key),
                 existing,
             });
         }
-        if tx.writes.contains_key(&sid)
+        if staged.contains_key(&sid)
             || store
                 .get_symbol_in_snapshot(&tx.base_snapshot_id, &sid)?
                 .is_some()
@@ -353,14 +373,33 @@ impl CommitEngine {
             return Err(CommitError::SymbolExists(sid));
         }
         symbol.rehash();
-        self.stage_write_with_contract(
-            store,
-            adapter,
-            tx_id,
-            symbol,
-            BTreeSet::new(),
-            contract_override,
-        )
+        Ok(())
+    }
+
+    /// Stage every symbol change of one file as ONE batch: `changes` (rewrites and tombstones,
+    /// with the containers they reorder), then `creates`, each checked as by
+    /// [`Self::stage_create_symbol`]. A symbol is analysed with the whole file in place, so a
+    /// parent whose text is only valid around its members can arrive together with them.
+    pub fn stage_file_symbols(
+        &mut self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx_id: TxId,
+        changes: Vec<(SymbolVersion, BTreeSet<ContainerId>)>,
+        mut creates: Vec<SymbolVersion>,
+    ) -> Result<Vec<Diagnostic>, CommitError> {
+        // @sace-calls check_create
+        let mut staged: BTreeMap<&SymbolId, &SymbolVersion> =
+            self.tx(tx_id)?.writes.iter().collect();
+        staged.extend(changes.iter().map(|(sv, _)| (&sv.symbol_id, sv)));
+        for symbol in &mut creates {
+            self.check_create(store, tx_id, &staged, symbol)?;
+            staged.insert(&symbol.symbol_id, symbol);
+        }
+        drop(staged);
+        let mut writes = changes;
+        writes.extend(creates.into_iter().map(|sv| (sv, BTreeSet::new())));
+        self.stage_writes(store, adapter, tx_id, writes)
     }
 
     /// Stage a new container (`create_container`). `path_meta` must be a safe relative path and
@@ -547,6 +586,8 @@ impl CommitEngine {
             tx.writes.insert(sid, sv.deleted());
         }
         tx.container_writes.remove(&container_id);
+        tx.staged_source_writes
+            .retain(|_, write| write.container_id != container_id);
         if created_here {
             tx.container_bases.remove(&container_id);
         } else {

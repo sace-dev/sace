@@ -620,6 +620,7 @@ pub(super) fn prepare_file_edit<D: FnMut(&str, Value) -> ToolResponse>(
     if matches.is_empty() {
         if let Some(mut params) = import_replacement(&container, path, tx_id, old, new) {
             params["validate"] = validate.cloned().unwrap_or(Value::Bool(false));
+            params["only_place_of"] = json!(old);
             return Ok(("update_container_imports", params));
         }
         // @sace-calls may_show

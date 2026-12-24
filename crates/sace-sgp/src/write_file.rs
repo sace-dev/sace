@@ -456,6 +456,35 @@ impl SgpServer {
         Err(fail(detail, code, None, message))
     }
 
+    /// Stage the symbols of `text`, the new content of the existing file `path`, inside the
+    /// caller's deferred unit. Returns its container.
+    // @sace-calls existing_container
+    // @sace-calls import_file
+    // @sace-calls plan_write_file
+    pub(crate) fn stage_file_text(
+        &mut self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx_id: u64,
+        path: &str,
+        text: &str,
+    ) -> Result<ContainerId, String> {
+        let tx = self
+            .commit_engine
+            .active_tx(tx_id)
+            .ok_or_else(|| format!("tx not found: {tx_id}"))?;
+        let current = existing_container(store, tx, path)?
+            .ok_or_else(|| format!("`{path}` is not a file of the transaction"))?;
+        let (imported, symbols) = import_file(adapter, path, text)?;
+        self.plan_write_file(store, tx_id, Some(&current), imported, &symbols)
+            .and_then(|plan| self.stage_write_file(store, adapter, tx_id, plan))
+            .map_err(|failure| match failure {
+                Failure::Commit(error) => error.to_string(),
+                Failure::Refused(_, message) => message,
+            })?;
+        Ok(current.container_id)
+    }
+
     /// Diff the imported file against its live container (if any) into a [`Plan`].
     fn plan_write_file(
         &self,
@@ -645,25 +674,22 @@ impl SgpServer {
                 imports,
             )?;
         }
-        for tombstone in plan.deletes {
-            self.commit_engine
-                .stage_write(store, adapter, tx_id, tombstone, touched.clone())?;
-        }
-        // Rewrites (re-ranks included) precede creates: a create is analysed against its
-        // module projected at the file's final order, and a rewrite can free a scope key.
-        for rewrite in plan.rewrites {
+        // One batch: a class is analysed together with the members cut out of its text.
+        let mut edits: Vec<_> = plan
+            .deletes
+            .into_iter()
+            .map(|tombstone| (tombstone, touched.clone()))
+            .collect();
+        edits.extend(plan.rewrites.into_iter().map(|rewrite| {
             let order = if rewrite.rank {
                 touched.clone()
             } else {
                 BTreeSet::new()
             };
-            self.commit_engine
-                .stage_write(store, adapter, tx_id, rewrite.next, order)?;
-        }
-        for fresh in plan.creates {
-            self.commit_engine
-                .stage_create_symbol(store, adapter, tx_id, fresh, None)?;
-        }
+            (rewrite.next, order)
+        }));
+        self.commit_engine
+            .stage_file_symbols(store, adapter, tx_id, edits, plan.creates)?;
         Ok(json!({
             "ok": true,
             "staged": changed,

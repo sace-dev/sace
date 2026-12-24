@@ -1,4 +1,4 @@
-use super::splice::{identifier_rename, merge_lines, unique_find};
+use super::splice::{identifier_rename, unique_find};
 use super::{
     GENERATED_BANNER_MARKER, ProjectedSegment, build_mixed_snapshot, edit_graph, is_banner_line,
     parse_name_status_z, plan_slices, projected_segments, splice_projection, strip_banner,
@@ -740,57 +740,6 @@ fn a_header_added_to_a_headerless_file_is_separated_by_one_blank_line() {
     assert_eq!(
         splice_projection(greet, &base, &target),
         Some(format!("{first}\n\n{greet}"))
-    );
-}
-
-#[test]
-fn merge_lines_keeps_human_order_and_refuses_ambiguity() {
-    let before = "import a;\nimport b;\n";
-    // Added after the line it follows in the projection; removed where the human has it.
-    assert_eq!(
-        merge_lines(
-            "import b;\n// keep\nimport a;\n",
-            before,
-            "import a;\nimport ab;\nimport b;\n"
-        ),
-        Some("import b;\n// keep\nimport a;\nimport ab;\n".into())
-    );
-    assert_eq!(
-        merge_lines("import b;\nimport a;\n", before, "import b;\n"),
-        Some("import b;\n".into())
-    );
-    // Emptying the whole block removes the blank line that separated it from the code.
-    assert_eq!(
-        merge_lines("import b;\nimport a;\n\n", before, ""),
-        Some(String::new())
-    );
-    // First line added: before the line it precedes.
-    assert_eq!(
-        merge_lines(
-            "import b;\nimport a;\n",
-            before,
-            "import _;\nimport a;\nimport b;\n"
-        ),
-        Some("import b;\nimport _;\nimport a;\n".into())
-    );
-    // An anchor or removed line the human file holds twice (or not at all) is ambiguous.
-    assert_eq!(
-        merge_lines(
-            "import a;\nimport a;\nimport b;\n",
-            before,
-            "import a;\nimport c;\nimport b;\n"
-        ),
-        None
-    );
-    assert_eq!(merge_lines("import b;\n", before, "import b;\n"), None);
-    // An anchor on the region's unterminated last line cannot take a line after it.
-    assert_eq!(
-        merge_lines(
-            "import b;\nimport a;",
-            before,
-            "import b;\nimport a;\nimport c;\n"
-        ),
-        None
     );
 }
 

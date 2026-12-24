@@ -336,6 +336,7 @@ fn record_adopted_session(
     }
     if let Some(ref_name) = body.pointer("/tx/ref_name").and_then(Value::as_str) {
         state.ref_name = Some(ref_name.to_owned());
+        state.lost_ref = None;
     }
     state.save(&path)
 }

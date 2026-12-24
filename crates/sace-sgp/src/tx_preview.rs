@@ -7,13 +7,15 @@
 //! since `begin_tx` (`base_stale`), the Phase 2 guards are evaluated against `HEAD` (write and
 //! container conflicts, scope collisions with symbols created concurrently, dependencies whose
 //! version changed under the tx) and, absent conflicts, Phase 1 runs again at `HEAD`, exactly
-//! as `commit` would retry. Failures are reported as data (`would_commit: false`), never as a
+//! as `commit` would retry. A tx that passes is also written into the exact bytes of its files,
+//! which are then dropped, since a file can refuse that. Failures are reported as data (`would_commit: false`), never as a
 //! tool error, so the agent can fix, `rebase_tx` and commit the same tx.
 
 use crate::{SgpServer, tx_param};
 use sace_engine::{
-    CheckedTx, CommitError, LanguageAdapter, ObjectStore, TxHandle, commit_policy_violations,
-    phase1_check_delta, reanalyze_tx_delta, same_container_meta,
+    CheckedTx, CommitError, LanguageAdapter, ObjectStore, StoreError, TxHandle,
+    check_projected_files, commit_policy_violations, phase1_check_delta, reanalyze_tx_delta,
+    same_container_meta,
 };
 use sace_model::{
     AdapterAdvisory, CallerPolicyScope, Commit, Diagnostic, PolicyViolation, SymbolId,
@@ -78,6 +80,40 @@ pub fn preview_tx_report(
         None,
         &CallerPolicyScope::unrestricted_admin(),
     )
+}
+
+/// Dependencies of staged writes (not written by `tx`) whose version changed since its base.
+fn changed_dependencies(
+    store: &dyn ObjectStore,
+    tx: &TxHandle,
+    head_snapshot: &str,
+) -> Result<Vec<Value>, StoreError> {
+    let mut referenced_by: BTreeMap<SymbolId, Vec<&SymbolId>> = BTreeMap::new();
+    for (sid, sv) in tx.writes.iter().filter(|(_, sv)| sv.alive) {
+        for dep in sv.resolved_deps() {
+            if !tx.writes.contains_key(&dep) {
+                referenced_by.entry(dep).or_default().push(sid);
+            }
+        }
+    }
+    let deps: BTreeSet<SymbolId> = referenced_by.keys().cloned().collect();
+    let at_base = store.get_symbols_in_snapshot(&tx.base_snapshot_id, &deps)?;
+    let at_head = store.get_symbols_in_snapshot(head_snapshot, &deps)?;
+    let mut changed = Vec::new();
+    for (dep, users) in &referenced_by {
+        let (b, h) = (at_base.get(dep), at_head.get(dep).filter(|s| s.alive));
+        if b.map(|s| &s.version_hash) != h.map(|s| &s.version_hash) {
+            changed.push(json!({
+                "symbol_id": dep,
+                "previous_version": b.map(|s| &s.version_hash),
+                "current_version": h.map(|s| &s.version_hash),
+                "contract_changed": b.map(SymbolVersion::face) != h.map(SymbolVersion::face),
+                "alive_at_head": h.is_some(),
+                "referenced_by": users,
+            }));
+        }
+    }
+    Ok(changed)
 }
 
 /// [`preview_tx_report`] with the caller's repository checkout root and policy scope so `sace.toml`
@@ -179,35 +215,9 @@ pub fn preview_tx_with_context(
             }
             Err(e) => fail("reading HEAD containers failed", &e),
         }
-        // Dependencies of staged writes (not written here) whose version changed under the tx.
-        let mut referenced_by: BTreeMap<SymbolId, Vec<&SymbolId>> = BTreeMap::new();
-        for (sid, sv) in tx.writes.iter().filter(|(_, sv)| sv.alive) {
-            for dep in sv.resolved_deps() {
-                if !tx.writes.contains_key(&dep) {
-                    referenced_by.entry(dep).or_default().push(sid);
-                }
-            }
-        }
-        let deps: BTreeSet<SymbolId> = referenced_by.keys().cloned().collect();
-        let both = store
-            .get_symbols_in_snapshot(&tx.base_snapshot_id, &deps)
-            .and_then(|b| Ok((b, store.get_symbols_in_snapshot(&head.snapshot_id, &deps)?)));
-        match both {
-            Ok((at_base, at_head)) => {
-                for (dep, users) in &referenced_by {
-                    let (b, h) = (at_base.get(dep), at_head.get(dep).filter(|s| s.alive));
-                    if b.map(|s| &s.version_hash) != h.map(|s| &s.version_hash) {
-                        stale_contracts.push(json!({
-                            "symbol_id": dep,
-                            "previous_version": b.map(|s| &s.version_hash),
-                            "current_version": h.map(|s| &s.version_hash),
-                            "contract_changed": b.map(SymbolVersion::face) != h.map(SymbolVersion::face),
-                            "alive_at_head": h.is_some(),
-                            "referenced_by": users,
-                        }));
-                    }
-                }
-            }
+        // @sace-calls changed_dependencies
+        match changed_dependencies(store, tx, &head.snapshot_id) {
+            Ok(changed) => stale_contracts = changed,
             Err(e) => fail("reading dependency versions failed", &e),
         }
     }
@@ -258,6 +268,13 @@ pub fn preview_tx_with_context(
                     } else {
                         base_checked.filter(|_| !base_stale)
                     };
+                // The commit also puts the edits back into the bytes of their files.
+                if let (Some(head), Some(checked)) = (&head, &checked)
+                    && conflict_free
+                    && let Err(e) = check_projected_files(store, adapter, &rt, checked, head)
+                {
+                    fail("writing the files failed", &e);
+                }
                 // Judged even when Phase 1 refused the tx, so one report names both.
                 if let Some(head) = &head {
                     let checked = checked.as_ref().map(|checked| &checked.checked);

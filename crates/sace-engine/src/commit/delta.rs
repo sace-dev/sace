@@ -421,7 +421,6 @@ pub fn phase2_cas_delta_with_advisories(
     >,
 ) -> Result<(Phase2DeltaOutcome, Vec<AdapterAdvisory>), CommitError> {
     let checked = &checked_delta.checked;
-    let ops = tx.container_ops();
     let write_ids: BTreeSet<SymbolId> = tx.writes.keys().cloned().collect();
     let base_written = store.get_symbols_in_snapshot(&tx.base_snapshot_id, &write_ids)?;
 
@@ -533,29 +532,7 @@ pub fn phase2_cas_delta_with_advisories(
     }
     let warnings = checked.check_adapter_advisories(&policy, adapter)?;
 
-    // O(k) Atomic Delta Commit! Load only containers touched by writes/derived/ops.
-    let mut ctr_ids: BTreeSet<ContainerId> = tx.order_touched.clone();
-    ctr_ids.extend(ops.writes.keys().cloned());
-    for (id, sv) in checked.derived_writes.iter().chain(tx.writes.iter()) {
-        ctr_ids.insert(sv.container_id.clone());
-        if let Some(prev) = head_written.get(id) {
-            ctr_ids.insert(prev.container_id.clone());
-        }
-    }
-    for cid in ops.deleted {
-        ctr_ids.remove(cid);
-    }
-    let head_ctrs = store.get_containers_in_snapshot(&head_snap_id, &ctr_ids)?;
-    let source_parent = store.has_source_revision(&head_cid)?;
-    let step = build_authored_delta_step(
-        tx,
-        &checked.derived_writes,
-        meta,
-        (&head_cid, &head_snap_id, head_commit.seq),
-        &head_written,
-        &head_ctrs,
-        source_parent,
-    );
+    let step = step_onto(&*store, tx, &checked.derived_writes, meta, &head_commit)?;
     store.commit_projected_delta(step.as_delta_commit(pins), adapter, tx)?;
     Ok((
         Phase2DeltaOutcome::Landed {
@@ -564,6 +541,66 @@ pub fn phase2_cas_delta_with_advisories(
         },
         warnings,
     ))
+}
+
+/// The delta that lands `tx` on `head`: only containers touched by writes, derived writes and
+/// container operations are loaded.
+// @sace-calls build_authored_delta_step
+fn step_onto(
+    store: &dyn ObjectStore,
+    tx: &TxHandle,
+    derived_writes: &BTreeMap<SymbolId, SymbolVersion>,
+    meta: &CommitMeta,
+    head: &Commit,
+) -> Result<OwnedDeltaStep, CommitError> {
+    let ops = tx.container_ops();
+    let written: BTreeSet<SymbolId> = tx
+        .writes
+        .keys()
+        .chain(derived_writes.keys())
+        .cloned()
+        .collect();
+    let head_written = store.get_symbols_in_snapshot(&head.snapshot_id, &written)?;
+    let mut ctr_ids: BTreeSet<ContainerId> = tx.order_touched.clone();
+    ctr_ids.extend(ops.writes.keys().cloned());
+    for (id, sv) in derived_writes.iter().chain(tx.writes.iter()) {
+        ctr_ids.insert(sv.container_id.clone());
+        if let Some(prev) = head_written.get(id) {
+            ctr_ids.insert(prev.container_id.clone());
+        }
+    }
+    for cid in ops.deleted {
+        ctr_ids.remove(cid);
+    }
+    let head_ctrs = store.get_containers_in_snapshot(&head.snapshot_id, &ctr_ids)?;
+    Ok(build_authored_delta_step(
+        tx,
+        derived_writes,
+        meta,
+        (&head.commit_id, &head.snapshot_id, head.seq),
+        &head_written,
+        &head_ctrs,
+        store.has_source_revision(&head.commit_id)?,
+    ))
+}
+
+/// Whether the store could write the files of `tx` on top of `head`, for a dry run: what
+/// [`phase2_cas_delta`] does after its guards, without landing it.
+///
+/// # Errors
+/// The refusal that the commit would get.
+// @sace-calls step_onto
+pub fn check_projected_files(
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    tx: &TxHandle,
+    checked: &CheckedDeltaTx,
+    head: &Commit,
+) -> Result<(), CommitError> {
+    let derived = &checked.checked.derived_writes;
+    let step = step_onto(store, tx, derived, &CommitMeta::default(), head)?;
+    let delta = step.as_delta_commit(CommitPins::NONE);
+    Ok(store.check_projected_delta(delta, adapter, tx)?)
 }
 
 /// Owned inputs for one step in a linear delta commit chain ([`ObjectStore::commit_delta_chain_cas`]).

@@ -168,6 +168,29 @@ impl GitSyncLanding<'_> {
     }
 }
 
+/// The default [`ObjectStore::commit_git_sync`]: land, then record the sha and the ref cursor.
+fn land_git_sync<S: ObjectStore + ?Sized>(
+    store: &mut S,
+    landing: GitSyncLanding<'_>,
+    git_sha: &str,
+) -> Result<CommitId, StoreError> {
+    let sha = normalized_git_sha(git_sha)?;
+    let commit_id = match landing {
+        GitSyncLanding::Delta(delta) => store.commit_delta_full(delta)?,
+        GitSyncLanding::Ref {
+            ref_name,
+            expected,
+            commit_id,
+        } => {
+            store.cas_ref(ref_name, expected, commit_id.to_owned())?;
+            commit_id.to_owned()
+        }
+    };
+    store.record_git_sha(&sha, &commit_id)?;
+    store.record_git_ref_cursor(landing.ref_name(), &sha, &commit_id)?;
+    Ok(commit_id)
+}
+
 /// A full lowercase-normalized Git commit SHA (at least 7 hex digits), else
 /// `StoreError::Backend`. The check every `record_git_sha` / `record_git_ref_cursor` applies.
 ///

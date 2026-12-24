@@ -593,6 +593,11 @@ pub(super) fn commit_batch_to_tx(
     }
     for d in deletes {
         tx.container_writes.remove(&d.cid);
+        // The symbols moved to another file. Bytes that only this write has did not, and the
+        // commit refuses to lose them.
+        // @sace-calls is_projection
+        tx.staged_source_writes
+            .retain(|_, write| write.container_id != d.cid || !write.is_projection());
         if d.created_here {
             tx.container_bases.remove(&d.cid);
         } else {

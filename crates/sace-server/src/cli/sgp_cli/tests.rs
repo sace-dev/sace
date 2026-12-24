@@ -235,6 +235,7 @@ fn sgp_session_state_persists_atomically_and_privately() -> TestResult {
         protocol_version: Some("2025-03-26".into()),
         tx_id: Some(4),
         ref_name: Some("feat".into()),
+        lost_ref: None,
         repo_id: "demo".into(),
         origin: "http://h".into(),
         session_key: "default".into(),

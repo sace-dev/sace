@@ -54,8 +54,10 @@ Legacy aliases still accepted: preview, split, export-git.
 
 Global options:
   --json              Print the raw JSON reply (hoists top-level `seam_signals` on `diff`)
-  --ref <branch>      Target SACE ref (default: `main`; sticky; use only for the 4 rare branch cases)
-  --tx <id>           Use this transaction instead of the sticky one
+  --ref <branch>      Target SACE ref (default: `main`; sticky; use only for the 4 rare branch cases).
+                      When the followed branch is deleted, reads go back to `main` and writes are
+                      refused until a command names a branch, `--ref main` included
+  --tx <id>           Use this transaction for this command only (`tx adopt` switches)
   --no-tx             Read without a transaction; retain handles per session and ref
   --repo <id>         Repository (default: the one containing the current directory)
   --server <url>      Remote SACE server (origin or repository SGP URL)

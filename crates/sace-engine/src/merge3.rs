@@ -21,7 +21,7 @@ const MAX_EDIT_DISTANCE: usize = 2048;
 /// For each index of `base`, the index of `other` it is matched with by a longest common
 /// subsequence (strictly increasing over the matched entries), or `None` when the edit distance
 /// exceeds [`MAX_EDIT_DISTANCE`]. Common prefixes and suffixes are matched directly.
-fn lcs_matching<T: PartialEq>(base: &[T], other: &[T]) -> Option<Vec<Option<usize>>> {
+pub fn lcs_matching<T: PartialEq>(base: &[T], other: &[T]) -> Option<Vec<Option<usize>>> {
     let mut out = vec![None; base.len()];
     let prefix = base.iter().zip(other).take_while(|(x, y)| x == y).count();
     let suffix = base[prefix..]
@@ -45,6 +45,34 @@ fn lcs_matching<T: PartialEq>(base: &[T], other: &[T]) -> Option<Vec<Option<usiz
         }
     }
     Some(out)
+}
+
+/// [`lcs_matching`] from the end of both: among equal entries it can match other ones. An edit has
+/// one reading only if both matchings give the same result.
+pub fn lcs_matching_from_end<T: PartialEq>(base: &[T], other: &[T]) -> Option<Vec<Option<usize>>> {
+    let reversed = |entries: &[T]| -> Vec<usize> { (0..entries.len()).rev().collect() };
+    let entries = |entries: &'_ [T], order: Vec<usize>| -> Option<Vec<usize>> {
+        // Every entry as the position of the first one equal to it.
+        order
+            .into_iter()
+            .map(|at| {
+                let entry = entries.get(at)?;
+                let known = base.iter().position(|known| known == entry);
+                Some(known.unwrap_or(base.len() + at))
+            })
+            .collect()
+    };
+    let matching = lcs_matching(
+        &entries(base, reversed(base))?,
+        &entries(other, reversed(other))?,
+    )?;
+    Some(
+        matching
+            .into_iter()
+            .rev()
+            .map(|at| at.map(|at| other.len() - 1 - at))
+            .collect(),
+    )
 }
 
 /// Myers' `O((N + M) * D)` greedy LCS: the matched `(left_index, right_index)` pairs,

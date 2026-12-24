@@ -804,6 +804,12 @@ pub(super) fn render_tx_status(state: Option<&SessionState>, key: &str) -> Strin
     if let Some(ref_name) = &state.ref_name {
         let _ = writeln!(out, "ref {ref_name}");
     }
+    if let Some(lost) = &state.lost_ref {
+        let _ = writeln!(
+            out,
+            "branch {lost} was deleted: name a branch with --ref before writing"
+        );
+    }
     out
 }
 

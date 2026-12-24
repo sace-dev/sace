@@ -70,6 +70,41 @@ fn assert_pure_crlf(text: &str) {
     assert_eq!(crlf, lf, "found mixed LF/CRLF line endings: {text:?}");
 }
 
+/// The white space at the ends of a stored text is the layout of its file, and many tools trim it.
+#[test]
+fn a_symbol_written_back_trimmed_keeps_the_white_space_at_its_ends() {
+    let source = "pub fn alpha() -> i32 {\n    1\n}\n";
+    let (mut server, mut store, adapter) = seed_rust_store(&[("src/lib.rs", source)]);
+    let sid = store
+        .get_snapshot(
+            &store
+                .get_commit(&store.get_ref("main").unwrap())
+                .unwrap()
+                .snapshot_id,
+        )
+        .unwrap()
+        .symbols
+        .into_keys()
+        .next()
+        .expect("alpha");
+    let tx = call(&mut server, &mut store, &adapter, "begin_tx", json!({}));
+    let tx_id = tx.result["tx_id"].as_u64().expect("tx_id");
+    let mut write = |body: &str| {
+        let params = json!({ "tx_id": tx_id, "symbol_id": sid, "body": body });
+        let reply = call(&mut server, &mut store, &adapter, "write_symbol", params);
+        assert!(reply.ok, "{}", reply.result);
+        let tx = server.commit_engine().active_tx(tx_id).expect("tx");
+        tx.writes[&sid].body.clone()
+    };
+    let indented = "  pub fn alpha() -> i32 {\n      1\n  }  \n";
+    assert_eq!(write(indented), indented);
+    let changed = indented.replace('1', "2");
+    assert_eq!(write(changed.trim()), changed);
+    assert_eq!(write(&format!("{}\n", changed.trim())), changed);
+    // Indented anew as a whole.
+    assert_eq!(write(source), source);
+}
+
 #[test]
 fn crlf_edits_normalize_lf_payloads_and_preserve_crlf() {
     let source = concat!(

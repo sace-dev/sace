@@ -4,6 +4,7 @@
 //! preserving the target symbol or container's canonical line-ending style transparently.
 
 use sace_model::SymbolVersion;
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 /// Canonical line-ending style of a symbol body or container.
@@ -77,6 +78,65 @@ pub(crate) fn normalize_to_style(text: &str, style: Option<LineEnding>) -> Strin
 /// The most places [`occurrences`] tells apart. An edit needs exactly one.
 pub(crate) const MAX_OCCURRENCES: usize = 6;
 
+/// `new`, sent to replace the stored text `old`, with the white space that `old` has at its ends
+/// and the sender trimmed: many tools do, and the first line would lose its indentation. Lines
+/// may have been added around the first and the last one since. A text whose other lines are
+/// indented differently than in `old` was indented anew, not trimmed.
+pub(crate) fn with_ends_of(old: &str, new: String) -> String {
+    let (text, sent) = (old.trim(), new.trim());
+    if text.is_empty() || sent.is_empty() {
+        return new;
+    }
+    let start = &old[..old.len() - old.trim_start().len()];
+    let end = &old[old.trim_end().len()..];
+    let sent_start = &new[..new.len() - new.trim_start().len()];
+    let sent_end = &new[new.trim_end().len()..];
+    let (old_lines, lines): (Vec<&str>, Vec<&str>) =
+        (text.lines().collect(), sent.lines().collect());
+    let count = |lines: &[&str], line: &str| lines.iter().filter(|other| **other == line).count();
+    // Whether `line` of `old` is still there: none that reads the same came or went.
+    let kept = |line: &&&str| count(&old_lines, line) == count(&lines, line);
+
+    let below: BTreeSet<&str> = old_lines.iter().skip(1).copied().collect();
+    let words: BTreeSet<&str> = below.iter().map(|line| line.trim()).collect();
+    let known = lines
+        .iter()
+        .skip(1)
+        .filter(|line| words.contains(line.trim()));
+    let (same, moved): (Vec<&str>, Vec<&str>) = known
+        .filter(|line| !line.trim().is_empty())
+        .partition(|line| below.contains(*line));
+    let trimmed_start = sent_start.is_empty() && same.len() >= moved.len();
+    let (blank, indent) = start.split_at(start.rfind('\n').map_or(0, |at| at + 1));
+    let first = old_lines.first().filter(kept);
+    let first = first.and_then(|line| lines.iter().position(|other| other == line));
+
+    let trimmed_end = matches!(sent_end, "" | "\n" | "\r\n");
+    let (space, breaks) = end.split_at(end.find(['\r', '\n']).unwrap_or(end.len()));
+    let last = old_lines.last().filter(kept);
+    let last = last.and_then(|line| lines.iter().rposition(|other| other == line));
+
+    let mut out = String::with_capacity(old.len().max(new.len()));
+    out.push_str(if trimmed_start { blank } else { sent_start });
+    for (at, line) in sent.split_inclusive('\n').enumerate() {
+        if trimmed_start && at <= first.unwrap_or(0) && !line.starts_with(char::is_whitespace) {
+            out.push_str(indent);
+        }
+        let words = line.trim_end_matches(['\r', '\n']);
+        out.push_str(words);
+        if trimmed_end && last == Some(at) {
+            out.push_str(space);
+        }
+        out.push_str(&line[words.len()..]);
+    }
+    out.push_str(if sent_end.is_empty() {
+        breaks
+    } else {
+        sent_end
+    });
+    out
+}
+
 /// Where `old` occurs in `text`: the byte ranges of the first [`MAX_OCCURRENCES`] places, each of
 /// which may overlap the one before it. `\r\n` and `\n` match each other.
 ///
@@ -148,13 +208,44 @@ fn normalize_lf_with_map(body: &str) -> (String, Vec<usize>) {
 mod tests {
     use super::{
         LineEnding, MAX_OCCURRENCES, detect_container_line_ending, detect_line_ending,
-        normalize_to_style, occurrences, replace_at,
+        normalize_to_style, occurrences, replace_at, with_ends_of,
     };
 
     fn replace(body: &str, old: &str, new: &str, style: Option<LineEnding>) -> String {
         let places = occurrences(body, old);
         assert_eq!(places.len(), 1, "{places:?}");
         replace_at(body, places[0].clone(), new, style)
+    }
+
+    #[test]
+    fn a_trimmed_text_gets_the_ends_of_the_stored_one_back() {
+        let ends = |old: &str, new: &str| with_ends_of(old, new.to_owned());
+        let old = "    fn a()\n      1\n    end  \n";
+        let line_end = "fn a()\n      1\n    end\n";
+        for sent in [old, old.trim(), old.trim_start(), old.trim_end(), line_end] {
+            assert_eq!(ends(old, sent), old, "{sent:?}");
+        }
+        // Lines added at the ends before the text was trimmed, and after that.
+        let above = "    -- b\n    fn a()\n      1\n    end  \n";
+        assert_eq!(ends(old, above.trim()), above);
+        assert_eq!(ends(old, "-- b\nfn a()\n      1\n    end"), above);
+        let below = "    fn a()\n      1\n    end  \n    -- b\n";
+        assert_eq!(ends(old, below.trim()), below);
+        assert_eq!(ends(old, "fn a()\n      1\n    end\n    -- b"), below);
+        // The last line is another one now.
+        let changed = "    fn a()\n      1\n    end -- b\n";
+        assert_eq!(ends(old, changed.trim()), changed);
+        assert_eq!(ends("\n  a\n", "b"), "\n  b\n");
+        // Indented anew as a whole, or with ends of its own.
+        let anew = "fn a()\n  1\nend\n";
+        assert_eq!(ends(old, anew), anew);
+        let own = "\tfn a()\n      1\n    end\n\n";
+        assert_eq!(ends(old, own), own);
+        // Without white space at the ends, or without a text.
+        assert_eq!(ends("a\n  b", "a\n  c\n"), "a\n  c\n");
+        assert_eq!(ends("a\r\nb\r\n", "a\r\nc"), "a\r\nc\r\n");
+        assert_eq!(ends(" a\n", ""), "");
+        assert_eq!(ends("", "a"), "a");
     }
 
     #[test]
