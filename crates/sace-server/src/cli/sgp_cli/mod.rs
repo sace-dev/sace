@@ -94,8 +94,15 @@ async fn run(parsed: &Parsed) -> Result<bool> {
             parsed.command
         )));
     }
+    let api = target.api_client()?;
+    let repo = target.repo.clone();
     let mut session = SgpSession::open(&home, target, &key)?;
-    let has_tx = !global.no_tx && (global.tx.is_some() || session.state.tx_id.is_some());
+    let open_tx = global.tx.or(session.state.tx_id).filter(|_| !global.no_tx);
+    if let (Some(tx_id), Some(wanted)) = (open_tx, global.ref_name.as_deref()) {
+        // @sace-calls require_tx_on_ref
+        tx_ref::require_tx_on_ref(&api, &repo, tx_id, wanted).await?;
+    }
+    let has_tx = open_tx.is_some();
     let plan = plan(parsed, has_tx, &read_stdin_input)?;
     let build = |state: &SessionState| -> Result<Value> {
         // @sace-calls build_pipeline_payload
@@ -251,3 +258,11 @@ fn build_pipeline_payload(
         Plan::TxStatus => json!({"tx": tx, "steps": []}),
     }
 }
+
+mod tx_ref;
+
+#[cfg(test)]
+mod commit_feedback_tests;
+
+#[cfg(test)]
+mod branch_tests;

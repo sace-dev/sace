@@ -1,7 +1,7 @@
 //! Deterministic repository write-policy evaluation.
 
 pub use branch::{MAIN_FIRST_RULE_ID, evaluate_branch_create};
-pub(crate) use evaluation::{check_path, check_tx, is_active};
+pub(crate) use evaluation::{check_path, check_tx, deny_all, is_active};
 pub use evaluation::{normalize_policy_path, policy_glob_matches};
 
 use sace_model::policy::AdapterRuleEnforcement;

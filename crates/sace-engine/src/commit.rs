@@ -513,16 +513,7 @@ impl CommitEngine {
         classify: crate::policy::TestClassifier,
         adapter: Option<&dyn LanguageAdapter>,
     ) -> Result<(), CommitError> {
-        if let Err(err) = crate::review_packet::check_branch_protection(
-            &policy.branch_protections,
-            &tx.target_ref,
-            sace_model::BranchAction::DirectWrite,
-        ) {
-            return Err(CommitError::PolicyDenied(Box::new(
-                crate::review_packet::protected_ref_policy_violation(&err),
-            )));
-        }
-        crate::policy::check_tx(
+        crate::policy::deny_all(commit_policy_violations(
             store,
             tx,
             head_snapshot_id,
@@ -531,15 +522,7 @@ impl CommitEngine {
             caller,
             classify,
             adapter,
-        )?;
-        crate::bloat_guard::check_tx_bloat_policy(
-            store,
-            tx,
-            head_snapshot_id,
-            derived,
-            policy,
-            adapter,
-        )
+        )?)
     }
 
     /// Run an existing staging operation and admit the resulting overlay only if policy allows it.
@@ -569,8 +552,8 @@ impl CommitEngine {
 
     /// Admit EVERYTHING staged in `tx_id` (symbol writes with their re-extracted `refs`,
     /// container creates / edits / deletes, order changes) through this engine's repository
-    /// policy and caller scope, exactly as `commit` will (except `min_spillover_lines`, which waits
-    /// for `commit` / `preview_tx`), against the tx base. `adapter` supplies
+    /// policy and caller scope, exactly as `commit` will (except `min_spillover_lines` and
+    /// `orphan_symbols`, which wait for `commit` / `preview_tx`), against the tx base. `adapter` supplies
     /// [`LanguageAdapter::module_requests`] for `forbid_import`. Every store error is returned.
     ///
     /// # Errors
@@ -586,25 +569,27 @@ impl CommitEngine {
             return Ok(());
         }
         let derived = BTreeMap::new();
-        crate::policy::check_tx(
-            store,
-            tx,
-            &tx.base_snapshot_id,
-            &derived,
-            &self.policy,
-            &self.caller_policy_scope,
-            self.test_classifier,
-            adapter,
-        )?;
-        // @sace-calls check_staged_tx_bloat_policy
-        crate::bloat_guard::check_staged_tx_bloat_policy(
-            store,
-            tx,
-            &tx.base_snapshot_id,
-            &derived,
-            &self.policy,
-            adapter,
-        )
+        crate::policy::deny_all(gather_violations(
+            crate::policy::check_tx(
+                store,
+                tx,
+                &tx.base_snapshot_id,
+                &derived,
+                &self.policy,
+                &self.caller_policy_scope,
+                self.test_classifier,
+                adapter,
+            ),
+            crate::bloat_guard::tx_bloat_violations(
+                store,
+                tx,
+                &tx.base_snapshot_id,
+                &derived,
+                &self.policy,
+                adapter,
+                false,
+            ),
+        )?)
     }
 
     /// What staging calls currently check (see [`StageMode`]).
@@ -890,4 +875,72 @@ impl Drop for DeferredStageGuard<'_> {
             let _ = self.engine.abandon_deferred(stage);
         }
     }
+}
+
+/// Every [`sace_model::PolicyViolation`] that would refuse committing `tx` over `head_snapshot_id`:
+/// branch protection, path / symbol / import rules (the first one hit) and every bloat guardrail.
+/// Empty when the policy admits the commit. [`CommitEngine::check_commit_policy_with_adapter`] is
+/// this list as one denial.
+///
+/// # Errors
+/// The store error that prevented the check.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the commit-policy inputs plus the optional adapter hook; a struct would only rename them"
+)]
+pub fn commit_policy_violations(
+    store: &dyn ObjectStore,
+    tx: &TxHandle,
+    head_snapshot_id: &str,
+    derived: &BTreeMap<SymbolId, SymbolVersion>,
+    policy: &sace_model::RepoPolicy,
+    caller: &sace_model::CallerPolicyScope,
+    classify: crate::policy::TestClassifier,
+    adapter: Option<&dyn LanguageAdapter>,
+) -> Result<Vec<sace_model::PolicyViolation>, CommitError> {
+    let mut violations = Vec::new();
+    if let Err(err) = crate::review_packet::check_branch_protection(
+        &policy.branch_protections,
+        &tx.target_ref,
+        sace_model::BranchAction::DirectWrite,
+    ) {
+        violations.push(crate::review_packet::protected_ref_policy_violation(&err));
+    }
+    let rules = crate::policy::check_tx(
+        store,
+        tx,
+        head_snapshot_id,
+        derived,
+        policy,
+        caller,
+        classify,
+        adapter,
+    );
+    let bloat = crate::bloat_guard::tx_bloat_violations(
+        store,
+        tx,
+        head_snapshot_id,
+        derived,
+        policy,
+        adapter,
+        true,
+    );
+    // @sace-calls gather_violations
+    violations.extend(gather_violations(rules, bloat)?);
+    Ok(violations)
+}
+
+/// The denial of `rules` (if any) followed by the `bloat` violations; any other error is returned.
+fn gather_violations(
+    rules: Result<(), CommitError>,
+    bloat: Result<Vec<sace_model::PolicyViolation>, CommitError>,
+) -> Result<Vec<sace_model::PolicyViolation>, CommitError> {
+    let mut violations = Vec::new();
+    match rules {
+        Ok(()) => {}
+        Err(CommitError::PolicyDenied(violation)) => violations.push(*violation),
+        Err(error) => return Err(error),
+    }
+    violations.extend(bloat?);
+    Ok(violations)
 }

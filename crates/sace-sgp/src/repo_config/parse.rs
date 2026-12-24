@@ -2,7 +2,7 @@
 
 use super::{
     AdapterSection, CodegenSpec, ConfigIssue, GitBridge, MAX_CONFIG_BYTES, NarrowTemplate,
-    ParsedRepoConfig, RepoConfig, TYPESCRIPT_CHECKERS, TestSuite, policy, value,
+    ParsedRepoConfig, RepoConfig, SAL_CHECKERS, TYPESCRIPT_CHECKERS, TestSuite, policy, value,
 };
 use sace_adapter_text::pattern::Pattern;
 use std::collections::{BTreeMap, BTreeSet};
@@ -222,19 +222,21 @@ fn adapter_sections(list: Value, issues: &mut Vec<ConfigIssue>) -> Vec<AdapterSe
         }
         let checker = f.string("checker", issues);
         if let Some(checker) = &checker {
-            if lang != "typescript" {
-                issues.push(ConfigIssue::new(
-                    format!("{key}.checker"),
-                    "only the `typescript` adapter takes a checker",
-                ));
-            } else if !TYPESCRIPT_CHECKERS.contains(&checker.as_str()) {
-                issues.push(ConfigIssue::new(
-                    format!("{key}.checker"),
-                    format!(
-                        "unknown TypeScript checker `{checker}` (expected one of: {})",
-                        TYPESCRIPT_CHECKERS.join(", ")
-                    ),
-                ));
+            let known: Option<(&str, &[&str])> = match lang.as_str() {
+                "typescript" => Some(("TypeScript", &TYPESCRIPT_CHECKERS)),
+                "sal" => Some(("SAL", &SAL_CHECKERS)),
+                _ => None,
+            };
+            let issue = match known {
+                None => Some("only the `typescript` and `sal` adapters take a checker".to_owned()),
+                Some((name, values)) if !values.contains(&checker.as_str()) => Some(format!(
+                    "unknown {name} checker `{checker}` (expected one of: {})",
+                    values.join(", ")
+                )),
+                Some(_) => None,
+            };
+            if let Some(issue) = issue {
+                issues.push(ConfigIssue::new(format!("{key}.checker"), issue));
             }
         }
         let section = AdapterSection {

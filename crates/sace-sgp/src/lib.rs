@@ -351,7 +351,7 @@ impl SgpServer {
         base_commit: &str,
     ) -> Result<u64, String> {
         let head = store.get_ref(target_ref).map_err(|e| e.to_string())?;
-        let base = store.get_commit(base_commit).map_err(|e| e.to_string())?;
+        let base = Self::resolve_commit(store, base_commit)?;
         if head != base.commit_id
             && !store
                 .ancestors(&head)
@@ -843,3 +843,6 @@ pub(crate) mod line_endings;
 pub mod replace;
 pub mod review_merge;
 mod split_suggest;
+
+mod edit_match;
+mod edit_places;

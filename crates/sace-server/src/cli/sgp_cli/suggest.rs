@@ -91,17 +91,12 @@ pub(super) const COMMAND_ALIASES: &[CommandAlias] = &[
     alias(
         "checkout",
         None,
-        "the global `--ref <branch>` option targets another SACE ref, e.g. `sgp --ref <branch> diff`",
+        "the global `--ref <branch>` option targets another SACE ref, e.g. `sgp --ref <branch> diff`; `sgp branch create <name>` makes one",
     ),
     alias(
         "switch",
         None,
-        "the global `--ref <branch>` option targets another SACE ref, e.g. `sgp --ref <branch> diff`",
-    ),
-    alias(
-        "branch",
-        None,
-        "the global `--ref <branch>` option targets another SACE ref, e.g. `sgp --ref <branch> diff`",
+        "the global `--ref <branch>` option targets another SACE ref, e.g. `sgp --ref <branch> diff`; `sgp branch create <name>` makes one",
     ),
     alias(
         "reset",

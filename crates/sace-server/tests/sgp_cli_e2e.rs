@@ -30,6 +30,10 @@ struct Server {
 
 impl Server {
     fn start(name: &str) -> TestResult<Self> {
+        Self::start_with_lease(name, std::time::Duration::from_mins(15))
+    }
+
+    fn start_with_lease(name: &str, lease: std::time::Duration) -> TestResult<Self> {
         let dir = std::env::temp_dir().join(format!("sgp-cli-e2e-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let root = dir.join("repo");
@@ -37,6 +41,7 @@ impl Server {
         std::fs::write(root.join(TODO), "first line\n")?;
         let mut config = RegistryConfig::new(dir.join("data"));
         config.compiler.max_workers = 1;
+        config.default_lease_ms = u64::try_from(lease.as_millis())?;
         let registry = RepoRegistry::open(config, Arc::new(sace_sgp::SystemClock))?;
         let specs = parse_adapter_specs(&["text=builtin:.txt"])?;
         registry.import_repo_with_adapters(REPO, &root, "seed", specs)?;
@@ -320,5 +325,152 @@ fn sgp_cli_stale_session_fails_loudly_on_tx_dependent_commands() -> TestResult {
     assert!(!test_out.status.success(), "{test_out:?}");
     let test_err = String::from_utf8_lossy(&test_out.stderr);
     assert!(test_err.contains("tx 998 was discarded"), "{test_err}");
+    Ok(())
+}
+
+/// Put `tx` back into the saved session, as when another process finished the transaction.
+fn resume(server: &Server, tx: &Value) -> TestResult {
+    let mut session = server.session()?;
+    session["tx_id"] = tx.clone();
+    std::fs::write(server.session_file()?, serde_json::to_vec(&session)?)?;
+    Ok(())
+}
+
+/// Commands in the lost transaction `tx` with `--ref wanted`: reads recover, a commit does not
+/// open an empty transaction, and `tx abort` succeeds.
+fn recovers_with_ref(server: &Server, tx: &Value, wanted: &str) -> TestResult {
+    let text = server.ok(None, &["read", TODO, "--scope", "file", "--ref", wanted])?;
+    assert!(text.contains("first line"), "{text}");
+    assert!(
+        server.session()?["tx_id"].is_null(),
+        "the lost tx is dropped"
+    );
+
+    resume(server, tx)?;
+    let commit = server.sgp(None, &["commit", "-m", "lost", "--ref", wanted])?;
+    let stderr = String::from_utf8_lossy(&commit.stderr);
+    assert!(
+        !commit.status.success() && stderr.contains("was discarded"),
+        "{commit:?}"
+    );
+    assert!(
+        server.session()?["tx_id"].is_null(),
+        "the lost tx is dropped"
+    );
+    Ok(())
+}
+
+#[test]
+fn sgp_cli_recovers_from_a_lost_tx_with_ref() -> TestResult {
+    let server = Server::start("lost-tx-ref")?;
+    server.ok(None, &["edit", TODO, "--old", "first", "--new", "1st"])?;
+    let tx = server.session()?["tx_id"].clone();
+    assert!(tx.is_u64(), "{tx}");
+    // An open transaction still refuses another ref.
+    let other = server.sgp(None, &["read", TODO, "--ref", "elsewhere"])?;
+    assert!(!other.status.success(), "{other:?}");
+    assert_eq!(server.session()?["tx_id"], tx);
+
+    server.ok(None, &["tx", "abort"])?;
+    for lost in [tx, Value::from(999)] {
+        resume(&server, &lost)?;
+        recovers_with_ref(&server, &lost, "main")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn sgp_cli_recovers_from_an_expired_lease_with_ref() -> TestResult {
+    const LEASE: std::time::Duration = std::time::Duration::from_millis(1_500);
+    let server = Server::start_with_lease("expired-lease-ref", LEASE)?;
+    server.ok(None, &["edit", TODO, "--old", "first", "--new", "1st"])?;
+    let tx = server.session()?["tx_id"].clone();
+    assert!(tx.is_u64(), "{tx}");
+    std::thread::sleep(LEASE + LEASE / 4);
+    server.ok(
+        None,
+        &[
+            "branch", "create", "other", "--reason", "release", "--no-tx",
+        ],
+    )?;
+    for wanted in ["main", "other"] {
+        resume(&server, &tx)?;
+        recovers_with_ref(&server, &tx, wanted)?;
+    }
+    Ok(())
+}
+
+/// `--tx` names another transaction than the session's own: a lost one is reported by its own
+/// number, and the session keeps the one it has.
+#[test]
+fn a_lost_named_tx_leaves_the_sessions_own_open() -> TestResult {
+    let server = Server::start("lost-named-tx")?;
+    server.ok(None, &["edit", TODO, "--old", "first", "--new", "1st"])?;
+    let own = server.session()?["tx_id"].clone();
+    assert!(own.is_u64(), "{own}");
+    for args in [
+        &["--tx", "999", "read", TODO, "--scope", "file"][..],
+        &[
+            "--tx", "999", "--ref", "main", "read", TODO, "--scope", "file",
+        ],
+        &["--tx", "999", "commit", "-m", "lost"],
+        &["--tx", "999", "--ref", "main", "commit", "-m", "lost"],
+    ] {
+        let output = server.sgp(None, args)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        assert!(stderr.contains("tx 999"), "{args:?}: {stderr}");
+        for wrong in ["expired", "discarded", "without transaction"] {
+            assert!(!stderr.contains(wrong), "{args:?}: {stderr}");
+        }
+        assert_eq!(server.session()?["tx_id"], own, "{args:?}");
+    }
+    let text = server.ok(None, &["read", TODO, "--scope", "file"])?;
+    assert!(text.contains("1st line"), "the staged edit: {text}");
+    server.ok(None, &["commit", "-m", "own"])?;
+
+    // Named and saved: it is forgotten, and not sent a second time.
+    resume(&server, &own)?;
+    let named = own.to_string();
+    let lost = server.sgp(None, &["--tx", &named, "read", TODO, "--scope", "file"])?;
+    let stderr = String::from_utf8_lossy(&lost.stderr);
+    assert!(!lost.status.success(), "{lost:?}");
+    assert!(stderr.contains(&format!("tx {named}")), "{stderr}");
+    assert!(server.session()?["tx_id"].is_null());
+    Ok(())
+}
+
+#[test]
+fn creating_a_branch_does_not_switch_to_it() -> TestResult {
+    let server = Server::start("branch-create")?;
+    server.ok(None, &["branch", "create", "exp", "--reason", "experiment"])?;
+    server.ok(None, &["edit", TODO, "--old", "first", "--new", "1st"])?;
+    server.ok(None, &["commit", "-m", "plain"])?;
+    let read = |wanted: &str| {
+        let args = [
+            "--session",
+            wanted,
+            "--ref",
+            wanted,
+            "read",
+            TODO,
+            "--scope",
+            "file",
+        ];
+        server.ok(None, &args)
+    };
+    assert!(read("main")?.contains("1st line"), "{}", read("main")?);
+    assert!(read("exp")?.contains("first line"), "{}", read("exp")?);
+
+    // `--ref` selects the branch.
+    server.ok(
+        None,
+        &[
+            "--ref", "exp", "edit", TODO, "--old", "first", "--new", "exp",
+        ],
+    )?;
+    server.ok(None, &["commit", "-m", "on the branch"])?;
+    assert!(read("exp")?.contains("exp line"), "{}", read("exp")?);
+    assert!(read("main")?.contains("1st line"), "{}", read("main")?);
     Ok(())
 }

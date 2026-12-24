@@ -515,7 +515,6 @@ fn run_pipeline(
         lease: None,
         session,
         active_ref,
-        created_branch: false,
         staged_since_validation: false,
         unstaged_own_tx: None,
         unknown_op_step: None,
@@ -592,9 +591,7 @@ fn run_pipeline(
             }
         }
     }
-    if !pipeline.created_branch
-        && let Some(ref_name) = pipeline.tx.ref_name.take()
-    {
+    if let Some(ref_name) = pipeline.tx.ref_name.take() {
         pipeline.session.set_active_ref(ref_name);
     }
     let validated_preview = if barrier.is_none() {

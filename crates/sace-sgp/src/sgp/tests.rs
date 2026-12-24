@@ -572,7 +572,7 @@ fn session_reuses_handles_and_branch_selection_across_calls() {
             call(&mut server, &mut store, tool, args)
         })
     };
-    let result = successful(request(json!({"steps": [
+    let result = successful(request(json!({"tx": {"ref": "feature"}, "steps": [
         {"op": "branch", "action": "create", "name": "feature", "from_ref": "main"},
         {"op": "head"},
         {"op": "edit", "target": "sym_target", "body": "feature body\n"},
@@ -918,7 +918,6 @@ fn write_file_dispatches_and_annotates_symbols() {
         lease: None,
         session: &mut session,
         active_ref: "main".into(),
-        created_branch: false,
         staged_since_validation: false,
         unstaged_own_tx: None,
         unknown_op_step: None,
@@ -965,7 +964,7 @@ fn standalone_server_keeps_handles_and_ref_per_session() {
     };
     let first = successful(sgp(
         "alpha",
-        json!({"steps": [
+        json!({"tx": {"ref": "feature"}, "steps": [
             {"op": "branch", "action": "create", "name": "feature", "from_ref": "main"},
             {"op": "read", "target": "sym_target"},
         ]}),

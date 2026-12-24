@@ -4,7 +4,7 @@ use sace_adapter_stdio::StdioAdapter;
 use sace_engine::{LanguageAdapter, RouterAdapter};
 use sace_model::{Contract, Snapshot};
 use sace_sgp::adapter_catalog::{self, Wiring};
-use sace_sgp::repo_config::CONFIG_PATH;
+use sace_sgp::repo_config::{AdapterSection, CONFIG_PATH};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -328,28 +328,22 @@ pub(super) fn spawn_adapters_with_env(
             )));
         }
         if program == BUILTIN_ADAPTER && args.is_empty() {
+            let configured = layout.config().and_then(|config| config.adapter(language));
             match adapter_catalog::builtin_wiring(language) {
                 Some(Wiring::TypeScript) => {
-                    let mut adapter = repo_root
-                        .map_or_else(sace_adapter_ts::TsAdapter::default, |root| {
-                            sace_adapter_ts::TsAdapter::with_repo_root(root.to_path_buf())
-                        });
-                    let configured = layout.config().and_then(|config| config.adapter(language));
-                    if let Some(project) = configured.and_then(|c| c.project.as_deref()) {
-                        adapter = adapter.with_layout_project(PathBuf::from(project));
-                    }
-                    if let Some(checker) = configured.and_then(|c| c.checker.as_deref()) {
-                        let checker = checker.parse::<sace_adapter_ts::Checker>().map_err(|e| {
-                            RegistryError::Adapter(format!(
-                                "{CONFIG_PATH} [adapters.{language}] checker: {e}"
-                            ))
-                        })?;
-                        adapter = adapter.with_checker(checker);
-                    }
+                    // @sace-calls typescript_adapter
+                    let adapter = typescript_adapter(repo_root, configured)?;
                     router.register(language.clone(), Box::new(adapter));
                 }
                 Some(Wiring::MarkdownOverlay) => enable_markdown = true,
-                Some(Wiring::Router(build)) => router.register(language.clone(), build()),
+                Some(Wiring::Router(build)) => {
+                    // @sace-calls checked_adapter
+                    let build = |checker: Option<&str>| checker.is_none().then(build);
+                    router.register(language.clone(), checked_adapter(configured, build)?);
+                }
+                Some(Wiring::RouterWithChecker(build)) => {
+                    router.register(language.clone(), checked_adapter(configured, build)?);
+                }
                 Some(Wiring::Sfc) => register_sfc(&mut router, adapters, repo_root),
                 Some(Wiring::Python) => {
                     router.register(
@@ -471,4 +465,39 @@ pub(super) fn register_sfc(
         }
         router.register(language, Box::new(adapter));
     }
+}
+
+/// The built-in TypeScript adapter with the `project` and `checker` of `[adapters.typescript]`.
+fn typescript_adapter(
+    repo_root: Option<&Path>,
+    configured: Option<&AdapterSection>,
+) -> Result<sace_adapter_ts::TsAdapter, RegistryError> {
+    let mut adapter = repo_root.map_or_else(sace_adapter_ts::TsAdapter::default, |root| {
+        sace_adapter_ts::TsAdapter::with_repo_root(root.to_path_buf())
+    });
+    if let Some(project) = configured.and_then(|c| c.project.as_deref()) {
+        adapter = adapter.with_layout_project(PathBuf::from(project));
+    }
+    if let Some(checker) = configured.and_then(|c| c.checker.as_deref()) {
+        let checker = checker.parse::<sace_adapter_ts::Checker>().map_err(|e| {
+            RegistryError::Adapter(format!("{CONFIG_PATH} [adapters.typescript] checker: {e}"))
+        })?;
+        adapter = adapter.with_checker(checker);
+    }
+    Ok(adapter)
+}
+
+/// What `build` makes of the `checker` in `[adapters.<lang>]`; `None` refuses that value.
+fn checked_adapter(
+    configured: Option<&AdapterSection>,
+    build: impl FnOnce(Option<&str>) -> Option<Box<dyn LanguageAdapter>>,
+) -> Result<Box<dyn LanguageAdapter>, RegistryError> {
+    build(configured.and_then(|c| c.checker.as_deref())).ok_or_else(|| {
+        let section = configured.cloned().unwrap_or_default();
+        RegistryError::Adapter(format!(
+            "{CONFIG_PATH} [adapters.{}] checker: this server's adapter has no checker `{}`",
+            section.lang,
+            section.checker.unwrap_or_default()
+        ))
+    })
 }

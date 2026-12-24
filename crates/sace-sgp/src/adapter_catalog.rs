@@ -26,6 +26,9 @@ pub const BUILTIN_COMMAND: &str = "builtin";
 pub enum Wiring {
     /// A self-contained adapter registered as an ordinary router route.
     Router(fn() -> Box<dyn LanguageAdapter>),
+    /// As [`Self::Router`], built with the repository's `[adapters.<lang>] checker` (`None` when
+    /// it sets none). `None` refuses an unknown value.
+    RouterWithChecker(fn(Option<&str>) -> Option<Box<dyn LanguageAdapter>>),
     /// `sace-adapter-ts` (`TsAdapter`, rooted at the repo, with the `sace.toml` project).
     TypeScript,
     /// `sace-adapter-py` (`PyAdapter`).

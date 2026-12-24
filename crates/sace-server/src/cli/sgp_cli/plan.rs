@@ -264,27 +264,18 @@ pub(super) fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Re
                 put("validate", json!(true));
             }
         }
+        // @sace-calls plan_branch
+        "branch" => return plan_branch(parsed),
         // @sace-calls plan_move
         "move" => return plan_move(parsed),
         // @sace-calls plan_diff
         "diff" => return plan_diff(parsed, has_tx),
-        "preview" => {
-            return Ok(Plan::Steps(vec![
-                json!({"op": "diff"}),
-                json!({"op": "preview"}),
-            ]));
-        }
+        // @sace-calls plan_preview
+        "preview" => return Ok(plan_preview()),
         // @sace-calls plan_test
         "test" => return plan_test(parsed, has_tx),
-        "commit" => {
-            if !has_tx {
-                return Err("no open transaction to commit; stage an edit first".into());
-            }
-            put("op", json!("commit"));
-            if let Some(message) = parsed.value("message") {
-                put("message", json!(message));
-            }
-        }
+        // @sace-calls plan_commit
+        "commit" => return plan_commit(parsed, has_tx),
         // @sace-calls plan_pr
         "pr" => return plan_pr(parsed),
         "export-git" => {
@@ -632,4 +623,49 @@ fn plan_move(parsed: &Parsed) -> Result<Plan> {
         step.insert("raw".into(), json!(true));
     }
     plan_step(parsed, step)
+}
+
+/// `sgp commit`: the `commit` step, or with `--dry-run` the `preview` step, which runs the same
+/// checks and lands nothing.
+fn plan_commit(parsed: &Parsed, has_tx: bool) -> Result<Plan> {
+    if !has_tx {
+        return Err("no open transaction to commit; stage an edit first".into());
+    }
+    if parsed.flag("dry-run") {
+        return Ok(Plan::Steps(vec![json!({"op": "preview"})]));
+    }
+    let mut step = json!({"op": "commit"});
+    if let Some(message) = parsed.value("message") {
+        step["message"] = json!(message);
+    }
+    Ok(Plan::Steps(vec![step]))
+}
+
+/// `sgp branch`: one `branch` step. A branch is created from `main` unless `--from` says otherwise.
+fn plan_branch(parsed: &Parsed) -> Result<Plan> {
+    let mut args = parsed.positional.iter().map(String::as_str);
+    let mut step = match (args.next().unwrap_or("list"), args.next()) {
+        ("list", None) => json!({"op": "branch", "action": "list"}),
+        ("create", Some(name)) => json!({
+            "op": "branch", "action": "create", "name": name,
+            "from_ref": parsed.value("from").unwrap_or("main"),
+        }),
+        ("delete", Some(name)) => json!({"op": "branch", "action": "delete", "name": name}),
+        _ => {
+            return Err(usage(
+                "use `sgp branch list`, `sgp branch create <name> [--from <ref|commit>] \
+                 [--reason experiment|breaking_migration|release|quarantine]` or \
+                 `sgp branch delete <name>`",
+            ));
+        }
+    };
+    if let Some(reason) = parsed.value("reason") {
+        step["reason"] = json!(reason);
+    }
+    Ok(Plan::Steps(vec![step]))
+}
+
+/// `sgp preview`: the staged diff, then the impact of the transaction.
+fn plan_preview() -> Plan {
+    Plan::Steps(vec![json!({"op": "diff"}), json!({"op": "preview"})])
 }

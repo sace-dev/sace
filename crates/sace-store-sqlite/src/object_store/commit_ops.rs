@@ -154,6 +154,28 @@ impl SqliteStore {
         }
     }
 
+    /// `commits_with_prefix`: a range scan on the primary key.
+    pub(crate) fn os_commits_with_prefix(
+        &self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<CommitId>, StoreError> {
+        let conn = self.read_conn();
+        let upper = Self::prefix_upper_bound(prefix);
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT commit_id FROM commits \
+                 WHERE commit_id >= ?1 AND (?2 IS NULL OR commit_id < ?2) \
+                 ORDER BY commit_id LIMIT ?3",
+            )
+            .map_err(backend)?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt
+            .query_map(params![prefix, upper, limit], |row| row.get(0))
+            .map_err(backend)?;
+        rows.collect::<Result<_, _>>().map_err(backend)
+    }
+
     pub(crate) fn os_git_shas_for_commit(
         &self,
         commit_id: &str,

@@ -808,3 +808,21 @@ impl TestCacheStore for MemoryStore {
 
 #[cfg(test)]
 mod commit_delta_full_pin_tests;
+
+/// The commits of `heads` and their `ancestors` whose id starts with `prefix`, sorted, at most
+/// `limit`: the default [`ObjectStore::commits_with_prefix`].
+#[doc(hidden)]
+pub fn reachable_with_prefix<'a>(
+    heads: impl Iterator<Item = &'a CommitId>,
+    ancestors: impl Fn(&str) -> Result<BTreeSet<CommitId>, StoreError>,
+    prefix: &str,
+    limit: usize,
+) -> Result<Vec<CommitId>, StoreError> {
+    let mut found = BTreeSet::new();
+    for head in heads {
+        let mut ids = ancestors(head)?;
+        ids.insert(head.clone());
+        found.extend(ids.into_iter().filter(|id| id.starts_with(prefix)));
+    }
+    Ok(found.into_iter().take(limit).collect())
+}

@@ -74,7 +74,6 @@ pub(super) struct Pipeline<'session, D> {
     pub(super) lease: Option<Value>,
     pub(super) session: &'session mut SgpSessionState,
     pub(super) active_ref: String,
-    pub(super) created_branch: bool,
     pub(super) staged_since_validation: bool,
     /// The tx this pipeline opened itself, while no step has staged into it yet.
     pub(super) unstaged_own_tx: Option<u64>,
@@ -102,7 +101,7 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
                 HandleLookup::Unknown => Err(Failure::new(
                     "unknown_handle",
                     format!("unknown symbol handle: {selector}"),
-                    "Use a handle returned in this session, or use a symbol ID.",
+                    "Handles belong to one session: one from a --no-tx read, another --session or before a server restart is unknown here. Re-read the file in this session, or use path::Name.",
                 )),
             };
         }
@@ -297,7 +296,7 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         let routed_id = routed
             .then(|| params["symbol_id"].as_str().map(str::to_owned))
             .flatten();
-        let branch = matches!(tool, "create_branch" | "delete_branch")
+        let deleted_branch = (tool == "delete_branch")
             .then(|| params["name"].as_str().map(str::to_owned))
             .flatten();
         let write_path = (op == Op::WriteFile)
@@ -341,9 +340,9 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
             result["handle"] = json!(self.session.insert_handle(&id));
             result["routed_symbol_id"] = json!(id);
         }
-        if let Some(name) = branch {
-            // @sace-calls track_branch
-            self.track_branch(tool, name);
+        if let Some(name) = deleted_branch {
+            // @sace-calls forget_deleted_branch
+            self.forget_deleted_branch(&name);
         }
         if matches!(op, Op::Commit | Op::Abort) {
             self.tx.tx_id = None;
@@ -389,20 +388,13 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         Ok(result)
     }
 
-    /// Follow a created branch; fall back to `main` when the followed branch was deleted.
-    fn track_branch(&mut self, tool: &str, name: String) {
-        if tool == "create_branch" {
-            self.session.set_active_ref(&name);
-            self.created_branch = true;
-            if self.tx.tx_id.is_none() {
-                self.active_ref = name;
-            }
-            return;
-        }
-        if self.tx.ref_name.as_deref() == Some(name.as_str()) {
+    /// Fall back to `main` when the followed branch was deleted. Creating a branch does not
+    /// switch to it: only `tx.ref` selects one.
+    fn forget_deleted_branch(&mut self, name: &str) {
+        if self.tx.ref_name.as_deref() == Some(name) {
             self.tx.ref_name = None;
         }
-        if self.session.active_ref() == Some(name.as_str()) {
+        if self.session.active_ref() == Some(name) {
             self.session.set_active_ref(crate::branches::MAIN_REF);
         }
         if self.active_ref == name {
@@ -437,6 +429,8 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         {
             result.insert("auto_rebase_retries".into(), json!(retries));
         }
+        // @sace-calls list_commit_problems
+        list_commit_problems(self, &mut reply);
         check_reply("commit", reply)
     }
 
@@ -668,4 +662,33 @@ fn poll_hosted_test<D: FnMut(&str, Value) -> ToolResponse>(
         ));
     }
     Ok(result)
+}
+
+/// A commit stops at the first check that refuses it. When the tx lives on, dry-run all of them
+/// and attach the full list as `problems`, so one round trip names everything to fix.
+fn list_commit_problems<D: FnMut(&str, Value) -> ToolResponse>(
+    pipeline: &mut Pipeline<'_, D>,
+    reply: &mut ToolResponse,
+) {
+    // A hosted server reports a policy violation as `code: policy_denied`.
+    let refused = !reply.ok
+        && reply.result["tx_alive"] != false
+        && reply.result.pointer("/error/data/tx_alive") != Some(&json!(false))
+        && (reply.result["code"] == "policy_denied"
+            || ["diagnostics", "policy_violation", "config_issues"]
+                .iter()
+                .any(|key| reply.result.get(*key).is_some_and(|value| !value.is_null())));
+    if !refused {
+        return;
+    }
+    let tx_id = pipeline.tx.tx_id;
+    let preview = pipeline.invoke("preview_tx", json!({ "tx_id": tx_id }));
+    if preview.ok
+        && let Some(problems) = preview.result["problems"]
+            .as_array()
+            .filter(|problems| !problems.is_empty())
+        && let Some(result) = reply.result.as_object_mut()
+    {
+        result.insert("problems".into(), json!(problems));
+    }
 }

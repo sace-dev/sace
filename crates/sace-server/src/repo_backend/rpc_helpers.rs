@@ -291,6 +291,10 @@ pub(super) fn authenticated_tool_reply(reply: Value) -> Value {
     let Some(response) = tool_response(&reply) else {
         return reply;
     };
+    // A successful reply is not a denial, even when it reports violations (`preview_tx`).
+    if response["ok"] == true {
+        return reply;
+    }
     let result = &response["result"];
     let mut denied = result;
     while let Some(nested) = denied.get("op_error") {

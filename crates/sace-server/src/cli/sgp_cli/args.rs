@@ -37,10 +37,15 @@ Review and land:
   test [--suite <s> | -- <cmd>...] [--impacted-only] [--plan --impacted-only] [--no-cache]
        [--wait <secs>]   Wait out a busy test lane (budget_full); default 600s or
                          $SACE_SGP_TEST_WAIT_SECS, 0 fails fast
-  commit [-m <msg>]
+  commit [-m <msg>] [--dry-run]                     Land the transaction; --dry-run only runs every
+                                                    commit check and lists all problems
+  validate                                          Show the diff, then the same checks as --dry-run
   pr [--stack] [--draft] [--dry-run] [--title <t>] [--export-dir <dir>] [--commits <ids>] [--agent <a>]  Slice & export clean PRs off `main` (`slice_pr`)
   pr --export-only --out <dir> [--branch <b>] [--surgical]  Export a branch to Git
 Other:
+  branch [list | create <name> [--from <ref|commit>] [--reason <r>] | delete <name>]
+                                                    Manage branches (create starts from `main`);
+                                                    then target one with --ref <name>
   run [--file <p> | --pipeline <json> | --json <pipeline> | stdin]  Raw JSON SGP pipeline (incl. stage_batch)
   tx [status | list | show <id> | diff <id> | adopt <id> [--force] | export <id> [--out <dir>] | abort [<id>] | rebase]
   watch [--once] [--interval <secs>]                Live swarm progress, ETA & stall alerts
@@ -184,7 +189,7 @@ const TEST_OPTS: &[Opt] = &[
     Opt::value("wait"),
 ];
 
-const COMMIT_OPTS: &[Opt] = &[Opt::value("message").short('m')];
+const COMMIT_OPTS: &[Opt] = &[Opt::value("message").short('m'), Opt::flag("dry-run")];
 
 const PR_OPTS: &[Opt] = &[
     Opt::flag("stack"),
@@ -248,6 +253,7 @@ const COMMANDS: &[Command] = &[
         passthrough: true,
     },
     command("commit", COMMIT_OPTS, 0, 0),
+    command("branch", BRANCH_OPTS, 0, 2),
     command("pr", PR_OPTS, 0, 0),
     command("export-git", EXPORT_OPTS, 0, 0),
     command("run", RUN_OPTS, 0, 0),
@@ -383,6 +389,7 @@ pub(super) fn parse(raw: &[String]) -> Result<Parsed> {
         Some(at) => {
             let name = match raw[at].as_str() {
                 "ls" => "list",
+                "validate" => "preview",
                 name => name,
             };
             let found = COMMANDS
@@ -572,3 +579,5 @@ const REPLACE_OPTS: &[Opt] = &[
     Opt::value("limit").short('n'),
     Opt::flag("validate"),
 ];
+
+const BRANCH_OPTS: &[Opt] = &[Opt::value("from"), Opt::value("reason")];

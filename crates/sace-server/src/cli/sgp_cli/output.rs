@@ -480,7 +480,11 @@ pub(super) fn render_diagnostics(result: &Value, err: &mut String) {
             let place = match (item["path"].as_str(), item["line"].as_u64()) {
                 (Some(path), Some(line)) => format!("{path}:{line}: "),
                 (Some(path), None) => format!("{path}: "),
-                _ => String::new(),
+                (None, line) => match (item["symbol_id"].as_str(), line) {
+                    (Some(symbol), Some(line)) => format!("{symbol}:{line}: "),
+                    (Some(symbol), None) => format!("{symbol}: "),
+                    (None, _) => String::new(),
+                },
             };
             let _ = writeln!(err, "{severity}: {place}{message}");
         }
@@ -646,7 +650,7 @@ pub(super) fn render(command: &str, body: &Value, passed: bool, json_output: boo
         // @sace-calls render_replace
         "replace" => super::replace::render_replace(last, result, out, &mut rendered.stderr),
         // @sace-calls render_preview
-        "diff" if last.get("would_commit").is_some() => {
+        "diff" | "commit" if last.get("would_commit").is_some() => {
             rendered.ok = render_preview(&steps, last, out, &mut rendered.stderr);
         }
         "diff" => {
@@ -766,6 +770,8 @@ fn render_error(command: &str, result: &Value, rendered: &mut Rendered) {
     if let Some(hint) = error["fix_hint"].as_str() {
         let _ = writeln!(err, "hint: {hint}");
     }
+    // @sace-calls render_problems
+    render_problems(&error["detail"], err);
     if error["code"] == "conflict" {
         let detail = error["detail"].to_string();
         let shown: String = detail.chars().take(2000).collect();
@@ -807,8 +813,8 @@ fn render_preview(steps: &[&Value], last: &Value, out: &mut String, err: &mut St
         // @sace-calls render_diff
         render_diff(diff, out);
     }
-    // @sace-calls render_diagnostics
-    render_diagnostics(last, err);
+    // @sace-calls render_problems
+    render_problems(last, err);
     let would_commit = last["would_commit"] == true;
     let _ = writeln!(out, "would_commit: {would_commit}");
     if last["base_stale"] == true {
@@ -838,5 +844,18 @@ fn render_impacted(result: &Value, out: &mut String) {
             .collect();
         // @sace-calls row
         row(out, item, None, &filters.join(", "));
+    }
+}
+
+/// Everything a refused commit has to fix: the `problems` list, else the diagnostics (servers
+/// without that list, and refusals of other steps).
+fn render_problems(detail: &Value, err: &mut String) {
+    let problems = detail["problems"].as_array().map_or(&[][..], Vec::as_slice);
+    for problem in problems.iter().filter_map(Value::as_str) {
+        let _ = writeln!(err, "problem: {problem}");
+    }
+    if problems.is_empty() {
+        // @sace-calls render_diagnostics
+        render_diagnostics(detail, err);
     }
 }
