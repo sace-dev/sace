@@ -1,74 +1,115 @@
 //! The one place an edit may change.
 //!
 //! A nested symbol is stored with less indentation than its file shows, so text copied from one
-//! place in the file can equal the stored text of another. Such an edit is refused: it is made
-//! only where the stored text and the file view point to the same place.
+//! place in the file can equal the stored text of another. [`edited_body`] looks for `old` in
+//! both, refuses it unless they point to one place, and replaces exactly that place. It finds
+//! places only with [`occurrences`], and nothing searches for `old` again after that.
 
+use crate::edit_match::{edit_shown, stored_excerpt};
+use crate::line_endings::{
+    LineEnding, detect_line_ending, normalize_to_style, occurrences, replace_at,
+};
 use sace_engine::{CommitEngine, LanguageAdapter, ObjectStore, TxHandle};
 use sace_model::{Snapshot, SymbolId, SymbolMapEntry, SymbolVersion};
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-/// The most places an error lists.
-const MAX_PLACES: usize = 5;
-
-/// Check that `old` has one place: where the stored text of `stored` has it is also the only
-/// place where the file view has it, if the view has it at all. The view is the whole file for
+/// The stored text of `stored` with `old` replaced by `new` in its one place. That is where the
+/// stored text has `old`, and it must also be the only place where the file view has it, if the
+/// view has it at all. If the stored text does not have `old`, it is the only place in the view,
+/// and the indentation the view adds is taken off again. The view is the whole file for
 /// `whole_file`, an edit that names only the file, and otherwise the symbol.
 ///
-/// `Ok` leaves the rest to the edit itself: no match, several in the stored text, or no view.
-///
 /// # Errors
-/// The places, with their lines, when they differ.
-// @sace-calls lf
-// @sace-calls positions
-pub(crate) fn require_one_place(
+/// The places, with their lines, when there are several; and why there is none.
+// @sace-calls occurrences
+// @sace-calls replace_at
+// @sace-calls several
+// @sace-calls of
+// @sace-calls shown_places
+// @sace-calls same_place
+// @sace-calls edited_in_view
+// @sace-calls refusal
+// @sace-calls unmatched
+pub(crate) fn edited_body(
     store: &dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
     tx: &TxHandle,
     stored: &SymbolVersion,
-    old: &str,
+    (old, new): (&str, &str),
     whole_file: bool,
-) -> Result<(), String> {
-    let (body, old) = (lf(&stored.body), lf(old));
-    let hits = positions(&body, &old);
-    // The view only adds indentation, so without any in `old` the symbol has no second reading.
+    fallback_style: Option<LineEnding>,
+) -> Result<String, String> {
+    let hits = occurrences(&stored.body, old);
+    // The view only adds indentation, so text without any reads the same in both.
     let indented = old.split('\n').any(|line| line.starts_with([' ', '\t']));
-    if old.is_empty() || hits.len() > 1 || !(whole_file || indented && hits.len() == 1) {
-        return Ok(());
+    if let ([hit], false) = (&hits[..], whole_file || indented) {
+        return Ok(replace_at(&stored.body, hit.clone(), new, fallback_style));
     }
     let container = &stored.container_id;
-    let Ok(overlay) =
-        CommitEngine::tx_overlay_containers(store, tx, &BTreeSet::from([container.clone()]))
-    else {
-        return Ok(());
+    let overlay =
+        CommitEngine::tx_overlay_containers(store, tx, &BTreeSet::from([container.clone()])).ok();
+    let view = overlay
+        .as_ref()
+        .and_then(|overlay| Some((overlay, FileView::of(adapter, overlay, stored)?)));
+    let Some((overlay, view)) = view else {
+        return match &hits[..] {
+            [] => Err(unmatched(stored, old, NO_VIEW)),
+            [hit] => Ok(replace_at(&stored.body, hit.clone(), new, fallback_style)),
+            _ => Err(several(stored, hits.len())),
+        };
     };
-    // @sace-calls of
-    let Some(view) = FileView::of(adapter, &overlay, stored) else {
-        return Ok(());
+    let shown = view.shown_places(old, whole_file);
+    let edited = match (&hits[..], &shown[..]) {
+        ([hit], []) => Some(replace_at(&stored.body, hit.clone(), new, fallback_style)),
+        ([hit], [at]) => {
+            let edited = replace_at(&stored.body, hit.clone(), new, fallback_style);
+            view.same_place(adapter, overlay, stored, (hit, at), &edited)
+                .then_some(edited)
+        }
+        ([], []) => {
+            return Err(unmatched(
+                stored,
+                old,
+                "`old` is not in the file view of it either",
+            ));
+        }
+        ([], [at]) => {
+            let edited = view.edited_in_view(adapter, overlay, stored, at, new, fallback_style);
+            return edited.map_err(|reason| unmatched(stored, old, reason));
+        }
+        _ => None,
     };
-    let mut shown = positions(&view.text, &old);
-    if !whole_file {
-        shown.retain(|at| view.own.start <= *at && at + old.len() <= view.own.end);
-    }
-    // @sace-calls place_of
-    // @sace-calls owner
-    let hit = hits.first().map(|at| (*at, view.place_of(&body, *at)));
-    let agrees = match (hit, shown.as_slice()) {
-        (_, []) | (None, [_]) => true,
-        (Some((_, Some(place))), [only]) => place == *only,
-        (Some((_, None)), [only]) => view.owner(*only) == Some(&stored.symbol_id),
-        _ => false,
-    };
-    if agrees {
-        return Ok(());
-    }
-    // @sace-calls refusal
-    let mut message = view.refusal(&overlay, &body, old.len(), hit, &shown);
-    if whole_file {
-        message.push_str(", or name the symbol by its handle or selector instead of the file");
-    }
-    Err(message)
+    edited.ok_or_else(|| {
+        let mut message = view.refusal(overlay, &stored.body, &hits, &shown);
+        if whole_file {
+            message.push_str(", or name the symbol by its handle or selector instead of the file");
+        }
+        message
+    })
+}
+
+const NO_VIEW: &str = "the file view of the symbol is not available";
+
+/// The error for `count` places in the stored text, when there is no view to show them in.
+fn several(stored: &SymbolVersion, count: usize) -> String {
+    format!(
+        "`old` fits more than one place in the stored text of `{}` ({count} found), so nothing was changed; add surrounding lines to `old` until it fits one place",
+        stored.symbol_id
+    )
+}
+
+/// Why `old` was not replaced in `stored`, with the stored lines it resembles.
+// @sace-calls stored_excerpt
+fn unmatched(stored: &SymbolVersion, old: &str, reason: &str) -> String {
+    let next = stored_excerpt(&stored.body, old).map_or_else(
+        || "re-read the symbol (an earlier edit may have changed it) and copy `old` from it".into(),
+        |lines| format!("copy `old` from the stored text, which there is:\n{lines}"),
+    );
+    format!(
+        "replace_in_symbol requires exactly 1 match for `old` inside `{}`, found 0 ({reason}); {next}",
+        stored.symbol_id
+    )
 }
 
 /// `text` with `\n` line ends.
@@ -76,20 +117,8 @@ fn lf(text: &str) -> String {
     text.replace("\r\n", "\n")
 }
 
-/// Where `old` starts in `text`, overlapping matches included; at most one more than an error
-/// lists.
-fn positions(text: &str, old: &str) -> Vec<usize> {
-    let step = old.chars().next().map_or(1, char::len_utf8);
-    let mut found = Vec::new();
-    let mut from = 0;
-    while found.len() <= MAX_PLACES
-        && let Some(at) = text.get(from..).and_then(|rest| rest.find(old))
-    {
-        found.push(from + at);
-        from += at + step;
-    }
-    found
-}
+/// The most places an error lists for each reading.
+const MAX_LISTED: usize = 5;
 
 /// A file as `read` shows it, with `\n` line ends.
 struct FileView {
@@ -128,6 +157,73 @@ impl FileView {
             symbols,
             own,
         })
+    }
+
+    /// Where the view has `old`: anywhere for `whole_file`, otherwise in the lines of the symbol.
+    fn shown_places(&self, old: &str, whole_file: bool) -> Vec<Range<usize>> {
+        if whole_file {
+            return occurrences(&self.text, old);
+        }
+        occurrences(&self.text[self.own.clone()], old)
+            .into_iter()
+            .map(|at| self.own.start + at.start..self.own.start + at.end)
+            .collect()
+    }
+
+    /// Whether `hit` in the stored text is `at` in the view. If the lines do not tell, the view
+    /// of `edited`, the stored text after the edit, must differ from this one only at `at`.
+    // @sace-calls place_of
+    // @sace-calls of
+    fn same_place(
+        &self,
+        adapter: &dyn LanguageAdapter,
+        overlay: &Snapshot,
+        stored: &SymbolVersion,
+        (hit, at): (&Range<usize>, &Range<usize>),
+        edited: &str,
+    ) -> bool {
+        let before = lf(&stored.body[..hit.start]).len();
+        if let Some(place) = self.place_of(&lf(&stored.body), before) {
+            return place == at.start;
+        }
+        let (head, tail) = (&self.text[..at.start], &self.text[at.end..]);
+        // @sace-calls with_body
+        let (overlay, edited) = with_body(overlay, stored, edited.to_owned());
+        Self::of(adapter, &overlay, &edited).is_some_and(|after| {
+            after.text.len() >= head.len() + tail.len()
+                && after.text.starts_with(head)
+                && after.text.ends_with(tail)
+        })
+    }
+
+    /// The stored text that the view shows with `new` at `at`.
+    // @sace-calls edit_shown
+    // @sace-calls with_body
+    // @sace-calls of
+    fn edited_in_view(
+        &self,
+        adapter: &dyn LanguageAdapter,
+        overlay: &Snapshot,
+        stored: &SymbolVersion,
+        at: &Range<usize>,
+        new: &str,
+        fallback_style: Option<LineEnding>,
+    ) -> Result<String, &'static str> {
+        if at.start < self.own.start || at.end > self.own.end {
+            return Err("the file view has it outside the lines of the symbol");
+        }
+        let body = lf(&stored.body);
+        let style = detect_line_ending(&stored.body).or(fallback_style);
+        if normalize_to_style(&body, style) != stored.body {
+            return Err("the symbol mixes line endings");
+        }
+        let place = at.start - self.own.start..at.end - self.own.start;
+        let (body, wanted) = edit_shown(&body, &self.text[self.own.clone()], place, &lf(new))?;
+        let (overlay, edited) = with_body(overlay, stored, normalize_to_style(&body, style));
+        match Self::of(adapter, &overlay, &edited) {
+            Some(after) if after.text[after.own.clone()] == wanted => Ok(edited.body),
+            _ => Err("the edited text would not read back as written"),
+        }
     }
 
     /// Where the view shows byte `at` of `body`, the stored text of its own symbol: every line
@@ -172,56 +268,79 @@ impl FileView {
             .map(|(_, id)| id)
     }
 
-    /// The error that shows every place of the `len` bytes: `hit` in the stored `body` with its
-    /// place in the view, and those `shown` in the view.
+    /// The error that lists every place: `hits` in the stored `body`, and `shown` in the view.
     // @sace-calls owner
+    // @sace-calls place_of
     // @sace-calls lines_around
     fn refusal(
         &self,
         overlay: &Snapshot,
         body: &str,
-        len: usize,
-        hit: Option<(usize, Option<usize>)>,
-        shown: &[usize],
+        hits: &[Range<usize>],
+        shown: &[Range<usize>],
     ) -> String {
-        let place = |at: usize, reading: &str| {
-            let owner = self.owner(at).map_or_else(
+        let mut message = format!(
+            "`old` fits more than one place in {}, so nothing was changed:",
+            self.path
+        );
+        let place = |at: &Range<usize>, reading: &str| {
+            let owner = self.owner(at.start).map_or_else(
                 || "outside every symbol".to_owned(),
                 |id| {
                     let symbol = overlay.symbols.get(id);
                     format!("in `{}`", symbol.map_or(id, |symbol| &symbol.display_name))
                 },
             );
+            let line = self.text[..at.start].matches('\n').count() + 1;
+            let lines = lines_around(&self.text, at);
             format!(
-                "\n{}:{}, {owner} ({reading} has it):\n{}",
-                self.path,
-                self.text[..at].matches('\n').count() + 1,
-                lines_around(&self.text, at, len)
+                "\n{}:{line}, {owner} ({reading} has it):\n{lines}",
+                self.path
             )
         };
-        let mut message = format!(
-            "`old` fits more than one place in {}, so nothing was changed:",
-            self.path
-        );
-        let stored_place = hit.and_then(|(_, place)| place);
-        match hit {
-            Some((_, Some(at))) => message.push_str(&place(at, "its stored text")),
-            Some((at, None)) => {
-                message.push_str("\nthe stored text of the symbol:\n");
-                message.push_str(&lines_around(body, at, len));
+        let body_lf = lf(body);
+        let mut listed = Vec::new();
+        let mut unplaced = Vec::new();
+        for hit in hits.iter().take(MAX_LISTED) {
+            let start = lf(&body[..hit.start]).len();
+            let end = start + lf(&body[hit.clone()]).len();
+            if let Some(at) = self.place_of(&body_lf, start) {
+                message.push_str(&place(&(at..at + end - start), "its stored text"));
+                listed.push(at);
+            } else {
+                unplaced.push(lines_around(&body_lf, &(start..end)));
             }
-            None => {}
         }
         for at in shown
             .iter()
-            .filter(|at| Some(**at) != stored_place)
-            .take(MAX_PLACES)
+            .filter(|at| !listed.contains(&at.start))
+            .take(MAX_LISTED)
         {
-            message.push_str(&place(*at, "the file view"));
+            message.push_str(&place(at, "the file view"));
+        }
+        for lines in unplaced {
+            message.push_str("\nthe stored text of the symbol:\n");
+            message.push_str(&lines);
         }
         message.push_str("\nAdd surrounding lines to `old` until it fits one place");
         message
     }
+}
+
+/// `stored` with the stored text `body`, and `overlay` with that version of it.
+fn with_body(
+    overlay: &Snapshot,
+    stored: &SymbolVersion,
+    body: String,
+) -> (Snapshot, SymbolVersion) {
+    let mut edited = stored.clone();
+    edited.body = body;
+    edited.rehash();
+    let mut overlay = overlay.clone();
+    overlay
+        .symbols
+        .insert(edited.symbol_id.clone(), edited.clone());
+    (overlay, edited)
 }
 
 /// The lines of `entry` in `lf(raw)`, from the start of the first one if only spaces precede it.
@@ -241,13 +360,13 @@ fn shows(shown: &str, line: &str) -> bool {
         .is_some_and(|indent| indent.trim().is_empty())
 }
 
-/// The whole lines of `text` that contain the `len` bytes from `at`, cut after a while.
-fn lines_around(text: &str, at: usize, len: usize) -> String {
+/// The whole lines of `text` that contain `place`, cut after a while.
+fn lines_around(text: &str, place: &Range<usize>) -> String {
     const MAX_CHARS: usize = 400;
-    let start = text[..at].rfind('\n').map_or(0, |end| end + 1);
-    let end = text
-        .get(at..at + len)
-        .map_or(at, |old| at + old.trim_end_matches('\n').len());
+    let start = text[..place.start].rfind('\n').map_or(0, |end| end + 1);
+    let end = text.get(place.clone()).map_or(place.start, |old| {
+        place.start + old.trim_end_matches('\n').len()
+    });
     let end = text[end..].find('\n').map_or(text.len(), |rest| end + rest);
     let lines = &text[start..end];
     match lines.char_indices().nth(MAX_CHARS) {

@@ -615,7 +615,8 @@ pub(super) fn prepare_file_edit<D: FnMut(&str, Value) -> ToolResponse>(
             })
             .collect()
     };
-    let mut matches = having(crate::line_endings::contains_normalized);
+    // @sace-calls occurrences
+    let mut matches = having(|body, old| !crate::line_endings::occurrences(body, old).is_empty());
     if matches.is_empty() {
         if let Some(mut params) = import_replacement(&container, path, tx_id, old, new) {
             params["validate"] = validate.cloned().unwrap_or(Value::Bool(false));

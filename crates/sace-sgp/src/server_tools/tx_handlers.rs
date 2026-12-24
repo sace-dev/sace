@@ -615,39 +615,21 @@ fn handle_replace_in_symbol(
             };
             // Set by an edit that names only the file.
             let whole_file = req.params.get("whole_file") == Some(&Value::Bool(true));
-            // @sace-calls require_one_place
-            crate::edit_places::require_one_place(store, adapter, tx, &sv, old, whole_file)?;
             let fallback_style = if crate::line_endings::detect_line_ending(&sv.body).is_some() {
                 None
             } else {
                 container_line_ending(store, tx, &sv.container_id)
             };
-            sv.body = match crate::line_endings::replace_unique_preserving_eol(
-                &sv.body,
-                old,
-                new,
+            // @sace-calls edited_body
+            sv.body = crate::edit_places::edited_body(
+                store,
+                adapter,
+                tx,
+                &sv,
+                (old, new),
+                whole_file,
                 fallback_style,
-            ) {
-                Ok(body) => body,
-                Err(0) => {
-                    // @sace-calls replace_in_file_view
-                    // @sace-calls unmatched_edit
-                    crate::edit_match::replace_in_file_view(
-                        store,
-                        adapter,
-                        tx,
-                        &sv,
-                        (old, new),
-                        fallback_style,
-                    )
-                    .map_err(|reason| unmatched_edit(&sv, old, reason))?
-                }
-                Err(matches) => {
-                    return Err(format!(
-                        "replace_in_symbol requires exactly 1 match for `old` inside `{sid}`, found {matches}; add surrounding lines to `old` until it is unique"
-                    ));
-                }
-            };
+            )?;
             sv.rehash();
             Ok(sv)
         })?;
@@ -658,19 +640,6 @@ fn handle_replace_in_symbol(
             SgpServer::staged_result(&server.commit_engine, tx_id, sid, &diags, include_refs)
         })
         .map_err(|e| SgpServer::policy_tool_error(failure_detail, &e))
-}
-
-/// Why `old` was not replaced in `stored`, with the stored lines it resembles.
-// @sace-calls stored_excerpt
-fn unmatched_edit(stored: &sace_model::SymbolVersion, old: &str, reason: &str) -> String {
-    let next = crate::edit_match::stored_excerpt(&stored.body, old).map_or_else(
-        || "re-read the symbol (an earlier edit may have changed it) and copy `old` from it".into(),
-        |lines| format!("copy `old` from the stored text, which there is:\n{lines}"),
-    );
-    format!(
-        "replace_in_symbol requires exactly 1 match for `old` inside `{}`, found 0 ({reason}); {next}",
-        stored.symbol_id
-    )
 }
 
 fn container_line_ending(
