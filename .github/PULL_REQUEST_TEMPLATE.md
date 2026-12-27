@@ -28,3 +28,12 @@ Fixes #<!-- or "Part of #N" if partial; make sure you claimed the issue by comme
 - [ ] 3-Stage Red-Team Gate passed (Blind Reviewer → Hot-Context SACE Fixer if blocked → Fresh Round 2 Verifier; `AGENTS.md` §2.6 / `REVIEW.md` §2, or trivial docs/typo N/A)
 - [ ] `cargo xtask ci`
 - [ ] Touched adapter suite(s) (`adapters/rs`, `adapters/ts`, `adapters/py`, `adapters/php`)
+
+
+
+## Contributor License Agreement
+
+- [ ] I have read [`CLA.md`](../blob/main/CLA.md). Everyone who wrote part of this pull request has signed it, or will sign when the CLA check asks.
+- [ ] This work is mine to contribute. My employer has agreed if it has a claim to it, and I listed any third-party code with its license below.
+
+<!-- Third-party code and its license, or "None": -->
